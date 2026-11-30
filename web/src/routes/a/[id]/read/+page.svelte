@@ -136,8 +136,19 @@
 	let spreadIndex = $derived(Math.max(spreads.findIndex((spread) => spread.includes(current)), 0));
 	let visible = $derived(spreads[spreadIndex] ?? []);
 	let rtlPaged = $derived(mode === 'paged' && prefs.direction === 'rtl');
+	// 原始页码仍用于跳页和上报进度；同一张横图只在竖屏翻页时分成两屏。
+	let splitPortrait = $derived(mode === 'paged' && !landscape && prefs.splitWide);
+	function splitPage(index: number) {
+		const page = pages[index];
+		return splitPortrait && page?.height > 0 && page.width > page.height;
+	}
+	let secondHalf = $state(untrack(() => data.secondHalf));
+	let split = $derived(splitPage(current));
+	let rightHalf = $derived((prefs.direction === 'rtl') !== secondHalf);
 	let pageLabel = $derived(
-		mode === 'paged' && visible.length === 2 ? `${visible[0] + 1}-${visible[1] + 1}` : `${current + 1}`
+		mode === 'paged' && visible.length === 2
+			? `${visible[0] + 1}-${visible[1] + 1}`
+			: `${current + 1}${split ? (rightHalf ? '·右' : '·左') : ''}`
 	);
 
 	// 从书库或详情页进来时用浏览器返回，书库的滚动位置才会恢复。
@@ -211,12 +222,15 @@
 	);
 
 	// 只在翻页时上报。打开时不报，免得用旧页码和新时间戳盖掉别的设备更新的进度。
-	function record(page: number) {
+	function record(page: number, second = false) {
+		if (current !== page) {
+			progressError = null;
+			reporter.turn(page);
+		}
+		secondHalf = second;
 		current = page;
-		progressError = null;
-		reporter.turn(page);
 		// 保留浅层路由的状态，面板开着时换页不会把面板那条历史记录冲掉。
-		replaceState(`?page=${page}`, route.state);
+		replaceState(`?page=${page}${second ? '&half=2' : ''}`, route.state);
 	}
 
 	// 翻页模式下点两侧、滑动、方向键这样一屏一屏地翻时，新的一屏滑进来，方向和阅读方向一致：
@@ -226,11 +240,11 @@
 	// 它保留着旧的滚动位置和缓存的滑动方向。
 	let turns = $state(0);
 
-	function go(page: number, delta = 0) {
-		if (page < 0 || page >= pages.length || page === current) return;
+	function go(page: number, delta = 0, second = false) {
+		if (page < 0 || page >= pages.length || (page === current && second === secondHalf)) return;
 		turnSign = delta * (prefs.direction === 'rtl' ? -1 : 1);
 		if (delta) turns += 1;
-		record(page);
+		record(page, second);
 	}
 
 	// 翻过最后一页时提示下一卷。阅读器的状态在打开时读一次，换书要整页重新加载。
@@ -238,11 +252,16 @@
 	let finishedVolume = $state(false);
 
 	function step(delta: number) {
+		if (split && ((delta > 0 && !secondHalf) || (delta < 0 && secondHalf))) {
+			finishedVolume = false;
+			go(current, delta, !secondHalf);
+			return;
+		}
 		const target = spreads[spreadIndex + delta];
-		if (target) go(target[0], delta);
+		if (target) go(target[0], delta, delta < 0 && splitPage(target[0]));
 		// 双页时最后一屏只记它的第一页，翻过最后一屏才算读完，补记最后一页，
 		// “读完”筛选和系列页的续读才认。
-		if (!target && delta > 0 && pages.length > 0) go(pages.length - 1);
+		if (!target && delta > 0 && current < pages.length - 1) go(pages.length - 1);
 		finishedVolume = !target && delta > 0 && nextVolume !== null;
 	}
 
@@ -260,7 +279,9 @@
 	/** 这一页在当前布局下显示的宽度（CSS 像素）。 */
 	function displayWidth(index: number): number {
 		if (mode === 'scroll') return Math.min(stageWidth, columnWidth);
-		const across = stageWidth / (spreads.find((spread) => spread.includes(index))?.length ?? 1);
+		const across = splitPage(index)
+			? stageWidth * 2
+			: stageWidth / (spreads.find((spread) => spread.includes(index))?.length ?? 1);
 		if (fitWidth) return across;
 		const { width, height } = pages[index];
 		return Math.min(across, (stageHeight * width) / height);
@@ -273,7 +294,7 @@
 	function fittedWidth(index: number): string | null {
 		const { width, height } = pages[index];
 		if (fitWidth || width === 0 || height === 0) return null;
-		return `${Math.floor(displayWidth(index))}px`;
+		return `${Math.floor(displayWidth(index) / (splitPage(index) ? 2 : 1))}px`;
 	}
 
 	/** 按屏幕该取的缩小的图；不该缩（电脑、设成原图、图本来就不大、坏页）时是 null。 */
@@ -488,6 +509,7 @@
 
 	$effect(() => {
 		void spreadIndex;
+		void secondHalf;
 		void zoomable;
 		void stageWidth;
 		void stageHeight;
@@ -907,6 +929,9 @@
 							<img
 								class="page"
 								class:half={visible.length === 2}
+								class:split
+								class:right-half={split && rightHalf}
+								style:aspect-ratio={split ? `${pages[index].width / 2} / ${pages[index].height}` : null}
 								class:upgraded={upgraded.has(index)}
 								src={src(index)}
 								style:width={fittedWidth(index)}
@@ -1069,6 +1094,11 @@
 									<button class:on={!prefs.wheelTurn} onclick={() => update(() => (prefs.wheelTurn = false))}
 										>关</button
 									>
+								</div>
+								<span>竖屏拆跨页</span>
+								<div class="segmented">
+									<button class:on={prefs.splitWide} onclick={() => update(() => (prefs.splitWide = true))}>自动</button>
+									<button class:on={!prefs.splitWide} onclick={() => update(() => (prefs.splitWide = false))}>关</button>
 								</div>
 								<span>横屏双页</span>
 								<div class="segmented">
@@ -1413,6 +1443,15 @@
 	.page:global(.sharp) {
 		background-image: none !important;
 	}
+
+	.page.split {
+		object-fit: cover;
+		background-size: 200% 100%;
+		background-position: left;
+	}
+	.page.split:global(.loaded) { object-position: left; }
+	.page.split.right-half { background-position: right; }
+	.page.split.right-half:global(.loaded) { object-position: right; }
 
 	.page.half {
 		max-width: 50%;
