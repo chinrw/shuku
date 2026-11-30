@@ -122,7 +122,17 @@ pub(crate) enum Check {
 }
 
 async fn fetch(channel: Channel) -> Result<Option<(Manifest, Value)>, String> {
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder();
+    // Android 没有初始化 reqwest 0.13 系统证书校验器的 JVM 桥，沿用公开 CA 根证书。
+    #[cfg(target_os = "android")]
+    let client = client.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|cert| reqwest::Certificate::from_der(cert))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?,
+    );
+    let response = client
         .timeout(Duration::from_secs(15))
         .user_agent("Shuku-client-updater")
         .build()

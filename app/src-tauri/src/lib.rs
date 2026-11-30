@@ -13,6 +13,34 @@ const HOME: &str = "http://tauri.localhost/index.html";
 #[cfg(not(any(windows, target_os = "android")))]
 const HOME: &str = "tauri://localhost/index.html";
 
+fn main_window(app: &tauri::AppHandle) -> WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle> {
+    // 服务器的网页端看到 `window.shukuApp` 就知道自己在客户端里，左上角的书库名改成
+    // 回到服务器列表。脚本在每次加载页面前运行，服务器的页面也有它。
+    let android = cfg!(target_os = "android");
+    let script =
+        format!("window.shukuApp = Object.freeze({{ home: {HOME:?}, android: {android} }});");
+    let handle = app.clone();
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .initialization_script(&script)
+        // 网页端用新窗口打开的链接（来源网址等）交给系统浏览器，客户端只有一个窗口。
+        // 只转交网页地址，file: 之类的会让系统打开本机文件或程序。Android 不支持这个
+        // 回调，那里的 WebView 在当前页面打开这类链接，按返回键回来。
+        .on_new_window(move |url, _features| {
+            if matches!(url.scheme(), "http" | "https")
+                && let Err(error) = handle.opener().open_url(url.as_str(), None::<&str>)
+            {
+                eprintln!("打开 {url} 失败：{error}");
+            }
+            NewWindowResponse::Deny
+        });
+    #[cfg(desktop)]
+    let builder = builder
+        .title("Shuku")
+        .inner_size(1200.0, 820.0)
+        .min_inner_size(360.0, 480.0);
+    builder
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -41,35 +69,19 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            // 服务器的网页端看到 `window.shukuApp` 就知道自己在客户端里，左上角的书库名改成
-            // 回到服务器列表。脚本在每次加载页面前运行，服务器的页面也有它。
-            let android = cfg!(target_os = "android");
-            let script = format!(
-                "window.shukuApp = Object.freeze({{ home: {HOME:?}, android: {android} }});"
-            );
-            let handle = app.handle().clone();
-            let builder =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .initialization_script(&script)
-                    // 网页端用新窗口打开的链接（来源网址等）交给系统浏览器，客户端只有一个窗口。
-                    // 只转交网页地址，file: 之类的会让系统打开本机文件或程序。Android 不支持这个
-                    // 回调，那里的 WebView 在当前页面打开这类链接，按返回键回来。
-                    .on_new_window(move |url, _features| {
-                        if matches!(url.scheme(), "http" | "https")
-                            && let Err(error) = handle.opener().open_url(url.as_str(), None::<&str>)
-                        {
-                            eprintln!("打开 {url} 失败：{error}");
-                        }
-                        NewWindowResponse::Deny
-                    });
-            #[cfg(desktop)]
-            let builder = builder
-                .title("Shuku")
-                .inner_size(1200.0, 820.0)
-                .min_inner_size(360.0, 480.0);
-            builder.build()?;
+            main_window(app.handle()).build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("启动 Shuku 客户端失败");
+        .build(tauri::generate_context!())
+        .expect("启动 Shuku 客户端失败")
+        .run(|_app, _event| {
+            // 进程还在、原来的 Activity 已销毁时不会再跑 setup。
+            #[cfg(target_os = "android")]
+            if let tauri::RunEvent::ActivityRequested { activity_id, .. } = _event {
+                main_window(_app)
+                    .activity_id(activity_id)
+                    .build()
+                    .expect("恢复 Shuku 窗口失败");
+            }
+        });
 }
