@@ -29,6 +29,7 @@ class Settings {
 	fit = $state<Fit>('screen');
 	/** 横屏时把相邻两页并排显示。 */
 	spread = $state(true);
+	splitWide = $state(true);
 	quality = $state<Quality>('auto');
 	/** 翻页模式里用滚轮翻页。 */
 	wheelTurn = $state(true);
@@ -63,6 +64,7 @@ class Settings {
 		if (saved.mode === 'paged' || saved.mode === 'scroll') this.mode = saved.mode;
 		if (saved.direction === 'rtl' || saved.direction === 'ltr') this.direction = saved.direction;
 		if (saved.fit === 'screen' || saved.fit === 'width') this.fit = saved.fit;
+		if (typeof saved.splitWide === 'boolean') this.splitWide = saved.splitWide;
 		if (typeof saved.spread === 'boolean') this.spread = saved.spread;
 		if (saved.quality === 'auto' || saved.quality === 'original') this.quality = saved.quality;
 		if (typeof saved.wheelTurn === 'boolean') this.wheelTurn = saved.wheelTurn;
@@ -104,6 +106,7 @@ class Settings {
 				direction,
 				fit,
 				spread,
+				splitWide: this.splitWide,
 				quality,
 				wheelTurn,
 				view,
