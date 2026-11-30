@@ -29,7 +29,7 @@
       "signingIdentity": "-"
     }
   },
-  "version": "0.1.1+1002",
+  "version": "0.1.2+1003",
   "plugins": {
     "updater": {
       "pubkey": "",

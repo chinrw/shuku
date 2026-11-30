@@ -9,16 +9,33 @@ use shuku_store::{Store, Tag};
 async fn serves_static_assets_and_spa_routes_but_never_api_fallbacks() {
     let fixture = Fixture::new();
     let router = fixture.app().await.router();
-    for uri in ["/", "/reader/42", "/missing.js", "/apix"] {
-        let (status, headers, body) = request(&router, "GET", uri, None, &[]).await;
+    for uri in ["/", "/index.html", "/reader/42", "/missing.js", "/apix"] {
+        let (status, headers, body) = request(
+            &router,
+            "GET",
+            uri,
+            None,
+            &[("if-modified-since", "Thu, 01 Jan 2099 00:00:00 GMT")],
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["content-type"], "text/html");
+        assert_eq!(headers["cache-control"], "no-store");
         assert_eq!(body, "<html>书库</html>".as_bytes());
     }
     assert_eq!(
         request(&router, "GET", "/app.js", None, &[]).await.2,
         b"const shuku = true;"
     );
+    let (status, _, _) = request(
+        &router,
+        "GET",
+        "/_app/immutable/entry/obsolete.js",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     for uri in ["/api", "/api/", "/api/does-not-exist"] {
         let (status, headers, body) = request(&router, "GET", uri, None, &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

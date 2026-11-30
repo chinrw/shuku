@@ -5,9 +5,9 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, get, put},
+    routing::{any, get, get_service, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -54,6 +54,21 @@ fn metadata_status(error: &shuku_metadata::Error) -> StatusCode {
 
 impl App {
     pub fn router(&self) -> Router {
+        use tower_http::services::{ServeDir, ServeFile};
+        let web = &self.0.config.web_dir;
+        // Nix 产物的修改时间固定，不能用它判断入口页和它引用的脚本是否仍是同一版。
+        let shell =
+            get_service(ServeFile::new(web.join("index.html"))).layer(axum::middleware::from_fn(
+                |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+                    let mut response = next.run(req).await;
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        axum::http::HeaderValue::from_static("no-store"),
+                    );
+                    response
+                },
+            ));
         Router::new()
             .route("/api/info", get(crate::info::info))
             .route(
@@ -91,11 +106,10 @@ impl App {
             .route("/api", any(|| async { Error::not_found() }))
             .route("/api/", any(|| async { Error::not_found() }))
             .route("/api/{*path}", any(|| async { Error::not_found() }))
-            .fallback_service(
-                tower_http::services::ServeDir::new(&self.0.config.web_dir).fallback(
-                    tower_http::services::ServeFile::new(self.0.config.web_dir.join("index.html")),
-                ),
-            )
+            .route_service("/", shell.clone())
+            .route_service("/index.html", shell.clone())
+            .nest_service("/_app/immutable", ServeDir::new(web.join("_app/immutable")))
+            .fallback_service(ServeDir::new(web).fallback(shell))
             .method_not_allowed_fallback(|| async {
                 Error::Http {
                     status: StatusCode::METHOD_NOT_ALLOWED,

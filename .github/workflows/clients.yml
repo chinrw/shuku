@@ -41,10 +41,9 @@ env:
   SHUKU_CLIENT_CHANNEL: ${{ inputs.release_tag && 'stable' || 'nightly' }}
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
-  # 与 flake 里的 cargo-tauri 同一版本。
-  TAURI_CLI: "@tauri-apps/cli@2.12.4"
-  TAURI_CLI_VERSION: "2.12.4"
-  TAURI_CLI_LINUX_SHA256: 820ae3c7580ca637cad15f65638960ee2a96e5a491e224691c86d6f25e6c9e8a
+  TAURI_CLI: "@tauri-apps/cli@2.13.0"
+  TAURI_CLI_VERSION: "2.13.0"
+  TAURI_CLI_LINUX_SHA256: b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a
 
 jobs:
   test:

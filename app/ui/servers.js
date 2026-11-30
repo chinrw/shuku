@@ -30,16 +30,17 @@ export function normalizeUrl(input) {
  * @returns {{ servers: Server[], current: string | null }}
  */
 export function rememberPage(servers, from) {
-	let origin;
+	let page;
 	try {
-		origin = new URL(from).origin;
+		page = new URL(from);
 	} catch {
 		return { servers, current: null };
 	}
-	const match = servers.find((server) => server.url === origin);
+	const match = servers.find((server) => server.url === page.origin);
 	if (!match) return { servers, current: null };
+	if (page.searchParams.has('_shuku_open')) page.searchParams.delete('_shuku_open');
 	return {
-		servers: servers.map((server) => (server === match ? { ...server, lastUrl: from } : server)),
+		servers: servers.map((server) => (server === match ? { ...server, lastUrl: page.href } : server)),
 		current: match.id
 	};
 }
@@ -48,15 +49,21 @@ export function rememberPage(servers, from) {
  * 打开服务器时要跳去的地址。有令牌时先经过登录页，令牌放在片段里，不发给服务器的日志；
  * 登录后回到上次的页面。
  * @param {Server} server
+ * @param {number} [freshAt] Android 选服时绕过旧版服务器缓存的入口 HTML。
  * @returns {string}
  */
-export function openTarget(server) {
+export function openTarget(server, freshAt) {
 	const last = server.lastUrl ? new URL(server.lastUrl) : null;
 	const path = last && last.origin === server.url ? last.pathname + last.search + last.hash : '/';
-	if (!server.token) return server.url + path;
-	const query = new URLSearchParams({ next: path });
-	const fragment = new URLSearchParams({ token: server.token });
-	return `${server.url}/login?${query}#${fragment}`;
+	const target = new URL(server.url + path);
+	if (server.token) {
+		target.pathname = '/login';
+		target.search = new URLSearchParams({ next: path }).toString();
+		target.hash = new URLSearchParams({ token: server.token }).toString();
+	}
+	// 只刷新入口 HTML；图片和带内容指纹的脚本继续用缓存。
+	if (freshAt !== undefined) target.searchParams.set('_shuku_open', String(freshAt));
+	return target.href;
 }
 
 /**

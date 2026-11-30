@@ -52,7 +52,7 @@ function open(server) {
 	pendingOpen = null;
 	current = server.id;
 	persist();
-	location.assign(openTarget(server));
+	location.assign(openTarget(server, window.shukuApp?.android ? Date.now() : undefined));
 }
 
 function showList() {
