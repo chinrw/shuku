@@ -34,6 +34,18 @@ test('openTarget resumes the last page and hands the token over in the fragment'
 	assert.equal(new URLSearchParams(url.hash.slice(1)).get('token'), 'shuku_t');
 });
 
+test('Android opens a fresh document without changing the saved route or leaking the token', () => {
+	const entry = server({ lastUrl: 'http://nas:3002/a/5/read?page=3#here' });
+	const first = openTarget(entry, 100);
+	assert.notEqual(first, openTarget(entry, 101));
+	assert.equal(rememberPage([entry], first).servers[0].lastUrl, entry.lastUrl);
+	const login = new URL(openTarget({ ...entry, token: 'device-secret' }, 100));
+	assert.equal(login.searchParams.get('_shuku_open'), '100');
+	assert.equal(login.searchParams.get('next'), '/a/5/read?page=3#here');
+	assert.equal(login.search.includes('device-secret'), false);
+	assert.equal(login.hash, '#token=device-secret');
+});
+
 test('upsert replaces by id or appends', () => {
 	const list = [server()];
 	assert.deepEqual(upsert(list, server({ name: '新' })), [server({ name: '新' })]);
