@@ -49,20 +49,27 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      update_version: ${{ steps.version.outputs.update_version }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check client release identity
+        id: version
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python3 app/release.py --base "$BASE"
+          update_version=$(python3 app/release.py --base "$BASE" --print-update-version)
+          echo "update_version=$update_version" >> "$GITHUB_OUTPUT"
           python3 -B app/test/release_manifest.py
       - name: Server list tests
         run: node --test 'app/test/*.test.js'
 
   desktop:
+    needs: test
+    env:
+      UPDATE_VERSION: ${{ needs.test.outputs.update_version }}
     strategy:
       fail-fast: false
       matrix:
@@ -116,7 +123,7 @@ jobs:
               : "${TAURI_SIGNING_PRIVATE_KEY:?Missing desktop updater signing key}"
               : "${UPDATER_PUBLIC_KEY:?Missing desktop updater public key}"
               node -p 'JSON.stringify({
-                bundle: {createUpdaterArtifacts: true, macOS: {bundleVersion: require("./tauri.conf.json").version.split("+")[1]}},
+                bundle: {createUpdaterArtifacts: true, macOS: {bundleVersion: process.env.UPDATE_VERSION.split("+")[1]}},
                 plugins: {updater: {pubkey: process.env.UPDATER_PUBLIC_KEY.trim()}}
               })' > tauri.updater-ci.json
               args+=(--config tauri.updater-ci.json)
@@ -124,6 +131,16 @@ jobs:
           fi
           if [ -n "${{ matrix.target }}" ]; then args+=(--target "${{ matrix.target }}"); fi
           npx --yes "$TAURI_CLI" build "${args[@]}"
+          if [ "$PUBLISH" = true ] && [ "$RUNNER_OS" != Linux ]; then
+            # 旧版更新器按含构建号的清单版本验签；安装包自身使用三段版本。
+            bundle=target/${{ matrix.target || '.' }}/release/bundle
+            if [ "$RUNNER_OS" = Windows ]; then
+              payload=("$bundle"/nsis/*.exe)
+            else
+              payload=("$bundle"/macos/*.app.tar.gz)
+            fi
+            npx --yes "$TAURI_CLI" signer sign --app-version "$UPDATE_VERSION" "${payload[@]}"
+          fi
 
       - name: Collect client installers
         if: runner.os != 'Linux'
@@ -151,6 +168,9 @@ jobs:
           retention-days: 14
 
   android:
+    needs: test
+    env:
+      UPDATE_VERSION: ${{ needs.test.outputs.update_version }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -220,19 +240,18 @@ jobs:
             cert=$(sed -n 's/^.* certificate SHA-256 digest: //p' "$RUNNER_TEMP/apk-certs" | sort -u)
             printf 'APK signer SHA-256: %s\n' "$cert"
             test "$cert" = e920b8aac11cae58c8dc9d4aa76d3cf11bc8946b57ffe24bde226705661589d6
-
-            analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
-            "$analyzer" manifest permissions "$apk" > "$RUNNER_TEMP/apk-permissions"
-            grep -Fx android.permission.ACCESS_LOCAL_NETWORK "$RUNNER_TEMP/apk-permissions"
-            version=$(jq -r .version tauri.conf.json)
-            package_id=$("$analyzer" manifest application-id "$apk")
-            code=$("$analyzer" manifest version-code "$apk")
-            name=$("$analyzer" manifest version-name "$apk")
-            printf 'APK: %s, versionCode=%s, versionName=%s\n' "$package_id" "$code" "$name"
-            test "$package_id" = io.github.chinrw.shuku
-            test "$code" = "${version##*+}"
-            test "$name" = "$version"
           fi
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          "$analyzer" manifest permissions "$apk" > "$RUNNER_TEMP/apk-permissions"
+          grep -Fx android.permission.ACCESS_LOCAL_NETWORK "$RUNNER_TEMP/apk-permissions"
+          version=$(jq -r .version tauri.conf.json)
+          package_id=$("$analyzer" manifest application-id "$apk")
+          code=$("$analyzer" manifest version-code "$apk")
+          name=$("$analyzer" manifest version-name "$apk")
+          printf 'APK: %s, versionCode=%s, versionName=%s\n' "$package_id" "$code" "$name"
+          test "$package_id" = io.github.chinrw.shuku
+          test "$code" = "${UPDATE_VERSION##*+}"
+          test "$name" = "$version"
           cp "$apk" "$GITHUB_WORKSPACE/dist/shuku-android-arm64.apk"
 
       - uses: actions/upload-artifact@v7
