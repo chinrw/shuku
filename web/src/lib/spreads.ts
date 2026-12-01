@@ -16,3 +16,21 @@ export function buildSpreads(pages: Size[]): number[][] {
 	}
 	return spreads;
 }
+
+/** 竖屏拆页时在屏幕上显示的半边；普通单页和尺寸未知的坏页保持整张。 */
+export function pageHalf(page: Size | undefined, splitPortrait: boolean, rtl: boolean, second: boolean) {
+	if (!splitPortrait || !page || page.height <= 0 || page.width <= page.height) return null;
+	return rtl !== second ? 'right' : 'left';
+}
+
+/** 正翻先看完当前跨页，倒翻进入上一张跨页时从后半张开始。 */
+export function turnPage(
+	current: number, second: boolean, delta: number, adjacent: number | undefined,
+	isSplit: (index: number) => boolean
+) {
+	if (isSplit(current) && (delta > 0 ? !second : second)) {
+		return { page: current, second: !second };
+	}
+	if (adjacent === undefined) return null;
+	return { page: adjacent, second: delta < 0 && isSplit(adjacent) };
+}
