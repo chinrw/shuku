@@ -15,7 +15,7 @@
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter } from '#lib/progress.ts';
 	import { MOTIONS, settings, WEBTOON_WIDTH } from '#lib/settings.svelte.ts';
-	import { buildSpreads } from '#lib/spreads.ts';
+	import { buildSpreads, pageHalf, turnPage } from '#lib/spreads.ts';
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
@@ -139,16 +139,14 @@
 	// 原始页码仍用于跳页和上报进度；同一张横图只在竖屏翻页时分成两屏。
 	let splitPortrait = $derived(mode === 'paged' && !landscape && prefs.splitWide);
 	function splitPage(index: number) {
-		const page = pages[index];
-		return splitPortrait && page?.height > 0 && page.width > page.height;
+		return pageHalf(pages[index], splitPortrait, rtlPaged, false) !== null;
 	}
 	let secondHalf = $state(untrack(() => data.secondHalf));
-	let split = $derived(splitPage(current));
-	let rightHalf = $derived((prefs.direction === 'rtl') !== secondHalf);
+	let half = $derived(pageHalf(pages[current], splitPortrait, rtlPaged, secondHalf));
 	let pageLabel = $derived(
 		mode === 'paged' && visible.length === 2
 			? `${visible[0] + 1}-${visible[1] + 1}`
-			: `${current + 1}${split ? (rightHalf ? '·右' : '·左') : ''}`
+			: `${current + 1}${half === 'right' ? '·右' : half === 'left' ? '·左' : ''}`
 	);
 
 	// 从书库或详情页进来时用浏览器返回，书库的滚动位置才会恢复。
@@ -252,13 +250,8 @@
 	let finishedVolume = $state(false);
 
 	function step(delta: number) {
-		if (split && ((delta > 0 && !secondHalf) || (delta < 0 && secondHalf))) {
-			finishedVolume = false;
-			go(current, delta, !secondHalf);
-			return;
-		}
-		const target = spreads[spreadIndex + delta];
-		if (target) go(target[0], delta, delta < 0 && splitPage(target[0]));
+		const target = turnPage(current, secondHalf, delta, spreads[spreadIndex + delta]?.[0], splitPage);
+		if (target) go(target.page, delta, target.second);
 		// 双页时最后一屏只记它的第一页，翻过最后一屏才算读完，补记最后一页，
 		// “读完”筛选和系列页的续读才认。
 		if (!target && delta > 0 && current < pages.length - 1) go(pages.length - 1);
@@ -929,9 +922,9 @@
 							<img
 								class="page"
 								class:half={visible.length === 2}
-								class:split
-								class:right-half={split && rightHalf}
-								style:aspect-ratio={split ? `${pages[index].width / 2} / ${pages[index].height}` : null}
+								class:split={half !== null}
+								class:right-half={half === 'right'}
+								style:aspect-ratio={half ? `${pages[index].width / 2} / ${pages[index].height}` : null}
 								class:upgraded={upgraded.has(index)}
 								src={src(index)}
 								style:width={fittedWidth(index)}
