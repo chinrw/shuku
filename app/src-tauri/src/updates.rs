@@ -67,8 +67,8 @@ fn number(version: &Version) -> Result<u32, String> {
         .ok_or_else(|| "客户端版本缺少有效构建号".into())
 }
 
-fn is_newer(installed: &Version, candidate: &Version) -> Result<bool, String> {
-    Ok(number(candidate)? > number(installed)? && !candidate.cmp_precedence(installed).is_lt())
+fn is_newer(installed: &Version, candidate: &Version) -> bool {
+    candidate.cmp_precedence(installed).is_gt()
 }
 
 fn platform() -> Option<String> {
@@ -186,7 +186,7 @@ pub(crate) async fn check_client_update(
     if target != "android-aarch64" && !manifest.platforms.contains_key(&target) {
         return Ok(Check::Unavailable);
     }
-    if is_newer(&app.package_info().version, &manifest.version)? {
+    if is_newer(&app.package_info().version, &manifest.version) {
         Ok(Check::Available {
             version: manifest.version.to_string(),
         })
@@ -203,7 +203,7 @@ pub(crate) async fn install_client_update(
 ) -> Result<(), String> {
     let target = platform().ok_or("请通过包管理器更新")?;
     let (manifest, raw) = fetch(channel).await?.ok_or("此渠道没有客户端版本")?;
-    if manifest.version != version || !is_newer(&app.package_info().version, &version)? {
+    if manifest.version != version || !is_newer(&app.package_info().version, &version) {
         return Err("版本已变化，请重新检查更新".into());
     }
     #[cfg(target_os = "android")]
@@ -224,7 +224,7 @@ pub(crate) async fn install_client_update(
                 Url::parse(channel.endpoint()).map_err(|e| e.to_string())?,
             ])
             .map_err(|e| e.to_string())?
-            .version_comparator(|local, remote| is_newer(&local, &remote.version).unwrap_or(false))
+            .version_comparator(|local, remote| is_newer(&local, &remote.version))
             .build()
             .map_err(|e| e.to_string())?
             .restore_update(raw)
@@ -245,20 +245,17 @@ pub(crate) async fn install_client_update(
 mod tests {
     use super::*;
     #[test]
-    fn update_requires_new_client_build_without_semver_downgrade() {
+    fn compare_release_versions_across_channels_and_legacy_builds() {
         let v = |s: &str| Version::parse(s).unwrap();
-        let installed = v("0.1.1+1001");
-        for (candidate, expected) in [
-            ("0.1.1+1002", true),
-            ("0.1.2+1002", true),
-            ("0.1.1+1001", false),
-            ("0.1.1+1000", false),
-            ("0.1.0+1100", false),
-            ("0.2.0+1000", false),
-        ] {
-            assert_eq!(is_newer(&installed, &v(candidate)).unwrap(), expected);
-        }
-        assert!(number(&v("0.1.0")).is_err());
+        let legacy = v("0.1.2+1003");
+        let public = v("0.1.3");
+        let published = v("0.1.3+1004");
+        // 旧更新器还要求清单构建号严格递增，且签名绑定含 + 的完整版本。
+        assert!(number(&published).unwrap() > number(&legacy).unwrap());
+        assert!(is_newer(&legacy, &published));
+        assert!(!is_newer(&public, &published));
+        assert!(!is_newer(&public, &legacy));
+        assert!(is_newer(&public, &v("0.1.4+1005")));
     }
 }
 
@@ -280,8 +277,8 @@ mod install_test {
         let payload = fs::read(env::var_os("SHUKU_TEST_PAYLOAD").unwrap()).unwrap();
         let manifest: Value = serde_json::from_str(&file("SHUKU_TEST_MANIFEST")).unwrap();
         let version: Version = manifest["version"].as_str().unwrap().parse().unwrap();
-        assert!(is_newer(&installed, &version).unwrap());
-        assert!(!is_newer(&version, &installed).unwrap());
+        assert!(is_newer(&installed, &version));
+        assert!(!is_newer(&version, &installed));
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().plugins.0.insert(
             "updater".into(),
@@ -297,7 +294,7 @@ mod install_test {
             .endpoints(vec![Url::parse(Channel::Nightly.endpoint()).unwrap()])
             .unwrap()
             .executable_path(&path)
-            .version_comparator(move |_, release| is_newer(&installed, &release.version).unwrap())
+            .version_comparator(move |_, release| is_newer(&installed, &release.version))
             .build()
             .unwrap();
         let update = updater.restore_update(manifest).unwrap().unwrap();

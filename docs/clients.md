@@ -26,7 +26,7 @@
 
 第一次使用应用内更新，需要手动安装一次带更新入口的客户端。安装后可在自带的服务器列表页选择 **Stable（稳定版）** 或 **Nightly（开发版）**，也可以点“检查更新”。默认使用安装包的来源；改选后记在这台设备。启动时只在后台检查，不弹窗，不从阅读器跳走。
 
-更新提示比较的是客户端版本和构建号（例如 `0.1.1+1001` 的构建号是 1001），不看服务端版本、Release 更新时间或 Nightly 标签的提交。切回 Stable 时，如果它比已装的 Nightly 旧，会保持当前安装，等稳定渠道提供更高构建号再提示。
+更新提示显示客户端版本，例如 `0.1.3`。切换渠道后，只有该渠道提供更高的版本才会提示更新。
 
 点“下载并安装更新”后，Windows 和 macOS 通过 Tauri Updater 校验版本绑定的签名，成功后才替换客户端。Android 打开所选渠道的 APK 下载地址，由用户在系统安装器中确认覆盖安装。两个渠道使用同一个 Android 包名、固定证书和递增的 versionCode，不必为了切换渠道先卸载。与固定证书不同的旧调试包不支持直接覆盖。
 
@@ -78,9 +78,9 @@ node --test '../test/*.test.js'
 
 `.github/workflows/clients.yml` 在 `app/` 或客户端工作流有变化时检查 Linux 桌面端能编译和链接，为 Windows、macOS 和 Android 构建安装包。PR 检查调用同一工作流，不传发布签名密钥。推到 main 后也会构建，产物在那次运行的 Artifacts 里，保留 14 天。main 上成功的推送构建和手动运行的 Clients 还会把同一批安装包与该提交的 Linux 服务端一起发布到 Nightly，不需要等到晚上或重新编译。推送正式版 `v*` 标签时 `release.yml` 带着下载标签调用它，把安装包和 `SHA256SUMS` 附加到 Release 上。
 
-客户端版本由 `app/src-tauri/tauri.conf.json` 的 `version` 单独管理，格式为 `主.次.补丁+构建号`。修改客户端并发布时提高构建号，不能回退版本。Android 的 Gradle 构建直接从同一字段读取 versionName 和 versionCode。两个渠道发布同一版客户端时使用同一构建号；单独更新服务器或重新打包不构成客户端升级。
+发布新版客户端时，只需在 `app/src-tauri/tauri.conf.json` 把 `version` 升为下一个三段版本，例如 `0.1.3`。Stable 和 Nightly 发布同一版本时使用相同的构建号。Android 的 versionName 显示三段版本，versionCode 和 macOS 发布包的 CFBundleVersion 按 `主版本 × 1,000,000 + 次版本 × 1,000 + 补丁版本 + 1` 生成。其中次版本与补丁版本各占三位。偏移量 1 让 `0.1.3` 对应 1004，可以覆盖原先构建号为 1003 的版本。
 
-两个渠道各随 Release 附带 `client-update.json`。Stable 使用最新正式 Release 的附件，Nightly 使用 `nightly` 的固定下载地址。清单列出客户端版本、构建号、渠道、APK 地址及各桌面架构的签名和更新包地址。macOS 用户首次手动安装用 DMG，应用内更新用签名的 `.app.tar.gz`。
+两个渠道各随 Release 附带 `client-update.json`。Stable 使用最新正式 Release 的附件，Nightly 使用 `nightly` 的固定下载地址。为兼容旧版更新器，清单及桌面更新签名使用自动生成的完整版本（例如 `0.1.3+1004`）。清单还列出构建号、渠道、APK 地址及各桌面架构的签名和更新包地址。macOS 用户首次手动安装用 DMG，应用内更新用签名的 `.app.tar.gz`。
 
 发布 Android 客户端时必须沿用仓库已有的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`。CI 用 `apksigner` 校验证书，用 `aapt` 校验包名和版本后才发布。无发布凭据的 PR 只验证构建，不发布调试签名 APK。
 

@@ -24,21 +24,23 @@ test('后台只检查；只有显式确认才安装选中的渠道和版本', as
 	const calls = [];
 	const el = page(async (cmd, args) => {
 		calls.push([cmd,args]);
-		if (cmd === 'client_info') return { channel:'nightly', version:'0.1.1+1001', managed:false };
-		if (cmd === 'check_client_update') return { status:'available', version:'0.1.1+1002' };
+		if (cmd === 'client_info') return { channel:'nightly', version:'0.1.3', managed:false };
+		if (cmd === 'check_client_update') return { status:'available', version:'0.1.4+1005' };
 	});
 	await setupUpdates(() => {});
 	assert.equal(el('channel').value,'nightly');
+	assert.equal(el('installed-version').textContent, '0.1.3');
+	assert.equal(el('update-status').textContent, '可更新到 0.1.4');
 	assert.deepEqual(calls.map(([cmd]) => cmd),['client_info','check_client_update']);
 	assert.equal(el('install-update').hidden,false);
 	await el('install-update').listeners.click();
-	assert.deepEqual(calls.at(-1),['install_client_update',{channel:'nightly',version:'0.1.1+1002'}]);
+	assert.deepEqual(calls.at(-1),['install_client_update',{channel:'nightly',version:'0.1.4+1005'}]);
 });
 
 test('选择较旧的稳定渠道或缺少清单时不提供安装', async () => {
 	for (const result of ['current','unavailable']) {
 		const el = page(async (cmd) => {
-			if (cmd === 'client_info') return { channel:'nightly', version:'0.1.1+1002', managed:false };
+			if (cmd === 'client_info') return { channel:'nightly', version:'0.1.4+1005', managed:false };
 			if (cmd === 'check_client_update') return {status:result};
 			assert.fail(cmd);
 		},'stable');
@@ -52,7 +54,7 @@ test('包管理器安装既不向更新服务发请求，也不提供下载', as
 	const el = page(async (cmd) => {
 		if (cmd === 'check_client_update') return {status:'managed'};
 		assert.equal(cmd,'client_info');
-		return {channel:'stable',version:'0.1.1+1001',managed:true};
+		return {channel:'stable',version:'0.1.3',managed:true};
 	});
 	await setupUpdates(() => {});
 	assert.equal(el('check-update').disabled,true);
@@ -62,7 +64,7 @@ test('包管理器安装既不向更新服务发请求，也不提供下载', as
 test('换渠道后晚到的 Nightly 结果不能覆盖 Stable', async () => {
 	let finishNightly;
 	const el = page(async (cmd, args) => {
-		if (cmd === 'client_info') return {channel:'nightly',version:'0.1.1+1001',managed:false};
+		if (cmd === 'client_info') return {channel:'nightly',version:'0.1.3',managed:false};
 		if (cmd === 'check_client_update' && args.channel === 'stable') return {status:'current'};
 		if (cmd === 'check_client_update') return new Promise((resolve) => { finishNightly = resolve; });
 		assert.fail(cmd);
@@ -72,8 +74,8 @@ test('换渠道后晚到的 Nightly 结果不能覆盖 Stable', async () => {
 	el('channel').value = 'stable';
 	el('channel').listeners.change();
 	await new Promise((resolve) => setImmediate(resolve));
-	finishNightly({status:'available',version:'0.1.1+1002'});
+	finishNightly({status:'available',version:'0.1.4+1005'});
 	await started;
 	assert.equal(el('install-update').hidden,true);
-	assert.match(el('update-status').textContent,/没有比当前构建更新/);
+	assert.match(el('update-status').textContent,/没有可用的新版本/);
 });
