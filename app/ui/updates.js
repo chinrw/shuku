@@ -39,10 +39,10 @@ export async function setupUpdates(stayOnList) {
 			if (token !== request || !result) return;
 			if (result.status === 'available') {
 				offered = result.version;
-				message('可更新到 ' + offered);
+				message('可更新到 ' + offered.split('+')[0]);
 				install.hidden = false;
 			} else if (manual) {
-				message(result.status === 'unavailable' ? '此渠道尚无适用的客户端更新包。' : '没有比当前构建更新的版本。');
+				message(result.status === 'unavailable' ? '此渠道尚无适用的客户端更新包。' : '没有可用的新版本。');
 			}
 		} catch (error) {
 			if (token === request && manual) message('检查失败：' + error);

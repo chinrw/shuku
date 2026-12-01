@@ -7,9 +7,9 @@ plugins {
     id("rust")
 }
 
-// 两个渠道读取同一份客户端版本。服务器标签和 CI 重跑都不改变 versionCode。
 val clientConfig = JsonSlurper().parse(rootProject.file("../../tauri.conf.json")) as Map<*, *>
 val clientVersion = clientConfig["version"] as String
+val (major, minor, patch) = clientVersion.split('.').map(String::toInt)
 
 // 发布版的签名密钥不进仓库，CI 从仓库的 secrets 设置这几个环境变量。直接读环境变量，
 // 不经过 properties 文件，密码里的反斜杠不会被当成转义。没设置时用调试密钥签名，每台
@@ -35,7 +35,8 @@ android {
         applicationId = "io.github.chinrw.shuku"
         minSdk = 24
         targetSdk = 37
-        versionCode = clientVersion.substringAfterLast('+').toInt()
+        // 旧版 0.1.2 已占用 1003；在 Tauri 从三段版本生成的编码上加一。
+        versionCode = major * 1_000_000 + minor * 1000 + patch + 1
         versionName = clientVersion
     }
     buildTypes {
