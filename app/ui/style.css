@@ -288,3 +288,6 @@ input {
 .update-controls label { flex: 1; }
 #channel { min-height: 42px; padding: 0 8px; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 #install-update { width: 100%; }
+
+#offline { max-width: 480px; margin: 0 auto; padding: 0 20px; }
+#offline-book { overflow-wrap: anywhere; }

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { offlineBookHref } from '#lib/nativeApp.ts';
 	import { untrack } from 'svelte';
 	import { archive as loadArchive, downloadUrl, type ArchiveDetail, type ArchiveItem, type Category } from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
@@ -143,7 +144,11 @@
 	</section>
 	{#if detail?.id === book.id && detail.summary}<p class="summary">{detail.summary}</p>{/if}
 	<div class="secondary-actions">
-		{#if !missing}<a href={downloadUrl(book.id)} download>下载</a>{/if}
+		{#if !missing}
+			<a href={downloadUrl(book.id)} download>下载</a>
+			{@const offline = offlineBookHref(book.id, book.title)}
+			{#if offline}<a href={offline}>保存到离线书架</a>{/if}
+		{/if}
 		<a href="/a/{book.id}?edit">编辑资料</a>
 	</div>
 	{#key book.id}

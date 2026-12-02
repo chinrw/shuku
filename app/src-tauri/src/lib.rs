@@ -17,8 +17,9 @@ fn main_window(app: &tauri::AppHandle) -> WebviewWindowBuilder<'_, tauri::Wry, t
     // 服务器的网页端看到 `window.shukuApp` 就知道自己在客户端里，左上角的书库名改成
     // 回到服务器列表。脚本在每次加载页面前运行，服务器的页面也有它。
     let android = cfg!(target_os = "android");
-    let script =
-        format!("window.shukuApp = Object.freeze({{ home: {HOME:?}, android: {android} }});");
+    let script = format!(
+        "window.shukuApp = Object.freeze({{ home: {HOME:?}, android: {android}, offline: {android} }});"
+    );
     let handle = app.clone();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .initialization_script(&script)
@@ -45,14 +46,23 @@ fn main_window(app: &tauri::AppHandle) -> WebviewWindowBuilder<'_, tauri::Wry, t
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(
-        tauri::plugin::Builder::<_, ()>::new("lan")
-            .setup(|_, api| {
-                api.register_android_plugin("io.github.chinrw.shuku", "LocalNetworkPlugin")?;
-                Ok(())
-            })
-            .build(),
-    );
+    let builder = builder
+        .plugin(
+            tauri::plugin::Builder::<_, ()>::new("lan")
+                .setup(|_, api| {
+                    api.register_android_plugin("io.github.chinrw.shuku", "LocalNetworkPlugin")?;
+                    Ok(())
+                })
+                .build(),
+        )
+        .plugin(
+            tauri::plugin::Builder::<_, ()>::new("offline")
+                .setup(|_, api| {
+                    api.register_android_plugin("io.github.chinrw.shuku", "OfflinePlugin")?;
+                    Ok(())
+                })
+                .build(),
+        );
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
@@ -84,4 +94,48 @@ pub fn run() {
                     .expect("恢复 Shuku 窗口失败");
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use tauri::utils::{
+        acl::{ExecutionContext, capability::Capability, resolved::Resolved},
+        platform::Target,
+    };
+
+    #[test]
+    fn offline_commands_are_scoped_to_the_local_android_launcher() {
+        let manifest = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/acl-manifests.json"
+        )))
+        .unwrap();
+        let capabilities: BTreeMap<String, Capability> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/capabilities.json")))
+                .unwrap();
+        for target in [
+            Target::Android,
+            Target::Linux,
+            Target::Windows,
+            Target::MacOS,
+        ] {
+            let acl = Resolved::resolve(&manifest, capabilities.clone(), target).unwrap();
+            for command in [
+                "plugin:offline|open_library",
+                "plugin:offline|download_book",
+            ] {
+                if target == Target::Android {
+                    let grants = &acl.allowed_commands[command];
+                    assert_eq!(grants.len(), 1);
+                    assert!(matches!(grants[0].context, ExecutionContext::Local));
+                    assert_eq!(grants[0].windows[0].as_str(), "main");
+                    assert_eq!(grants[0].windows.len(), 1);
+                    assert!(grants[0].webviews.is_empty());
+                } else {
+                    assert!(!acl.allowed_commands.contains_key(command));
+                }
+            }
+        }
+    }
 }

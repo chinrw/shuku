@@ -11,7 +11,7 @@ declare global {
 
 	interface Window {
 		/** 只在桌面和 Android 客户端里有，见 `#lib/nativeApp.ts`。 */
-		shukuApp?: { home: string };
+		shukuApp?: { home: string; android?: boolean; offline?: boolean };
 	}
 }
 

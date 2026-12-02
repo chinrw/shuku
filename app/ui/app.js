@@ -239,7 +239,9 @@ function remove() {
 }
 
 function start() {
-	const from = new URLSearchParams(location.search).get('from');
+	const params = new URLSearchParams(location.search);
+	const from = params.get('from');
+	if (window.shukuApp?.android && window.shukuApp.offline) setupOffline(params);
 	if (from) {
 		const remembered = rememberPage(servers, from);
 		servers = remembered.servers;
@@ -265,6 +267,65 @@ function start() {
 	} else {
 		showList();
 	}
+}
+
+function setupOffline(params) {
+	const section = $('offline');
+	const status = $('offline-status');
+	const request = $('offline-request');
+	const download = $('confirm-offline');
+	section.hidden = false;
+	function showError(cause) {
+		status.textContent = cause instanceof Error ? cause.message : String(cause);
+		status.hidden = false;
+	}
+	$('open-offline').addEventListener('click', () => {
+		pendingOpen = null;
+		request.hidden = true;
+		window.__TAURI__.core.invoke('plugin:offline|open_library').catch(showError);
+	});
+	const archiveId = Number(params.get('offline'));
+	if (!Number.isSafeInteger(archiveId) || archiveId <= 0) return;
+	// 远端页面只带书号和返回地址，不接受它提供的服务器凭据或本机文件路径。
+	const from = params.get('from');
+	let origin;
+	try {
+		origin = new URL(from).origin;
+	} catch {
+		return;
+	}
+	const server = servers.find((entry) => entry.url === origin);
+	if (!server) {
+		showError('请先在客户端保存这台服务器，再从书的详情页下载。');
+		return;
+	}
+	$('offline-book').textContent = `${server.name} · ${params.get('title') || '#' + archiveId}`;
+	request.hidden = false;
+	document.body.prepend(section);
+	download.focus();
+	$('cancel-offline').addEventListener('click', () => { request.hidden = true; });
+	download.addEventListener('click', async () => {
+		if (download.disabled) return;
+		pendingOpen = null;
+		download.disabled = true;
+		status.hidden = true;
+		try {
+			const info = await serverInfo(origin, true);
+			if (request.hidden) return;
+			const currentServer = servers.find((entry) => entry.id === server.id && entry.url === origin);
+			if (!currentServer) throw new Error('服务器已更改，请重新打开这本书。');
+			if (info.require_token && !currentServer.token) throw new Error('请编辑这台服务器并保存设备令牌，再下载这本书。');
+			await window.__TAURI__.core.invoke('plugin:offline|download_book', {
+				serverId: currentServer.id, serverName: currentServer.name, origin,
+				archiveId, token: currentServer.token
+			});
+			request.hidden = true;
+		} catch (cause) {
+			if (!request.hidden) showError(cause);
+		} finally {
+			download.disabled = false;
+		}
+	});
 }
 
 $('toggle-edit').addEventListener('click', () => {
