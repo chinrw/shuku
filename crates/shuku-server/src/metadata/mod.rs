@@ -31,6 +31,7 @@ use shuku_metadata::{
     filename::{FilenameOptions, FilenameParser},
 };
 use std::{
+    collections::HashSet,
     io::Read,
     path::Path as FilePath,
     sync::{Arc, Mutex, PoisonError},
@@ -321,12 +322,7 @@ impl App {
     /// 不写入，返回按书现在的状态会写入的内容，和 [`App::apply_found`] 的取舍一样。阻塞调用。
     fn preview_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
         let archive = crate::api::require_archive(&*self.reader()?, id)?;
-        let edit = edit_from(
-            metadata,
-            archive.metadata.source_url.is_some(),
-            !archive.metadata.summary.trim().is_empty(),
-        );
-        edit.validate()?;
+        let edit = changes_for(&archive, metadata)?;
         Ok(applied(&edit))
     }
 
@@ -376,14 +372,28 @@ impl App {
 /// 在调用方的事务里写入，返回实际写入的内容。
 fn apply_in(writer: &mut shuku_store::Writer<'_>, id: i64, metadata: Metadata) -> Result<Metadata> {
     let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
-    let edit = edit_from(
+    let edit = changes_for(&archive, metadata)?;
+    edit.apply(writer, id)?;
+    Ok(applied(&edit))
+}
+
+/// 预览和批准都按书眼下的资料取差集；标签按存储使用的小写完整名去重。
+fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<ArchiveEdit> {
+    let mut edit = edit_from(
         metadata,
         archive.metadata.source_url.is_some(),
         !archive.metadata.summary.trim().is_empty(),
     );
     edit.validate()?;
-    edit.apply(writer, id)?;
-    Ok(applied(&edit))
+    if let TagEdit::Merge { add, .. } = &mut edit.tags {
+        let mut seen: HashSet<_> = archive
+            .tags
+            .iter()
+            .map(shuku_store::Tag::full_name)
+            .collect();
+        add.retain(|tag| seen.insert(tag.full_name()));
+    }
+    Ok(edit)
 }
 
 fn nothing_found(message: &str) -> Error {

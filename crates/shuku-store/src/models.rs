@@ -240,6 +240,17 @@ pub struct Tag {
     pub value: String,
 }
 
+impl Tag {
+    /// 标签表的去重键，包括命名空间，统一转为小写。
+    pub fn full_name(&self) -> String {
+        if self.namespace.is_empty() {
+            self.value.to_lowercase()
+        } else {
+            format!("{}:{}", self.namespace, self.value).to_lowercase()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
     pub page: u32,

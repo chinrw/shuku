@@ -219,6 +219,17 @@ async fn a_manual_run_adds_tags_and_reports_what_it_wrote() {
         tag_names(&detail),
         [":romance", "artist:Artist", "artist:Info Artist"]
     );
+    for apply in [false, true] {
+        let (status, found) = send(
+            &router,
+            "POST",
+            &uri,
+            value!({"provider": "comicinfo", "apply": apply}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(found["tags"], value!([]));
+    }
 
     let plain_uri = format!("/api/archives/{plain}/metadata");
     let (status, error) = send(
@@ -477,7 +488,8 @@ async fn an_agent_can_read_rewrite_approve_and_reject_candidates() {
 
     let uri = format!("/api/metadata/candidates/{id}/anilist");
     let translated = value!({
-        "tags": [{"namespace": "series", "value": "葬送的芙莉莲"}, {"namespace": "", "value": "魔法"}],
+        "tags": [{"namespace": "series", "value": "葬送的芙莉莲"}, {"namespace": "", "value": "魔法"},
+                 {"namespace": "GENRE", "value": "Épique"}, {"namespace": "", "value": "魔法"}],
         "summary": "冒险结束了。",
         "source_url": "https://anilist.co/manga/118586",
     });
@@ -495,13 +507,29 @@ async fn an_agent_can_read_rewrite_approve_and_reject_candidates() {
         "冒险结束了。"
     );
 
+    // 候选查到后，人工已经加了其中一个标签，即使大小写不同也不能算成新加。
+    let (status, _) = send(
+        &router,
+        "PATCH",
+        &format!("/api/archives/{id}"),
+        value!({"add_tags": ["genre:épique"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let (status, applied) = send(&router, "POST", &format!("{uri}/approve"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["summary"], "冒险结束了。");
+    assert_eq!(
+        applied["tags"],
+        value!([{"namespace":"series","value":"葬送的芙莉莲"},{"namespace":"","value":"魔法"}])
+    );
     let detail = json(&router, &format!("/api/archives/{id}")).await;
     assert_eq!(detail["summary"], "冒险结束了。");
     assert_eq!(detail["source_url"], "https://anilist.co/manga/118586");
-    assert_eq!(tag_names(&detail), [":魔法", "series:葬送的芙莉莲"]);
+    assert_eq!(
+        tag_names(&detail),
+        [":魔法", "genre:épique", "series:葬送的芙莉莲"]
+    );
     let (status, _, _) = request(&router, "GET", &uri, None, &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
