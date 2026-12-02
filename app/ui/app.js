@@ -19,6 +19,8 @@ let editing = false;
 let formServer = null;
 /** 表单里最后一次读到的服务器信息和对应的地址。 */
 let checked = null;
+// 新探测、换地址或离开表单后，旧请求都不能再改连接提示。
+let checkVersion = 0;
 /**
  * 正在确认在线、确认后就打开的服务器（启动时自动打开或者点了列表里的一项）。用户接着做了
  * 别的操作就作废，不从他手里跳走。
@@ -56,6 +58,7 @@ function open(server) {
 }
 
 function showList() {
+	checkVersion++;
 	$('form').hidden = true;
 	$('list').hidden = false;
 	$('toggle-edit').hidden = servers.length === 0;
@@ -119,6 +122,7 @@ function span(className, text = '') {
 }
 
 function showForm(server) {
+	checkVersion++;
 	pendingOpen = null;
 	formServer = server;
 	checked = null;
@@ -129,6 +133,7 @@ function showForm(server) {
 	/** @type {HTMLInputElement} */ ($('url')).value = server?.url ?? '';
 	/** @type {HTMLInputElement} */ ($('token')).value = server?.token ?? '';
 	/** @type {HTMLInputElement} */ ($('name')).value = server?.name ?? '';
+	$('name').placeholder = '';
 	$('token-field').hidden = !server?.token;
 	$('remove').hidden = !server;
 	$('remove').textContent = '删除这个服务器';
@@ -140,6 +145,7 @@ function showForm(server) {
 
 /** 按表单里的地址读服务器信息，显示状态，需要令牌时露出令牌一栏。 */
 async function check(interactive = false) {
+	const version = ++checkVersion;
 	let origin;
 	try {
 		origin = normalizeUrl(/** @type {HTMLInputElement} */ ($('url')).value);
@@ -152,6 +158,7 @@ async function check(interactive = false) {
 	setStatus(false, '正在连接…', '');
 	try {
 		const info = await serverInfo(origin, interactive);
+		if (version !== checkVersion) return null;
 		checked = { origin, info };
 		setStatus(
 			false,
@@ -159,11 +166,12 @@ async function check(interactive = false) {
 			`书库里 ${info.archives.toLocaleString('zh-CN')} 本。` +
 				(info.require_token ? '这个服务器要求令牌。' : '这个服务器不要求令牌。')
 		);
-		if (info.require_token) $('token-field').hidden = false;
-		const name = /** @type {HTMLInputElement} */ ($('name'));
-		if (!name.value.trim()) name.value = info.name;
+		$('token-field').hidden = !info.require_token && !$('token').value;
+		// 自动名字随地址变，用户自己输入的名字保留；保存时用当前服务器名兜底。
+		$('name').placeholder = info.name;
 		return checked;
 	} catch (error) {
+		if (version !== checkVersion) return null;
 		checked = null;
 		setStatus(true, error.message, '检查地址和端口，以及服务器是否在运行。');
 		return null;
@@ -266,6 +274,12 @@ $('toggle-edit').addEventListener('click', () => {
 });
 $('add').addEventListener('click', () => showForm(null));
 $('back').addEventListener('click', showList);
+$('url').addEventListener('input', () => {
+	checkVersion++;
+	checked = null;
+	$('name').placeholder = '';
+	$('status').hidden = true;
+});
 $('url').addEventListener('change', () => void check(true));
 $('server-form').addEventListener('submit', save);
 $('remove').addEventListener('click', remove);

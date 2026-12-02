@@ -4,6 +4,9 @@ import { test } from 'node:test';
 // 直接加载启动页模块：手选和冷启动必须走相同的导航，不能只测生成 URL 的函数。
 class Element extends EventTarget {
 	children = [];
+	dataset = {};
+	classList = { toggle() {} };
+	focus() {}
 	append(...children) { this.children.push(...children); }
 	replaceChildren(...children) { this.children = children; }
 	setAttribute() {}
@@ -18,34 +21,47 @@ function storage(entries) {
 	};
 }
 
+const info = (name, requireToken = false) => Response.json({
+	name, archives: 3, version: '1', require_token: requireToken
+});
+
+function launcher(t, { servers, started, fetcher, offline = false, search = '', invoke }) {
+	const ids = new Map();
+	const document = {
+		body: { prepend() {} },
+		getElementById(id) {
+			if (!ids.has(id)) ids.set(id, new Element());
+			return ids.get(id);
+		},
+		createElement: () => new Element()
+	};
+	const navigations = [];
+	const globals = {
+		document,
+		window: { shukuApp: { android: true, offline }, ...(invoke ? { __TAURI__: { core: { invoke } } } : {}) },
+		localStorage: storage(servers.length ? [['shuku.servers', JSON.stringify(servers)], ['shuku.current', servers[0].id]] : []),
+		sessionStorage: storage(started ? [['shuku.started', '1']] : []),
+		history: { replaceState() {} },
+		location: { search, pathname: '/index.html', assign: (url) => navigations.push(new URL(url)) },
+		fetch: fetcher
+	};
+	for (const [name, value] of Object.entries(globals)) {
+		const original = Object.getOwnPropertyDescriptor(globalThis, name);
+		Object.defineProperty(globalThis, name, { configurable: true, value });
+		t.after(() => {
+			if (original) Object.defineProperty(globalThis, name, original);
+			else delete globalThis[name];
+		});
+	}
+	return { document, navigations };
+}
+
 for (const manual of [true, false]) {
 	test(manual ? '手选服务器绕过旧的入口页' : '冷启动重连绕过旧的入口页', async (t) => {
 		const server = { id: 's', name: '书库', url: 'http://library', lastUrl: 'http://library/a/2/read?page=3' };
-		const ids = new Map();
-		const document = {
-			getElementById(id) {
-				if (!ids.has(id)) ids.set(id, new Element());
-				return ids.get(id);
-			},
-			createElement: () => new Element()
-		};
-		const navigations = [];
-		const globals = {
-			document,
-			window: { shukuApp: { android: true } },
-			localStorage: storage([['shuku.servers', JSON.stringify([server])], ['shuku.current', server.id]]),
-			sessionStorage: storage(manual ? [['shuku.started', '1']] : []),
-			location: { search: '', assign: (url) => navigations.push(new URL(url)) },
-			fetch: async () => Response.json({ name: '书库', archives: 3, require_token: false })
-		};
-		for (const [name, value] of Object.entries(globals)) {
-			const original = Object.getOwnPropertyDescriptor(globalThis, name);
-			Object.defineProperty(globalThis, name, { configurable: true, value });
-			t.after(() => {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else delete globalThis[name];
-			});
-		}
+		const { document, navigations } = launcher(t, {
+			servers: [server], started: manual, fetcher: async () => info('书库')
+		});
 		await import(`../ui/app.js?manual=${manual}`);
 		await new Promise((resolve) => setImmediate(resolve));
 		if (manual) {
@@ -59,5 +75,50 @@ for (const manual of [true, false]) {
 		assert.equal(url.origin + url.pathname, 'http://library/a/2/read');
 		assert.equal(url.searchParams.get('page'), '3');
 		assert.match(url.searchParams.get('_shuku_open'), /^\d+$/);
+	});
+}
+
+test('旧地址的成功或失败都不能覆盖新地址的连接状态', async (t) => {
+	const replies = new Map();
+	const { document } = launcher(t, {
+		servers: [], started: true,
+		fetcher: (url) => new Promise((resolve) => replies.set(new URL(url).hostname, resolve))
+	});
+	await import('../ui/app.js?form');
+	const field = document.getElementById('url');
+	for (const host of ['old', 'failed', 'current']) {
+		field.value = 'http://' + host;
+		field.dispatchEvent(new Event('input'));
+		field.dispatchEvent(new Event('change'));
+	}
+	replies.get('current')(info('当前书库'));
+	await new Promise((resolve) => setImmediate(resolve));
+	replies.get('old')(info('旧书库', true));
+	replies.get('failed')(new Response(null, { status: 503 }));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(document.getElementById('name').placeholder, '当前书库');
+	assert.equal(document.getElementById('token-field').hidden, true);
+	assert.match(document.getElementById('status').children[1].textContent, /不要求令牌/);
+});
+
+for (const customName of ['', '我的书库']) {
+	test(customName ? '换地址时保留自定义名字' : '换地址时保存新服务器的默认名字', async (t) => {
+		const { document } = launcher(t, {
+			servers: [], started: true, fetcher: async (url) => info(new URL(url).hostname)
+		});
+		await import(`../ui/app.js?name=${customName}`);
+		const address = document.getElementById('url');
+		for (const host of ['first', 'second']) {
+			if (host === 'second' && customName) document.getElementById('name').value = customName;
+			address.value = 'http://' + host;
+			address.dispatchEvent(new Event('input'));
+			address.dispatchEvent(new Event('change'));
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		document.getElementById('server-form').dispatchEvent(new Event('submit'));
+		await new Promise((resolve) => setImmediate(resolve));
+		const [server] = JSON.parse(localStorage.getItem('shuku.servers'));
+		assert.equal(server.name, customName || 'second');
+		assert.equal(server.url, 'http://second');
 	});
 }
