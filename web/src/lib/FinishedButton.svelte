@@ -8,10 +8,12 @@
 	let {
 		archive,
 		progress,
+		save = markFinished,
 		onchange
 	}: {
 		archive: number;
 		progress: Progress | null | undefined;
+		save?: typeof markFinished;
 		/** 改好后服务端现在的进度，页面自己留着进度时用它更新。 */
 		onchange?: (progress: Progress | null) => void;
 	} = $props();
@@ -26,7 +28,7 @@
 		error = '';
 		try {
 			// 不能写成 onchange?.(await …)：没有 onchange 时可选调用连参数都不求值。
-			const progress = await markFinished(archive, !finished);
+			const progress = await save(archive, !finished);
 			onchange?.(progress);
 		} catch (cause) {
 			error = cause instanceof ApiError ? cause.message : '网络错误';

@@ -65,11 +65,11 @@
 	<div class="head">
 		<button class="icon-button" onclick={onclose} aria-label="关闭详情"><Icon name="close" /></button>
 	</div>
-	<div class="book">
+	<div class="book" data-sveltekit-preload-data="off">
 		{#if missing}
 			<div class="cover"><img src="/missing-cover.webp" alt="文件缺失" /></div>
 		{:else}
-			<a class="cover" href="/a/{book.id}/read">
+			<a class="cover" href="/a/{book.id}/read" aria-label="阅读 {book.title}">
 				<img src={book.cover_url} alt="" />
 			</a>
 		{/if}

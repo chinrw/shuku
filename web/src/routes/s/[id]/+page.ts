@@ -3,5 +3,5 @@ import { orNotFound, parseId } from '#lib/load.ts';
 import type { PageLoad } from './$types';
 
 export const load: PageLoad = async ({ fetch, params }) => {
-	return { series: await orNotFound(series(fetch, parseId(params.id))) };
+	return { fetchedAt: Date.now(), series: await orNotFound(series(fetch, parseId(params.id))) };
 };

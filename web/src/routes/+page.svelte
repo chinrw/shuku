@@ -782,6 +782,8 @@
 					class="cover"
 					class:stack={series}
 					class:selected={drawer?.id === item.id}
+					aria-label={series ? `查看系列 ${series.name}` : `阅读 ${item.title}`}
+					data-sveltekit-preload-data={series ? undefined : 'off'}
 					href={series ? `/s/${series.id}` : `/a/${item.id}/read`}>
 					<img src={item.cover_url} alt="" loading="lazy" />
 					{#if item.is_new && !item.progress}<span class="badge new">新</span>{/if}
@@ -823,7 +825,7 @@
 			{@const href = series ? `/s/${series.id}` : `/a/${item.id}/read`}
 			{@const read = item.progress ? item.progress.page + 1 : 0}
 			<article class="row" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
-				<a class="thumb" {href} aria-label="阅读 {series?.name ?? item.title}">
+				<a class="thumb" data-sveltekit-preload-data={series ? undefined : 'off'} {href} aria-label="阅读 {series?.name ?? item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
 				</a>
 				<div class="main">
