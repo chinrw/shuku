@@ -318,7 +318,7 @@ impl Writer<'_> {
         for tag in tags {
             removed.extend(
                 remove
-                    .query_map(params![id, full_name(tag)], |row| row.get(0))?
+                    .query_map(params![id, tag.full_name()], |row| row.get(0))?
                     .collect::<rusqlite::Result<Vec<i64>>>()?,
             );
         }
@@ -330,7 +330,7 @@ impl Writer<'_> {
     /// 只改显示形式。
     pub fn rename_tag(&mut self, from: &Tag, to: &Tag) -> Result<u64> {
         let connection = self.connection;
-        let from_full = full_name(from);
+        let from_full = from.full_name();
         let from_id: i64 = connection
             .query_row("SELECT id FROM tag WHERE full = ?1", [&from_full], |row| {
                 row.get(0)
@@ -342,7 +342,7 @@ impl Writer<'_> {
             [from_id],
             |row| row.get(0),
         )?;
-        let to_full = full_name(to);
+        let to_full = to.full_name();
         let to_id: Option<i64> = connection
             .query_row(
                 "SELECT id FROM tag WHERE full = ?1 AND id != ?2",
@@ -853,18 +853,9 @@ fn prune_tags(connection: &Connection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// 小写的完整名，标签表按它去重。
-fn full_name(tag: &Tag) -> String {
-    if tag.namespace.is_empty() {
-        tag.value.to_lowercase()
-    } else {
-        format!("{}:{}", tag.namespace, tag.value).to_lowercase()
-    }
-}
-
 /// 返回标签 ID，没有时新建。冲突时的空更新只是为了让 RETURNING 在已有标签上也返回 ID。
 fn ensure_tag(connection: &Connection, tag: &Tag) -> Result<i64> {
-    let full = full_name(tag);
+    let full = tag.full_name();
     Ok(connection
         .prepare_cached(
             "INSERT INTO tag (namespace, value, full) VALUES (?1, ?2, ?3)
