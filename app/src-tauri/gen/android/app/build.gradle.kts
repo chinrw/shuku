@@ -34,6 +34,7 @@ android {
         manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "io.github.chinrw.shuku"
         minSdk = 24
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 37
         // 旧版 0.1.2 已占用 1003；在 Tauri 从三段版本生成的编码上加一。
         versionCode = major * 1_000_000 + minor * 1000 + patch + 1
@@ -88,9 +89,11 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.activity:activity-ktx:1.13.0")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.lifecycle:lifecycle-process:2.11.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250517")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
 }

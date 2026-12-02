@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+	import { offlineBookHref } from '#lib/nativeApp.ts';
 	import { afterNavigate, goto, refreshAll } from '$app/navigation';
 	import { onDestroy } from 'svelte';
 	import { ApiError, deleteArchive, downloadUrl } from '#lib/api.ts';
@@ -21,6 +22,7 @@
 
 	let { data } = $props();
 	let book = $derived(data.archive);
+	let offline = $derived(offlineBookHref(book.id, book.title));
 	let resumePage = $derived(book.progress?.page ?? 0);
 	// 页面加载时这本书所在的分类，换到另一本书时跟着数据重置。
 	let members = $derived(book.categories);
@@ -137,6 +139,7 @@
 					<a data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">下一卷</a>
 				{/if}
 				<a href={downloadUrl(book.id)} download>下载</a>
+				{#if offline}<a href={offline}>保存到离线书架</a>{/if}
 			{/if}
 			{#if editing?.id !== book.id}
 				<button onclick={() => (editing = { id: book.id })}>编辑</button>
