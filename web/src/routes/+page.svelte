@@ -26,6 +26,7 @@
 	import { PAGE_SIZES, pageCount, type PageSize } from '#lib/pages.ts';
 	import Pager from '#lib/Pager.svelte';
 	import RecentRow from '#lib/RecentRow.svelte';
+	import SaveSearch from '#lib/SaveSearch.svelte';
 	import { settings } from '#lib/settings.svelte.ts';
 	import TagLine from '#lib/TagLine.svelte';
 	import TagPopover from '#lib/TagPopover.svelte';
@@ -305,6 +306,14 @@
 	let newTag = $state('');
 	let pinChoices = $state<TagCount[]>([]);
 	let pinRequest: AbortController | undefined;
+
+	async function reloadShelves() {
+		try {
+			categoryList = await listCategories(fetch);
+		} catch (cause) {
+			editError = `书架已保存，但分类列表未刷新：${cause instanceof Error ? cause.message : String(cause)}`;
+		}
+	}
 
 	async function removeCategory(category: Category) {
 		const ok = confirm(
@@ -760,7 +769,12 @@
 {/if}
 
 <div class="results-toolbar">
-	<h1>{data.q ? '搜索结果' : '书库'}</h1>
+	<div class="result-heading">
+		<h1>{data.q ? '搜索结果' : '书库'}</h1>
+		{#if data.q.trim() && data.result && query === data.q}
+			{#key data.q}<SaveSearch expression={data.q} oncreated={reloadShelves} />{/key}
+		{/if}
+	</div>
 	<div class="controls">
 		<select
 			value={data.sort}
@@ -1065,6 +1079,12 @@
 		margin: 0;
 		font-size: 1rem;
 		font-weight: 600;
+	}
+
+	.result-heading {
+		display: flex;
+		align-items: center;
+		gap: 0.65rem;
 	}
 
 	.controls {
