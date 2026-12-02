@@ -25,11 +25,39 @@ export class BoundedCache {
 		return (await this.storage.open(this.name)).match(url);
 	}
 
+	/** 刚确认写入或删除就断网时，先等之前排队的本地改动完成。 */
+	async matchAfterWrites(url: string) {
+		await this.#queue;
+		return this.match(url);
+	}
+
 	/**
 	 * 存入一个响应。超过上限时从最早存入的开始删。轮到写入时 `current()` 为假就不写，
 	 * 用来丢掉退出登录之前发出、之后才返回的请求。
 	 */
-	async put(url: string, response: Response, current: () => boolean = () => true): Promise<void> {
+	put(url: string, response: Response, current: () => boolean = () => true): Promise<void> {
+		return this.#enqueue(() => current() ? this.#write(url, response) : undefined);
+	}
+
+	/** 在同一写队列里读、改、写，较早的进度回复不能盖掉新位置。 */
+	update(url: string, current: () => boolean, change: (cached?: Response) => Promise<Response | undefined>) {
+		return this.#enqueue(async () => {
+			if (!current()) return;
+			const response = await change(await this.match(url));
+			if (response) await this.#write(url, response);
+		});
+	}
+
+	remove(url: string, current: () => boolean) {
+		return this.#enqueue(async () => {
+			if (!current()) return;
+			const cache = await this.storage.open(this.name);
+			const size = await entrySize(cache, url);
+			if (await cache.delete(url) && this.#total !== null) this.#total -= size;
+		});
+	}
+
+	async #write(url: string, response: Response) {
 		const budget = await this.budget();
 		let size = Number(response.headers.get('content-length'));
 		if (!Number.isFinite(size) || size <= 0) {
@@ -48,7 +76,7 @@ export class BoundedCache {
 		// 存入、计数和删除整个排队：并发替换同一个地址时，各自读到的旧大小才不会重复扣减。
 		// 阅读器一次最多预取两张图，除了动图，同时取两张时都是一两 MB 的缩小的图，排队不会
 		// 让多少响应积在内存里。
-		return this.#enqueue(() => (current() ? this.#store(url, response, size, budget) : undefined));
+		await this.#store(url, response, size, budget);
 	}
 
 	/** 删掉整个缓存。排在已经开始的写入后面，所以删完以后不会再有旧的写入。 */

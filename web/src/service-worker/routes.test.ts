@@ -5,7 +5,7 @@ const origin = 'https://shuku.example.ts.net';
 const get = (path: string, mode = 'cors') => ({ method: 'GET', mode, url: origin + path });
 
 describe('route', () => {
-	it('serves navigations network first, whatever the path', () => {
+	it('serves application navigations network first', () => {
 		expect(route(get('/a/7/read?page=3', 'navigate'), origin)).toBe('navigate');
 		expect(route(get('/login', 'navigate'), origin)).toBe('navigate');
 	});
@@ -44,8 +44,15 @@ describe('route', () => {
 			'/mcp'
 		])
 			expect(route(get(path), origin), path).toBeNull();
-		expect(route({ method: 'PUT', mode: 'cors', url: `${origin}/api/archives/7/progress` }, origin)).toBeNull();
+		for (const path of ['/api/archives/7/file', '/mcp', '/api/admin/status'])
+			expect(route(get(path, 'navigate'), origin)).toBeNull();
+		expect(route({ method: 'PATCH', mode: 'cors', url: `${origin}/api/archives/7` }, origin)).toBeNull();
 		expect(route({ method: 'POST', mode: 'navigate', url: `${origin}/login` }, origin)).toBeNull();
+	});
+
+	it('observes confirmed changes to the cached reading position', () => {
+		for (const suffix of ['progress', 'finished'])
+			expect(route({ method: 'PUT', mode: 'cors', url: `${origin}/api/archives/7/${suffix}` }, origin)).toBe('progress');
 	});
 
 	it('watches logout so the cached library can be dropped', () => {
