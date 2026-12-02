@@ -192,6 +192,91 @@ fn imports_archive_metadata_tags_and_progress_matched_by_path() {
 }
 
 #[test]
+fn importing_after_scanning_protects_the_lrr_record_from_automatic_merges() {
+    let mut library = library();
+    let later = library.two;
+    library
+        .store
+        .write(|writer| writer.allow_auto_copy(later))
+        .unwrap();
+    for entry in library.store.scan_entries().unwrap().into_iter().take(2) {
+        assert!(library.store.set_content_hash(&entry, "identical").unwrap());
+    }
+    assert_eq!(
+        library.store.automatic_copy_pairs().unwrap(),
+        [(library.one, later)]
+    );
+    migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
+    assert!(library.store.automatic_copy_pairs().unwrap().is_empty());
+    // 后台若已选好候选，写事务还要拒绝合并；用户明确选择保留哪本则不受限制。
+    let first = library.one;
+    let merged = library
+        .store
+        .write(|writer| writer.merge_copy(first, later, "identical", None, None, true))
+        .unwrap();
+    assert!(!merged);
+    assert_eq!(
+        library
+            .store
+            .archive(later)
+            .unwrap()
+            .unwrap()
+            .metadata
+            .title,
+        "Two"
+    );
+    let merged = library
+        .store
+        .write(|writer| writer.merge_copy(first, later, "identical", None, None, false))
+        .unwrap();
+    assert!(merged);
+}
+
+#[test]
+fn an_undated_import_uses_the_matched_copy_time_not_the_primary_time() {
+    let mut library = library();
+    let id = library.two;
+    let stamp = 1_550_000_000;
+    library
+        .store
+        .write(|writer| writer.record_copy(id, "alias.zip", stamp, None))
+        .unwrap();
+    let mut source = lrr();
+    source
+        .hashes
+        .get_mut(B)
+        .unwrap()
+        .insert("file".into(), format!("{PREFIX}/alias.zip").into_bytes());
+    migrate(&mut source, &mut library.store, PREFIX).unwrap();
+    assert_eq!(
+        library
+            .store
+            .archive(id)
+            .unwrap()
+            .unwrap()
+            .metadata
+            .date_added,
+        stamp
+    );
+    source
+        .hashes
+        .get_mut(B)
+        .unwrap()
+        .insert("tags".into(), b"date_added:1400000000".to_vec());
+    migrate(&mut source, &mut library.store, PREFIX).unwrap();
+    assert_eq!(
+        library
+            .store
+            .archive(id)
+            .unwrap()
+            .unwrap()
+            .metadata
+            .date_added,
+        1_400_000_000
+    );
+}
+
+#[test]
 fn imports_categories_and_tankoubon_with_ordered_members() {
     let mut library = library();
     let report = migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
