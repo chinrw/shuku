@@ -166,6 +166,10 @@ impl App {
                     }
                     if let Some((name, t, stamp)) = promote {
                         writer.set_primary_file(id, name, t, stamp)?;
+                        // 主路径让给改写的新文件；旧书只有未经核对的备用路径时仍保持失踪。
+                        if book.missing && retained.is_empty() {
+                            writer.set_missing(id, true)?;
+                        }
                         skip.remove(&root.join(name));
                         if keep_old {
                             writer.record_copy(

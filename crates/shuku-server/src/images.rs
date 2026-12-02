@@ -110,6 +110,25 @@ fn respond(
     if identity.size != archive.metadata.file_size || identity.modified != mtime {
         return Err(changed_file());
     }
+    // 单个 ZIP 的 mtime 只精确到秒。同秒内的等长改写也不能沿用旧 URL 或 ETag。
+    // 未记过高精度标识的旧书只在被读取时核对原有的快速指纹。
+    let mut single_zip = if archive.copies.is_empty() && page.data_offset != 0 {
+        let mut file = fs::File::open(&path).map_err(file_error)?;
+        let stamp = crate::copies::file_stamp(&file.metadata()?)?;
+        let unchanged = match archive.copy_stamp {
+            Some(known) => stamp == known,
+            None => shuku_archive::quick_hash_file(&mut file)? == archive.metadata.quick_hash,
+        };
+        if !unchanged {
+            if archive.copy_stamp.is_none() {
+                app.write(|writer| Ok(writer.request_archive_rescan(&archive)?))?;
+            }
+            return Err(changed_file());
+        }
+        Some((file, stamp))
+    } else {
+        None
+    };
     if thumbnail && page.width == 0 {
         return Err(broken_page());
     }
@@ -152,23 +171,28 @@ fn respond(
             return Ok(response);
         }
     }
-    let read_original = || -> Result<Vec<u8>> {
-        let bytes = shuku_archive::read_page(
-            &path,
-            &shuku_archive::Page {
-                entry_name: page.entry_name.clone(),
-                data_offset: page.data_offset,
-                compressed_size: page.compressed_size,
-                size: page.size,
-                method: match page.method {
-                    CompressionMethod::Stored => shuku_archive::CompressionMethod::Stored,
-                    CompressionMethod::Deflate => shuku_archive::CompressionMethod::Deflate,
-                },
-                width: page.width,
-                height: page.height,
+    let mut read_original = || -> Result<Vec<u8>> {
+        let page = shuku_archive::Page {
+            entry_name: page.entry_name.clone(),
+            data_offset: page.data_offset,
+            compressed_size: page.compressed_size,
+            size: page.size,
+            method: match page.method {
+                CompressionMethod::Stored => shuku_archive::CompressionMethod::Stored,
+                CompressionMethod::Deflate => shuku_archive::CompressionMethod::Deflate,
             },
-        )?;
-        Ok(bytes)
+            width: page.width,
+            height: page.height,
+        };
+        if let Some((file, stamp)) = &mut single_zip {
+            let bytes = shuku_archive::read_zip_page(file, &page);
+            if crate::copies::file_stamp(&file.metadata()?)? != *stamp {
+                return Err(changed_file());
+            }
+            Ok(bytes?)
+        } else {
+            Ok(shuku_archive::read_page(&path, &page)?)
+        }
     };
     let (bytes, content_type) = match width {
         Some(width) => {

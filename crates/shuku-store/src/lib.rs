@@ -56,6 +56,7 @@ const MIGRATIONS: &[Migration] = &[
     (include_str!("migrations/013_missing.sql"), None),
     (include_str!("migrations/014_archive_copies.sql"), None),
     (include_str!("migrations/015_page_fingerprint.sql"), None),
+    (include_str!("migrations/016_rescan_required.sql"), None),
 ];
 
 #[derive(Debug, thiserror::Error)]

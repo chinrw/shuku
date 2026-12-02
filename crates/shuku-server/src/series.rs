@@ -16,7 +16,11 @@
 
 use crate::{App, Result};
 use regex::Regex;
-use std::{collections::HashMap, path::Path, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::LazyLock,
+};
 
 /// 一个事务里最多改这么多本，已入库的书第一次认卷时不会长时间占着写连接。
 const ASSIGN_BATCH: usize = 512;
@@ -86,6 +90,52 @@ impl Volume {
     /// 的 [`App::assign_series`] 会再认一遍。
     pub(crate) fn joinable(&self, writer: &shuku_store::Writer) -> Result<bool> {
         Ok(!self.needs_main || writer.series_has_volume_below(&self.key, EXTRA_OFFSET)?)
+    }
+}
+
+/// 只跟踪这次有卷离开原路径的系列。所有原成员都找回并指向同一个归组依据才算整组搬迁。
+#[derive(Default)]
+pub(crate) struct SeriesMove {
+    unresolved: HashSet<i64>,
+    destinations: HashSet<String>,
+}
+
+impl SeriesMove {
+    pub(crate) fn track(
+        missing: impl Iterator<Item = (i64, i64)>,
+        entries: &[shuku_store::ScanEntry],
+        walked: &HashMap<String, bool>,
+        by_top_dir: bool,
+    ) -> HashMap<i64, Self> {
+        let mut moves: HashMap<_, Self> = HashMap::new();
+        for (series, id) in missing {
+            moves.entry(series).or_default().unresolved.insert(id);
+        }
+        if moves.is_empty() {
+            return moves;
+        }
+        for entry in entries {
+            let Some(movement) = entry.series_id.and_then(|id| moves.get_mut(&id)) else {
+                continue;
+            };
+            if movement.unresolved.contains(&entry.id) {
+                continue;
+            }
+            if let Some(&folder) = walked.get(&entry.path)
+                && let Some((volume, _)) = detect_path(&entry.path, folder, by_top_dir)
+            {
+                movement.destinations.insert(volume.key);
+            } else {
+                movement.unresolved.insert(entry.id);
+            }
+        }
+        moves
+    }
+
+    pub(crate) fn locate(&mut self, id: i64, key: String) -> bool {
+        self.unresolved.remove(&id);
+        self.destinations.insert(key);
+        self.unresolved.is_empty() && self.destinations.len() == 1
     }
 }
 
@@ -160,14 +210,8 @@ impl App {
             .archives_without_series()?
             .into_iter()
             .filter_map(|(id, path)| {
-                let path_ref = Path::new(&path);
-                let title = if *walked.get(&path)? {
-                    path_ref.file_name()
-                } else {
-                    path_ref.file_stem()
-                }?
-                .to_str()?;
-                Some((id, detect(&path, title, by_top_dir)?, title.to_owned()))
+                let (volume, title) = detect_path(&path, *walked.get(&path)?, by_top_dir)?;
+                Some((id, volume, title.to_owned()))
             })
             .collect();
         // 番外要等同一组里有了正篇才归进去，先写正篇。
@@ -199,6 +243,16 @@ impl App {
         }
         Ok(assigned)
     }
+}
+
+fn detect_path(path: &str, folder: bool, by_top_dir: bool) -> Option<(Volume, &str)> {
+    let name = if folder {
+        Path::new(path).file_name()
+    } else {
+        Path::new(path).file_stem()
+    }?
+    .to_str()?;
+    Some((detect(path, name, by_top_dir)?, name))
 }
 
 /// `relative` 是相对内容目录的路径，`name` 是新书的初始标题（去掉扩展名的文件名或文件夹名）。

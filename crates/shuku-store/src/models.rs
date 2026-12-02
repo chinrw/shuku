@@ -8,6 +8,8 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 /// 扫描只需文件身份，不加载标签、进度和页面清单。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanEntry {
+    pub rescan_required: bool,
+    pub series_id: Option<i64>,
     pub copy_stamp: Option<i64>,
     pub content_hash: Option<String>,
     pub id: i64,
