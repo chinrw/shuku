@@ -5,7 +5,7 @@ Shuku（拼音“书库”）是一个自托管的漫画书库服务：把一个
 使用前需要准备：
 
 - 一台 Linux 机器，用 Nix 从源码运行、在 NixOS 上用 flake 里的模块，或者下载 Releases 里静态链接的 x86_64 二进制。
-- 一个存放漫画的内容目录。目前支持 ZIP 和 CBZ 归档，Shuku 从不修改或重新打包其中的文件，只在你从网页端删除一本书时删掉它；可以只读挂载。
+- 一个存放漫画的内容目录，支持 ZIP、CBZ 和直接放图片的子目录。目录可以只读挂载；只有明确选择连原文件一起删除时，Shuku 才会删除文件。
 - 一个独立的数据目录，用来存数据库和图片缓存。
 
 [Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)：[Linux x86_64 服务端（静态二进制及网页端）](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)。客户端：[Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows 安装包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS 通用 DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)。
@@ -18,6 +18,8 @@ Shuku（拼音“书库”）是一个自托管的漫画书库服务：把一个
 - 分类：把书加进自己建的分类。从 LRR 导入的动态分类按它的搜索语句筛选。
 - 阅读进度保存在服务端，换一台设备可以从上次的页继续读。离线设备补传的旧进度不会覆盖更新的进度。
 - 控制台（`/admin`）显示书库状态、扫描问题和日志，可以手动触发重新扫描等任务。
+- 默认监视内容目录并在变化后触发扫描。网络挂载收不到变更通知时，可以设置定时扫描。
+- 可以要求网页端和 API 使用设备令牌；HTTPS 接入方式见[服务端手册](docs/server.md)。
 - 桌面（Linux、Windows、macOS）和 Android 客户端可以保存、切换服务器。Android 还能把一卷存到本机，断网重启也能读，见[客户端手册](docs/clients.md)。
 
 ## 快速开始
@@ -38,7 +40,7 @@ NixOS 上可以用 flake 里的模块，`services.shuku.instances.<名字>` 每�
 
 ## 元数据
 
-新入库的书以文件名作为标题，标签、简介和分类可以从 LANraragi 导入（见下一节）。以后计划从多种来源补全元数据，每种来源都是可选的：归档里自带的 ComicInfo.xml、文件名和目录结构，以及在线站点。不用的来源不需要配置。
+标签、简介和分类可以从 LANraragi 导入。也可以在控制台启用文件名解析、ComicInfo.xml，或从 Bangumi、AniList、E-Hentai 获取元数据。各来源默认关闭，按需要开启。
 
 ## 从 LANraragi 迁移
 
@@ -48,9 +50,7 @@ Shuku 不兼容 LRR 的 HTTP API 和 Perl 插件，也不保留 LRR 的归档 ID
 
 ## 限制
 
-- 只支持 ZIP 和 CBZ。7z、RAR、tar 和 PDF 还没有实现。
-- 没有认证，只适合在局域网内用 HTTP 访问。
-- 不监视文件变化，新加的书要等下次扫描（重启服务或在控制台触发）。
+- 归档格式支持 ZIP 和 CBZ，不支持 7z、RAR、tar 和 PDF。
 - 文件删除后记录仍留在库里，控制台的问题页会列出它们。
 
 开发约定和已经定下的设计决策见 [AGENTS.md](AGENTS.md)。
