@@ -202,7 +202,11 @@ pub fn read_page(path: impl AsRef<Path>, page: &Page) -> Result<Vec<u8>> {
     if path.is_dir() {
         return folder::read_folder_page(path, page);
     }
-    let mut file = File::open(path)?;
+    read_zip_page(&mut File::open(path)?, page)
+}
+
+/// 在调用方已经核验过身份的同一个 ZIP 文件句柄上按清单读页。
+pub fn read_zip_page(file: &mut File, page: &Page) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(page.data_offset))?;
     let mut reader = file.take(page.compressed_size);
     let mut bytes = Vec::new();

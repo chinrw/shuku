@@ -2,7 +2,7 @@ use crate::{App, Error, Result};
 use rayon::prelude::*;
 use shuku_store::{ArchiveMetadata, CompressionMethod, Page, ScanEntry};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     time::UNIX_EPOCH,
 };
@@ -123,40 +123,35 @@ impl App {
         let unknown_copies = self.reconcile_copies(&mut files, &folders, &mut report)?;
         let entries = self.reader()?.scan_entries()?;
         let mut missing: HashMap<String, VecDeque<&ScanEntry>> = HashMap::new();
-        let mut restored = Vec::new();
         let reader = self.reader()?;
         for entry in &entries {
             let path = content.join(&entry.path);
             // 读不了的目录里的记录无法判断还在不在，不当作失踪，免得被同内容的新文件顶替。
+            // 按设置跳过的路径（隐藏条目、额外跳过的名字）里的记录也无法判断，同样不动。
             if unknown_copies.contains(&entry.id)
                 || unreadable.iter().any(|dir| path.starts_with(dir))
+                || record_excluded(&settings, &entry.path, || {
+                    // 路径还在就看它现在是不是文件；已经不在了就看页面清单：ZIP 的第一页前面总有
+                    // 本地文件头，偏移不会是 0，文件夹书的页面偏移都是 0。
+                    if path.exists() {
+                        Ok(path.is_file())
+                    } else {
+                        let pages = reader.pages(entry.id)?;
+                        Ok(pages.first().is_some_and(|page| page.data_offset > 0))
+                    }
+                })?
             {
-                continue;
-            }
-            // 按设置跳过的路径（隐藏条目、额外跳过的名字）里的记录也无法判断，同样不动。
-            if record_excluded(&settings, &entry.path, || {
-                // 路径还在就看它现在是不是文件；已经不在了就看页面清单：ZIP 的第一页前面总有
-                // 本地文件头，偏移不会是 0，文件夹书的页面偏移都是 0。
-                if path.exists() {
-                    Ok(path.is_file())
-                } else {
-                    let pages = reader.pages(entry.id)?;
-                    Ok(pages.first().is_some_and(|page| page.data_offset > 0))
-                }
-            })? {
                 continue;
             }
             // 文件夹里的图片都删了、只剩空目录时也算失踪。
             match crate::files::try_exists(&path) {
-                Ok(true) if !path.is_dir() || folders.contains(&path) => {
-                    if entry.missing {
-                        restored.push(entry.id);
-                    }
+                Ok(true) if !path.is_dir() || folders.contains(&path) => {}
+                Ok(_) => {
+                    missing
+                        .entry(entry.quick_hash.clone())
+                        .or_default()
+                        .push_back(entry);
                 }
-                Ok(_) => missing
-                    .entry(entry.quick_hash.clone())
-                    .or_default()
-                    .push_back(entry),
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "无法确认已入库的文件是否存在");
                     self.tasks(|tasks| {
@@ -178,6 +173,16 @@ impl App {
             .map(|path| (relative(content, path), false))
             .chain(folders.iter().map(|path| (relative(content, path), true)))
             .collect();
+        let mut series_moves = crate::series::SeriesMove::track(
+            missing
+                .values()
+                .flatten()
+                .filter_map(|entry| Some((entry.series_id?, entry.id))),
+            &entries,
+            &walked,
+            settings.series_from_top_dir,
+        );
+        let mut deferred_series = HashSet::new();
         files.extend(folders);
         files.sort();
         self.tasks(|tasks| tasks.scan.total = files.len());
@@ -217,9 +222,9 @@ impl App {
             let queued = self.write(|writer| {
                 let mut queued = false;
                 for prepared in saves {
-                    let prior = existing.get(prepared.path.as_str());
+                    let prior = existing.get(prepared.path.as_str()).copied();
                     let existing_id = prior.map(|entry| entry.id);
-                    let moved_id = if existing_id.is_none() {
+                    let moved = if existing_id.is_none() {
                         missing
                             .get_mut(&prepared.quick_hash)
                             .and_then(|candidates| {
@@ -234,16 +239,18 @@ impl App {
                                     })?;
                                 candidates.remove(position)
                             })
-                            .map(|entry| {
-                                if entry.missing {
-                                    restored.push(entry.id);
-                                }
-                                entry.id
-                            })
                     } else {
                         None
                     };
-                    let id = existing_id.or(moved_id);
+                    let previous = prior.or(moved);
+                    let id = previous.map(|entry| entry.id);
+                    let returned_unchanged = prior.is_some_and(|entry| {
+                        entry.missing
+                            && entry.file_size == prepared.file_size
+                            && entry.mtime == prepared.mtime
+                            && entry.quick_hash == prepared.quick_hash
+                            && entry.content_hash == prepared.content_hash
+                    });
                     let mut metadata = match id {
                         Some(id) => {
                             writer
@@ -260,21 +267,37 @@ impl App {
                         &file_title,
                         settings.series_from_top_dir,
                     );
+                    if let (Some(volume), Some(entry)) = (&detected, moved)
+                        && let Some(movement) =
+                            entry.series_id.and_then(|id| series_moves.get_mut(&id))
+                        && movement.locate(entry.id, volume.key.clone())
+                    {
+                        writer.move_series(entry.id, &volume.key)?;
+                    }
                     let detected = match detected {
-                        Some(volume) if !volume.joinable(writer)? => None,
+                        Some(volume)
+                            if !deferred_series.contains(&volume.key)
+                                && !volume.joinable(writer)? =>
+                        {
+                            None
+                        }
                         detected => detected,
                     };
                     // ComicInfo 写明了系列和序号时以它为准，但同一文件夹已经按路径归成了系列
                     // （例如在 ComicInfo 归组之前入库的卷）时跟着原系列，免得新卷单独成组。
-                    let joins_path_series = match &detected {
+                    let existing_path_series = match &detected {
                         Some(volume) if id.is_none() => writer.series_key_exists(&volume.key)?,
                         _ => false,
                     };
+                    let follows_path = existing_path_series
+                        || detected
+                            .as_ref()
+                            .is_some_and(|volume| deferred_series.contains(&volume.key));
                     let comicinfo = prepared
                         .comicinfo
                         .as_ref()
                         .and_then(|metadata| metadata.volume.clone())
-                        .filter(|_| id.is_none() && !joins_path_series)
+                        .filter(|_| id.is_none() && !follows_path)
                         .map(crate::series::from_comicinfo);
                     // 按 ComicInfo 归组时卷号可能和名字里的不一样，标题不按路径改。
                     if id.is_none()
@@ -292,6 +315,10 @@ impl App {
                     metadata.content_hash = prepared.content_hash;
                     let path = metadata.path.clone();
                     let saved = writer.save_archive(id, &metadata, &prepared.pages)?;
+                    // 旧路径上可能还在下载，只有成功读回页面清单才能恢复可见性。
+                    if previous.is_some_and(|entry| entry.missing) {
+                        writer.set_missing(saved, false)?;
+                    }
                     if prepared.copy_stamp.is_some()
                         || prior.is_some_and(|e| e.copy_stamp.is_some())
                     {
@@ -305,14 +332,20 @@ impl App {
                     let fresh = id.is_none() && !from_lrr;
                     // ComicInfo 写明了系列和序号时以它为准，它和别的元数据功能一样只用于真正的新书；
                     // 按路径认卷是目录结构，迁移来的书也用。
-                    match id {
-                        None => {
-                            let volume = if fresh {
-                                comicinfo.or(detected)
+                    if id.is_none() {
+                        let volume = if fresh {
+                            comicinfo.or(detected)
+                        } else {
+                            detected
+                        };
+                        if let Some(volume) = volume {
+                            // 同批次的新卷不能抢先占住搬迁目标；扫描末尾的按路径认卷会补上。
+                            if !series_moves.is_empty()
+                                && !existing_path_series
+                                && !volume.key.starts_with('/')
+                            {
+                                deferred_series.insert(volume.key);
                             } else {
-                                detected
-                            };
-                            if let Some(volume) = volume {
                                 writer.set_series(
                                     saved,
                                     &volume.key,
@@ -321,13 +354,6 @@ impl App {
                                 )?;
                             }
                         }
-                        // 整个系列的文件夹搬走后，归组依据跟着换到新位置，之后加进来的卷才归得进去。
-                        Some(_) if moved_id.is_some() => {
-                            if let Some(volume) = detected {
-                                writer.move_series(saved, &volume.key)?;
-                            }
-                        }
-                        Some(_) => {}
                     }
                     if fresh && !prepared.folder {
                         writer.allow_auto_copy(saved)?;
@@ -345,8 +371,10 @@ impl App {
                             queued = true;
                         }
                     }
-                    if moved_id.is_some() {
+                    if moved.is_some() {
                         report.moved += 1;
+                    } else if returned_unchanged {
+                        report.unchanged += 1;
                     } else if existing_id.is_some() {
                         report.updated += 1;
                     } else {
@@ -382,14 +410,11 @@ impl App {
             .flatten()
             .filter(|entry| !entry.missing)
             .collect();
-        if !gone.is_empty() || !restored.is_empty() {
+        if !gone.is_empty() {
             self.content_mounted()?;
             self.write(|writer| {
                 for entry in gone {
                     writer.set_missing(entry.id, true)?;
-                }
-                for id in restored {
-                    writer.set_missing(id, false)?;
                 }
                 Ok(())
             })?;
@@ -541,6 +566,8 @@ fn prepare(
     let folder = path.is_dir();
     let before = shuku_archive::identity(path)?;
     if let Some(entry) = existing
+        && !entry.missing
+        && !entry.rescan_required
         && entry.file_size == before.size
         && entry.mtime == before.modified
         && (entry.copy_stamp.is_none()
@@ -548,8 +575,16 @@ fn prepare(
     {
         return Ok(None);
     }
+    let copy_stamp = if folder {
+        None
+    } else {
+        Some(crate::copies::file_stamp(&path.symlink_metadata()?)?)
+    };
     let verify_identity = || {
-        if shuku_archive::identity(path)? != before {
+        if shuku_archive::identity(path)? != before
+            || (copy_stamp.is_some()
+                && Some(crate::copies::file_stamp(&path.symlink_metadata()?)?) != copy_stamp)
+        {
             return Err(Error::File(format!(
                 "扫描期间文件发生变化：{}",
                 path.display()
@@ -574,26 +609,22 @@ fn prepare(
     }
     let (pages, broken) = pages?;
     // 旧文件已经算过完整指纹时，不能只凭首尾相同把新文件认成它。
-    let (content_hash, copy_stamp) = if existing.is_none()
-        && missing
+    let verify_hash = match existing {
+        Some(entry) => {
+            entry.missing && entry.content_hash.is_some() && entry.quick_hash == quick_hash
+        }
+        None => missing
             .get(&quick_hash)
-            .is_some_and(|q| q.iter().any(|e| e.content_hash.is_some()))
-    {
+            .is_some_and(|q| q.iter().any(|e| e.content_hash.is_some())),
+    };
+    let content_hash = if verify_hash {
         if folder {
-            (Some(shuku_archive::folder_content_hash(path)?), None)
+            Some(shuku_archive::folder_content_hash(path)?)
         } else {
-            let stamp = crate::copies::file_stamp(&path.symlink_metadata()?)?;
-            let hash = shuku_archive::content_hash(path)?;
-            if crate::copies::file_stamp(&path.symlink_metadata()?)? != stamp {
-                return Err(Error::File(format!(
-                    "核对指纹期间文件发生变化：{}",
-                    path.display()
-                )));
-            }
-            (Some(hash), Some(stamp))
+            Some(shuku_archive::content_hash(path)?)
         }
     } else {
-        (None, None)
+        None
     };
     for page in broken {
         tracing::warn!(path = %path.display(), entry = page.entry_name, reason = page.reason, "页面读不出尺寸，按坏页入库");

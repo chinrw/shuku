@@ -60,7 +60,7 @@ impl Reader {
         Ok(self
             .connection
             .prepare(
-                "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,copy_stamp FROM archive ORDER BY id",
+                "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,copy_stamp,series_id,rescan_required FROM archive ORDER BY id",
             )?
             .query_map([], |row| {
                 Ok(ScanEntry {
@@ -72,6 +72,8 @@ impl Reader {
                     missing: row.get(5)?,
                     content_hash: row.get(6)?,
                     copy_stamp:row.get(7)?,
+                    series_id:row.get(8)?,
+                    rescan_required:row.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -83,7 +85,7 @@ impl Reader {
         Ok(self
             .connection
             .prepare(
-                "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,copy_stamp FROM archive
+                "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,copy_stamp,series_id,rescan_required FROM archive
                  WHERE content_hash IS NULL AND id > ?1 ORDER BY id LIMIT ?2",
             )?
             .query_map(params![after, limit as i64], |row| {
@@ -96,6 +98,8 @@ impl Reader {
                     missing: row.get(5)?,
                     content_hash: row.get(6)?,
                     copy_stamp:row.get(7)?,
+                    series_id:row.get(8)?,
+                    rescan_required:row.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
