@@ -52,13 +52,48 @@
 	let missing = $derived(detail?.id === book.id && detail.missing);
 	// 列表项的进度来自快照，可能比服务端旧，所以继续阅读的链接不带页码，由阅读器取最新进度。
 	let resume = $derived(book.progress?.page ?? 0);
+
+	// 窄屏用浏览器的模态焦点管理；宽屏直接展开，不抢焦点，也不挡书库。
+	function present(dialog: HTMLDialogElement) {
+		const wide = window.matchMedia('(min-width: 600px)');
+		let opener: HTMLElement | null = null;
+		function sync() {
+			dialog.close();
+			if (wide.matches) {
+				opener = null;
+				dialog.open = true;
+			} else {
+				opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+				dialog.showModal();
+			}
+		}
+		sync();
+		wide.addEventListener('change', sync);
+		return {
+			destroy() {
+				wide.removeEventListener('change', sync);
+				dialog.close();
+				// Svelte 先让退场的元素失焦，浏览器这时可能已把焦点放回 body。
+				if (document.activeElement === document.body) opener?.focus({ preventScroll: true });
+			}
+		};
+	}
+
+	function backdropClick(event: MouseEvent) {
+		const dialog = event.currentTarget as HTMLDialogElement;
+		if (event.target !== dialog) return;
+		// 原生模态遮罩的点击由 dialog 接收，抽屉内侧的留白不能当成遮罩。
+		if (event.clientX < dialog.getBoundingClientRect().left) onclose();
+	}
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="scrim" onclick={onclose} in:fade out:fade></div>
-<aside
+<div class="scrim" aria-hidden="true" in:fade out:fade></div>
+<dialog
 	class="drawer"
+	use:present
 	aria-label="{book.title} 的详情"
+	onclick={backdropClick}
+	oncancel={(event) => { event.preventDefault(); onclose(); }}
 	in:slide={{ from: 'right' }}
 	out:slide={{ from: 'right' }}
 >
@@ -117,14 +152,25 @@
 		{/each}
 		<RelatedRow label="相似作品" archive={book.id} />
 	{/key}
-</aside>
+</dialog>
 
 <style>
+	dialog::backdrop {
+		background: transparent;
+	}
+
 	.drawer {
 		position: fixed;
 		top: 0;
 		right: 0;
 		bottom: 0;
+		left: auto;
+		margin: 0;
+		height: 100%;
+		max-height: none;
+		max-width: none;
+		border: 0;
+		color: inherit;
 		z-index: 20;
 		display: flex;
 		flex-direction: column;
