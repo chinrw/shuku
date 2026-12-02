@@ -75,7 +75,7 @@
 			const result = await deleteMissing(ids);
 			const kept = result.present.length;
 			deleteNote = `删除了 ${count(result.deleted.length)} 条${kept ? `，${count(kept)} 条的文件又出现了，没有删` : ''}。`;
-			data = await issues();
+			await load();
 		} catch (cause) {
 			deleteNote = `没有删除：${cause instanceof Error ? cause.message : String(cause)}`;
 		} finally {
@@ -84,16 +84,19 @@
 	}
 
 	let merging = $state(false);
+	let mergeNote = $state('');
 
 	async function merge(keep: DuplicateFile, group: { hash: string; files: DuplicateFile[] }) {
 		const others = [...new Set(group.files.map((f) => f.id))].filter((id) => id !== keep.id);
 		if (merging || !confirm(`保留《${keep.title}》(#${keep.id})，将 ${others.map(id => '#'+id).join('、')} 并入？所有文件留在原处；标签和分类合并，进度取最近一次，旧链接转到保留的书。`)) return;
 		merging = true;
+		mergeNote = '';
 		try {
 			await mergeDuplicates(keep.id, others, group.hash);
+			mergeNote = `已并入 #${keep.id}。`;
 			await load();
 		} catch (cause) {
-			error = cause instanceof Error ? cause.message : String(cause);
+			mergeNote = `没有合并：${cause instanceof Error ? cause.message : String(cause)}`;
 		} finally {
 			merging = false;
 		}
@@ -187,6 +190,8 @@
 			</div>
 		{/if}
 		{#if deleteNote}<p class="adm-note" role="status">{deleteNote}</p>{/if}
+	{:else if tab === 'duplicates' && mergeNote}
+		<p class="adm-note" role="status">{mergeNote}</p>
 	{/if}
 
 	{#if data}

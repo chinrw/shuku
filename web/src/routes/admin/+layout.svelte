@@ -57,8 +57,7 @@
 		{#if status}
 			<p class="about">
 				Shuku {status.server.version}<br />
-				已运行 {duration(Date.now() - status.server.started_at)}<br />
-				局域网直连，无认证
+				已运行 {duration(Date.now() - status.server.started_at)}
 			</p>
 		{/if}
 	</nav>
