@@ -47,7 +47,7 @@
 		{#each items as item (item.id)}
 			{@const page = item.progress?.page ?? 0}
 			<div class="book">
-				<a class="cover" href="/a/{item.id}/read" aria-label="接着读 {item.title}">
+				<a class="cover" data-sveltekit-preload-data="off" href="/a/{item.id}/read" aria-label="接着读 {item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
 					{#if finishedOf(item.id, item.progress)}<FinishedBadge />{/if}
 					{#if item.page_count > 0}

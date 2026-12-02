@@ -84,6 +84,7 @@ async fn progress_rejects_stale_equal_and_out_of_range_reports() {
     for body in [
         value!({"page":2,"client_time":3000}),
         value!({"page":-1,"client_time":3000}),
+        value!({"page":0,"client_time":3000,"last_page_time":3001}),
         value!({"page":0}),
     ] {
         let (status, _, bytes) = request(&router, "PUT", &uri, Some(body), &[]).await;
@@ -118,6 +119,52 @@ async fn progress_rejects_stale_equal_and_out_of_range_reports() {
         .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn coalesced_last_page_visits_do_not_override_a_later_manual_clear() {
+    let fixture = Fixture::new();
+    fixture.archive("book.cbz", 10, 20);
+    let app = fixture.app().await;
+    app.scan().await.unwrap();
+    let router = app.router();
+    let id = json(&router, "/api/search").await["items"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let uri = format!("/api/archives/{id}/progress");
+    let report = |visit: i64, time: i64| {
+        let router = router.clone();
+        let uri = uri.clone();
+        async move {
+            let body = value!({"page":0, "client_time":time, "last_page_time":visit});
+            let (status, _, bytes) = request(&router, "PUT", &uri, Some(body), &[]).await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    assert_eq!(
+        report(100, 200).await["progress"],
+        value!({"page":0,"client_time":200,"finished":true})
+    );
+    let (status, _, _) = request(
+        &router,
+        "PUT",
+        &format!("/api/archives/{id}/finished"),
+        Some(value!({"finished":false})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // 晚到的旧上报被拒绝；较新的位置可以接受，但夹带的同一次末页到访不能再次置位。
+    assert_eq!(
+        report(100, 150).await,
+        value!({"accepted":false,"progress":{"page":0,"client_time":200,"finished":false}})
+    );
+    assert_eq!(
+        report(100, 300).await,
+        value!({"accepted":true,"progress":{"page":0,"client_time":300,"finished":false}})
+    );
+    assert_eq!(report(350, 400).await["progress"]["finished"], true);
 }
 
 #[tokio::test]

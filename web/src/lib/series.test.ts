@@ -28,6 +28,12 @@ describe('nextVolume', () => {
 		expect(nextVolume(volumes)?.id).toBe(2);
 	});
 
+	it('resumes the current page of a reread even when the volume was finished before', () => {
+		const rereading = volume(1, [2, 300]);
+		rereading.progress!.finished = true;
+		expect(nextVolume([rereading, volume(2, null)])?.id).toBe(1);
+	});
+
 	it('moves on to the next volume after finishing one', () => {
 		const volumes = [volume(1, [9, 100]), volume(2, [9, 300]), volume(3, [2, 50])];
 		expect(nextVolume(volumes)?.id).toBe(3);

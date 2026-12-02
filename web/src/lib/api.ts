@@ -8,8 +8,8 @@ export interface Progress {
 	finished: boolean;
 }
 
-/** 上报进度的请求体，“读完过”由服务端判断。 */
-export type ProgressReport = Omit<Progress, 'finished'>;
+/** 合并连续翻页时，保留其间到过末页的时刻。 */
+export type ProgressReport = Omit<Progress, 'finished'> & { last_page_time?: number };
 
 export interface ArchiveItem {
 	id: number;
