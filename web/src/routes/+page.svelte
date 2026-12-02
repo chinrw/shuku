@@ -12,7 +12,7 @@
 		type Sort,
 		type TagCount
 	} from '#lib/api.ts';
-	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState } from '$app/navigation';
+	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState, snapshot } from '$app/navigation';
 	import { page as route } from '$app/state';
 	import { serverListHref } from '#lib/nativeApp.ts';
 	import BatchBar from '#lib/BatchBar.svelte';
@@ -30,7 +30,7 @@
 	import TagLine from '#lib/TagLine.svelte';
 	import TagPopover from '#lib/TagPopover.svelte';
 	import { defaultOrder, filterLabel, libraryHref, SORTS, type UrlFilter } from '#lib/libraryUrl.ts';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { MediaQuery, SvelteSet } from 'svelte/reactivity';
 	import { onDestroy, untrack } from 'svelte';
 	import {
 		completeTerm,
@@ -365,6 +365,27 @@
 	// LRR 查重插件标记的疑似重复是待处理的问题，放在控制台里，不当书架显示。
 	let shelves = $derived(categoryList.filter((category) => !category.duplicates));
 
+	// 手机只在选项多时收起：当前条件和最前两个置顶分类不用展开就能点。
+	const phone = new MediaQuery('(max-width: 599px)');
+	let compactFacets = $derived(phone.current && shelves.length + tagButtons.length > 3);
+	let mainShelves = $derived(
+		compactFacets
+			? shelves.filter((category, i) => category.id === data.category || (category.pinned && i < 2))
+			: shelves
+	);
+	let moreShelves = $derived(
+		compactFacets ? shelves.filter((category) => !mainShelves.includes(category)) : []
+	);
+	let mainTags = $derived(
+		compactFacets ? tagButtons.filter((tag) => data.tags.includes(tag)) : tagButtons
+	);
+	let moreTags = $derived(compactFacets ? tagButtons.filter((tag) => !data.tags.includes(tag)) : []);
+	let facetsExpanded = $state(false);
+	snapshot({
+		capture: () => facetsExpanded,
+		restore: (expanded: boolean) => (facetsExpanded = expanded)
+	});
+
 	function toggleHideFinished() {
 		prefs.hideFinished = !prefs.hideFinished;
 		prefs.save();
@@ -613,7 +634,9 @@
 	<p class="status error">{data.queryError}</p>
 {:else if data.result && (hiddenFilter || data.result.degraded || (!selecting && items.some((item) => item.series)))}
 	<p class="status">
-		{#if hiddenFilter}<span>筛选：{hiddenFilter} ·</span>{/if}
+		{#if hiddenFilter && data.filter}
+			<a class="link" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}">筛选：{hiddenFilter} ×</a>
+		{/if}
 		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多 ·</span>{/if}
 		<!-- 批量操作时始终展开各卷，不能切回合并。 -->
 		{#if !selecting && items.some((item) => item.series)}
@@ -629,14 +652,8 @@
 {#if editError || pinnedTags.error}
 	<p class="status error" role="alert">{editError ?? `收藏标签没有保存：${pinnedTags.error}`}</p>
 {/if}
-<!-- 和 LRR 一样一排：新书、各个分类，按钮样式相同，只靠图标区分；最右边是开关和本数。 -->
-<nav class="facets" aria-label="筛选和分类">
-	<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
-		<span class="dot" aria-hidden="true"></span>
-		<span>新书</span>
-		{#if data.newCount !== null}<span class="count">{data.newCount}</span>{/if}
-	</a>
-	{#each shelves as category (category.id)}
+{#snippet facetOptions(categories: Category[], tags: string[])}
+	{#each categories as category (category.id)}
 		<span class="item">
 			<a
 				href={categoryHref(category.id)}
@@ -654,7 +671,7 @@
 			{/if}
 		</span>
 	{/each}
-	{#each tagButtons as tag (tag)}
+	{#each tags as tag (tag)}
 		<span class="item">
 			<a
 				class={namespaceClass(splitTag(tag).namespace)}
@@ -675,6 +692,15 @@
 			{/if}
 		</span>
 	{/each}
+{/snippet}
+
+<nav class="facets" aria-label="筛选和分类">
+	<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
+		<span class="dot" aria-hidden="true"></span>
+		<span>新书</span>
+		{#if data.newCount !== null}<span class="count">{data.newCount}</span>{/if}
+	</a>
+	{@render facetOptions(mainShelves, mainTags)}
 	<span class="end">
 		<button aria-pressed={editing} onclick={() => (editing = !editing)} title="删除分类、管理收藏的标签">
 			<Icon name="edit" size={13} />编辑
@@ -682,6 +708,21 @@
 		<button aria-pressed={prefs.hideFinished} onclick={toggleHideFinished}>隐藏读完的</button>
 		{#if data.result}<span class="total">共 {data.result.total} 本</span>{/if}
 	</span>
+	{#if moreShelves.length || moreTags.length}
+		<button
+			class="facet-toggle"
+			aria-expanded={facetsExpanded}
+			aria-controls="more-facets"
+			onclick={() => (facetsExpanded = !facetsExpanded)}
+		>
+			{facetsExpanded ? '收起筛选' : '全部筛选'}
+			<span class="count">{shelves.length + tagButtons.length}</span>
+			<Icon name="chevron-right" size={13} />
+		</button>
+		<div class="more-facets" id="more-facets" hidden={!facetsExpanded}>
+			{#if facetsExpanded}{@render facetOptions(moreShelves, moreTags)}{/if}
+		</div>
+	{/if}
 </nav>
 {#if editing}
 	<!-- 输入时提示书库里已有的标签，选中就收藏，不用先打开一本书。 -->
@@ -1236,6 +1277,43 @@
 		color: var(--muted);
 		font-size: 0.8rem;
 		white-space: nowrap;
+	}
+
+	.more-facets:not([hidden]) {
+		display: flex;
+		flex: 1 1 100%;
+		flex-wrap: wrap;
+		gap: inherit;
+		padding-top: 0.4rem;
+		border-top: 1px solid var(--border);
+	}
+
+	.facet-toggle :global(svg) {
+		transform: rotate(90deg);
+	}
+
+	.facet-toggle[aria-expanded='true'] :global(svg) {
+		transform: rotate(-90deg);
+	}
+
+	@media (max-width: 599px) {
+		.facets .end {
+			display: contents;
+		}
+
+		.facets .total {
+			margin-left: auto;
+			align-self: center;
+		}
+
+		.facets a,
+		.facets button {
+			min-height: 2rem;
+		}
+
+		.facets a[aria-current='true']::before {
+			content: '✓';
+		}
 	}
 
 	@media (min-width: 1024px) {
