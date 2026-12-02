@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { offlineBookHref } from '#lib/nativeApp.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import { afterNavigate, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
@@ -224,6 +225,8 @@
 		noteFinished([book.id], progress?.finished ?? false);
 	}
 	untrack(() => noteProgress(book.progress));
+	let offline = $derived(offlineBookHref(book.id, book.title, (route.shallow?.url ?? route.url).href));
+
 	const reporter = new ProgressReporter(
 		book.id,
 		pages.length - 1,
@@ -1209,6 +1212,7 @@
 							<a href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
 						{/if}
 						<a href={downloadUrl(book.id)} download>下载</a>
+						{#if offline}<a href={offline}>保存到离线书架</a>{/if}
 						<a href="/a/{book.id}?edit">编辑</a>
 					</div>
 					<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />

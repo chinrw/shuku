@@ -1,0 +1,7 @@
+{
+  "identifier": "android-offline",
+  "description": "Android 自带的服务器列表页可以打开本机书架或下载一卷。",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["offline:allow-open-library", "offline:allow-download-book"]
+}

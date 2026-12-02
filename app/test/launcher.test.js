@@ -122,3 +122,30 @@ for (const customName of ['', '我的书库']) {
 		assert.equal(server.url, 'http://second');
 	});
 }
+
+for (const known of [true, false]) {
+	test(known ? '离线卷只使用已保存服务器的地址和令牌' : '未保存的来源不能发起原生下载', async (t) => {
+		const calls = [];
+		const server = { id: 's', name: '本地书库', url: 'http://library', token: 'fixture-token' };
+		const from = known ? 'http://library/a/3' : 'http://unknown/a/3';
+		const { document } = launcher(t, {
+			servers: [server], started: true, offline: true,
+			search: '?' + new URLSearchParams({ from, offline: '3', title: '样本卷', token: 'ignored' }),
+			fetcher: async () => info('本地书库', true),
+			invoke: async (command, args) => {
+				if (command === 'client_info') return { channel: 'stable', version: '0.1.4' };
+				if (command.startsWith('plugin:offline|')) calls.push([command, args]);
+				return null;
+			}
+		});
+		await import(`../ui/app.js?offline=${known}`);
+		assert.deepEqual(calls, []);
+		document.getElementById('confirm-offline').dispatchEvent(new Event('click'));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.deepEqual(calls, known ? [['plugin:offline|download_book', {
+			serverId: 's', serverName: '本地书库', origin: 'http://library', archiveId: 3, token: 'fixture-token'
+		}]] : []);
+		document.getElementById('open-offline').dispatchEvent(new Event('click'));
+		assert.equal(calls.at(-1)[0], 'plugin:offline|open_library');
+	});
+}

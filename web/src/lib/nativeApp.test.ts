@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { handoffToken, serverListHref } from './nativeApp';
+import { handoffToken, offlineBookHref, serverListHref } from './nativeApp';
 
 describe('serverListHref', () => {
 	it('is null outside the app', () => {
@@ -24,4 +24,14 @@ describe('handoffToken', () => {
 		expect(handoffToken('')).toBeNull();
 		expect(handoffToken('#next=/')).toBeNull();
 	});
+});
+
+it('offers an offline handoff only in an Android launcher that supports it', () => {
+	const from = 'http://library/a/3/read?page=2&half=2';
+	const home = 'http://tauri.localhost/index.html';
+	expect(offlineBookHref(3, '我的书', from, { home, android: true })).toBeNull();
+	expect(offlineBookHref(3, '我的书', from, { home, offline: true })).toBeNull();
+	const url = new URL(offlineBookHref(3, '我的书', from, { home, android: true, offline: true })!);
+	expect(url.origin).toBe('http://tauri.localhost');
+	expect(Object.fromEntries(url.searchParams)).toEqual({ from, offline: '3', title: '我的书' });
 });
