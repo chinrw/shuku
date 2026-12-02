@@ -44,12 +44,14 @@
 	});
 
 	async function resume(provider: OnlineProvider) {
+		error = '';
 		await resumeMetadataQueue(provider).catch((cause) => (error = describe(cause)));
 		await refreshStatus();
 	}
 
 	async function clearQueue(provider: OnlineProvider, label: string) {
 		if (!confirm(`清空 ${label} 的队列？队列里的书不会再去查。`)) return;
+		error = '';
 		await clearMetadataQueue(provider).catch((cause) => (error = describe(cause)));
 		await refreshStatus();
 	}
