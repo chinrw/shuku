@@ -1,11 +1,17 @@
-type Size = { width: number; height: number };
+export type PageDimensions = { width: number; height: number };
+
+/** 浏览器转正了图片时对调原图宽高，不把下载档位的像素数当成原图分辨率。 */
+export function originalDimensions(file: PageDimensions, display: PageDimensions): PageDimensions {
+	const rotated = (file.width - file.height) * (display.width - display.height) < 0;
+	return rotated ? { width: file.height, height: file.width } : file;
+}
 
 /**
  * 双页模式下每一屏显示的页码。封面单独一屏；宽大于高的页面本身就是跨页图，
  * 也单独一屏；其余相邻两页成对。
  */
-export function buildSpreads(pages: Size[]): number[][] {
-	const wide = (page: Size) => page.width > page.height;
+export function buildSpreads(pages: PageDimensions[]): number[][] {
+	const wide = (page: PageDimensions) => page.width > page.height;
 	const spreads: number[][] = [];
 	let index = 0;
 	while (index < pages.length) {
@@ -18,7 +24,7 @@ export function buildSpreads(pages: Size[]): number[][] {
 }
 
 /** 竖屏拆页时在屏幕上显示的半边；普通单页和尺寸未知的坏页保持整张。 */
-export function pageHalf(page: Size | undefined, splitPortrait: boolean, rtl: boolean, second: boolean) {
+export function pageHalf(page: PageDimensions | undefined, splitPortrait: boolean, rtl: boolean, second: boolean) {
 	if (!splitPortrait || !page || page.height <= 0 || page.width <= page.height) return null;
 	return rtl !== second ? 'right' : 'left';
 }

@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { buildSpreads, pageHalf, turnPage } from './spreads';
+import { buildSpreads, originalDimensions, pageHalf, turnPage } from './spreads';
 
 const tall = { width: 1200, height: 1700 };
 const wide = { width: 2400, height: 1700 };
+
+it('reports original pixels in display orientation, even when reading a scaled image', () => {
+	const file = { width: 3200, height: 1700 };
+	expect(originalDimensions(file, { width: 1440, height: 2710 })).toEqual({ width: 1700, height: 3200 });
+	expect(originalDimensions(file, { width: 1440, height: 765 })).toEqual(file);
+});
 
 describe('buildSpreads', () => {
 	it('shows the cover alone and pairs the following pages', () => {

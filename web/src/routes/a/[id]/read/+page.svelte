@@ -2,7 +2,7 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import { afterNavigate, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { downloadUrl, putProgress, type Progress } from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
@@ -15,7 +15,7 @@
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter } from '#lib/progress.ts';
 	import { MOTIONS, settings, WEBTOON_WIDTH } from '#lib/settings.svelte.ts';
-	import { buildSpreads, pageHalf, turnPage } from '#lib/spreads.ts';
+	import { buildSpreads, originalDimensions, pageHalf, turnPage, type PageDimensions } from '#lib/spreads.ts';
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
@@ -134,19 +134,32 @@
 		!webtoon ? SCROLL_MAX_WIDTH : !landscape ? Infinity : prefs.webtoonWidth
 	);
 
-	let spreads = $derived(
-		prefs.spread && landscape ? buildSpreads(pages) : pages.map((_, index) => [index])
-	);
+	// 清单可能记的是编码方向；排版用浏览器实际显示的主图比例，不看垫底的缩略图。
+	const measured = new SvelteMap<number, PageDimensions>();
+	const pageSize = (index: number) => measured.get(index) ?? pages[index];
+	function measurePage(index: number, image: HTMLImageElement) {
+		const { naturalWidth: width, naturalHeight: height } = image;
+		if (!width || !height) return;
+		const size = pageSize(index);
+		if (size.width && size.height && width * size.height === height * size.width) return;
+		measured.set(index, { width, height });
+	}
+	const singlePages = pages.map((_, index) => [index]);
+	let paired = $derived(prefs.spread && landscape);
+	let spreads = $derived(paired ? buildSpreads(pages.map((_, i) => pageSize(i))) : singlePages);
+	// 选下载档位只看清单，不让原图与缩小图的方向差异触发来回换图。
+	let fileSpreads = $derived(paired ? buildSpreads(pages) : singlePages);
 	let spreadIndex = $derived(Math.max(spreads.findIndex((spread) => spread.includes(current)), 0));
 	let visible = $derived(spreads[spreadIndex] ?? []);
 	let rtlPaged = $derived(mode === 'paged' && prefs.direction === 'rtl');
 	// 原始页码仍用于跳页和上报进度；同一张横图只在竖屏翻页时分成两屏。
 	let splitPortrait = $derived(mode === 'paged' && !landscape && prefs.splitWide);
 	function splitPage(index: number) {
-		return pageHalf(pages[index], splitPortrait, rtlPaged, false) !== null;
+		return pageHalf(pageSize(index), splitPortrait, rtlPaged, false) !== null;
 	}
 	let secondHalf = $state(initialQuery.get('half') === '2');
-	let half = $derived(pageHalf(pages[current], splitPortrait, rtlPaged, secondHalf));
+	let half = $derived(pageHalf(pageSize(current), splitPortrait, rtlPaged, secondHalf));
+	let enteredBackwards = false;
 	let pageLabel = $derived(
 		mode === 'paged' && visible.length === 2
 			? `${visible[0] + 1}-${visible[1] + 1}`
@@ -248,6 +261,7 @@
 	function go(page: number, delta = 0, second = false) {
 		if (page < 0 || page >= pages.length || (page === current && second === secondHalf)) return;
 		turnSign = delta * (prefs.direction === 'rtl' ? -1 : 1);
+		enteredBackwards = page !== current && delta < 0 && splitPortrait;
 		if (delta) turns += 1;
 		record(page, second);
 	}
@@ -277,14 +291,13 @@
 	const keepVariant = new Set<number>();
 
 	/** 这一页在当前布局下显示的宽度（CSS 像素）。 */
-	function displayWidth(index: number): number {
+	function displayWidth(index: number, size: PageDimensions, screens: number[][]): number {
 		if (mode === 'scroll') return Math.min(stageWidth, columnWidth);
-		const across = splitPage(index)
+		const across = pageHalf(size, splitPortrait, rtlPaged, false)
 			? stageWidth * 2
-			: stageWidth / (spreads.find((spread) => spread.includes(index))?.length ?? 1);
+			: stageWidth / (screens.find((spread) => spread.includes(index))?.length ?? 1);
 		if (fitWidth) return across;
-		const { width, height } = pages[index];
-		return Math.min(across, (stageHeight * width) / height);
+		return Math.min(across, (stageHeight * size.width) / size.height);
 	}
 
 	/**
@@ -292,9 +305,9 @@
 	 * max-width 和 max-height 时只缩不放。适应宽度时由 CSS 占满宽度；坏页不知道宽高比。
 	 */
 	function fittedWidth(index: number): string | null {
-		const { width, height } = pages[index];
-		if (fitWidth || width === 0 || height === 0) return null;
-		return `${Math.floor(displayWidth(index) / (splitPage(index) ? 2 : 1))}px`;
+		const size = pageSize(index);
+		if (fitWidth || !size.width || !size.height) return null;
+		return `${Math.floor(displayWidth(index, size, spreads) / (splitPage(index) ? 2 : 1))}px`;
 	}
 
 	/** 按屏幕该取的缩小的图；不该缩（电脑、设成原图、图本来就不大、坏页）时是 null。 */
@@ -302,7 +315,7 @@
 		const page = pages[index];
 		if (!variants || page.width === 0) return null;
 		if (page.width * page.height > MAX_VARIANT_PIXELS) return null;
-		const needed = displayWidth(index) * window.devicePixelRatio;
+		const needed = displayWidth(index, page, fileSpreads) * window.devicePixelRatio;
 		const width = VARIANT_WIDTHS.find((tier) => tier >= needed);
 		return width && width < page.width ? `${page.url}&w=${width}` : null;
 	}
@@ -364,7 +377,10 @@
 	let pageInfo = $derived(
 		(mode === 'paged' ? visible : [current])
 			.filter((index) => pages[index])
-			.map((index) => `${pages[index].width}×${pages[index].height} · ${bytes(pages[index].size)}`)
+				.map((index) => {
+					const { width, height } = originalDimensions(pages[index], pageSize(index));
+					return `${width}×${height} · ${bytes(pages[index].size)}`;
+				})
 			.join(' | ')
 	);
 
@@ -451,6 +467,8 @@
 				started.push(image);
 				image.src = src(index);
 				await settled(image);
+					if (cancelled) return;
+					measurePage(index, image);
 				// 按下载到的图算：缩小的长条图和服务端原样返回的动图也可能很大。
 				const small = image.naturalWidth * image.naturalHeight <= PREDECODE_PIXELS;
 				if (decode && !cancelled && small) {
@@ -723,7 +741,15 @@
 	async function reveal(image: HTMLImageElement) {
 		const requested = image.src;
 		await image.decode().catch(() => {});
-		if (image.src !== requested) return;
+		if (image.src !== requested || !image.isConnected || image.closest('[inert]')) return;
+		const index = Number(image.dataset.index);
+		measurePage(index, image);
+		if (index === current && splitPortrait && image.naturalWidth) {
+			// 倒翻进入尚未预取的横图时从后半张开始；竖图不保留旧的 half=2。
+			const second = splitPage(index) && (secondHalf || enteredBackwards);
+			if (second !== secondHalf) record(index, second);
+			enteredBackwards = false;
+		}
 		image.classList.add('loaded');
 		if (image.classList.contains('upgraded')) image.classList.add('sharp');
 	}
@@ -928,10 +954,11 @@
 							<!-- 大图下载并解码完之前用缩略图垫底；放大换原图时垫的是缩小的图。 -->
 							<img
 								class="page"
+									data-index={index}
 								class:half={visible.length === 2}
 								class:split={half !== null}
 								class:right-half={half === 'right'}
-								style:aspect-ratio={half ? `${pages[index].width / 2} / ${pages[index].height}` : null}
+									style:aspect-ratio={half ? `${pageSize(index).width / 2} / ${pageSize(index).height}` : null}
 								class:upgraded={upgraded.has(index)}
 								src={src(index)}
 								style:width={fittedWidth(index)}
