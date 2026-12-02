@@ -12,10 +12,13 @@ type Send = (
  */
 export class ProgressReporter {
 	#pending: ProgressReport | null = null;
+	#lastPageTime: number | undefined;
+	#sending = new Set<Promise<void>>();
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(
 		private readonly id: number,
+		private readonly lastPage: number,
 		/** 定时发送失败时调用；直接调用 flush 时错误由调用方处理。 */
 		private readonly onError: (error: unknown) => void,
 		private readonly send: Send = putProgress,
@@ -24,6 +27,7 @@ export class ProgressReporter {
 
 	turn(page: number, now = Date.now()) {
 		this.#pending = { page, client_time: now };
+		if (page === this.lastPage) this.#lastPageTime = now;
 		clearTimeout(this.#timer);
 		this.#timer = setTimeout(() => this.flush().catch(this.onError), this.delay);
 	}
@@ -34,6 +38,26 @@ export class ProgressReporter {
 		const progress = this.#pending;
 		if (progress === null) return;
 		this.#pending = null;
-		await this.send(this.id, progress, { keepalive });
+		const visit = this.#lastPageTime;
+		if (visit !== undefined && progress.page !== this.lastPage) progress.last_page_time = visit;
+		const sending = this.send(this.id, progress, { keepalive }).then(() => {
+			// 旧回复不能清掉另一批翻页刚记下的末页；失败时下次翻页仍带上它。
+			if (this.#lastPageTime === visit) this.#lastPageTime = undefined;
+		});
+		this.#sending.add(sending);
+		try {
+			await sending;
+		} finally {
+			this.#sending.delete(sending);
+		}
+	}
+
+	/** 同一阅读器里手动改读完标记时，先等之前的翻页落库；成功后不再重报之前的末页。 */
+	async mark<T>(change: () => Promise<T>): Promise<T> {
+		const visit = this.#lastPageTime;
+		await Promise.all([...this.#sending, this.flush()]);
+		const result = await change();
+		if (this.#lastPageTime === visit) this.#lastPageTime = undefined;
+		return result;
 	}
 }

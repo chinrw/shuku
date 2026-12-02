@@ -136,6 +136,7 @@ impl App {
 struct ProgressInput {
     page: u32,
     client_time: i64,
+    last_page_time: Option<i64>,
 }
 
 async fn write_progress(
@@ -151,6 +152,7 @@ async fn write_progress(
             id,
             page: body.page,
             client_time: body.client_time,
+            last_page_time: body.last_page_time,
             reply,
         }))
     })

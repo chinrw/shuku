@@ -102,7 +102,7 @@
 	{#if book.missing}
 		<div class="cover"><img src="/missing-cover.webp" alt="文件缺失" width="512" height="768" /></div>
 	{:else}
-		<a class="cover" href="/a/{book.id}/read?page={resumePage}">
+		<a class="cover" data-sveltekit-preload-data="off" href="/a/{book.id}/read" aria-label="阅读 {book.title}">
 			<img src={book.cover_url} alt="" />
 		</a>
 	{/if}
@@ -128,13 +128,13 @@
 		<div class="actions">
 			{#if !book.missing}
 				{#if book.progress}
-					<a class="primary" href="/a/{book.id}/read?page={resumePage}">继续阅读</a>
+					<a class="primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">继续阅读</a>
 					<a href="/a/{book.id}/read?page=0">从头</a>
 				{:else}
-					<a class="primary" href="/a/{book.id}/read?page=0">开始阅读</a>
+					<a class="primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">开始阅读</a>
 				{/if}
 				{#if book.series?.next != null}
-					<a href="/a/{book.series.next}/read">下一卷</a>
+					<a data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">下一卷</a>
 				{/if}
 				<a href={downloadUrl(book.id)} download>下载</a>
 			{/if}

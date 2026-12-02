@@ -7,7 +7,7 @@
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import FinishedButton from '#lib/FinishedButton.svelte';
-	import { noteFinished } from '#lib/finished.svelte.ts';
+	import { markFinished, noteFinished } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { bytes } from '#lib/format.ts';
 	import { fade, panelEdge, slide, turn } from '#lib/motion.ts';
@@ -32,7 +32,11 @@
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
 
-	let current = $state(untrack(() => data.start));
+	// 前进回到阅读器时，load 可能按最初的入口取数，浅层历史地址才有上次翻到的页和半边。
+	const initialQuery = untrack(() => (route.shallow?.url ?? route.url).searchParams);
+	const requested = Number(initialQuery.get('page') ?? book.progress?.page ?? 0);
+	const last = Math.max(pages.length - 1, 0);
+	let current = $state(Number.isInteger(requested) ? Math.min(Math.max(requested, 0), last) : 0);
 	// 平时顶部有工具栏，和 LRR 一样；全屏时收起，点屏幕中间临时叫出底栏。
 	let immersive = $state(false);
 	let overlay = $state(false);
@@ -141,7 +145,7 @@
 	function splitPage(index: number) {
 		return pageHalf(pages[index], splitPortrait, rtlPaged, false) !== null;
 	}
-	let secondHalf = $state(untrack(() => data.secondHalf));
+	let secondHalf = $state(initialQuery.get('half') === '2');
 	let half = $derived(pageHalf(pages[current], splitPortrait, rtlPaged, secondHalf));
 	let pageLabel = $derived(
 		mode === 'paged' && visible.length === 2
@@ -209,12 +213,15 @@
 	untrack(() => noteProgress(book.progress));
 	const reporter = new ProgressReporter(
 		book.id,
+		pages.length - 1,
 		(error) => {
 			progressError = errorText(error);
 		},
 		async (id, progress, options) => {
 			const result = await putProgress(id, progress, options);
-			noteProgress(result.progress);
+			if (!latestProgress || result.progress.client_time >= latestProgress.client_time) {
+				noteProgress(result.progress);
+			}
 			return result;
 		}
 	);
@@ -1161,7 +1168,12 @@
 								<Icon name="chevrons-right" size={18} />
 							</button>
 						{/if}
-						<FinishedButton archive={book.id} progress={latestProgress} onchange={noteProgress} />
+						<FinishedButton
+							archive={book.id}
+							progress={latestProgress}
+							save={(id, finished) => reporter.mark(() => markFinished(id, finished))}
+							onchange={noteProgress}
+						/>
 						<a href="/a/{book.id}">相关作品</a>
 						{#if book.series}
 							<a href="/s/{book.series.id}">{book.series.name}的全部卷</a>

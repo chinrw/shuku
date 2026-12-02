@@ -103,6 +103,7 @@ pub(crate) struct ProgressRequest {
     pub(crate) id: i64,
     pub(crate) page: u32,
     pub(crate) client_time: i64,
+    pub(crate) last_page_time: Option<i64>,
     /// 所在的事务提交后才回复，收到回复的上报一定已经写进数据库。
     pub(crate) reply: oneshot::Sender<Result<ProgressReply>>,
 }
@@ -228,7 +229,24 @@ fn write_progress(writer: &mut Writer<'_>, request: &ProgressRequest) -> Result<
     if request.page >= archive.page_count {
         return Err(Error::bad_request("page 超出归档页数"));
     }
+    if request
+        .last_page_time
+        .is_some_and(|time| time > request.client_time)
+    {
+        return Err(Error::bad_request("到达末页的时刻不能晚于此次翻页"));
+    }
     let accepted = writer.write_progress(id, request.page, request.client_time)?;
+    // 合并上报前已经接收过的末页时刻不能再次置位，否则会撤销用户后来的手动取消。
+    if accepted
+        && request.last_page_time.is_some_and(|time| {
+            archive
+                .progress
+                .as_ref()
+                .is_none_or(|previous| previous.client_time < time)
+        })
+    {
+        writer.set_finished(id, true)?;
+    }
     let progress = writer.archive(id)?.ok_or_else(Error::not_found)?.progress;
     Ok(ProgressReply { accepted, progress })
 }

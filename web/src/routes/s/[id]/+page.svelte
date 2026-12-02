@@ -1,15 +1,19 @@
 <script lang="ts">
 	import { afterNavigate } from '$app/navigation';
+	import { untrack } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
 	import { nextVolume } from '#lib/series.ts';
+	import { finishedOf, settleFinished } from '#lib/finished.svelte.ts';
 
 	// 系列页：一部作品的各卷按卷号排列，“继续阅读”打开接下来该读的那一卷。
 	let { data } = $props();
 	let volumes = $derived(data.series.items);
 	let resume = $derived(nextVolume(volumes));
-	let finished = $derived(
-		volumes.filter((item) => item.progress && item.progress.page + 1 >= item.page_count).length
-	);
+	let finished = $derived(volumes.filter((item) => finishedOf(item.id, item.progress)).length);
+	$effect.pre(() => {
+		const fetchedAt = data.fetchedAt;
+		untrack(() => settleFinished(fetchedAt));
+	});
 
 	// 标题去掉前面的系列名：“作品 第1卷”显示成“第1卷”，按话分的“作品 032”显示成“032”。
 	function label(item: (typeof volumes)[number]) {
@@ -39,7 +43,7 @@
 		<h1>{data.series.name}</h1>
 		<p class="meta">共 {volumes.length} 卷{#if finished}，读完 {finished} 卷{/if}</p>
 		{#if resume}
-			<a class="primary" href="/a/{resume.id}/read">
+			<a class="primary" data-sveltekit-preload-data="off" href="/a/{resume.id}/read">
 				{resume.progress ? '继续阅读' : '开始阅读'} · {label(resume)}
 			</a>
 		{/if}
@@ -48,7 +52,7 @@
 		{#each volumes as item (item.id)}
 			{@const page = item.progress?.page ?? -1}
 			<li>
-				<a class="volume" href="/a/{item.id}/read" title={item.title}>
+				<a class="volume" data-sveltekit-preload-data="off" href="/a/{item.id}/read" title={item.title}>
 					<span class="cover" class:current={item.id === resume?.id}>
 						<img src={item.cover_url} alt="" loading="lazy" />
 						{#if item.progress && item.page_count > 0}
