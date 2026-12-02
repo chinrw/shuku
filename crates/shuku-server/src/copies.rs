@@ -280,7 +280,7 @@ impl App {
         }
         self.write(|writer| {
             for (other, stamp) in checked {
-                if !writer.merge_copy(keep, other, hash, target_stamp, stamp)? {
+                if !writer.merge_copy(keep, other, hash, target_stamp, stamp, expected.is_none())? {
                     return Err(conflict("归档已变化，请刷新后再合并"));
                 }
             }
