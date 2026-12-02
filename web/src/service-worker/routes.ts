@@ -9,10 +9,11 @@
  * - `logout`：退出登录，成功后清掉缓存的书库数据。
  * - `null`：不经过 Service Worker。
  */
-export type Route = 'navigate' | 'page' | 'thumbnail' | 'api' | 'static' | 'logout' | null;
+export type Route = 'navigate' | 'page' | 'thumbnail' | 'api' | 'static' | 'logout' | 'progress' | null;
 
 const PAGE = /^\/api\/archives\/\d+\/pages\/\d+$/;
 const THUMBNAIL = /^\/api\/archives\/\d+(?:\/pages\/\d+)?\/thumbnail$/;
+export const DETAIL = /^\/api\/archives\/\d+$/;
 
 // 只缓存书库页、系列页和阅读器读取的接口。控制台、登录状态、服务器信息、下载和
 // 写接口都不缓存，离线时照常报错，免得显示过期的状态或吞掉写入。
@@ -22,7 +23,7 @@ const API = [
 	/^\/api\/categories$/,
 	/^\/api\/saved-tags$/,
 	/^\/api\/series\/\d+$/,
-	/^\/api\/archives\/\d+$/,
+	DETAIL,
 	/^\/api\/archives\/\d+\/pages$/,
 	/^\/api\/archives\/\d+\/similar$/
 ];
@@ -34,8 +35,10 @@ export function route(
 	const url = new URL(request.url);
 	if (url.origin !== origin) return null;
 	if (request.method === 'DELETE' && url.pathname === '/api/auth/session') return 'logout';
+	// 写入仍然只走网络；成功后用服务端确认的位置更新已有的离线详情。
+	if (request.method === 'PUT' && /^\/api\/archives\/\d+\/(?:progress|finished)$/.test(url.pathname))
+		return 'progress';
 	if (request.method !== 'GET') return null;
-	if (request.mode === 'navigate') return 'navigate';
 	const path = url.pathname;
 	if (path === '/api' || path.startsWith('/api/') || path === '/mcp' || path.startsWith('/mcp/')) {
 		// 图片地址的 `v` 是内容指纹，内容变了地址就变，所以可以一直用缓存。
@@ -45,5 +48,5 @@ export function route(
 		if (API.some((pattern) => pattern.test(path))) return 'api';
 		return null;
 	}
-	return 'static';
+	return request.mode === 'navigate' ? 'navigate' : 'static';
 }
