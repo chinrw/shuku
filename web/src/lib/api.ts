@@ -186,11 +186,11 @@ export async function categories(fetch: Fetch): Promise<Category[]> {
 }
 
 /** 新建分类，`search` 为空是静态分类。 */
-export function createCategory(name: string, search = ''): Promise<{ id: number }> {
+export function createCategory(name: string, search = '', pinned?: boolean): Promise<{ id: number }> {
 	return request(fetch, '/api/categories', {
 		method: 'POST',
 		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ name, search })
+		body: JSON.stringify({ name, search, pinned })
 	});
 }
 
