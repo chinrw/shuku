@@ -22,13 +22,13 @@ impl Reader {
             .optional()?)
     }
 
-    /// 只把新记录归到更早的 ID。旧库里即使有多个相同指纹，也不自动合并那些旧 ID。
+    /// 只把没有导入 LRR 资料的新记录归到更早的 ID；已有独立资料的书留给用户决定。
     pub fn automatic_copy_pairs(&self) -> Result<Vec<(i64, i64)>> {
         Ok(self
             .connection
             .prepare(
                 "SELECT min(a.id), b.id FROM archive b JOIN archive a
-            ON a.content_hash=b.content_hash AND a.id<b.id WHERE b.auto_copy=1
+            ON a.content_hash=b.content_hash AND a.id<b.id WHERE b.auto_copy=1 AND b.lrr_id IS NULL
             AND b.content_hash IS NOT NULL GROUP BY b.id ORDER BY b.id",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -107,6 +107,7 @@ impl Writer<'_> {
         hash: &str,
         target_stamp: Option<i64>,
         source_stamp: Option<i64>,
+        automatic: bool,
     ) -> Result<bool> {
         let Some(target) = self.archive(keep)? else {
             return Ok(false);
@@ -114,7 +115,9 @@ impl Writer<'_> {
         let Some(source) = self.archive(other)? else {
             return Ok(false);
         };
-        if keep == other
+        // 核对磁盘指纹时，迁移工具可能已给这个候选写入独立的标题等资料。
+        if (automatic && source.metadata.lrr_id.is_some())
+            || keep == other
             || [&target, &source]
                 .iter()
                 .any(|a| a.metadata.content_hash.as_deref() != Some(hash))

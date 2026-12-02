@@ -393,9 +393,20 @@ impl Writer<'_> {
 
     /// 用 LRR 的元数据和标签覆盖一本已入库的归档。
     pub fn import_lrr_archive(&mut self, id: i64, lrr: &LrrArchive) -> Result<()> {
+        self.import_lrr_archive_from(id, lrr, None)
+    }
+
+    /// LRR 可以指向已合并的副本；没有加入日期时用匹配路径自己的修改时间。
+    pub fn import_lrr_archive_from(
+        &mut self,
+        id: i64,
+        lrr: &LrrArchive,
+        path: Option<&str>,
+    ) -> Result<()> {
         let transaction = self.connection;
         let updated = transaction.execute(
-            "UPDATE archive SET title = ?1, summary = ?2, date_added = COALESCE(?3, mtime),
+            "UPDATE archive SET title = ?1, summary = ?2, date_added = COALESCE(?3,
+                (SELECT mtime FROM archive_copy WHERE archive_id = ?7 AND path = ?8), mtime),
                 source_url = ?4, is_new = ?5, lrr_id = ?6
              WHERE id = ?7",
             params![
@@ -405,7 +416,8 @@ impl Writer<'_> {
                 lrr.source_url,
                 lrr.is_new,
                 lrr.lrr_id,
-                id
+                id,
+                path,
             ],
         )?;
         if updated == 0 {

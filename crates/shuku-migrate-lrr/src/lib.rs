@@ -198,7 +198,7 @@ pub fn migrate(
 }
 
 fn write_archive(writer: &mut Writer<'_>, id: i64, record: &Record) -> Result<()> {
-    writer.import_lrr_archive(id, &record.archive)?;
+    writer.import_lrr_archive_from(id, &record.archive, Some(&record.path))?;
     if let Some((page, client_time)) = record.progress {
         writer.write_progress(id, page, client_time)?;
     }
