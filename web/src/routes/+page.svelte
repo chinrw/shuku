@@ -506,6 +506,11 @@
 	function openDrawer(item: ArchiveItem) {
 		clearTimeout(hoverTimer);
 		const hadHistory = route.state.drawer !== undefined || route.state.tags !== undefined;
+		if (tagView?.sheet) {
+			// 面板里的书名即将销毁，让抽屉记住原卡片的标签按钮，关闭后焦点才回得去。
+			document.querySelector<HTMLButtonElement>(`.card[data-id="${item.id}"] .tags`)
+				?.focus({ preventScroll: true });
+		}
 		tagView = null;
 		drawer = item;
 		if (hadHistory) replaceState('', { drawer: item.id });
