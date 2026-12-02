@@ -117,6 +117,16 @@ async fn missing_books_leave_browsing_but_keep_their_progress_until_restored() {
     assert_eq!(issues["missing"]["items"][0]["id"], book);
 
     std::fs::rename(kept_away, content.join("kept.cbz")).unwrap();
+    // 下载中的同名文件即使大小和修改时间都已恢复，也不能让旧书重新出现。
+    let original = away.metadata().unwrap();
+    let partial = std::fs::File::create(content.join("book.cbz")).unwrap();
+    partial.set_len(original.len()).unwrap();
+    partial.set_modified(original.modified().unwrap()).unwrap();
+    drop(partial);
+    assert_eq!(app.scan().await.unwrap().failed, 1);
+    assert!(store.archive(book).unwrap().unwrap().missing);
+    assert_eq!(app.index().search(&Query::default()).unwrap().ids, [kept]);
+    std::fs::remove_file(content.join("book.cbz")).unwrap();
     std::fs::rename(away, content.join("book.cbz")).unwrap();
     assert_eq!(app.scan().await.unwrap().unchanged, 2);
     let recent = common::json(&router, "/api/recent?limit=1").await;

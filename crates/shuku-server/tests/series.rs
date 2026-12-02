@@ -166,6 +166,95 @@ async fn volumes_added_after_moving_a_series_folder_join_the_same_series() {
 }
 
 #[tokio::test]
+async fn a_folder_move_spanning_scan_batches_keeps_its_id_even_with_new_volumes() {
+    let fixture = Fixture::new();
+    let content = &fixture.config.content_dir;
+    for volume in 1..=65 {
+        fixture.archive(&format!("作品/{volume:03}.zip"), volume, 2);
+    }
+    let app = fixture.app().await;
+    app.scan().await.unwrap();
+    let router = app.router();
+    let before = json(&router, "/api/search?group=series").await;
+    let id = &before["items"][0]["series"]["id"];
+    std::fs::rename(content.join("作品"), content.join("新位置")).unwrap();
+    fixture.archive("新位置/000.zip", 66, 2);
+    let report = app.scan().await.unwrap();
+    assert_eq!((report.added, report.moved), (1, 65));
+    let grouped = json(&router, "/api/search?group=series").await;
+    assert_eq!(grouped["total"], 1);
+    assert_eq!(&grouped["items"][0]["series"]["id"], id);
+    assert_eq!(grouped["items"][0]["series"]["volumes"], 66);
+}
+
+#[tokio::test]
+async fn missing_or_scattered_volumes_cannot_claim_a_new_series_key() {
+    let fixture = Fixture::new();
+    let content = &fixture.config.content_dir;
+    for volume in 1..=3 {
+        fixture.archive_with_pages(&format!("作品/0{volume}.zip"), volume);
+    }
+    let app = fixture.app().await;
+    app.scan().await.unwrap();
+    let router = app.router();
+    let before = json(&router, "/api/search?group=series").await;
+    let id = &before["items"][0]["series"]["id"];
+    let away = fixture.root.path().join("away");
+    std::fs::rename(content.join("作品"), &away).unwrap();
+    for folder in ["A", "B"] {
+        std::fs::create_dir(content.join(folder)).unwrap();
+    }
+    std::fs::rename(away.join("01.zip"), content.join("A/01.zip")).unwrap();
+    assert_eq!(app.scan().await.unwrap().moved, 1);
+    std::fs::rename(away.join("02.zip"), content.join("A/02.zip")).unwrap();
+    std::fs::rename(away.join("03.zip"), content.join("B/03.zip")).unwrap();
+    assert_eq!(app.scan().await.unwrap().moved, 2);
+    fixture.archive_with_pages("作品/04.zip", 4);
+    app.scan().await.unwrap();
+    let volumes = json(&router, &format!("/api/series/{id}")).await;
+    assert_eq!(
+        titles(&volumes),
+        ["作品 01", "作品 02", "作品 03", "作品 04"]
+    );
+}
+
+#[tokio::test]
+async fn moving_one_volume_keeps_the_original_series_key_for_new_volumes() {
+    let fixture = Fixture::new();
+    fixture.archive_with_pages("作品/01.zip", 1);
+    fixture.archive_with_pages("作品/02.zip", 2);
+    let app = fixture.app().await;
+    app.scan().await.unwrap();
+    let router = app.router();
+    let original = json(&router, "/api/search?group=series").await["items"][0]["series"]["id"]
+        .as_i64()
+        .unwrap();
+
+    let content = &fixture.config.content_dir;
+    std::fs::create_dir(content.join("暂存")).unwrap();
+    std::fs::rename(content.join("作品/01.zip"), content.join("暂存/01.zip")).unwrap();
+    assert_eq!(app.scan().await.unwrap().moved, 1);
+    fixture.archive_with_pages("作品/03.zip", 3);
+    app.scan().await.unwrap();
+    let volumes = json(&router, &format!("/api/series/{original}")).await;
+    assert_eq!(titles(&volumes), ["作品 01", "作品 02", "作品 03"]);
+
+    // 分几次搬完，最后一卷到达后才将系列迁到新位置。
+    for name in ["02.zip", "03.zip"] {
+        std::fs::rename(
+            content.join("作品").join(name),
+            content.join("暂存").join(name),
+        )
+        .unwrap();
+    }
+    assert_eq!(app.scan().await.unwrap().moved, 2);
+    fixture.archive_with_pages("暂存/04.zip", 4);
+    app.scan().await.unwrap();
+    let volumes = json(&router, &format!("/api/series/{original}")).await;
+    assert_eq!(titles(&volumes).len(), 4);
+}
+
+#[tokio::test]
 async fn books_scanned_before_series_existed_are_grouped_on_the_next_scan() {
     let fixture = Fixture::new();
     fixture.archive_with_pages("作品/01.zip", 1);

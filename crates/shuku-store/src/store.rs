@@ -154,12 +154,29 @@ impl Writer<'_> {
         read_archive(self.connection, id)
     }
 
+    /// 读图确认未盖章旧 ZIP 的指纹已变，只标记重扫，不改动已重新扫描的记录。
+    pub fn request_archive_rescan(&mut self, book: &Archive) -> Result<()> {
+        self.connection.execute(
+            "UPDATE archive SET rescan_required=1
+             WHERE id=?1 AND path=?2 AND file_size=?3 AND mtime=?4 AND quick_hash=?5
+               AND copy_stamp IS NULL AND missing=0 AND rescan_required=0",
+            params![
+                book.id,
+                book.metadata.path,
+                book.metadata.file_size,
+                book.metadata.mtime,
+                book.metadata.quick_hash
+            ],
+        )?;
+        Ok(())
+    }
+
     /// 只在归档的文件身份仍与 `entry` 一致时写入完整指纹，返回是否写入。
     /// 指纹在锁外计算，期间扫描可能已经换了文件，那时算出的指纹已经过时。
     pub fn set_content_hash(&mut self, entry: &ScanEntry, hash: &str) -> Result<bool> {
         Ok(self.connection.execute(
             "UPDATE archive SET content_hash = ?1
-             WHERE id = ?2 AND path = ?3 AND file_size = ?4 AND mtime = ?5 AND quick_hash = ?6
+             WHERE id = ?2 AND path = ?3 AND file_size = ?4 AND mtime = ?5 AND quick_hash = ?6 AND copy_stamp IS ?7
                 AND content_hash IS NULL",
             params![
                 hash,
@@ -167,7 +184,8 @@ impl Writer<'_> {
                 entry.path,
                 entry.file_size,
                 entry.mtime,
-                entry.quick_hash
+                entry.quick_hash,
+                entry.copy_stamp
             ],
         )? > 0)
     }
@@ -215,7 +233,7 @@ impl Writer<'_> {
                 let updated = transaction.execute(
                     "UPDATE archive SET path = ?1, title = ?2, summary = ?3, file_size = ?4,
                         mtime = ?5, quick_hash = ?6, content_hash = ?7, page_count = ?8,
-                        date_added = ?9, source_url = ?10, is_new = ?11, lrr_id = ?12
+                        date_added = ?9, source_url = ?10, is_new = ?11, lrr_id = ?12, rescan_required = 0
                      WHERE id = ?13",
                     params_from_iter(values.iter().copied().chain([&id as &dyn rusqlite::ToSql])),
                 )?;

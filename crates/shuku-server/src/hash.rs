@@ -121,7 +121,11 @@ fn hash_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String>> {
         Err(error) => return Err(error.into()),
     };
     let before = file.metadata()?;
-    if before.len() != entry.file_size || unix_seconds(before.modified()?)? != entry.mtime {
+    let stamp = crate::copies::file_stamp(&before)?;
+    if before.len() != entry.file_size
+        || unix_seconds(before.modified()?)? != entry.mtime
+        || entry.copy_stamp.is_some_and(|known| known != stamp)
+    {
         return Ok(None);
     }
     // 修改时间只记到秒，扫描后同一秒内被等长重写的文件靠大小和修改时间认不出来，
@@ -131,7 +135,10 @@ fn hash_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String>> {
     }
     let hash = shuku_archive::content_hash_file(&mut file)?;
     let after = file.metadata()?;
-    if after.len() != before.len() || after.modified()? != before.modified()? {
+    if after.len() != before.len()
+        || after.modified()? != before.modified()?
+        || crate::copies::file_stamp(&after)? != stamp
+    {
         return Ok(None);
     }
     Ok(Some(hash))

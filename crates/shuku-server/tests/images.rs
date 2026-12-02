@@ -223,6 +223,86 @@ async fn reads_originals_resizes_without_enlarging_and_caches_with_conditional_r
 }
 
 #[tokio::test]
+async fn immutable_images_reject_same_second_equal_length_zip_replacements() {
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use std::{
+        fs::File,
+        io::{Cursor, Write},
+        time::{Duration, UNIX_EPOCH},
+    };
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    for legacy in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.config.content_dir.join("book.cbz");
+        let replace = |color, millis: u64| {
+            let mut pixels = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 1, Rgb(color)))
+                .write_to(&mut pixels, ImageFormat::Bmp)
+                .unwrap();
+            let mut zip = ZipWriter::new(File::create(&path).unwrap());
+            zip.start_file(
+                "1.bmp",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(pixels.get_ref()).unwrap();
+            zip.finish()
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_millis(1_700_000_000_000 + millis))
+                .unwrap();
+            pixels.into_inner()
+        };
+        let first = replace([255, 0, 0], 100);
+        let size = path.metadata().unwrap().len();
+        let app = fixture.app().await;
+        app.scan().await.unwrap();
+        let router = app.router();
+        let item = &json(&router, "/api/search").await["items"][0];
+        let id = item["id"].as_i64().unwrap();
+        let listing = format!("/api/archives/{id}/pages");
+        let old = json(&router, &listing).await;
+        let page = old["pages"][0]["url"].as_str().unwrap();
+        let cover = item["cover_url"].as_str().unwrap();
+        assert_eq!(request(&router, "GET", page, None, &[]).await.2, first);
+        let (status, headers, _) = request(&router, "GET", cover, None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        if legacy {
+            shuku_store::Store::open(fixture.database())
+                .unwrap()
+                .write(|writer| writer.set_copy_stamp(id, None))
+                .unwrap();
+            assert_eq!(request(&router, "GET", page, None, &[]).await.2, first);
+            assert_eq!(app.scan().await.unwrap().unchanged, 1);
+        }
+        let second = replace([0, 0, 255], 800);
+        assert_eq!(path.metadata().unwrap().len(), size);
+        for (url, conditions) in [
+            (page, vec![]),
+            (cover, vec![]),
+            (
+                cover,
+                vec![("if-none-match", headers["etag"].to_str().unwrap())],
+            ),
+        ] {
+            assert_eq!(
+                request(&router, "GET", url, None, &conditions).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+        assert_eq!(app.scan().await.unwrap().updated, 1);
+        assert_eq!(app.scan().await.unwrap().unchanged, 1);
+        assert_eq!(
+            request(&router, "GET", page, None, &[]).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let new = json(&router, &listing).await;
+        let page = new["pages"][0]["url"].as_str().unwrap();
+        assert_eq!(request(&router, "GET", page, None, &[]).await.2, second);
+    }
+}
+
+#[tokio::test]
 async fn thumbnail_of_small_cover_is_jpeg_without_enlargement() {
     let fixture = Fixture::new();
     fixture.archive("small.cbz", 20, 30);

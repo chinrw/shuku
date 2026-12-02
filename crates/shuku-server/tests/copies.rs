@@ -87,6 +87,67 @@ async fn duplicate_download_survives_losing_either_path_without_waiting_for_a_sc
 }
 
 #[tokio::test]
+async fn a_returning_verified_copy_restores_the_missing_id_with_a_broken_primary() {
+    let f = Fixture::new();
+    let dir = &f.config.content_dir;
+    f.archive("a.zip", 5, 7);
+    fs::copy(dir.join("a.zip"), dir.join("b.zip")).unwrap();
+    f.archive("kept.zip", 3, 4);
+    let app = f.app().await;
+    app.scan().await.unwrap();
+    app.hash_contents().await.unwrap();
+    let mut store = Store::open(f.database()).unwrap();
+    let id = store.find_by_path("a.zip").unwrap().unwrap();
+    assert_eq!(store.find_by_path("b.zip").unwrap(), Some(id));
+    store.write_progress(id, 1, 200).unwrap();
+
+    fs::remove_file(dir.join("a.zip")).unwrap();
+    let away = f.root.path().join("away.zip");
+    fs::rename(dir.join("b.zip"), &away).unwrap();
+    app.scan().await.unwrap();
+    assert!(store.archive(id).unwrap().unwrap().missing);
+    fs::write(dir.join("a.zip"), b"unfinished").unwrap();
+    fs::rename(away, dir.join("b.zip")).unwrap();
+    let router = app.router();
+    let settings = "/api/admin/settings/scan";
+    let (status, _, _) = request(
+        &router,
+        "PUT",
+        settings,
+        Some(value!({"extra_skip":["b.zip"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.scan().await.unwrap().failed, 1);
+    assert!(store.archive(id).unwrap().unwrap().missing);
+    let (status, _, _) = request(
+        &router,
+        "PUT",
+        settings,
+        Some(value!({"extra_skip":[]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.scan().await.unwrap().failed, 1);
+    let book = store.archive(id).unwrap().unwrap();
+    assert!(!book.missing);
+    assert_eq!(book.metadata.path, "b.zip");
+    assert_eq!(book.progress.unwrap().page, 1);
+    let (status, _, bytes) = request(
+        &app.router(),
+        "GET",
+        &format!("/api/archives/{id}/file"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, fs::read(dir.join("b.zip")).unwrap());
+}
+
+#[tokio::test]
 async fn removing_one_hard_link_leaves_the_other_readable_before_scanning() {
     let f = Fixture::new();
     let content = &f.config.content_dir;

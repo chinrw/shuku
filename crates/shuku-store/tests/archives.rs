@@ -380,6 +380,11 @@ fn content_hashes_are_listed_in_id_order_and_written_only_for_unchanged_files() 
     store.save_archive(Some(ids[1]), &changed, &[]).unwrap();
     assert!(store.set_content_hash(&first[0], "hash-a").unwrap());
     assert!(!store.set_content_hash(&first[1], "hash-b").unwrap());
+    // 同一秒等长改写碰巧连首尾指纹也一样，仍不能提交属于旧标识的整文件指纹。
+    store
+        .write(|writer| writer.set_copy_stamp(ids[2], Some(123)))
+        .unwrap();
+    assert!(!store.set_content_hash(&rest[0], "hash-c").unwrap());
     // 已经有指纹的归档不会被覆盖。
     assert!(!store.set_content_hash(&first[0], "again").unwrap());
 
