@@ -1,60 +1,61 @@
 # Shuku
 
-Shuku（拼音“书库”）是一个自托管的漫画书库服务：把一个目录里的漫画归档扫描入库，在浏览器里浏览、搜索和阅读，并记住每本书读到哪一页。它面向几十万本规模的个人书库，按卷出版的漫画和同人志都可以放在同一个库里。
+English | [简体中文](README.zh-CN.md)
 
-使用前需要准备：
+Shuku is a self-hosted library for manga and doujinshi. Point it at your collection, search by title or tag, and read in your browser. Shuku remembers your page when you switch devices. It is designed for personal collections with hundreds of thousands of volumes.
 
-- 一台 Linux 机器，用 Nix 从源码运行、在 NixOS 上用 flake 里的模块，或者下载 Releases 里静态链接的 x86_64 二进制。
-- 一个存放漫画的内容目录，支持 ZIP、CBZ 和直接放图片的子目录。目录可以只读挂载；只有明确选择连原文件一起删除时，Shuku 才会删除文件。
-- 一个独立的数据目录，用来存数据库和图片缓存。
+## Getting started
 
-[Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)：[Linux x86_64 服务端（静态二进制及网页端）](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)。客户端：[Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows 安装包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS 通用 DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)。
+Run Shuku on Linux using the [nightly x86_64 server bundle](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz) (static binary and web interface), build it from source with Nix, or use the [NixOS module](docs/nixos.md). The module includes the web interface and runs a separate service for each entry in `services.shuku.instances`.
 
-## 能做什么
+Keep your comics and Shuku's data in separate directories. The **content directory** holds ZIP and CBZ archives or folders of images. You can mount it read-only: Shuku only deletes an original file if you explicitly choose to delete it along with its library entry. The **data directory** holds the database and image cache.
 
-- 扫描内容目录，记录每本书的页面清单和每页的宽高。读一页只做一次定位读取，大图可以按屏幕宽度缩小后再发给浏览器。
-- 网页端在手机、平板和电脑上都能用：书库、搜索、详情页和阅读器。阅读器支持翻页和纵向滚动两种模式，翻页方向可以切换成从右到左或从左到右，横屏时可以双页并排。
-- 搜索按标签、标题、页数和阅读状态组合筛选。30 万本的书库里，搜索结果的第一页一般在几毫秒内返回。
-- 分类：把书加进自己建的分类。从 LRR 导入的动态分类按它的搜索语句筛选。
-- 阅读进度保存在服务端，换一台设备可以从上次的页继续读。离线设备补传的旧进度不会覆盖更新的进度。
-- 控制台（`/admin`）显示书库状态、扫描问题和日志，可以手动触发重新扫描等任务。
-- 默认监视内容目录并在变化后触发扫描。网络挂载收不到变更通知时，可以设置定时扫描。
-- 可以要求网页端和 API 使用设备令牌；HTTPS 接入方式见[服务端手册](docs/server.md)。
-- 桌面（Linux、Windows、macOS）和 Android 客户端可以保存、切换服务器。Android 还能把一卷存到本机，断网重启也能读，见[客户端手册](docs/clients.md)。
-
-## 快速开始
+To run from a source checkout, build the web interface first:
 
 ```bash
-# 首次扫描
+(cd web && nix develop -c pnpm install && nix develop -c pnpm build)
+```
+
+Then scan your collection and start the server:
+
+```bash
 nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 
-# 启动服务，默认监听 0.0.0.0:3002
 nix develop -c cargo run -p shuku-server --bin shuku -- \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-网页端需要先构建：在 `web/` 下运行 `nix develop -c pnpm install` 和 `nix develop -c pnpm build`，服务端默认从 `web/build` 读取。完整的参数、发布包的用法和扫描规则见 [docs/server.md](docs/server.md)，HTTP 接口见 [docs/api.md](docs/api.md)。
+Open [localhost:3002](http://localhost:3002) on the server machine. By default, Shuku listens on `0.0.0.0:3002` and serves the web interface from `web/build`. The [server guide](docs/server.md) (in Chinese) covers release binaries, command-line options, scan rules, device tokens for the web interface and API, and HTTPS setup. See the [HTTP API reference](docs/api.md) for endpoints.
 
-NixOS 上可以用 flake 里的模块，`services.shuku.instances.<名字>` 每项是一个服务，包里带着网页端，见 [docs/nixos.md](docs/nixos.md)。
+## Finding and reading books
 
-## 元数据
+- Combine title and tag searches with page-count and reading-status filters. In a library of 300,000 books, Shuku typically returns the first page of results in a few milliseconds.
+- Organize books into categories. Dynamic categories imported from LANraragi show books that match their saved query.
+- Read on a phone, tablet, or computer. Scroll vertically or read page by page, from right to left or left to right. In landscape, you can view two pages side by side.
+- Pick up where you left off on another device. An older reading position synced from an offline device won't overwrite a newer one.
+- The desktop (Linux, Windows, macOS) and Android clients let you save and switch between servers. On Android, download a volume to keep reading offline, even after restarting the app. See the [client guide](docs/clients.md).
 
-标签、简介和分类可以从 LANraragi 导入。也可以在控制台启用文件名解析、ComicInfo.xml，或从 Bangumi、AniList、E-Hentai 获取元数据。各来源默认关闭，按需要开启。
+[Nightly client downloads](https://github.com/chinrw/shuku/releases/tag/nightly): [Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows installer](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS universal DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg).
 
-## 从 LANraragi 迁移
+## Library maintenance
 
-Shuku 最初是为了取代 LANraragi（LRR）而写的。迁移工具 `shuku-migrate-lrr` 从 LRR 的 Redis 导入标题、标签、简介、加入时间、来源、分类、Tankoubon 和阅读进度，可以在扫描前后反复运行。两个服务可以读同一个内容目录、并行运行，确认没有问题后再下线 LRR。用法见 [docs/server.md](docs/server.md#从-lrr-导入元数据)。
+Shuku watches the content directory for changes by default. For network mounts that don't report changes, schedule a periodic scan instead. The admin console at `/admin` shows library status, scan problems, and logs, and lets you start a rescan. If a file goes missing, its entry stays in the library and appears in the console's list of problems.
 
-Shuku 不兼容 LRR 的 HTTP API 和 Perl 插件，也不保留 LRR 的归档 ID。
+During a scan, Shuku indexes each book's pages and their dimensions. The server can then read a page directly from the archive and resize it to fit the screen before sending it to the browser. ZIP and CBZ are the supported archive formats; 7z, RAR, tar, and PDF are not supported.
 
-## 限制
+## Metadata and LANraragi migration
 
-- 归档格式支持 ZIP 和 CBZ，不支持 7z、RAR、tar 和 PDF。
-- 文件删除后记录仍留在库里，控制台的问题页会列出它们。
+Shuku can read metadata from filenames and ComicInfo.xml, or look it up on Bangumi, AniList, and E-Hentai. These sources are off by default; enable the ones you want in the admin console.
 
-开发约定和已经定下的设计决策见 [AGENTS.md](AGENTS.md)。
+Shuku began as a replacement for LANraragi (LRR). The `shuku-migrate-lrr` tool imports titles, tags, descriptions, dates added, sources, categories, Tankoubon groupings, and reading progress from LRR's Redis database. You can repeat the import before or after scanning. Both servers can read the same content directory, so you can check the new library before retiring LRR. See the [migration instructions](docs/server.md#从-lrr-导入元数据).
 
-## 许可
+Shuku does not implement LRR's HTTP API, run its Perl plugins, or preserve its archive IDs.
+
+## Development
+
+[AGENTS.md](AGENTS.md) lists development conventions and links to design decisions and technical guides (in Chinese).
+
+## License
 
 [MIT](LICENSE)
