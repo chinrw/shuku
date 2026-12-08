@@ -1,0 +1,521 @@
+use super::{Env, Fixture, arr, encode_q, item_ids, item_titles};
+use axum::http::StatusCode as S;
+use serde_json::{Value, json as v};
+use shuku_store::LrrCategory;
+use std::time::Duration;
+
+#[tokio::test]
+async fn serves_static_assets_and_spa_routes_but_never_api_fallbacks() {
+    let e = Env::new().await;
+    let ims = [("if-modified-since", "Thu, 01 Jan 2099 00:00:00 GMT")];
+    for uri in ["/", "/index.html", "/reader/42", "/missing.js", "/apix"] {
+        let r = e.gh(uri, &ims).await.is(S::OK);
+        assert_eq!(r.headers["content-type"], "text/html");
+        assert_eq!(r.headers["cache-control"], "no-store");
+        assert_eq!(r.bytes, "<html>书库</html>".as_bytes());
+    }
+    assert_eq!(e.g("/app.js").await.bytes, b"const shuku = true;");
+    e.gs("/_app/immutable/entry/obsolete.js", S::NOT_FOUND)
+        .await;
+    for uri in ["/api", "/api/", "/api/does-not-exist"] {
+        let r = e.gs(uri, S::NOT_FOUND).await;
+        assert_eq!(r.headers["content-type"], "application/json");
+        assert!(r.parse_json()["error"].is_string());
+    }
+    let mna = e.call("POST", "/api/search", S::METHOD_NOT_ALLOWED).await;
+    assert!(mna.parse_json()["error"].is_string());
+    std::fs::write(e.root.path().join("secret.txt"), "private").unwrap();
+    assert_ne!(e.g("/%2e%2e/secret.txt").await.bytes, b"private");
+}
+
+#[tokio::test]
+async fn progress_and_finished_contracts() {
+    async fn put_p(e: &Env, u: &str, p: u32, ct: i64, lp: Option<i64>) -> Value {
+        let b = lp.map_or_else(
+            || v!({"page": p, "client_time": ct}),
+            |l| v!({"page": p, "client_time": ct, "last_page_time": l}),
+        );
+        e.put(u, b).await
+    }
+    let (e, ids) = Env::scanned(&["book.cbz"]).await;
+    let (id, u) = (ids[0], format!("/api/archives/{}/progress", ids[0]));
+    for (p, t, acc, ep, et) in [
+        (1, 2000, true, 1, 2000),
+        (0, 1999, false, 1, 2000),
+        (0, 2000, false, 1, 2000),
+        (0, 2001, true, 0, 2001),
+    ] {
+        let got = put_p(&e, &u, p, t, None).await;
+        chk!(got; "accepted" => acc, "progress" => {"page": ep, "client_time": et, "finished": true});
+    }
+    let b0 = v!({"page": 2, "client_time": 3000});
+    let b1 = v!({"page": -1, "client_time": 3000});
+    let b2 = v!({"page": 0, "client_time": 3000, "last_page_time": 3001});
+    e.bad_bodies("PUT", &u, &[b0, b1, b2, v!({"page": 0})])
+        .await;
+    let cur = v!({"page": 0, "client_time": 2001, "finished": true});
+    assert_eq!(e.book(id).await["progress"], cur);
+    assert_eq!(e.search("").await["items"][0]["progress"], Value::Null);
+    e.refresh().await;
+    assert_eq!(e.search("").await["items"][0]["progress"], cur);
+    let nf = v!({"page": 0, "client_time": 1});
+    e.ms("PUT", "/api/archives/999999/progress", nf, S::NOT_FOUND)
+        .await;
+
+    // 合并的末页上报不覆盖后续手动取消已读，且可手动切换已读
+    let fin_u = format!("/api/archives/{id}/finished");
+    e.put(&fin_u, v!({"finished": false})).await;
+    for ct in [150, 200] {
+        chk!(put_p(&e, &u, 0, ct, Some(100)).await; "accepted" => false, "progress" => {"page": 0, "client_time": 2001, "finished": false});
+    }
+
+    let (e2, ids2) = Env::scanned(&["book.cbz"]).await;
+    let (u2, f2) = (
+        format!("/api/archives/{}/progress", ids2[0]),
+        format!("/api/archives/{}/finished", ids2[0]),
+    );
+    chk!(put_p(&e2, &u2, 0, 200, Some(100)).await; "progress" => {"page": 0, "client_time": 200, "finished": true});
+    e2.put(&f2, v!({"finished": false})).await;
+    chk!(put_p(&e2, &u2, 0, 150, Some(100)).await; "accepted" => false, "progress" => {"page": 0, "client_time": 200, "finished": false});
+    chk!(put_p(&e2, &u2, 0, 300, Some(100)).await; "accepted" => true, "progress" => {"page": 0, "client_time": 300, "finished": false});
+    chk!(put_p(&e2, &u2, 0, 400, Some(350)).await; "progress.finished" => true);
+
+    let (e3, ids3) = Env::scanned(&["book.cbz"]).await;
+    let f3 = format!("/api/archives/{}/finished", ids3[0]);
+    for fin in [true, false] {
+        chk!(e3.put(&f3, v!({"finished": fin})).await; "progress.page" => 1, "progress.finished" => fin);
+    }
+    e3.ms("PUT", &f3, v!({}), S::BAD_REQUEST).await;
+    let nf_f = v!({"finished": true});
+    e3.ms("PUT", "/api/archives/999999/finished", nf_f, S::NOT_FOUND)
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn search_shows_new_progress_once_the_delayed_refresh_runs() {
+    let (e, ids) = Env::scanned(&["book.cbz"]).await;
+    let started = tokio::time::Instant::now();
+    let u = format!("/api/archives/{}/progress", ids[0]);
+    e.put(&u, v!({"page": 1, "client_time": 1000})).await;
+    loop {
+        let p = e.search("").await["items"][0]["progress"].clone();
+        if p != Value::Null {
+            assert_eq!(p, v!({"page": 1, "client_time": 1000, "finished": true}));
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(started.elapsed() >= Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn concurrent_progress_reports_commit_together_and_fail_one_by_one() {
+    let names: Vec<_> = (0..8).map(|n| format!("{n}.cbz")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (e, ids) = Env::scanned(&refs).await;
+    let r = e.router.clone();
+    let tasks: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, &id)| {
+            let router = r.clone();
+            let b = v!({"page": if n == 3 { 5 } else { 1 }, "client_time": 1000}).to_string();
+            let req = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/api/archives/{id}/progress"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(b))
+                .unwrap();
+            tokio::spawn(async move {
+                tower::ServiceExt::oneshot(router, req)
+                    .await
+                    .unwrap()
+                    .status()
+            })
+        })
+        .collect();
+    for (n, t) in tasks.into_iter().enumerate() {
+        let exp = if n == 3 { S::BAD_REQUEST } else { S::OK };
+        assert_eq!(t.await.unwrap(), exp, "{n}");
+    }
+    let store = e.store();
+    for (n, id) in ids.iter().enumerate() {
+        let got = store
+            .archive(*id)
+            .unwrap()
+            .unwrap()
+            .progress
+            .map(|p| p.page);
+        assert_eq!(got, (n != 3).then_some(1));
+    }
+}
+
+#[tokio::test]
+async fn search_paginates_and_returns_details_pages_and_query_errors() {
+    let f = Fixture::new();
+    for title in ["漫画 10", "漫画 2", "other"] {
+        f.archive(&format!("{title}.cbz"), 80, 120);
+    }
+    let e = f.boot_scan().await;
+    let mut store = e.store();
+    let id = e.id("漫画 2.cbz");
+    e.set_tags(id, &[("artist", "乙"), ("", "独立标签"), ("artist", "甲")]);
+    let mut meta = store.archive(id).unwrap().unwrap().metadata;
+    (meta.summary, meta.date_added, meta.source_url) =
+        ("摘要".into(), 1, Some("https://example.org/book".into()));
+    let pages = store.pages(id).unwrap();
+    store.save_archive(Some(id), &meta, &pages).unwrap();
+    e.scan().await;
+
+    let first = e.search("q=%E6%BC%AB%E7%94%BB&limit=1").await;
+    let exp_tags = v!([{"namespace": "", "values": ["独立标签"]}, {"namespace": "artist", "values": ["乙", "甲"]}]);
+    chk!(first; "total" => 2, "degraded" => false, "next_after" => id, "items.0.title" => "漫画 2",
+        "items.0.progress" => null, "items.0.page_count" => 2, "items.0.is_new" => true, "items.0.date_added" => 1,
+        "items.0.source_url" => "https://example.org/book", "items.0.tags" => exp_tags);
+
+    let q2 = format!("q=%E6%BC%AB%E7%94%BB&limit=1&after={id}");
+    let second = e.search(&q2).await;
+    chk!(second; "items.0.title" => "漫画 10", "next_after" => null);
+    let by_off = e.search("q=%E6%BC%AB%E7%94%BB&limit=1&offset=1").await;
+    chk!(by_off; "items" => (second["items"]), "next_after" => (second["next_after"]));
+    assert_eq!(e.search("q=artist:*").await["total"], 1);
+    assert_eq!(e.search("q=o*er").await["degraded"], true);
+    assert_eq!(e.search("sort=date").await["items"][2]["id"], id);
+    assert_eq!(e.search("q=absent").await["items"], v!([]));
+
+    let detail = e.book(id).await;
+    let cov = first["items"][0]["cover_url"].clone();
+    chk!(detail; "summary" => "摘要", "date_added" => 1, "source_url" => "https://example.org/book", "tags" => exp_tags, "cover_url" => cov);
+
+    let pages = e.pages(id).await;
+    assert_eq!(arr(&pages, "pages").len(), 2);
+    assert!(pages["pages"][0]["size"].as_u64().unwrap() > 0);
+    let (u0, u1) = (
+        format!("/api/archives/{id}/pages/0?v={}", meta.quick_hash),
+        format!("/api/archives/{id}/pages/1/thumbnail?v={}", meta.quick_hash),
+    );
+    chk!(pages; "pages.0.width" => 80, "pages.0.height" => 120, "pages.0.url" => u0, "pages.1.thumbnail_url" => u1);
+
+    let bad = [
+        "/api/search?limit=0",
+        "/api/search?limit=201",
+        "/api/search?limit=oops",
+        "/api/search?after=999999",
+        "/api/search?sort=bad",
+        "/api/search?q=pages:!%3D20",
+        "/api/search?q=-a*b",
+        "/api/archives/invalid",
+    ];
+    e.check_gets(&bad, S::BAD_REQUEST).await;
+    let nf = [
+        "/api",
+        "/api/missing",
+        "/api/archives/999999",
+        "/api/archives/999999/pages",
+        "/api/archives/999999/file",
+    ];
+    e.check_gets(&nf, S::NOT_FOUND).await;
+}
+
+#[tokio::test]
+async fn facets_tags_escaped_wildcards_and_similar() {
+    let (e, ids) = Env::scanned(&["a.cbz", "b.cbz", "c.cbz"]).await;
+    e.set_tags(ids[0], &[("artist", "Alpha"), ("language", "chinese")]);
+    e.set_tags(ids[1], &[("artist", "Alpha"), ("language", "japanese")]);
+    e.set_tags(ids[2], &[("artist", "albert"), ("language", "chinese")]);
+    e.scan().await;
+
+    chk!(e.j("/api/facets?q=language:chinese$").await; "tags" => [{"tag": "language:chinese", "count": 2}, {"tag": "artist:albert", "count": 1}, {"tag": "artist:alpha", "count": 1}]);
+    chk!(e.j("/api/facets?limit=1").await; "tags" => [{"tag": "artist:alpha", "count": 2}]);
+    chk!(e.j("/api/tags?prefix=Al").await; "tags" => [{"tag": "artist:alpha", "count": 2}, {"tag": "artist:albert", "count": 1}]);
+    chk!(e.j("/api/tags?prefix=").await; "tags" => []);
+    let bad = [
+        "/api/facets?limit=0",
+        "/api/facets?limit=101",
+        "/api/facets?q=pages:!%3D20",
+        "/api/tags",
+        "/api/tags?prefix=a&limit=0",
+    ];
+    e.check_gets(&bad, S::BAD_REQUEST).await;
+
+    // 通配符转义与相似推荐
+    let (e2, ids2) = Env::scanned(&["a.cbz", "b.cbz"]).await;
+    e2.set_tags(ids2[0], &[("artist", "foo_bar")]);
+    e2.set_tags(ids2[1], &[("artist", "fooxbar")]);
+    e2.scan().await;
+    chk!(e2.search("q=%22artist%3Afoo%5C_bar%22").await; "total" => 1, "degraded" => false, "items.0.id" => (ids2[0]));
+    let exc = e2.search("q=-%22artist%3Afoo%5C_bar%22").await;
+    assert_eq!(exc["total"], 1);
+    assert_ne!(exc["items"][0]["id"], ids2[0]);
+    chk!(e2.search("q=%22artist%3Afoo_bar%22").await; "total" => 2, "degraded" => true);
+
+    let (e3, ids3) = Env::scanned(&["a.cbz", "b.cbz", "c.cbz", "d.cbz"]).await;
+    let (a, b, cid, d) = (ids3[0], ids3[1], ids3[2], ids3[3]);
+    e3.set_tags(a, &[("artist", "alpha"), ("female", "glasses")]);
+    e3.set_tags(b, &[("artist", "alpha")]);
+    e3.set_tags(cid, &[("female", "glasses")]);
+    e3.set_tags(d, &[("female", "ponytail")]);
+    e3.refresh().await;
+    let sim = e3.j(&format!("/api/archives/{a}/similar")).await;
+    assert!(sim["items"][0]["cover_url"].is_string());
+    assert_eq!(item_ids(&sim), [b, cid]);
+    let s1 = e3.j(&format!("/api/archives/{a}/similar?limit=1")).await;
+    assert_eq!(item_ids(&s1), [b]);
+    assert_eq!(e3.j("/api/archives/999/similar").await, v!({"items": []}));
+    for sfx in ["?limit=0", "?limit=101"] {
+        let u = format!("/api/archives/{a}/similar{sfx}");
+        e3.gs(&u, S::BAD_REQUEST).await;
+    }
+    e3.gs("/api/archives/x/similar", S::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn recent_categories_webtoons_and_allowed_hosts() {
+    let (e, ids) = Env::scanned(&["a.cbz", "b.cbz", "c.cbz", "unread.cbz"]).await;
+    let (a, b, cid) = (ids[0], ids[1], ids[2]);
+    assert_eq!(e.j("/api/recent").await, v!({"items": []}));
+    for (id, p, t) in [(a, 1, 2000), (b, 0, 3000), (cid, 1, 1000)] {
+        e.store().write_progress(id, p, t).unwrap();
+    }
+    e.refresh().await;
+    let all = e.j("/api/recent").await;
+    assert_eq!(item_ids(&all), [b, a, cid]);
+    chk!(all; "items.0.progress" => {"page": 0, "client_time": 3000, "finished": false});
+    assert!(all["items"][0]["cover_url"].is_string());
+    assert_eq!(item_ids(&e.j("/api/recent?limit=2").await), [b, a]);
+    for u in [
+        "/api/recent?limit=0",
+        "/api/recent?limit=101",
+        "/api/recent?limit=x",
+    ] {
+        e.gs(u, S::BAD_REQUEST).await;
+    }
+
+    // 分类置顶排序与动态分类过滤
+    let (e2, ids2) = Env::scanned(&["a.cbz", "b.cbz", "c.cbz"]).await;
+    let (a, b, cid) = (ids2[0], ids2[1], ids2[2]);
+    e2.set_tags(cid, &[("artist", "alpha")]);
+    for (lrr_id, name, search, pinned, archives) in [
+        ("SET_1", "收藏", "", false, vec![a, b]),
+        ("SET_2", "动态", "artist:alpha", true, vec![]),
+        ("SET_3", "空的", "", true, vec![]),
+    ] {
+        let c = LrrCategory {
+            lrr_id: lrr_id.into(),
+            name: name.into(),
+            search: search.into(),
+            pinned,
+            archives,
+        };
+        e2.store().import_lrr_category(&c).unwrap();
+    }
+    e2.refresh().await;
+    let listed = e2.j("/api/categories").await;
+    let cats = arr(&listed, "categories");
+    let got: Vec<_> = cats
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap(),
+                c["pinned"].as_bool().unwrap(),
+                c["dynamic"].as_bool().unwrap(),
+                c["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("动态", true, true, 1),
+            ("空的", true, false, 0),
+            ("收藏", false, false, 2)
+        ]
+    );
+    let cat_id = |n: &str| {
+        cats.iter().find(|x| x["name"] == n).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let (fav, dyn_id) = (cat_id("收藏"), cat_id("动态"));
+    assert_eq!(e2.ids(&format!("category={fav}")).await, [a, b]);
+    assert!(
+        e2.ids(&format!("category={fav}&q=artist:alpha"))
+            .await
+            .is_empty()
+    );
+    assert_eq!(e2.ids(&format!("category={dyn_id}")).await, [cid]);
+    let df = e2.j(&format!("/api/facets?category={dyn_id}")).await;
+    chk!(df; "tags" => [{"tag": "artist:alpha", "count": 1}]);
+    e2.gs("/api/search?category=999999", S::BAD_REQUEST).await;
+    e2.gs("/api/facets?category=999999", S::BAD_REQUEST).await;
+
+    // 条漫检测与域名白名单
+    let f = Fixture::new();
+    f.archive("strip.cbz", 80, 400);
+    f.archive("manga.cbz", 80, 120);
+    let e3 = f.boot_scan().await;
+    for (detect, exp) in [(true, [true, false]), (false, [false, false])] {
+        e3.set("server", v!({ "detect_webtoons": detect })).await;
+        let items = e3.search("").await;
+        let id_of = |t: &str| {
+            arr(&items, "items")
+                .iter()
+                .find(|i| i["title"] == t)
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap()
+        };
+        let w0 = e3.pages(id_of("strip")).await["webtoon"].as_bool().unwrap();
+        let w1 = e3.pages(id_of("manga")).await["webtoon"].as_bool().unwrap();
+        assert_eq!([w0, w1], exp);
+    }
+    let b = v!({"detect_webtoons": true, "allowed_hosts": ["books.example.ts.net"]});
+    let srv = e3.set("server", b).await;
+    assert_eq!(
+        srv,
+        v!({"name": "", "detect_webtoons": true, "allowed_hosts": ["books.example.ts.net"]})
+    );
+    for host in ["evil.example", "evil.example:3002"] {
+        for uri in ["/api/search", "/", "/api/admin/status"] {
+            let r = e3
+                .gh(uri, &[("host", host)])
+                .await
+                .is(S::MISDIRECTED_REQUEST);
+            if uri != "/" {
+                assert!(r.parse_json()["error"].is_string());
+            }
+        }
+    }
+    for host in [
+        "192.168.1.20:3002",
+        "media-lxc:3002",
+        "books.example.ts.net",
+    ] {
+        e3.gh("/api/search", &[("host", host)]).await.is(S::OK);
+    }
+}
+
+/// a：2 页、读完、有标签、新；b：4 页、读到第 1 页、不新；c：1 页、没读过、新。
+async fn filter_library() -> Env {
+    let (e, ids) = Env::scanned_pages(&[("a.cbz", 2), ("b.cbz", 4), ("c.cbz", 1)]).await;
+    e.set_tags(ids[0], &[("artist", "alpha")]);
+    let mut store = e.store();
+    store.write_progress(ids[0], 1, 1_000).unwrap();
+    store.write_progress(ids[1], 0, 1_000).unwrap();
+    e.sql_exec_i64("UPDATE archive SET is_new = 0 WHERE id = ?1", ids[1]);
+    e.refresh().await;
+    e
+}
+
+#[tokio::test]
+async fn filters_conditions_and_dynamic_categories() {
+    let e = filter_library().await;
+    for (q, exp) in [
+        ("pages:>2", vec!["b"]),
+        ("pages:<=2", vec!["a", "c"]),
+        ("-pages:2", vec!["b", "c"]),
+        ("read:0", vec!["c"]),
+        ("read:>0", vec!["a", "b"]),
+        ("read:1", vec!["b"]),
+        ("-read:1", vec!["a", "c"]),
+        ("read:>=2", vec!["a"]),
+        ("read:<2", vec!["b", "c"]),
+        ("-read:<2", vec!["a"]),
+        ("artist:alpha, read:>0", vec!["a"]),
+    ] {
+        assert_eq!(e.titles(&format!("q={}", encode_q(q))).await, exp, "{q}");
+    }
+    e.gs("/api/search?q=pages:!%3D2", S::BAD_REQUEST).await;
+
+    for (filter, exp) in [
+        ("new", vec!["c"]),
+        ("unread", vec!["c"]),
+        ("reading", vec!["b"]),
+        ("finished", vec!["a"]),
+        ("untagged", vec!["b", "c"]),
+        ("new,untagged", vec!["c"]),
+        ("reading, untagged", vec!["b"]),
+        ("finished,untagged", vec![]),
+        ("unfinished", vec!["b", "c"]),
+        ("new,unfinished", vec!["c"]),
+        ("", vec!["a", "b", "c"]),
+    ] {
+        assert_eq!(
+            e.titles(&format!("filter={}", encode_q(filter))).await,
+            exp,
+            "{filter}"
+        );
+    }
+    chk!(e.j("/api/facets?filter=finished").await; "tags" => [{"tag": "artist:alpha", "count": 1}]);
+    e.gs("/api/search?filter=bogus", S::BAD_REQUEST).await;
+
+    let id = e
+        .create_cat(v!({"name": "没读过", "search": "read:0"}))
+        .await;
+    assert_eq!(e.j("/api/categories").await["categories"][0]["count"], 1);
+    assert_eq!(e.titles(&format!("category={id}")).await, ["c"]);
+
+    e.store().write_progress(e.id("a.cbz"), 0, 2_000).unwrap();
+    let e = super::restarted(e).await;
+    for (filter, exp) in [
+        ("finished", vec!["a"]),
+        ("unfinished", vec!["b", "c"]),
+        ("reading", vec!["a", "b"]),
+    ] {
+        assert_eq!(e.titles(&format!("filter={filter}")).await, exp, "{filter}");
+    }
+}
+
+async fn paginate_titles(e: &Env, uri: &str) -> Vec<String> {
+    let (mut out, mut after) = (Vec::new(), None::<i64>);
+    loop {
+        let q = after.map_or_else(
+            || format!("{uri}&limit=1"),
+            |a| format!("{uri}&limit=1&after={a}"),
+        );
+        let page = e.j(&q).await;
+        out.extend(item_titles(&page));
+        match page["next_after"].as_i64() {
+            Some(n) => after = Some(n),
+            None => return out,
+        }
+    }
+}
+
+#[tokio::test]
+async fn sorts_and_random_endpoint() {
+    let (e, ids) = Env::scanned_pages(&[("a.cbz", 2), ("b.cbz", 4), ("c.cbz", 1)]).await;
+    e.set_tags(ids[0], &[("artist", "beta")]);
+    e.set_tags(ids[2], &[("artist", "alpha")]);
+    e.refresh().await;
+    for (params, exp) in [
+        ("sort=title", ["a", "b", "c"]),
+        ("sort=title&order=desc", ["c", "b", "a"]),
+        ("sort=pages", ["c", "a", "b"]),
+        ("sort=pages&order=desc", ["b", "a", "c"]),
+        ("sort=ns:artist", ["c", "a", "b"]),
+        ("sort=ns:Artist&order=desc", ["b", "a", "c"]),
+        ("sort=ns:missing", ["a", "b", "c"]),
+    ] {
+        let u = format!("/api/search?{params}");
+        assert_eq!(paginate_titles(&e, &u).await, exp, "{params}");
+    }
+    let newest = paginate_titles(&e, "/api/search?sort=date").await;
+    let mut oldest = paginate_titles(&e, "/api/search?sort=date&order=asc").await;
+    oldest.reverse();
+    assert_eq!(newest, oldest);
+    let desc = paginate_titles(&e, "/api/search?sort=date&order=desc").await;
+    assert_eq!(desc, newest);
+    for params in ["sort=size", "sort=ns:", "sort=ns:%20", "order=up"] {
+        e.gs(&format!("/api/search?{params}"), S::BAD_REQUEST).await;
+    }
+
+    for _ in 0..5 {
+        assert_eq!(e.j("/api/random?q=artist:alpha").await["id"], ids[2]);
+    }
+    let any = e.j("/api/random").await["id"].as_i64().unwrap();
+    assert_eq!(e.book(any).await["id"], any);
+    e.gs("/api/random?q=artist:nobody", S::NOT_FOUND).await;
+    e.gs("/api/random?filter=bogus", S::BAD_REQUEST).await;
+}
