@@ -1,11 +1,7 @@
 //! In-memory search index for Shuku.
-//!
-//! Every archive gets a dense internal number and every tag a roaring bitmap
-//! of those numbers, so tag filters are bitmap set operations. Sort orders are
-//! precomputed once at build time. A built [`Index`] is immutable; the server
-//! rebuilds it (or swaps in a new one) after the database changes.
 
 mod natural;
+mod ngram;
 mod parser;
 mod similar;
 
@@ -16,43 +12,44 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use memchr::memmem;
 use roaring::RoaringBitmap;
 
-/// The archive's primary key in the database. It is stable across rebuilds,
-/// unlike the dense internal numbers the bitmaps store.
-pub type ArchiveId = i64;
+use crate::ngram::{
+    FastBuildHasher, FastHashMap, TagIndex, TitleChunk, TitleIndex, TitleKeys, par_chunks,
+    par_sort_unstable_by, prefix_u64, process_title_chunk, shard_str, union_bitmaps, worker_count,
+};
 
-/// Page size used when a query does not set one.
+pub type ArchiveId = i64;
 pub const DEFAULT_LIMIT: usize = 50;
 
-/// A page is filled by walking the sort order when at least 1/64 of all
-/// archives match; below that it is cheaper to sort the matches by rank.
-/// Measured on 300k archives, both paths stay under 3 ms at this split.
+/// 索引最多容纳 `u32::MAX` 本归档（内部编号 `0..u32::MAX`），防 `len as u32` 回绕（INV-I4）。
+const MAX_ENTRIES: usize = u32::MAX as usize;
 const DENSE_DIVISOR: u64 = 64;
-
-/// 结果不到全部归档的 1/16 时，统计标签改为逐本累加每本的标签，否则按标签
-/// 从大到小求交集。在 30 万本上取前 10 个标签时，结果占 5% 时逐本累加更快，
-/// 占 11% 时求交集更快。
 const FACET_DIVISOR: u64 = 16;
 
-/// One archive as the index needs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveRecord {
     pub id: ArchiveId,
     pub title: String,
-    /// Unix seconds.
     pub date_added: i64,
-    /// Full tag names such as `artist:alpha`.
     pub tags: Vec<String>,
     pub page_count: u32,
-    /// 入库后还没打开过。扫描新增的归档为真，LRR 导入的沿用 LRR 的 isnew。
     pub is_new: bool,
-    /// 所属系列的 ID 和这本在系列里的名次（按卷号排，从 0 起），见 [`Query::collapse_series`]。
     pub series: Option<(i64, u32)>,
 }
 
-/// `pages:` 和 `read:` 条件里的比较，例如 `pages:>=20` 是 `AtLeast(20)`。
+/// 已按词表编码的归档视图，供 [`Index::build_from_dense`] 零拷贝构建索引。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenseArchive<'a> {
+    pub id: ArchiveId,
+    pub title: &'a str,
+    pub date_added: i64,
+    pub tags: &'a [u32],
+    pub page_count: u32,
+    pub is_new: bool,
+    pub series: Option<(i64, u32)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
     Less(u32),
@@ -65,67 +62,47 @@ pub enum Comparison {
 impl Comparison {
     pub fn matches(self, value: u32) -> bool {
         match self {
-            Self::Less(bound) => value < bound,
-            Self::AtMost(bound) => value <= bound,
-            Self::Equal(bound) => value == bound,
-            Self::AtLeast(bound) => value >= bound,
-            Self::Greater(bound) => value > bound,
+            Self::Less(b) => value < b,
+            Self::AtMost(b) => value <= b,
+            Self::Equal(b) => value == b,
+            Self::AtLeast(b) => value >= b,
+            Self::Greater(b) => value > b,
         }
     }
 }
 
-/// A single search condition. Tag names and titles match case-insensitively.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Term {
-    /// The full tag name, for example `language:japanese`.
     Tag(String),
-    /// Every tag whose name starts with this string, for example `artist:al`.
     TagPrefix(String),
-    /// Every tag whose name contains this string in any namespace.
     TagContains(String),
-    /// Archives whose title contains this string.
     TitleContains(String),
-    /// 子条件取并集；空列表不匹配任何归档。
     Any(Vec<Term>),
-    /// 这些归档，例如一个静态分类的成员。索引里没有的 ID 忽略。搜索语句不会产生它。
     Archives(Vec<ArchiveId>),
-    /// 页数满足比较的归档，搜索语句里的 `pages:`。
     Pages(Comparison),
-    /// [`ArchiveRecord::is_new`] 为真的归档。搜索语句不会产生它。
     New,
-    /// 一个标签都没有的归档。搜索语句不会产生它。
     Untagged,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Sort {
-    /// Natural title order, then archive id.
     #[default]
     Title,
-    /// Newest `date_added` first, then the larger archive id first.
     DateAddedNewest,
-    /// 页数从少到多，同页数按标题自然序。
     Pages,
-    /// 按这个命名空间下的标签值自然序，例如 `artist` 按作者名排。一本有几个值时取自然序
-    /// 最小的那个；没有这个命名空间的归档排在最后。同值按标题自然序。
     Namespace(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
-    /// Every term must match. An empty list matches every archive.
     pub include: Vec<Term>,
-    /// No term may match.
     pub exclude: Vec<Term>,
     pub sort: Sort,
-    /// 倒过来遍历排序，例如按标题从 Z 到 A、按加入时间从旧到新。
     pub reverse: bool,
-    /// Continue after this archive, taken from [`SearchResult::next_after`].
     pub after: Option<ArchiveId>,
-    /// 在 `after` 之后再跳过这么多条结果，书库页按页码翻页用。
     pub offset: usize,
+    /// 为 `0` 时仅统计 `total`，返回空 `ids` 且 `next_after` 为 `None`。
     pub limit: usize,
-    /// 同一系列的结果只留卷号最小的一卷，书库页每个系列只显示一张卡。总数也按留下的算。
     pub collapse_series: bool,
 }
 
@@ -146,18 +123,13 @@ impl Default for Query {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
-    /// One page of matches in sort order.
     pub ids: Vec<ArchiveId>,
-    /// Number of matches across all pages.
     pub total: u64,
-    /// Cursor for the next page, or `None` when this page is the last.
     pub next_after: Option<ArchiveId>,
 }
 
-/// 一个标签，以及搜索结果里有多少本归档带这个标签。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagCount {
-    /// 小写的完整标签名，例如 `artist:alpha`。
     pub tag: String,
     pub count: u64,
 }
@@ -170,191 +142,301 @@ pub enum BuildError {
     TooManyArchives,
     #[error("the index holds at most u32::MAX distinct tags")]
     TooManyTags,
+    #[error("tag index {0} is out of bounds")]
+    InvalidTagIndex(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SearchError {
-    /// The cursor archive is not in this index, usually because it was deleted
-    /// after the previous page was served.
     #[error("cursor archive {0} is not in the index")]
     UnknownCursor(ArchiveId),
 }
 
 struct SortOrder {
-    /// Internal numbers in sort order.
     order: Vec<u32>,
-    /// Position of each internal number in `order`.
     rank: Vec<u32>,
 }
 
 impl SortOrder {
     fn new(order: Vec<u32>) -> Self {
         let mut rank = vec![0; order.len()];
-        for (position, &doc) in order.iter().enumerate() {
-            rank[doc as usize] = position as u32;
+        for (pos, &doc) in order.iter().enumerate() {
+            rank[doc as usize] = pos as u32;
         }
         Self { order, rank }
     }
 
-    /// `reverse` 时从后往前数的名次，分页和游标都按它算。
+    #[inline]
     fn rank(&self, doc: u32, reverse: bool) -> usize {
-        let rank = self.rank[doc as usize] as usize;
-        if reverse {
-            self.order.len() - 1 - rank
-        } else {
-            rank
-        }
+        let r = self.rank[doc as usize] as usize;
+        if reverse { self.order.len() - 1 - r } else { r }
     }
 }
 
-pub struct Index {
-    /// Internal number to archive id.
+struct DocMeta {
     ids: Vec<ArchiveId>,
-    doc_of: HashMap<ArchiveId, u32>,
-    /// Normalized tag names, sorted so exact and prefix lookups can bisect.
-    tag_names: Vec<String>,
-    /// Bitmap for the tag at the same position in `tag_names`.
+    doc_of: FastHashMap<ArchiveId, u32>,
+    dates: Vec<i64>,
+    page_counts: Vec<u32>,
+    new_docs: Vec<u32>,
+    series_docs: Vec<u32>,
+    doc_series: FastHashMap<u32, (i64, u32)>,
+}
+
+pub struct Index {
+    ids: Vec<ArchiveId>,
+    doc_of: FastHashMap<ArchiveId, u32>,
+    tags: TagIndex,
     tag_docs: Vec<RoaringBitmap>,
-    /// 标签位置按归档数从多到少、同数时按名字排列，统计和补全标签时可以提前停止。
     tags_by_size: Vec<u32>,
-    /// 第 n 本归档的标签位置是 `doc_tags[doc_tag_start[n]..doc_tag_start[n + 1]]`。
     doc_tag_start: Vec<usize>,
     doc_tags: Vec<u32>,
-    /// Lowercased titles, each followed by `\n`, scanned with memmem.
-    titles: Vec<u8>,
-    /// Byte offset where each title starts in `titles`.
-    title_start: Vec<usize>,
+    title_index: TitleIndex,
     by_title: SortOrder,
     by_date: SortOrder,
     by_pages: SortOrder,
-    /// 按命名空间排序的排列第一次用到时才算，30 万本的合成数据上约 60 ms，算好后留到索引被换掉。
-    /// 只缓存索引里有标签的命名空间，个数有限。
     by_namespace: Mutex<HashMap<String, Arc<SortOrder>>>,
     page_counts: Vec<u32>,
+    all_docs: RoaringBitmap,
     new_docs: RoaringBitmap,
     untagged_docs: RoaringBitmap,
-    /// 属于某个系列的归档。
     series_docs: RoaringBitmap,
-    /// `series_docs` 里每本的系列 ID 和在系列里的名次。
-    doc_series: HashMap<u32, (i64, u32)>,
+    doc_series: FastHashMap<u32, (i64, u32)>,
 }
 
 impl Index {
     pub fn build(records: impl IntoIterator<Item = ArchiveRecord>) -> Result<Self, BuildError> {
-        let mut ids = Vec::new();
-        let mut doc_of = HashMap::new();
-        let mut tag_lists: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut titles = Vec::new();
-        let mut title_start = Vec::new();
-        let mut title_keys = Vec::new();
-        let mut dates = Vec::new();
-        let mut page_counts = Vec::new();
-        let mut new_docs = RoaringBitmap::new();
-        let mut series_docs = RoaringBitmap::new();
-        let mut doc_series = HashMap::new();
+        let records: Vec<ArchiveRecord> = records.into_iter().collect();
+        let meta = collect_meta(records.len(), |i| {
+            let r = &records[i];
+            (r.id, r.date_added, r.page_count, r.is_new, r.series)
+        })?;
+        let n = records.len();
+        let threads = if n < 4_096 { 1 } else { worker_count(n) };
+        let est = if threads == 1 {
+            0
+        } else {
+            (n * 10 / (threads * threads)).max(64)
+        };
 
-        for record in records {
-            let doc = u32::try_from(ids.len()).map_err(|_| BuildError::TooManyArchives)?;
-            if doc_of.insert(record.id, doc).is_some() {
-                return Err(BuildError::DuplicateId(record.id));
-            }
-            ids.push(record.id);
-            dates.push(record.date_added);
-            page_counts.push(record.page_count);
-            if record.is_new {
-                new_docs.insert(doc);
-            }
-            if let Some(series) = record.series {
-                series_docs.insert(doc);
-                doc_series.insert(doc, series);
-            }
-            title_keys.push(natural::natural_key(&record.title));
-            title_start.push(titles.len());
-            titles.extend_from_slice(scan_text(&record.title).as_bytes());
-            titles.push(b'\n');
-            for tag in &record.tags {
-                tag_lists.entry(normalize_tag(tag)).or_default().push(doc);
+        let (title_index, by_title, by_pages, by_date, shard_tags) = {
+            let per_worker = par_chunks(n, threads, |lo, hi| {
+                let slice = &records[lo..hi];
+                let titles: Vec<&str> = slice.iter().map(|r| r.title.as_str()).collect();
+                let tc = process_title_chunk(&titles, lo as u32, threads);
+                let mut tb: TagShardBuckets<'_> =
+                    (0..threads).map(|_| Vec::with_capacity(est)).collect();
+                for (off, rec) in slice.iter().enumerate() {
+                    let doc = (lo + off) as u32;
+                    for tag in &rec.tags {
+                        let norm = normalize_tag_cow(tag);
+                        tb[shard_str(norm.as_ref(), threads)].push((norm, doc));
+                    }
+                }
+                (tc, tb)
+            });
+            let (mut chunks, worker_tags): (Vec<TitleChunk>, Vec<TagShardBuckets<'_>>) =
+                per_worker.into_iter().unzip();
+            let title_keys = TitleKeys::take_from(&mut chunks, n);
+            let (ids, dates, pages, tags_ref) = (
+                meta.ids.as_slice(),
+                meta.dates.as_slice(),
+                meta.page_counts.as_slice(),
+                &worker_tags,
+            );
+            let (by_title, by_pages, by_date, shard_tags) = if threads == 1 {
+                let bt = build_title_order(&title_keys, ids, 1);
+                let bp = build_pages_order(pages, &bt, 1);
+                let bd = build_date_order(dates, ids, 1);
+                (bt, bp, bd, vec![reduce_tag_shard(tags_ref, 0)])
+            } else {
+                std::thread::scope(|s2| {
+                    let h_tp = s2.spawn(move || {
+                        let bt = build_title_order(&title_keys, ids, 2);
+                        let bp = build_pages_order(pages, &bt, 2);
+                        (bt, bp)
+                    });
+                    let h_date = s2.spawn(move || build_date_order(dates, ids, 2));
+                    let th: Vec<_> = (0..threads)
+                        .map(|b| s2.spawn(move || reduce_tag_shard(tags_ref, b)))
+                        .collect();
+                    let st = th.into_iter().map(|h| h.join().unwrap()).collect();
+                    let (bt, bp) = h_tp.join().unwrap();
+                    (bt, bp, h_date.join().unwrap(), st)
+                })
+            };
+            drop(worker_tags);
+            (
+                TitleIndex::finish(chunks, n, threads),
+                by_title,
+                by_pages,
+                by_date,
+                shard_tags,
+            )
+        };
+        drop(records);
+
+        let total_tags: usize = shard_tags.iter().map(Vec::len).sum();
+        check_capacity(total_tags, BuildError::TooManyTags)?;
+        let (sorted_names, tag_docs) = merge_sorted_tag_shards(shard_tags, total_tags);
+        Ok(finish_index(
+            meta,
+            title_index,
+            by_title,
+            by_date,
+            by_pages,
+            sorted_names,
+            tag_docs,
+        ))
+    }
+
+    /// 从共享标签词表与密集标签下标直接构建索引，语义与 [`Index::build`] 完全一致。
+    pub fn build_from_dense<'a, S: AsRef<str> + Sync>(
+        tag_names: &[S],
+        archives: &[DenseArchive<'a>],
+    ) -> Result<Self, BuildError> {
+        let meta = collect_meta(archives.len(), |i| {
+            let a = &archives[i];
+            (a.id, a.date_added, a.page_count, a.is_new, a.series)
+        })?;
+        let mut used = vec![0u32; tag_names.len()];
+        for archive in archives {
+            for &tid in archive.tags {
+                let slot = used
+                    .get_mut(tid as usize)
+                    .ok_or(BuildError::InvalidTagIndex(tid))?;
+                *slot = slot.saturating_add(1);
             }
         }
 
-        let mut tags: Vec<(String, Vec<u32>)> = tag_lists.into_iter().collect();
-        tags.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let (tag_names, tag_docs): (Vec<String>, Vec<RoaringBitmap>) = tags
-            .into_iter()
-            .map(|(name, docs)| (name, docs.into_iter().collect::<RoaringBitmap>()))
-            .unzip();
-        let tag_count = u32::try_from(tag_docs.len()).map_err(|_| BuildError::TooManyTags)?;
-        let mut tags_by_size: Vec<u32> = (0..tag_count).collect();
-        tags_by_size.sort_by_key(|&tag| Reverse(tag_docs[tag as usize].len()));
-        let (doc_tag_start, doc_tags) = doc_tag_table(ids.len(), &tag_docs);
-        let untagged_docs = (0..ids.len() as u32)
-            .filter(|&doc| doc_tag_start[doc as usize] == doc_tag_start[doc as usize + 1])
-            .collect();
+        let mut remap = vec![u32::MAX; tag_names.len()];
+        let (sorted_names, mut postings) = if is_sorted_normalized(tag_names) {
+            let (mut names, mut posts) = (Vec::new(), Vec::new());
+            for (raw_id, &count) in used.iter().enumerate() {
+                if count > 0 {
+                    check_capacity(names.len() + 1, BuildError::TooManyTags)?;
+                    remap[raw_id] = names.len() as u32;
+                    names.push(tag_names[raw_id].as_ref().to_owned());
+                    posts.push(Vec::with_capacity(count as usize));
+                }
+            }
+            (names, posts)
+        } else {
+            let mut map: FastHashMap<String, Vec<usize>> = FastHashMap::default();
+            for (raw_id, &count) in used.iter().enumerate() {
+                if count > 0 {
+                    map.entry(normalize_tag_cow(tag_names[raw_id].as_ref()).into_owned())
+                        .or_default()
+                        .push(raw_id);
+                }
+            }
+            check_capacity(map.len(), BuildError::TooManyTags)?;
+            let mut entries: Vec<_> = map.into_iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let (mut names, mut posts) = (
+                Vec::with_capacity(entries.len()),
+                Vec::with_capacity(entries.len()),
+            );
+            for (new_id, (name, raw_ids)) in entries.into_iter().enumerate() {
+                let mut cap = 0usize;
+                for raw_id in raw_ids {
+                    remap[raw_id] = new_id as u32;
+                    cap += used[raw_id] as usize;
+                }
+                names.push(name);
+                posts.push(Vec::with_capacity(cap));
+            }
+            (names, posts)
+        };
+        for (i, archive) in archives.iter().enumerate() {
+            let doc = i as u32;
+            for &raw_tid in archive.tags {
+                let list = &mut postings[remap[raw_tid as usize] as usize];
+                if list.last() != Some(&doc) {
+                    list.push(doc);
+                }
+            }
+        }
 
-        let count = ids.len() as u32;
-        let mut by_title: Vec<u32> = (0..count).collect();
-        by_title.sort_unstable_by(|&a, &b| {
-            let (a, b) = (a as usize, b as usize);
-            title_keys[a].cmp(&title_keys[b]).then(ids[a].cmp(&ids[b]))
+        let n = archives.len();
+        let threads = worker_count(n);
+        let raw_titles: Vec<&str> = archives.iter().map(|a| a.title).collect();
+        let (mut chunks, tag_docs) = std::thread::scope(|s| {
+            let h_tags = s.spawn(|| {
+                let t_workers = worker_count(postings.len());
+                let results = par_chunks(postings.len(), t_workers, |lo, hi| {
+                    postings[lo..hi]
+                        .iter()
+                        .map(|docs| {
+                            let mut bm =
+                                RoaringBitmap::from_sorted_iter(docs.iter().copied()).unwrap();
+                            bm.optimize();
+                            bm
+                        })
+                        .collect::<Vec<_>>()
+                });
+                results.into_iter().flatten().collect::<Vec<_>>()
+            });
+            let chunks = par_chunks(n, threads, |lo, hi| {
+                process_title_chunk(&raw_titles[lo..hi], lo as u32, threads)
+            });
+            (chunks, h_tags.join().unwrap())
         });
-        let mut by_date: Vec<u32> = (0..count).collect();
-        by_date.sort_unstable_by(|&a, &b| {
-            let (a, b) = (a as usize, b as usize);
-            dates[b].cmp(&dates[a]).then(ids[b].cmp(&ids[a]))
-        });
-        let by_title = SortOrder::new(by_title);
-        let mut by_pages: Vec<u32> = (0..count).collect();
-        by_pages
-            .sort_unstable_by_key(|&doc| (page_counts[doc as usize], by_title.rank[doc as usize]));
+        drop(postings);
 
-        Ok(Self {
-            ids,
-            doc_of,
-            tag_names,
-            tag_docs,
-            tags_by_size,
-            doc_tag_start,
-            doc_tags,
-            titles,
-            title_start,
+        let title_keys = TitleKeys::take_from(&mut chunks, n);
+        let (title_index, (by_title, by_pages), by_date) = std::thread::scope(|s| {
+            let h_ti = s.spawn(|| TitleIndex::finish(chunks, n, threads));
+            let h_tp = s.spawn(|| {
+                let bt = build_title_order(&title_keys, &meta.ids, threads.min(4));
+                let bp = build_pages_order(&meta.page_counts, &bt, threads.min(4));
+                (bt, bp)
+            });
+            let bd = build_date_order(&meta.dates, &meta.ids, threads.min(4));
+            (h_ti.join().unwrap(), h_tp.join().unwrap(), bd)
+        });
+        drop(title_keys);
+        Ok(finish_index(
+            meta,
+            title_index,
             by_title,
-            by_date: SortOrder::new(by_date),
-            by_pages: SortOrder::new(by_pages),
-            by_namespace: Mutex::new(HashMap::new()),
-            page_counts,
-            new_docs,
-            untagged_docs,
-            series_docs,
-            doc_series,
-        })
+            by_date,
+            by_pages,
+            sorted_names,
+            tag_docs,
+        ))
     }
 
     pub fn search(&self, query: &Query) -> Result<SearchResult, SearchError> {
-        let namespace_order;
+        let cursor_doc = match query.after {
+            None => None,
+            Some(id) => Some(*self.doc_of.get(&id).ok_or(SearchError::UnknownCursor(id))?),
+        };
+        let mut matches = self.evaluate(query);
+        if query.collapse_series && !self.series_docs.is_empty() && !matches.is_empty() {
+            self.collapse_series(matches.to_mut());
+        }
+        let total = matches.len();
+        if query.limit == 0 || total == 0 {
+            return Ok(SearchResult {
+                ids: Vec::new(),
+                total,
+                next_after: None,
+            });
+        }
+        let ns_order;
         let order = match &query.sort {
             Sort::Title => &self.by_title,
             Sort::DateAddedNewest => &self.by_date,
             Sort::Pages => &self.by_pages,
-            Sort::Namespace(namespace) => {
-                namespace_order = self.namespace_order(namespace);
-                namespace_order.as_deref().unwrap_or(&self.by_title)
+            Sort::Namespace(ns) => {
+                ns_order = self.namespace_order(ns);
+                ns_order.as_deref().unwrap_or(&self.by_title)
             }
         };
-        let start = match query.after {
-            None => 0,
-            Some(id) => {
-                let doc = self.doc_of.get(&id).ok_or(SearchError::UnknownCursor(id))?;
-                order.rank(*doc, query.reverse) + 1
-            }
-        };
-
-        let mut matches = self.evaluate(query);
-        if query.collapse_series {
-            self.collapse_series(&mut matches);
-        }
-        // Fetch one extra match to learn whether another page exists.
+        let start = cursor_doc.map_or(0, |doc| order.rank(doc, query.reverse) + 1);
         let mut page = self.page(
-            &matches,
+            matches.as_ref(),
             order,
             query.reverse,
             start,
@@ -367,112 +449,85 @@ impl Index {
         } else {
             None
         };
-
         Ok(SearchResult {
             ids: page.into_iter().map(|doc| self.ids[doc as usize]).collect(),
-            total: matches.len(),
+            total,
             next_after,
         })
     }
 
-    /// 返回 `query` 的结果里出现最多的 `limit` 个标签，按归档数从多到少、
-    /// 同数时按标签名排列，不含数量为零的标签。忽略 `sort`、`after` 和
-    /// `limit`；包含条件里的标签照常统计。
     pub fn facets(&self, query: &Query, limit: usize) -> Vec<TagCount> {
-        let matches = self.evaluate(query);
-        if limit == 0 || matches.is_empty() {
+        if limit == 0 {
             return Vec::new();
         }
-        // 返回的标签不会比索引里的标签多，限制后也不会按调用方的 limit 预分配过多内存。
-        let limit = limit.min(self.tag_names.len());
+        let matches = self.evaluate(query);
+        if matches.is_empty() {
+            return Vec::new();
+        }
+        let limit = limit.min(self.tags.len());
         let top = if matches.len() * FACET_DIVISOR < self.ids.len() as u64 {
-            self.top_tags_per_doc(&matches, limit)
+            self.top_tags_per_doc(matches.as_ref(), limit)
         } else {
-            self.top_tags_by_size(&matches, limit)
+            self.top_tags_by_size(matches.as_ref(), limit)
         };
         top.into_sorted()
             .into_iter()
             .map(|(count, tag)| TagCount {
-                tag: self.tag_names[tag as usize].clone(),
+                tag: self.tags.name(tag as usize).to_owned(),
                 count,
             })
             .collect()
     }
 
-    /// 搜索框补全用：先列完整名或冒号后的值以 `prefix` 开头的标签，不够 `limit` 个
-    /// 时再列值的中间含有 `prefix` 的标签；两组各自按全库归档数从多到少、同数时按
-    /// 标签名排列。按小写匹配，`prefix` 为空时不返回任何标签。
     pub fn suggest_tags(&self, prefix: &str, limit: usize) -> Vec<TagCount> {
-        let prefix = normalize_tag(prefix);
-        if prefix.is_empty() {
+        let prefix = normalize_tag_cow(prefix);
+        if prefix.is_empty() || limit == 0 {
             return Vec::new();
         }
-        // tags_by_size 已按归档数从多到少、同数按名字排好，前 limit 个命中的就是答案。
-        // 前缀很常见时很快凑满；很少见时要比较全部标签名，在 30 万本的合成数据上约 1.5 ms。
-        let value = |tag: usize| {
-            let name = &self.tag_names[tag];
-            name.split_once(':')
-                .map_or(name.as_str(), |(_, value)| value)
-        };
-        let starts = |tag: usize| {
-            self.tag_names[tag].starts_with(&prefix) || value(tag).starts_with(&prefix)
-        };
-        let mut found: Vec<usize> = self
-            .tags_by_size
-            .iter()
-            .map(|&tag| tag as usize)
-            .filter(|&tag| starts(tag))
-            .take(limit)
-            .collect();
-        // 和 LRR 一样，值的中间含有输入的标签也提示（“hair”能找到“long hair”），
-        // 排在开头就匹配的后面，免得常见的长标签把想要的挤掉。
-        if found.len() < limit {
-            let rest = limit - found.len();
-            found.extend(
-                self.tags_by_size
-                    .iter()
-                    .map(|&tag| tag as usize)
-                    .filter(|&tag| !starts(tag) && value(tag).contains(prefix.as_str()))
-                    .take(rest),
-            );
-        }
-        found
+        self.tags
+            .suggest(prefix.as_ref(), limit, &self.tags_by_size)
             .into_iter()
             .map(|tag| TagCount {
-                tag: self.tag_names[tag].clone(),
+                tag: self.tags.name(tag).to_owned(),
                 count: self.tag_docs[tag].len(),
             })
             .collect()
     }
 
-    /// 每个系列只留结果里卷号最小的一卷，同卷号按标题顺序。只遍历结果里属于系列的归档，
-    /// 书库里没有系列时没有额外开销。
+    pub fn random(&self, query: &Query, seed: u64) -> Option<ArchiveId> {
+        let matches = self.evaluate(query);
+        let count = matches.len();
+        if count == 0 {
+            return None;
+        }
+        Some(self.ids[matches.select((seed % count) as u32)? as usize])
+    }
+
     fn collapse_series(&self, matches: &mut RoaringBitmap) {
         let members = &*matches & &self.series_docs;
         if members.is_empty() {
             return;
         }
-        let mut first: HashMap<i64, (u32, u32, u32)> = HashMap::new();
+        let mut first: FastHashMap<i64, (u32, u32, u32)> = FastHashMap::default();
         for doc in &members {
             let (series, volume) = self.doc_series[&doc];
-            let candidate = (volume, self.by_title.rank[doc as usize], doc);
+            let cand = (volume, self.by_title.rank[doc as usize], doc);
             first
                 .entry(series)
-                .and_modify(|best| *best = (*best).min(candidate))
-                .or_insert(candidate);
+                .and_modify(|best| *best = (*best).min(cand))
+                .or_insert(cand);
         }
         *matches -= &members;
         matches.extend(first.into_values().map(|(_, _, doc)| doc));
     }
 
-    /// 逐本累加结果里每本归档的标签。除了清零一张按标签数分配的计数表，
-    /// 耗时与结果大小成正比。
     fn top_tags_per_doc(&self, matches: &RoaringBitmap, limit: usize) -> TopTags {
-        let mut counts = vec![0u32; self.tag_names.len()];
+        let mut counts = vec![0u32; self.tags.len()];
         let mut seen = Vec::new();
         for doc in matches {
-            let doc = doc as usize;
-            for &tag in &self.doc_tags[self.doc_tag_start[doc]..self.doc_tag_start[doc + 1]] {
+            for &tag in &self.doc_tags
+                [self.doc_tag_start[doc as usize]..self.doc_tag_start[doc as usize + 1]]
+            {
                 if counts[tag as usize] == 0 {
                     seen.push(tag);
                 }
@@ -486,13 +541,10 @@ impl Index {
         top
     }
 
-    /// 按标签从大到小求交集。结果很大时，最大的几个标签就能填满前 `limit` 名。
     fn top_tags_by_size(&self, matches: &RoaringBitmap, limit: usize) -> TopTags {
         let mut top = TopTags::new(limit);
         for &tag in &self.tags_by_size {
             let docs = &self.tag_docs[tag as usize];
-            // 交集不会超过标签本身的归档数，标签又按归档数从多到少遍历，
-            // 所以一旦比最弱候选还少，后面的标签都进不了前 `limit` 名。
             if top.weakest().is_some_and(|weakest| docs.len() < weakest) {
                 break;
             }
@@ -504,153 +556,297 @@ impl Index {
         top
     }
 
-    fn evaluate(&self, query: &Query) -> RoaringBitmap {
-        let mut included: Vec<Cow<'_, RoaringBitmap>> = query
-            .include
-            .iter()
-            .map(|term| self.term_docs(term))
-            .collect();
-        // Intersecting the smallest set first keeps every intermediate small.
-        included.sort_unstable_by_key(|docs| docs.len());
-        let mut result = match included.split_first() {
-            None => self.all_docs(),
-            Some((first, rest)) => rest
-                .iter()
-                .fold(first.clone().into_owned(), |acc, docs| acc & docs.as_ref()),
+    fn evaluate(&self, query: &Query) -> Cow<'_, RoaringBitmap> {
+        let mut result: Cow<'_, RoaringBitmap> = match query.include.as_slice() {
+            [] => Cow::Borrowed(&self.all_docs),
+            [single] => self.term_docs(single, None),
+            many => {
+                let mut fast = Vec::with_capacity(many.len());
+                let mut deferred = Vec::new();
+                for term in many {
+                    if term_priority(term) <= 1 {
+                        let bm = self.term_docs(term, None);
+                        if bm.is_empty() {
+                            return Cow::Owned(RoaringBitmap::new());
+                        }
+                        fast.push(bm);
+                    } else {
+                        deferred.push(term);
+                    }
+                }
+                let mut acc = if fast.is_empty() {
+                    None
+                } else {
+                    fast.sort_unstable_by_key(|bm| bm.len());
+                    let mut it = fast.into_iter();
+                    let mut cur = it.next().unwrap();
+                    for rhs in it {
+                        intersect_into(&mut cur, rhs);
+                        if cur.is_empty() {
+                            return Cow::Owned(RoaringBitmap::new());
+                        }
+                    }
+                    Some(cur)
+                };
+                deferred.sort_unstable_by_key(|t| term_priority(t));
+                for term in deferred {
+                    let next = match &acc {
+                        None => self.term_docs(term, None),
+                        Some(m) => self.term_docs_intersected(term, m.as_ref()),
+                    };
+                    if next.is_empty() {
+                        return Cow::Owned(RoaringBitmap::new());
+                    }
+                    acc = Some(next);
+                }
+                acc.unwrap_or(Cow::Borrowed(&self.all_docs))
+            }
         };
+
         for term in &query.exclude {
-            result -= self.term_docs(term).as_ref();
+            if result.is_empty() {
+                break;
+            }
+            match term {
+                Term::Pages(cmp) if result.len() <= 65_536 => {
+                    let kept = result
+                        .iter()
+                        .filter(|&d| !cmp.matches(self.page_counts[d as usize]));
+                    result = Cow::Owned(RoaringBitmap::from_sorted_iter(kept).unwrap());
+                }
+                _ => {
+                    let sub = self.term_docs(term, Some(result.as_ref()));
+                    if !sub.is_empty() {
+                        *result.to_mut() -= sub.as_ref();
+                    }
+                }
+            }
         }
         result
     }
 
-    fn term_docs(&self, term: &Term) -> Cow<'_, RoaringBitmap> {
+    fn term_docs_intersected<'a>(
+        &'a self,
+        term: &Term,
+        mask: &RoaringBitmap,
+    ) -> Cow<'a, RoaringBitmap> {
+        if let Term::Pages(cmp) = term
+            && mask.len() <= 65_536
+        {
+            let kept = mask
+                .iter()
+                .filter(|&d| cmp.matches(self.page_counts[d as usize]));
+            return Cow::Owned(RoaringBitmap::from_sorted_iter(kept).unwrap());
+        }
+        let rhs = self.term_docs(term, Some(mask));
         match term {
-            Term::Tag(name) => match self.tag_names.binary_search(&normalize_tag(name)) {
-                Ok(i) => Cow::Borrowed(&self.tag_docs[i]),
-                Err(_) => Cow::Owned(RoaringBitmap::new()),
+            Term::TagPrefix(_) | Term::TagContains(_) | Term::TitleContains(_) | Term::Any(_) => {
+                rhs
+            }
+            _ => match rhs {
+                Cow::Borrowed(b) => Cow::Owned(b & mask),
+                Cow::Owned(mut b) => {
+                    b &= mask;
+                    Cow::Owned(b)
+                }
+            },
+        }
+    }
+
+    fn term_docs<'a>(
+        &'a self,
+        term: &Term,
+        mask: Option<&RoaringBitmap>,
+    ) -> Cow<'a, RoaringBitmap> {
+        match term {
+            Term::Tag(name) => match self.tags.exact(normalize_tag_cow(name).as_ref()) {
+                Some(i) => Cow::Borrowed(&self.tag_docs[i]),
+                None => Cow::Owned(RoaringBitmap::new()),
             },
             Term::TagPrefix(prefix) => {
-                let prefix = normalize_tag(prefix);
-                let lo = self
-                    .tag_names
-                    .partition_point(|name| name.as_str() < prefix.as_str());
-                let hi =
-                    lo + self.tag_names[lo..].partition_point(|name| name.starts_with(&prefix));
-                Cow::Owned(self.union_of(lo..hi))
+                let (lo, hi) = self.tags.prefix_range(normalize_tag_cow(prefix).as_ref());
+                let bitmaps: Vec<_> = (lo..hi).map(|i| &self.tag_docs[i]).collect();
+                union_bitmaps(&bitmaps, mask)
             }
             Term::TagContains(needle) => {
-                let needle = normalize_tag(needle);
-                let finder = memmem::Finder::new(needle.as_bytes());
-                let hits = (0..self.tag_names.len())
-                    .filter(|&i| finder.find(self.tag_names[i].as_bytes()).is_some());
-                Cow::Owned(self.union_of(hits))
+                let needle = normalize_tag_cow(needle);
+                if needle.is_empty() {
+                    let mut all_tagged = &self.all_docs - &self.untagged_docs;
+                    if let Some(m) = mask {
+                        all_tagged &= m;
+                    }
+                    return Cow::Owned(all_tagged);
+                }
+                let bitmaps: Vec<_> = self
+                    .tags
+                    .contains_tags(needle.as_ref(), &self.tags_by_size)
+                    .into_iter()
+                    .map(|i| &self.tag_docs[i])
+                    .collect();
+                union_bitmaps(&bitmaps, mask)
             }
-            Term::TitleContains(needle) => Cow::Owned(self.title_docs(&scan_text(needle))),
-            Term::Any(terms) => {
-                Cow::Owned(terms.iter().fold(RoaringBitmap::new(), |mut docs, term| {
-                    docs |= self.term_docs(term).as_ref();
-                    docs
-                }))
+            Term::TitleContains(needle) => {
+                self.title_index
+                    .search(&scan_text(needle), &self.all_docs, mask)
             }
-            Term::Archives(ids) => Cow::Owned(
-                ids.iter()
+            Term::Any(terms) => match terms.as_slice() {
+                [] => Cow::Owned(RoaringBitmap::new()),
+                [only] => match (mask, self.term_docs(only, mask)) {
+                    (Some(m), Cow::Borrowed(b)) => Cow::Owned(b & m),
+                    (Some(m), Cow::Owned(mut b)) => {
+                        b &= m;
+                        Cow::Owned(b)
+                    }
+                    (None, bm) => bm,
+                },
+                many => {
+                    let mut docs = RoaringBitmap::new();
+                    for child in many {
+                        docs |= self.term_docs(child, mask).as_ref();
+                    }
+                    if let Some(m) = mask {
+                        docs &= m;
+                    }
+                    Cow::Owned(docs)
+                }
+            },
+            Term::Archives(ids) => {
+                let mut docs: Vec<u32> = ids
+                    .iter()
                     .filter_map(|id| self.doc_of.get(id).copied())
-                    .collect(),
-            ),
-            // 30 万本逐个比较不到 1 ms，不值得为页数另建排好序的结构。
-            Term::Pages(comparison) => Cow::Owned(
-                (0u32..)
-                    .zip(&self.page_counts)
-                    .filter(|&(_, &pages)| comparison.matches(pages))
-                    .map(|(doc, _)| doc)
-                    .collect(),
-            ),
+                    .collect();
+                docs.sort_unstable();
+                docs.dedup();
+                Cow::Owned(RoaringBitmap::from_sorted_iter(docs).unwrap())
+            }
+            Term::Pages(cmp) => self.pages_docs(*cmp),
             Term::New => Cow::Borrowed(&self.new_docs),
             Term::Untagged => Cow::Borrowed(&self.untagged_docs),
         }
     }
 
-    fn union_of(&self, tag_positions: impl Iterator<Item = usize>) -> RoaringBitmap {
-        tag_positions.fold(RoaringBitmap::new(), |acc, i| acc | &self.tag_docs[i])
-    }
-
-    fn title_docs(&self, needle: &str) -> RoaringBitmap {
-        if needle.is_empty() {
-            return self.all_docs();
+    fn pages_docs(&self, cmp: Comparison) -> Cow<'_, RoaringBitmap> {
+        let n = self.ids.len();
+        if n == 0 {
+            return Cow::Owned(RoaringBitmap::new());
         }
-        memmem::find_iter(&self.titles, needle.as_bytes())
-            .map(|pos| (self.title_start.partition_point(|&start| start <= pos) - 1) as u32)
-            .collect()
-    }
-
-    fn all_docs(&self) -> RoaringBitmap {
-        let mut docs = RoaringBitmap::new();
-        docs.insert_range(0..self.ids.len() as u32);
-        docs
-    }
-
-    /// 结果里随机的一本，`seed` 由调用方给出。没有结果时返回 `None`。
-    pub fn random(&self, query: &Query, seed: u64) -> Option<ArchiveId> {
-        let matches = self.evaluate(query);
-        let count = matches.len();
-        if count == 0 {
-            return None;
+        let bound = |target: u32| {
+            self.by_pages
+                .order
+                .partition_point(|&doc| self.page_counts[doc as usize] < target)
+        };
+        let (lo, hi) = match cmp {
+            Comparison::Less(b) => (0, bound(b)),
+            Comparison::AtMost(b) => (0, b.checked_add(1).map_or(n, bound)),
+            Comparison::Equal(b) => (bound(b), b.checked_add(1).map_or(n, bound)),
+            Comparison::AtLeast(b) => (bound(b), n),
+            Comparison::Greater(b) => (b.checked_add(1).map_or(n, bound), n),
+        };
+        let matched = hi - lo;
+        if matched == 0 {
+            return Cow::Owned(RoaringBitmap::new());
         }
-        let doc = matches.select((seed % count) as u32)?;
-        Some(self.ids[doc as usize])
+        if matched == n {
+            return Cow::Borrowed(&self.all_docs);
+        }
+        if matched <= n / 8 {
+            let mut docs = self.by_pages.order[lo..hi].to_vec();
+            docs.sort_unstable();
+            return Cow::Owned(RoaringBitmap::from_sorted_iter(docs).unwrap());
+        }
+        if n - matched <= n / 8 {
+            let mut excl = Vec::with_capacity(n - matched);
+            excl.extend_from_slice(&self.by_pages.order[..lo]);
+            excl.extend_from_slice(&self.by_pages.order[hi..]);
+            excl.sort_unstable();
+            let mut docs = self.all_docs.clone();
+            docs -= RoaringBitmap::from_sorted_iter(excl).unwrap();
+            return Cow::Owned(docs);
+        }
+        let docs = (0..n as u32).filter(|&d| cmp.matches(self.page_counts[d as usize]));
+        Cow::Owned(RoaringBitmap::from_sorted_iter(docs).unwrap())
     }
 
-    /// 按命名空间排序的排列。命名空间在索引里没有标签时返回 `None`，这时每本都没有值，
-    /// 排出来就是标题自然序。
     fn namespace_order(&self, namespace: &str) -> Option<Arc<SortOrder>> {
-        let prefix = format!("{}:", normalize_tag(namespace));
-        let lo = self
-            .tag_names
-            .partition_point(|name| name.as_str() < prefix.as_str());
-        let hi = lo + self.tag_names[lo..].partition_point(|name| name.starts_with(&prefix));
+        let prefix = format!("{}:", normalize_tag_cow(namespace));
+        let (lo, hi) = self.tags.prefix_range(&prefix);
         if lo == hi {
             return None;
         }
-        let mut cache = self
+        if let Some(order) = self
             .by_namespace
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(order) = cache.get(&prefix) {
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&prefix)
+        {
             return Some(order.clone());
         }
-        // 标签名按字节序排列，和自然序不同（unit10 在 unit2 前面），所以每本要在这个
-        // 命名空间的几个值里取自然序最小的，不能直接取第一个。每个值的键只算一次。
-        let value_keys: Vec<String> = self.tag_names[lo..hi]
-            .iter()
-            .map(|name| natural::natural_key(&name[prefix.len()..]))
-            .collect();
-        let keys: Vec<Option<&str>> = (0..self.ids.len())
-            .map(|doc| {
-                self.doc_tags[self.doc_tag_start[doc]..self.doc_tag_start[doc + 1]]
-                    .iter()
-                    .map(|&tag| tag as usize)
-                    .filter(|tag| (lo..hi).contains(tag))
-                    .map(|tag| value_keys[tag - lo].as_str())
-                    .min()
-            })
-            .collect();
-        let mut order: Vec<u32> = (0..self.ids.len() as u32).collect();
-        order.sort_unstable_by(|&a, &b| {
-            let (key_a, key_b) = (&keys[a as usize], &keys[b as usize]);
-            // `None` 排在最后。
-            key_a
-                .is_none()
-                .cmp(&key_b.is_none())
-                .then_with(|| key_a.cmp(key_b))
-                .then(self.by_title.rank[a as usize].cmp(&self.by_title.rank[b as usize]))
+
+        let val_count = hi - lo;
+        let (mut key_bytes, mut key_start, mut prefixes) = (
+            Vec::new(),
+            Vec::with_capacity(val_count + 1),
+            Vec::with_capacity(val_count),
+        );
+        for tag in lo..hi {
+            let start = key_bytes.len();
+            key_start.push(start);
+            natural::push_natural_key(&mut key_bytes, &self.tags.name(tag)[prefix.len()..]);
+            prefixes.push(prefix_u64(&key_bytes[start..]));
+        }
+        key_start.push(key_bytes.len());
+        let mut val_order: Vec<u32> = (0..val_count as u32).collect();
+        let val_slice = |i: usize| &key_bytes[key_start[i]..key_start[i + 1]];
+        par_sort_unstable_by(&mut val_order, worker_count(val_count), |&a, &b| {
+            let (a, b) = (a as usize, b as usize);
+            prefixes[a]
+                .cmp(&prefixes[b])
+                .then_with(|| val_slice(a).cmp(val_slice(b)))
         });
-        let order = Arc::new(SortOrder::new(order));
-        cache.insert(prefix, order.clone());
-        Some(order)
+        let mut value_rank = vec![0u32; val_count];
+        let mut rank = 0u32;
+        for (pos, &idx) in val_order.iter().enumerate() {
+            if pos > 0 && val_slice(idx as usize) != val_slice(val_order[pos - 1] as usize) {
+                rank += 1;
+            }
+            value_rank[idx as usize] = rank;
+        }
+        drop(key_bytes);
+
+        let n = self.ids.len();
+        let threads = worker_count(n);
+        let (lo_u32, hi_u32) = (lo as u32, hi as u32);
+        let parts = par_chunks(n, threads, |start, end| {
+            let mut out = Vec::with_capacity(end - start);
+            for doc in start..end {
+                let mut best = u32::MAX;
+                for &tag in &self.doc_tags[self.doc_tag_start[doc]..self.doc_tag_start[doc + 1]] {
+                    if tag >= lo_u32 && tag < hi_u32 {
+                        best = best.min(value_rank[(tag - lo_u32) as usize]);
+                    }
+                }
+                out.push((
+                    (u64::from(best) << 32) | u64::from(self.by_title.rank[doc]),
+                    doc as u32,
+                ));
+            }
+            out
+        });
+        let mut entries: Vec<(u64, u32)> = parts.into_iter().flatten().collect();
+        par_sort_unstable_by(&mut entries, threads, |a, b| a.0.cmp(&b.0));
+        let order = Arc::new(SortOrder::new(
+            entries.into_iter().map(|(_, d)| d).collect(),
+        ));
+        Some(
+            self.by_namespace
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(prefix)
+                .or_insert(order)
+                .clone(),
+        )
     }
 
-    /// Returns up to `take` matches whose rank is at least `start`, in sort order.
     fn page(
         &self,
         matches: &RoaringBitmap,
@@ -660,34 +856,323 @@ impl Index {
         skip: usize,
         take: usize,
     ) -> Vec<u32> {
-        if matches.len() * DENSE_DIVISOR >= self.ids.len() as u64 {
-            let docs = order.order.iter().copied();
-            let docs: Box<dyn Iterator<Item = u32>> = if reverse {
-                Box::new(docs.rev())
+        let total = self.ids.len();
+        if matches.len() == total as u64 {
+            let begin = start.saturating_add(skip);
+            if begin >= total {
+                return Vec::new();
+            }
+            let end = begin.saturating_add(take).min(total);
+            return if reverse {
+                order.order[total - end..total - begin]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .collect()
             } else {
-                Box::new(docs)
+                order.order[begin..end].to_vec()
             };
-            return docs
-                .skip(start)
-                .filter(|&doc| matches.contains(doc))
-                .skip(skip)
-                .take(take)
-                .collect();
         }
-        let rank = |doc: &u32| order.rank(*doc, reverse);
-        let mut docs: Vec<u32> = matches.iter().filter(|doc| rank(doc) >= start).collect();
+        if matches.len() * DENSE_DIVISOR >= total as u64 {
+            return if reverse {
+                collect_dense_page(
+                    order.order.iter().rev().copied(),
+                    matches,
+                    start,
+                    skip,
+                    take,
+                )
+            } else {
+                collect_dense_page(order.order.iter().copied(), matches, start, skip, take)
+            };
+        }
+        if start == 0 && skip == 0 && take > 0 && matches.len() > (take as u64).saturating_mul(4) {
+            let mut heap: BinaryHeap<(usize, u32)> = BinaryHeap::with_capacity(take);
+            for doc in matches.iter() {
+                let r = order.rank(doc, reverse);
+                if heap.len() < take {
+                    heap.push((r, doc));
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && r < worst.0
+                {
+                    *worst = (r, doc);
+                }
+            }
+            return heap.into_sorted_vec().into_iter().map(|(_, d)| d).collect();
+        }
+        let mut ranked: Vec<(usize, u32)> = matches
+            .iter()
+            .filter_map(|doc| {
+                let r = order.rank(doc, reverse);
+                (r >= start).then_some((r, doc))
+            })
+            .collect();
         let end = skip.saturating_add(take);
-        if docs.len() > end {
-            docs.select_nth_unstable_by_key(end, rank);
-            docs.truncate(end);
+        if ranked.len() > end {
+            ranked.select_nth_unstable_by_key(end, |&(r, _)| r);
+            ranked.truncate(end);
         }
-        docs.sort_unstable_by_key(rank);
-        docs.drain(..skip.min(docs.len()));
-        docs
+        ranked.sort_unstable_by_key(|&(r, _)| r);
+        ranked.into_iter().skip(skip).map(|(_, d)| d).collect()
     }
 }
 
-/// 由每个标签的归档位图反推每本归档的标签位置，按归档连续存放。
+type TagShardBuckets<'a> = Vec<Vec<(Cow<'a, str>, u32)>>;
+
+fn collect_meta(
+    n: usize,
+    mut get: impl FnMut(usize) -> (ArchiveId, i64, u32, bool, Option<(i64, u32)>),
+) -> Result<DocMeta, BuildError> {
+    check_capacity(n, BuildError::TooManyArchives)?;
+    let mut ids = Vec::with_capacity(n);
+    let mut doc_of = FastHashMap::with_capacity_and_hasher(n, FastBuildHasher);
+    let mut dates = Vec::with_capacity(n);
+    let mut page_counts = Vec::with_capacity(n);
+    let (mut new_docs, mut series_docs, mut doc_series) =
+        (Vec::new(), Vec::new(), FastHashMap::default());
+    for i in 0..n {
+        let doc = i as u32;
+        let (id, date, pages, is_new, series) = get(i);
+        if doc_of.insert(id, doc).is_some() {
+            return Err(BuildError::DuplicateId(id));
+        }
+        ids.push(id);
+        dates.push(date);
+        page_counts.push(pages);
+        if is_new {
+            new_docs.push(doc);
+        }
+        if let Some(s) = series {
+            series_docs.push(doc);
+            doc_series.insert(doc, s);
+        }
+    }
+    Ok(DocMeta {
+        ids,
+        doc_of,
+        dates,
+        page_counts,
+        new_docs,
+        series_docs,
+        doc_series,
+    })
+}
+
+fn reduce_tag_shard(
+    per_worker: &[TagShardBuckets<'_>],
+    shard: usize,
+) -> Vec<(String, RoaringBitmap)> {
+    let mut lists: FastHashMap<&str, Vec<u32>> = FastHashMap::default();
+    for worker in per_worker {
+        for (name, doc) in &worker[shard] {
+            let entry = lists.entry(name.as_ref()).or_default();
+            if entry.last() != Some(doc) {
+                entry.push(*doc);
+            }
+        }
+    }
+    let mut out: Vec<_> = lists
+        .into_iter()
+        .map(|(name, docs)| {
+            let mut bm = RoaringBitmap::from_sorted_iter(docs).unwrap();
+            bm.optimize();
+            (name.to_owned(), bm)
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn merge_sorted_tag_shards(
+    shards: Vec<Vec<(String, RoaringBitmap)>>,
+    total: usize,
+) -> (Vec<String>, Vec<RoaringBitmap>) {
+    if shards.len() == 1 {
+        return shards.into_iter().next().unwrap().into_iter().unzip();
+    }
+    let mut iters: Vec<_> = shards.into_iter().map(IntoIterator::into_iter).collect();
+    let mut head_bm: Vec<Option<RoaringBitmap>> = vec![None; iters.len()];
+    let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::with_capacity(iters.len());
+    for (idx, it) in iters.iter_mut().enumerate() {
+        if let Some((name, bm)) = it.next() {
+            head_bm[idx] = Some(bm);
+            heap.push(Reverse((name, idx)));
+        }
+    }
+    let (mut names, mut docs) = (Vec::with_capacity(total), Vec::with_capacity(total));
+    while let Some(Reverse((name, idx))) = heap.pop() {
+        names.push(name);
+        docs.push(head_bm[idx].take().unwrap());
+        if let Some((next_name, next_bm)) = iters[idx].next() {
+            head_bm[idx] = Some(next_bm);
+            heap.push(Reverse((next_name, idx)));
+        }
+    }
+    (names, docs)
+}
+
+fn finish_index(
+    meta: DocMeta,
+    title_index: TitleIndex,
+    by_title: SortOrder,
+    by_date: SortOrder,
+    by_pages: SortOrder,
+    sorted_names: Vec<String>,
+    tag_docs: Vec<RoaringBitmap>,
+) -> Index {
+    let n = meta.ids.len();
+    let mut tags_by_size: Vec<u32> = (0..sorted_names.len() as u32).collect();
+    tags_by_size.sort_by_key(|&tag| Reverse(tag_docs[tag as usize].len()));
+    let (tags, (doc_tag_start, doc_tags)) = std::thread::scope(|s| {
+        let h = s.spawn(|| doc_tag_table(n, &tag_docs));
+        (
+            TagIndex::build(&sorted_names, &tags_by_size),
+            h.join().unwrap(),
+        )
+    });
+    let mut untagged_docs = RoaringBitmap::from_sorted_iter(
+        (0..n as u32).filter(|&d| doc_tag_start[d as usize] == doc_tag_start[d as usize + 1]),
+    )
+    .unwrap();
+    untagged_docs.optimize();
+    let mut all_docs = RoaringBitmap::new();
+    all_docs.insert_range(0..n as u32);
+    all_docs.optimize();
+    let mut new_docs = RoaringBitmap::from_sorted_iter(meta.new_docs).unwrap();
+    new_docs.optimize();
+    let mut series_docs = RoaringBitmap::from_sorted_iter(meta.series_docs).unwrap();
+    series_docs.optimize();
+
+    Index {
+        ids: meta.ids,
+        doc_of: meta.doc_of,
+        tags,
+        tag_docs,
+        tags_by_size,
+        doc_tag_start,
+        doc_tags,
+        title_index,
+        by_title,
+        by_date,
+        by_pages,
+        by_namespace: Mutex::new(HashMap::new()),
+        page_counts: meta.page_counts,
+        all_docs,
+        new_docs,
+        untagged_docs,
+        series_docs,
+        doc_series: meta.doc_series,
+    }
+}
+
+fn build_title_order(keys: &TitleKeys, ids: &[ArchiveId], threads: usize) -> SortOrder {
+    let mut by_title: Vec<u32> = (0..ids.len() as u32).collect();
+    par_sort_unstable_by(&mut by_title, threads, |&a, &b| {
+        let (a, b) = (a as usize, b as usize);
+        keys.prefixes[a]
+            .cmp(&keys.prefixes[b])
+            .then_with(|| keys.slice(a).cmp(keys.slice(b)))
+            .then(ids[a].cmp(&ids[b]))
+    });
+    SortOrder::new(by_title)
+}
+
+fn build_date_order(dates: &[i64], ids: &[ArchiveId], threads: usize) -> SortOrder {
+    let mut by_date: Vec<u32> = (0..ids.len() as u32).collect();
+    par_sort_unstable_by(&mut by_date, threads, |&a, &b| {
+        let (a, b) = (a as usize, b as usize);
+        dates[b].cmp(&dates[a]).then(ids[b].cmp(&ids[a]))
+    });
+    SortOrder::new(by_date)
+}
+
+fn build_pages_order(page_counts: &[u32], by_title: &SortOrder, threads: usize) -> SortOrder {
+    let max_pages = page_counts.iter().copied().max().unwrap_or(0);
+    if max_pages <= 65_535 {
+        let buckets = max_pages as usize + 1;
+        let mut counts = vec![0usize; buckets + 1];
+        for &p in page_counts {
+            counts[p as usize + 1] += 1;
+        }
+        for i in 0..buckets {
+            counts[i + 1] += counts[i];
+        }
+        let mut by_pages = vec![0u32; page_counts.len()];
+        for &doc in &by_title.order {
+            let p = page_counts[doc as usize] as usize;
+            by_pages[counts[p]] = doc;
+            counts[p] += 1;
+        }
+        return SortOrder::new(by_pages);
+    }
+    let mut by_pages: Vec<u32> = (0..page_counts.len() as u32).collect();
+    par_sort_unstable_by(&mut by_pages, threads, |&a, &b| {
+        let (a, b) = (a as usize, b as usize);
+        page_counts[a]
+            .cmp(&page_counts[b])
+            .then(by_title.rank[a].cmp(&by_title.rank[b]))
+    });
+    SortOrder::new(by_pages)
+}
+
+fn collect_dense_page(
+    docs: impl Iterator<Item = u32>,
+    matches: &RoaringBitmap,
+    start: usize,
+    skip: usize,
+    take: usize,
+) -> Vec<u32> {
+    docs.skip(start)
+        .filter(|&doc| matches.contains(doc))
+        .skip(skip)
+        .take(take)
+        .collect()
+}
+
+fn term_priority(term: &Term) -> u8 {
+    match term {
+        Term::Tag(_) | Term::Archives(_) => 0,
+        Term::New | Term::Untagged => 1,
+        Term::TagPrefix(_) | Term::TagContains(_) => 2,
+        Term::TitleContains(_) => 3,
+        Term::Any(_) => 4,
+        Term::Pages(_) => 5,
+    }
+}
+
+fn intersect_into<'a>(acc: &mut Cow<'a, RoaringBitmap>, rhs: Cow<'a, RoaringBitmap>) {
+    match acc {
+        Cow::Borrowed(a) => match rhs {
+            Cow::Owned(mut b) => {
+                b &= *a;
+                *acc = Cow::Owned(b);
+            }
+            Cow::Borrowed(b) => *acc = Cow::Owned(*a & b),
+        },
+        Cow::Owned(a) => *a &= rhs.as_ref(),
+    }
+}
+
+#[inline]
+fn check_capacity(len: usize, err: BuildError) -> Result<(), BuildError> {
+    if len > MAX_ENTRIES { Err(err) } else { Ok(()) }
+}
+
+fn is_sorted_normalized<S: AsRef<str>>(names: &[S]) -> bool {
+    let mut prev: Option<&str> = None;
+    for item in names {
+        let s = item.as_ref();
+        if !matches!(normalize_tag_cow(s), Cow::Borrowed(b) if b.len() == s.len()) {
+            return false;
+        }
+        if prev.is_some_and(|p| p >= s) {
+            return false;
+        }
+        prev = Some(s);
+    }
+    true
+}
+
 fn doc_tag_table(doc_count: usize, tag_docs: &[RoaringBitmap]) -> (Vec<usize>, Vec<u32>) {
     let mut start = vec![0; doc_count + 1];
     for docs in tag_docs {
@@ -709,10 +1194,8 @@ fn doc_tag_table(doc_count: usize, tag_docs: &[RoaringBitmap]) -> (Vec<usize>, V
     (start, tags)
 }
 
-/// 保留归档数最多的 `limit` 个标签；同数时位置小、也就是名字靠前的优先。
 struct TopTags {
     limit: usize,
-    /// 小顶堆，堆顶是目前留下的最弱候选，所以第二个键用 Reverse(位置)。
     heap: BinaryHeap<Reverse<(u64, Reverse<u32>)>>,
 }
 
@@ -724,41 +1207,95 @@ impl TopTags {
         }
     }
 
-    /// 已经留满 `limit` 个时，返回最弱候选的归档数。
     fn weakest(&self) -> Option<u64> {
-        if self.heap.len() < self.limit {
-            return None;
-        }
-        self.heap.peek().map(|Reverse((count, _))| *count)
+        (self.heap.len() >= self.limit)
+            .then(|| self.heap.peek().map(|Reverse((c, _))| *c))
+            .flatten()
     }
 
     fn offer(&mut self, count: u64, tag: u32) {
-        let candidate = Reverse((count, Reverse(tag)));
+        let cand = Reverse((count, Reverse(tag)));
         if self.heap.len() < self.limit {
-            self.heap.push(candidate);
+            self.heap.push(cand);
         } else if let Some(mut weakest) = self.heap.peek_mut()
-            && candidate < *weakest
+            && cand < *weakest
         {
-            *weakest = candidate;
+            *weakest = cand;
         }
     }
 
-    /// 返回 `(归档数, 标签位置)`，最强的在前。
     fn into_sorted(self) -> Vec<(u64, u32)> {
         self.heap
             .into_sorted_vec()
             .into_iter()
-            .map(|Reverse((count, Reverse(tag)))| (count, tag))
+            .map(|Reverse((c, Reverse(t)))| (c, t))
             .collect()
     }
 }
 
-fn normalize_tag(name: &str) -> String {
-    name.trim().to_lowercase()
+fn normalize_tag_cow(name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim();
+    if trimmed.is_ascii() {
+        return if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+    }
+    let fixed = trimmed.chars().all(|c| {
+        let mut lc = c.to_lowercase();
+        lc.next() == Some(c) && lc.next().is_none()
+    });
+    if fixed {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
+    }
 }
 
-/// Lowercases text for the title scan. A newline separates titles in the scan
-/// buffer, so newlines inside a title or needle become spaces.
 fn scan_text(text: &str) -> String {
     text.to_lowercase().replace('\n', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArchiveRecord, BuildError, Index, MAX_ENTRIES, Query, Term, check_capacity};
+
+    #[test]
+    fn capacity_checks_reject_overflow_above_u32_max() {
+        assert_eq!(
+            check_capacity(MAX_ENTRIES, BuildError::TooManyArchives),
+            Ok(())
+        );
+        assert_eq!(
+            check_capacity(MAX_ENTRIES + 1, BuildError::TooManyArchives),
+            Err(BuildError::TooManyArchives)
+        );
+        assert_eq!(
+            check_capacity(MAX_ENTRIES + 1, BuildError::TooManyTags),
+            Err(BuildError::TooManyTags)
+        );
+    }
+
+    #[test]
+    fn title_search_matches_unicode_final_sigma() {
+        let index = Index::build(vec![ArchiveRecord {
+            id: 1,
+            title: "ΧΑΟΣ".into(),
+            tags: Vec::new(),
+            page_count: 1,
+            date_added: 0,
+            is_new: false,
+            series: None,
+        }])
+        .unwrap();
+        for needle in ["ΧΑΟΣ", "χαος", "ΟΣ"] {
+            let query = Query {
+                include: vec![Term::TitleContains(needle.into())],
+                limit: 10,
+                ..Default::default()
+            };
+            assert_eq!(index.search(&query).unwrap().ids, vec![1], "{needle}");
+        }
+    }
 }
