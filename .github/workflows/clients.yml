@@ -226,7 +226,7 @@ jobs:
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           args=(--ci --apk --target aarch64)
           cargo tauri android build "${args[@]}"
-          (cd gen/android && ./gradlew testReleaseUnitTest)
+          (cd gen/android && ./gradlew :app:testArm64DebugUnitTest)
           rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Collect APK

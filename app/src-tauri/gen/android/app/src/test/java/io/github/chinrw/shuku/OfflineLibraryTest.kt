@@ -1,12 +1,14 @@
 package io.github.chinrw.shuku
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -272,6 +274,50 @@ class OfflineLibraryTest {
             assertEquals("合并后", canonicalBook.title)
             assertEquals(listOf(canonicalBook), library.books())
             assertArrayEquals(pxCanonical, library.page(canonicalBook, 0).readBytes())
+        }
+    }
+
+    @Test fun brokenOrMissingCanonicalManifestPreservesExistingAlias() {
+        val pxOld = bmp(4)
+        var redirect = false
+        val library = OfflineLibrary(files.root)
+        Server { path, _ -> when (path) {
+            "/api/archives/5" -> if (redirect) {
+                Reply(307, "text/plain", byteArrayOf(), "/api/archives/99")
+            } else {
+                Reply(200, "application/json", """{"id":5,"title":"合并前","page_count":1}""".toByteArray())
+            }
+            "/api/archives/5/pages" -> Reply(200, "application/json", JSONObject().put("pages", JSONArray().put(
+                JSONObject().put("url", "/api/archives/5/pages/0?v=old").put("size", pxOld.size)
+            )).toString().toByteArray())
+            "/api/archives/5/pages/0?v=old" -> Reply(200, "image/bmp", pxOld)
+            "/api/archives/99" -> Reply(200, "application/json", """{"id":99,"title":"合并后","page_count":1}""".toByteArray())
+            else -> Reply(404, "text/plain", byteArrayOf())
+        } }.use { server ->
+            val oldBook = library.download("p", "测试", server.origin, 5, null) { _, _ -> }
+            val oldDir = File(files.root, "${oldBook.serverId}-5")
+            val brokenCanonicalDir = File(files.root, "${oldBook.serverId}-99")
+            assertTrue(brokenCanonicalDir.mkdir())
+            redirect = true
+
+            // 1. 规范卷目录存在但缺少 book.json：抛 IOException 且旧别名目录完好保留。
+            assertThrows(IOException::class.java) {
+                library.download("p", "测试", server.origin, 5, null) { _, _ -> }
+            }
+            assertTrue(oldDir.isDirectory)
+            assertArrayEquals(pxOld, library.page(oldBook, 0).readBytes())
+
+            // 2. 规范卷目录 book.json 损坏：抛 JSONException 且旧别名目录完好保留。
+            File(brokenCanonicalDir, "book.json").writeText("{broken")
+            assertThrows(JSONException::class.java) {
+                library.download("p", "测试", server.origin, 5, null) { _, _ -> }
+            }
+            assertTrue(oldDir.isDirectory)
+            assertArrayEquals(pxOld, library.page(oldBook, 0).readBytes())
+
+            // 3. 清理损坏规范目录后，原有书架仍完整可用。
+            assertTrue(brokenCanonicalDir.deleteRecursively())
+            assertEquals(listOf(oldBook), library.books())
         }
     }
 }
