@@ -109,6 +109,10 @@
 		prefs.save();
 	}
 
+	const yesNo: [boolean, string][] = [
+		[true, '开'],
+		[false, '关']
+	];
 	const views: [LibraryView, string][] = [
 		['grid', '封面'],
 		['list', '列表']
@@ -122,6 +126,22 @@
 		['ltr', '从左往右']
 	];
 </script>
+
+{#snippet choices<T>(
+	label: string,
+	options: readonly (readonly [T, string])[],
+	current: T,
+	pick: (value: T) => void,
+	disabled = false
+)}
+	<div class="adm-tabs" role="group" aria-label={label}>
+		{#each options as [value, text] (value)}
+			<button class="adm-tab" aria-pressed={current === value} {disabled} onclick={() => pick(value)}>
+				{text}
+			</button>
+		{/each}
+	</div>
+{/snippet}
 
 <div class="adm-head">
 	<h1>设置</h1>
@@ -148,54 +168,31 @@
 					label="自动扫描新文件"
 					help="监视书库目录，有文件变化后安静 10 秒自动扫描。书库在网络盘上监视不到变化时关掉，改用定时扫描。"
 				>
-					<div class="adm-tabs" role="group" aria-label="自动扫描新文件">
-						<button
-							class="adm-tab"
-							aria-pressed={scan.watch}
-							disabled={saving}
-							onclick={() => changeScan({ watch: true })}>开</button
-						>
-						<button
-							class="adm-tab"
-							aria-pressed={!scan.watch}
-							disabled={saving}
-							onclick={() => changeScan({ watch: false })}>关</button
-						>
-					</div>
+					{@render choices('自动扫描新文件', yesNo, scan.watch, (watch) => changeScan({ watch }), saving)}
 				</Setting>
 				<Setting
 					label="定时扫描"
 					help="从上一次扫描结束算起，给文件监视漏掉的变化兜底。服务启动时总会扫描一次。"
 				>
-					<div class="adm-tabs" role="group" aria-label="定时扫描">
-						{#each intervals as [hours, label] (hours)}
-							<button
-								class="adm-tab"
-								aria-pressed={scan.scan_interval_hours === hours}
-								disabled={saving}
-								onclick={() => changeScan({ scan_interval_hours: hours })}>{label}</button
-							>
-						{/each}
-					</div>
+					{@render choices(
+						'定时扫描',
+						intervals,
+						scan.scan_interval_hours,
+						(scan_interval_hours) => changeScan({ scan_interval_hours }),
+						saving
+					)}
 				</Setting>
 				<Setting
 					label="系列"
 					help="按卷号认时，名字只有卷号或话数（VOL_1、032、第10話、番外1）的书归进上一层文件夹的系列。第一级目录为一部作品时，书库目录下每个第一级文件夹就是一部作品，里面的书不管叫什么都归进去；适合普通漫画书库，同人志书库别开。下一次扫描起对还没归进系列的书生效。"
 				>
-					<div class="adm-tabs" role="group" aria-label="系列">
-						<button
-							class="adm-tab"
-							aria-pressed={!scan.series_from_top_dir}
-							disabled={saving}
-							onclick={() => changeScan({ series_from_top_dir: false })}>按卷号认</button
-						>
-						<button
-							class="adm-tab"
-							aria-pressed={scan.series_from_top_dir}
-							disabled={saving}
-							onclick={() => changeScan({ series_from_top_dir: true })}>第一级目录为一部作品</button
-						>
-					</div>
+					{@render choices(
+						'系列',
+						[[false, '按卷号认'], [true, '第一级目录为一部作品']] as const,
+						scan.series_from_top_dir,
+						(series_from_top_dir) => changeScan({ series_from_top_dir }),
+						saving
+					)}
 				</Setting>
 				<details class="adm-advanced">
 					<summary>高级</summary>
@@ -203,20 +200,13 @@
 						label="隐藏目录"
 						help="以 . 开头的目录和文件通常是下载工具的临时目录，往往只有那个程序自己能读。"
 					>
-						<div class="adm-tabs" role="group" aria-label="隐藏目录">
-							<button
-								class="adm-tab"
-								aria-pressed={!scan.scan_hidden}
-								disabled={saving}
-								onclick={() => changeScan({ scan_hidden: false })}>跳过</button
-							>
-							<button
-								class="adm-tab"
-								aria-pressed={scan.scan_hidden}
-								disabled={saving}
-								onclick={() => changeScan({ scan_hidden: true })}>扫描</button
-							>
-						</div>
+						{@render choices(
+							'隐藏目录',
+							[[false, '跳过'], [true, '扫描']] as const,
+							scan.scan_hidden,
+							(scan_hidden) => changeScan({ scan_hidden }),
+							saving
+						)}
 					</Setting>
 					<Setting
 						label="额外跳过"
@@ -232,6 +222,7 @@
 						>
 							<input
 								id="extra-skip"
+								class="adm-input lg bg"
 								bind:value={skipText}
 								placeholder="@eaDir, *.part"
 								autocapitalize="off"
@@ -261,7 +252,13 @@
 							changeGeneral({ name: nameText });
 						}}
 					>
-						<input id="library-name" bind:value={nameText} placeholder="书库" maxlength="100" />
+						<input
+							id="library-name"
+							class="adm-input lg bg"
+							bind:value={nameText}
+							placeholder="书库"
+							maxlength="100"
+						/>
 						<button class="adm-button" disabled={saving}>保存</button>
 					</form>
 				</Setting>
@@ -269,20 +266,13 @@
 					label="条漫判断"
 					help="按页面宽高比判断条漫并改用上下连续滚动。关闭后只认阅读器里手动打开的条漫开关。"
 				>
-					<div class="adm-tabs" role="group" aria-label="条漫判断">
-						<button
-							class="adm-tab"
-							aria-pressed={general.detect_webtoons}
-							disabled={saving}
-							onclick={() => changeGeneral({ detect_webtoons: true })}>自动</button
-						>
-						<button
-							class="adm-tab"
-							aria-pressed={!general.detect_webtoons}
-							disabled={saving}
-							onclick={() => changeGeneral({ detect_webtoons: false })}>关闭</button
-						>
-					</div>
+					{@render choices(
+						'条漫判断',
+						[[true, '自动'], [false, '关闭']] as const,
+						general.detect_webtoons,
+						(detect_webtoons) => changeGeneral({ detect_webtoons }),
+						saving
+					)}
 				</Setting>
 			{/if}
 		</section>
@@ -299,48 +289,19 @@
 				label="滑动动画"
 				help="面板滑入和翻页时两屏左右滑动。跟随系统时，系统设置了减少动态效果就不播放；开则总是播放。"
 			>
-				<div class="adm-tabs" role="group" aria-label="滑动动画">
-					{#each MOTIONS as [key, label] (key)}
-						<button class="adm-tab" aria-pressed={prefs.motion === key} onclick={() => set('motion', key)}
-							>{label}</button
-						>
-					{/each}
-				</div>
+				{@render choices('滑动动画', MOTIONS, prefs.motion, (key) => set('motion', key))}
 			</Setting>
 			<Setting label="书库视图" help="书库页默认显示封面网格还是列表。">
-				<div class="adm-tabs" role="group" aria-label="书库视图">
-					{#each views as [key, label] (key)}
-						<button class="adm-tab" aria-pressed={prefs.view === key} onclick={() => set('view', key)}
-							>{label}</button
-						>
-					{/each}
-				</div>
+				{@render choices('书库视图', views, prefs.view, (key) => set('view', key))}
 			</Setting>
 			<Setting label="阅读方式" help="翻页是一屏一屏地看，滚动是上下连续滚。条漫总是上下滚动。">
-				<div class="adm-tabs" role="group" aria-label="阅读方式">
-					{#each modes as [key, label] (key)}
-						<button class="adm-tab" aria-pressed={prefs.mode === key} onclick={() => set('mode', key)}
-							>{label}</button
-						>
-					{/each}
-				</div>
+				{@render choices('阅读方式', modes, prefs.mode, (key) => set('mode', key))}
 			</Setting>
 			<Setting label="翻页方向" help="日本漫画一般从右往左翻。">
-				<div class="adm-tabs" role="group" aria-label="翻页方向">
-					{#each directions as [key, label] (key)}
-						<button
-							class="adm-tab"
-							aria-pressed={prefs.direction === key}
-							onclick={() => set('direction', key)}>{label}</button
-						>
-					{/each}
-				</div>
+				{@render choices('翻页方向', directions, prefs.direction, (key) => set('direction', key))}
 			</Setting>
 			<Setting label="横屏双页" help="屏幕横着时一次并排显示两页。">
-				<div class="adm-tabs" role="group" aria-label="横屏双页">
-					<button class="adm-tab" aria-pressed={prefs.spread} onclick={() => set('spread', true)}>开</button>
-					<button class="adm-tab" aria-pressed={!prefs.spread} onclick={() => set('spread', false)}>关</button>
-				</div>
+				{@render choices('横屏双页', yesNo, prefs.spread, (val) => set('spread', val))}
 			</Setting>
 		</section>
 	{:else if section === 'access'}
@@ -361,6 +322,7 @@
 					>
 						<input
 							id="allowed-hosts"
+							class="adm-input lg bg"
 							bind:value={hostsText}
 							placeholder="nas.example.ts.net"
 							autocapitalize="off"
@@ -410,11 +372,5 @@
 
 	.field input {
 		flex: 1;
-		min-width: 0;
-		height: 2.5rem;
-		padding: 0 0.7rem;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: var(--bg);
 	}
 </style>

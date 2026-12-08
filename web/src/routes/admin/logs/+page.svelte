@@ -71,7 +71,7 @@
 				</button>
 			{/each}
 		</div>
-		<label class="follow"><input type="checkbox" bind:checked={follow} />自动刷新</label>
+		<label class="adm-check follow"><input type="checkbox" bind:checked={follow} />自动刷新</label>
 		{#if !follow}
 			<button class="adm-button" onclick={() => fetchNew(level)}>取新日志</button>
 		{/if}
@@ -99,18 +99,8 @@
 	}
 
 	.follow {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.4rem;
 		margin-left: auto;
 		color: var(--muted);
-		font-size: 0.85rem;
-	}
-
-	.follow input {
-		width: 1.1rem;
-		height: 1.1rem;
-		accent-color: var(--accent);
 	}
 
 	.log {

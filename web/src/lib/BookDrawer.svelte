@@ -88,7 +88,7 @@
 	}
 </script>
 
-<div class="scrim" aria-hidden="true" in:fade out:fade></div>
+<div class="scrim-layer scrim" aria-hidden="true" in:fade out:fade></div>
 <dialog
 	class="drawer"
 	use:present
@@ -103,19 +103,19 @@
 	</div>
 	<div class="book" data-sveltekit-preload-data="off">
 		{#if missing}
-			<div class="cover"><img src="/missing-cover.webp" alt="文件缺失" /></div>
+			<div class="cover"><img class="cover-img" src="/missing-cover.webp" alt="文件缺失" /></div>
 		{:else}
 			<a class="cover" href="/a/{book.id}/read" aria-label="阅读 {book.title}">
-				<img src={book.cover_url} alt="" />
+				<img class="cover-img" src={book.cover_url} alt="" />
 			</a>
 		{/if}
 		<div class="info">
-			<h2>{book.title}</h2>
+			<h2 class="wrap-any">{book.title}</h2>
 			<p class="meta">{book.page_count} 页</p>
 			{#if missing}
 				<a href="/a/{book.id}">查看缺失记录</a>
 			{:else}
-				<a class="primary" href="/a/{book.id}/read">{book.progress ? '继续阅读' : '开始阅读'}</a>
+				<a class="btn primary" href="/a/{book.id}/read">{book.progress ? '继续阅读' : '开始阅读'}</a>
 				<div class="reading-links">
 					{#if book.progress}<a href="/a/{book.id}/read?page=0">从头</a>{/if}
 					<a href="/a/{book.id}/read?panel=detail">详情</a>
@@ -125,7 +125,7 @@
 	</div>
 	<div class="reading-state">
 		<span class="meta">{book.progress ? `读到第 ${resume + 1} 页` : '还没开始阅读'}</span>
-		<FinishedButton archive={book.id} progress={book.progress} />
+		<FinishedButton class="btn-reset" archive={book.id} progress={book.progress} />
 	</div>
 	{#if detail?.id === book.id}
 		<section class="section" aria-label="分类">
@@ -136,13 +136,13 @@
 			<CategoryPicker archive={book.id} bind:categories members={detail.categories} />
 		</section>
 	{:else if detailError}
-		<p class="error">分类和简介没有加载出来：{detailError}</p>
+		<p class="error tight">分类和简介没有加载出来：{detailError}</p>
 	{/if}
 	<section class="section" aria-label="标签">
 		<h3>标签</h3>
 		<TagTable rows={tagRows(book)} saveable />
 	</section>
-	{#if detail?.id === book.id && detail.summary}<p class="summary">{detail.summary}</p>{/if}
+	{#if detail?.id === book.id && detail.summary}<p class="summary wrap-any tight">{detail.summary}</p>{/if}
 	<div class="secondary-actions">
 		{#if !missing}
 			<a href={downloadUrl(book.id)} download>下载</a>
@@ -188,13 +188,6 @@
 		box-shadow: -16px 0 40px rgb(0 0 0 / 0.35);
 	}
 
-	.scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 19;
-		background: rgb(0 0 0 / 0.45);
-	}
-
 	@media (min-width: 600px) {
 		.scrim {
 			display: none;
@@ -216,13 +209,6 @@
 		width: 100px;
 	}
 
-	.cover img {
-		display: block;
-		width: 100%;
-		border-radius: 6px;
-		background: var(--chip);
-	}
-
 	.info {
 		min-width: 0;
 		flex: 1;
@@ -235,7 +221,6 @@
 		margin: 0;
 		font-size: 1rem;
 		line-height: 1.4;
-		overflow-wrap: anywhere;
 	}
 
 	.meta {
@@ -253,17 +238,11 @@
 	}
 
 	.primary {
+		justify-content: center;
 		padding: 0.55rem 0.9rem;
-		border: 1px solid var(--accent);
 		border-radius: 8px;
-		background: var(--accent);
-		color: var(--on-accent);
-		font: inherit;
-		text-decoration: none;
 		white-space: nowrap;
-		cursor: pointer;
 		font-weight: 600;
-		text-align: center;
 	}
 
 	.reading-links a,
@@ -289,12 +268,8 @@
 
 	.reading-state :global(.finished-button) {
 		padding: 0.35rem 0;
-		border: none;
-		background: none;
 		color: var(--muted);
-		font: inherit;
 		font-size: 0.85rem;
-		cursor: pointer;
 	}
 
 	.reading-state :global(.finished-button.on) {
@@ -319,15 +294,11 @@
 	}
 
 	.summary {
-		margin: 0;
 		line-height: 1.7;
 		white-space: pre-wrap;
-		overflow-wrap: anywhere;
 	}
 
 	.error {
-		margin: 0;
-		color: var(--danger);
 		font-size: 0.85rem;
 	}
 </style>

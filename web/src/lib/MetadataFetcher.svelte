@@ -49,12 +49,12 @@
 </script>
 
 <div class="fetcher">
-	<button class="toggle" aria-expanded={open} onclick={() => (open = !open)}>获取元数据</button>
+	<button class="btn sm" aria-expanded={open} onclick={() => (open = !open)}>获取元数据</button>
 	{#if open}
-		<div class="panel">
+		<div class="panel surface-box">
 			<div class="buttons">
 				{#each providers as [provider, label] (provider)}
-					<button disabled={running !== null} onclick={() => run(provider)}>
+					<button class="btn sm" disabled={running !== null} onclick={() => run(provider)}>
 						{running === provider ? `${label}…` : label}
 					</button>
 				{/each}
@@ -62,37 +62,28 @@
 			<label>
 				<span>E-Hentai 画廊、Bangumi 或 AniList 条目地址（可选，填了就不搜索，点对应的按钮）</span>
 				<input
+					class="input-box"
 					type="url"
 					bind:value={url}
 					placeholder="https://exhentai.org/g/…/…/ 或 https://bgm.tv/subject/…"
 					autocomplete="off"
 				/>
 			</label>
-			{#if result}<p class="result" role="status">{result}</p>{/if}
-			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			{#if result}<p class="result tight" role="status">{result}</p>{/if}
+			{#if error}<p class="error tight" role="alert">{error}</p>{/if}
 		</div>
 	{/if}
 </div>
 
 <style>
-	.toggle,
-	.buttons button {
-		padding: 0.4rem 0.8rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
+	.btn.sm {
 		background: var(--surface);
-		color: inherit;
-		font: inherit;
-		font-size: 0.85rem;
 	}
 
 	.panel {
 		display: grid;
 		gap: 0.6rem;
 		margin-top: 0.6rem;
-		padding: 0.75rem;
-		border-radius: 9px;
-		background: var(--surface);
 	}
 
 	.buttons {
@@ -101,7 +92,7 @@
 		gap: 0.5rem;
 	}
 
-	.buttons button {
+	.buttons .btn {
 		background: var(--raised);
 	}
 
@@ -113,24 +104,11 @@
 	}
 
 	input {
-		box-sizing: border-box;
-		width: 100%;
-		padding: 0.45rem 0.6rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--sunken);
-		color: var(--fg);
-		font: inherit;
 		font-size: 0.85rem;
 	}
 
 	.result,
 	.error {
-		margin: 0;
 		font-size: 0.82rem;
-	}
-
-	.error {
-		color: var(--danger);
 	}
 </style>

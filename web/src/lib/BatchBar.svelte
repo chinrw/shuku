@@ -82,6 +82,18 @@
 	}
 </script>
 
+{#snippet shelfSelect(label: string, aria: string, value: string, pick: (next: string) => void)}
+	<label>
+		{label}
+		<select class="input-box" {value} onchange={(e) => pick(e.currentTarget.value)} aria-label={aria}>
+			<option value="">不修改</option>
+			{#each choices as category (category.id)}
+				<option value={String(category.id)}>{category.name}</option>
+			{/each}
+		</select>
+	</label>
+{/snippet}
+
 <form class="bar" bind:clientHeight={height} onsubmit={run} aria-label="批量操作">
 	<div class="fields">
 		<fieldset>
@@ -89,42 +101,26 @@
 			<div class="pair">
 				<label>
 					添加
-					<input bind:value={addTags} placeholder="标签，逗号分隔" aria-label="加的标签" />
+					<input class="input-box" bind:value={addTags} placeholder="标签，逗号分隔" aria-label="加的标签" />
 				</label>
 				<label>
 					移除
-					<input bind:value={removeTags} placeholder="标签，逗号分隔" aria-label="去掉的标签" />
+					<input class="input-box" bind:value={removeTags} placeholder="标签，逗号分隔" aria-label="去掉的标签" />
 				</label>
 			</div>
 		</fieldset>
 		<fieldset>
 			<legend>分类调整</legend>
 			<div class="pair">
-				<label>
-					加入
-					<select bind:value={addTo} aria-label="加入分类">
-						<option value="">不修改</option>
-						{#each choices as category (category.id)}
-							<option value={String(category.id)}>{category.name}</option>
-						{/each}
-					</select>
-				</label>
-				<label>
-					移出
-					<select bind:value={removeFrom} aria-label="移出分类">
-						<option value="">不修改</option>
-						{#each choices as category (category.id)}
-							<option value={String(category.id)}>{category.name}</option>
-						{/each}
-					</select>
-				</label>
+				{@render shelfSelect('加入', '加入分类', addTo, (v) => (addTo = v))}
+				{@render shelfSelect('移出', '移出分类', removeFrom, (v) => (removeFrom = v))}
 			</div>
 		</fieldset>
 		<fieldset>
 			<legend>阅读状态</legend>
 			<label>
 				读完标记
-				<select bind:value={finished} aria-label="读完标记">
+				<select class="input-box" bind:value={finished} aria-label="读完标记">
 					<option value="">不修改</option>
 					<option value="true">标记读完</option>
 					<option value="false">取消读完</option>
@@ -139,11 +135,11 @@
 			全部 {total} 本搜索结果
 		</label>
 		<div class="actions">
-			<button type="button" class="plain" onclick={oncancel}>取消</button>
-			<button class="primary" disabled={!ready || busy}>{busy ? '正在改…' : `应用到 ${count} 本`}</button>
+			<button type="button" class="btn-reset plain" onclick={oncancel}>取消</button>
+			<button class="btn primary" disabled={!ready || busy}>{busy ? '正在改…' : `应用到 ${count} 本`}</button>
 		</div>
 	</div>
-	{#if error}<p class="error" role="alert">{error}</p>{/if}
+	{#if error}<p class="error tight" role="alert">{error}</p>{/if}
 </form>
 
 <style>
@@ -186,11 +182,7 @@
 
 	.plain {
 		padding: 0.4rem;
-		border: none;
-		background: none;
 		color: var(--link);
-		font: inherit;
-		cursor: pointer;
 	}
 
 	.fields {
@@ -236,38 +228,18 @@
 		margin-left: auto;
 	}
 
-	.fields input,
-	.fields select {
-		width: 100%;
-		min-width: 0;
+	.fields :global(.input-box) {
 		height: 2.25rem;
 		padding: 0 0.6rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
 		background: var(--bg);
-		color: inherit;
-		font: inherit;
 	}
 
 	.primary {
 		height: 2.25rem;
 		padding: 0 1rem;
-		border: 1px solid var(--accent);
-		border-radius: 6px;
-		background: var(--accent);
-		color: var(--on-accent);
-		font: inherit;
-		cursor: pointer;
-	}
-
-	.primary:disabled {
-		opacity: 0.5;
-		cursor: default;
 	}
 
 	.error {
-		margin: 0;
-		color: var(--danger);
 		font-size: 0.85rem;
 		text-align: center;
 	}

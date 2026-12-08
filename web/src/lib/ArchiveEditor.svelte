@@ -59,47 +59,43 @@
 	}
 </script>
 
-<form class="editor" onsubmit={save}>
+<form class="editor surface-box" onsubmit={save}>
 	<!-- 保存期间锁住输入：请求发出后再改的内容不会被提交，保存完表单就收起了。 -->
 	<fieldset disabled={saving}>
 		<label>
 			<span>标题</span>
-			<input bind:value={title} required maxlength="1000" />
+			<input class="input-box" bind:value={title} required maxlength="1000" />
 		</label>
 		<label>
 			<span>标签</span>
-			<textarea bind:value={tags} rows="5" spellcheck="false"></textarea>
-			<small>用英文逗号分隔，带命名空间的写成 artist:某某。</small>
+			<textarea class="input-box" bind:value={tags} rows="5" spellcheck="false"></textarea>
+			<small class="wrap-any">用英文逗号分隔，带命名空间的写成 artist:某某。</small>
 		</label>
 		<label>
 			<span>来源</span>
-			<input bind:value={source} inputmode="url" spellcheck="false" placeholder="没有" />
+			<input class="input-box" bind:value={source} inputmode="url" spellcheck="false" placeholder="没有" />
 		</label>
 		<label>
 			<span>简介</span>
-			<textarea bind:value={summary} rows="4"></textarea>
+			<textarea class="input-box" bind:value={summary} rows="4"></textarea>
 		</label>
-		<p class="path">文件：{book.path}</p>
-		{#if error}<p class="error" role="alert">没有保存：{error}</p>{/if}
+		<p class="path wrap-any">文件：{book.path}</p>
+		{#if error}<p class="error tight" role="alert">没有保存：{error}</p>{/if}
 	</fieldset>
 	<div class="buttons">
-		<button class="primary" disabled={saving || !title.trim()}>保存</button>
-		<button type="button" onclick={oncancel} disabled={saving}>取消</button>
+		<button class="btn primary" disabled={saving || !title.trim()}>保存</button>
+		<button class="btn" type="button" onclick={oncancel} disabled={saving}>取消</button>
 	</div>
 </form>
 
 <style>
-	.editor {
-		display: grid;
-		gap: 0.75rem;
-		padding: 0.75rem;
-		border-radius: 9px;
-		background: var(--surface);
-	}
-
+	.editor,
 	fieldset {
 		display: grid;
 		gap: 0.75rem;
+	}
+
+	fieldset {
 		min-width: 0;
 		margin: 0;
 		padding: 0;
@@ -116,18 +112,6 @@
 		font-size: 0.8rem;
 	}
 
-	input,
-	textarea {
-		width: 100%;
-		box-sizing: border-box;
-		padding: 0.45rem 0.6rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--sunken);
-		color: inherit;
-		font: inherit;
-	}
-
 	textarea {
 		resize: vertical;
 		line-height: 1.5;
@@ -138,36 +122,10 @@
 		margin: 0;
 		color: var(--faint);
 		font-size: 0.78rem;
-		overflow-wrap: anywhere;
-	}
-
-	.error {
-		margin: 0;
 	}
 
 	.buttons {
 		display: flex;
 		gap: 0.5rem;
-	}
-
-	button {
-		padding: 0.5rem 0.9rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--surface);
-		color: inherit;
-		font: inherit;
-		cursor: pointer;
-	}
-
-	button.primary {
-		border-color: var(--accent);
-		background: var(--accent);
-		color: var(--on-accent);
-	}
-
-	button:disabled {
-		opacity: 0.6;
-		cursor: default;
 	}
 </style>

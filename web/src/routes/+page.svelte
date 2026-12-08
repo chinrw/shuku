@@ -13,6 +13,7 @@
 		type TagCount
 	} from '#lib/api.ts';
 	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState, snapshot } from '$app/navigation';
+	import { clearLibraryCache, updateCachedCategories } from './+page';
 	import { page as route } from '$app/state';
 	import { serverListHref } from '#lib/nativeApp.ts';
 	import BatchBar from '#lib/BatchBar.svelte';
@@ -56,18 +57,19 @@
 	let query = $derived(data.q);
 	let pages = $derived(pageCount(data.result?.total ?? 0, data.pageSize));
 
-	// 当前搜索条件的第几页，其余条件不变。
-	function pageHref(page: number) {
-		return libraryHref({
+	const hrefWith = (patch: Partial<Parameters<typeof libraryHref>[0]>) =>
+		libraryHref({
 			q: data.q,
 			sort: data.sort,
 			order: data.order,
 			category: data.category,
 			filter: data.filter,
 			tags: data.tags,
-			page
+			...patch
 		});
-	}
+
+	// 当前搜索条件的第几页，其余条件不变。
+	const pageHref = (page: number) => hrefWith({ page });
 
 	// 换排序方式时方向回到它的默认方向。换排序或方向时这台设备记住它，下次打开书库照样用。
 	function navigate(q: string, sort: Sort, order: Order | null = sort === data.sort ? data.order : null) {
@@ -76,9 +78,7 @@
 			prefs.order = order;
 			prefs.save();
 		}
-		goto(
-			libraryHref({ q, sort, order, category: data.category, filter: data.filter, tags: data.tags })
-		);
+		goto(hrefWith({ q, sort, order }));
 	}
 
 	let order = $derived(data.order ?? defaultOrder(data.sort));
@@ -125,6 +125,7 @@
 		clearTimeout(reloadTimer);
 		clearTimeout(hoverTimer);
 		prefs.ungroupForBatch = false;
+		clearLibraryCache();
 	});
 
 	// 系列合并着时先等展开后的列表回来再进入批量模式，否则卡片和总数都还是合并的。
@@ -161,11 +162,15 @@
 		}
 		// 批量改过的书，书签和分类勾选以重新加载的数据为准。
 		forgetMembers();
+		clearLibraryCache();
 		refreshAll();
 		// 只改了分类时不动已经排着的刷新，它可能是上一批改标签留下的。
 		if (delayed) {
 			clearTimeout(reloadTimer);
-			reloadTimer = setTimeout(refreshAll, SNAPSHOT_DELAY);
+			reloadTimer = setTimeout(() => {
+				clearLibraryCache();
+				refreshAll();
+			}, SNAPSHOT_DELAY);
 		}
 	}
 
@@ -261,42 +266,19 @@
 	}
 
 	// 和 LRR 首页一样，搜索框下面是用户自己的分类，再点一次取消筛选。
-	function categoryHref(id: number) {
-		return libraryHref({
-			q: data.q,
-			sort: data.sort,
-			order: data.order,
-			category: data.category === id ? null : id,
-			filter: data.filter,
-			tags: data.tags
-		});
-	}
+	const categoryHref = (id: number) => hrefWith({ category: data.category === id ? null : id });
 
 	// “新书”筛选，再点一次取消。
-	function filterHref(filter: UrlFilter) {
-		return libraryHref({
-			q: data.q,
-			sort: data.sort,
-			order: data.order,
-			category: data.category,
-			filter: data.filter === filter ? null : filter,
-			tags: data.tags
-		});
-	}
+	const filterHref = (filter: UrlFilter) =>
+		hrefWith({ filter: data.filter === filter ? null : filter });
 
 	// 收藏的标签可以选好几个，选中的都要有（交集），再点一次取消这一个。
-	function tagHref(tag: string) {
-		return libraryHref({
-			q: data.q,
-			sort: data.sort,
-			order: data.order,
-			category: data.category,
-			filter: data.filter,
+	const tagHref = (tag: string) =>
+		hrefWith({
 			tags: data.tags.includes(tag)
 				? data.tags.filter((other) => other !== tag)
 				: [...data.tags, tag]
 		});
-	}
 
 	const pinnedTags = savedTagStore();
 
@@ -329,6 +311,7 @@
 			// 正在按这个分类筛选时回到不筛选。悬停时可能已经预加载了删除前的数据，
 			// 换完地址再让 load 重新跑一遍，分类列表和结果都以删除后的为准。
 			if (data.category === category.id) await goto(categoryHref(category.id));
+			clearLibraryCache();
 			await refreshAll();
 		} catch (cause) {
 			editError = `没有删除：${cause instanceof ApiError ? cause.message : String(cause)}`;
@@ -370,6 +353,7 @@
 	// 分类按钮和抽屉共用。抽屉里新建分类或改了成员后重新取一次带本数的列表，
 	// 按钮跟着变；换一次搜索又回到这一页加载的数据。
 	let categoryList = $derived(data.categories);
+	$effect(() => updateCachedCategories(categoryList));
 
 	// LRR 查重插件标记的疑似重复是待处理的问题，放在控制台里，不当书架显示。
 	let shelves = $derived(categoryList.filter((category) => !category.duplicates));
@@ -398,6 +382,7 @@
 	function toggleHideFinished() {
 		prefs.hideFinished = !prefs.hideFinished;
 		prefs.save();
+		clearLibraryCache();
 		refreshAll();
 	}
 
@@ -421,6 +406,7 @@
 	function changePageSize(size: PageSize) {
 		prefs.pageSize = size;
 		prefs.save();
+		clearLibraryCache();
 		goto(pageHref(1), { refreshAll: true });
 	}
 
@@ -579,13 +565,13 @@
 	});
 </script>
 
-<header>
+<header class="frost">
 	{#if serverList}
 		<a class="brand" href={serverList} title="切换服务器">{data.libraryName}</a>
 	{:else}
 		<a class="brand" href="/" onclick={() => (query = '')}>{data.libraryName}</a>
 	{/if}
-	<form onsubmit={submit} role="search">
+	<form class="search" onsubmit={submit} role="search">
 		<Icon name="search" size={16} />
 		<input
 			type="search"
@@ -605,7 +591,7 @@
 			aria-activedescendant={active >= 0 ? `suggestion-${active}` : undefined}
 		/>
 		{#if suggestions.length > 0}
-			<ul id="tag-suggestions" class="suggestions" role="listbox">
+			<ul id="tag-suggestions" class="suggestions popover-box" role="listbox">
 				{#each suggestions as suggestion, index (suggestion.tag)}
 					{@const tag = splitTag(suggestion.tag)}
 					<!-- 按下时阻止默认动作，输入框不失焦，列表不会先关掉；松开后的 click 才选中。
@@ -614,6 +600,7 @@
 					<!-- svelte-ignore a11y_click_events_have_key_events -->
 					<li
 						id="suggestion-{index}"
+						class="wrap-any"
 						role="option"
 						aria-selected={index === active}
 						class:active={index === active}
@@ -626,7 +613,7 @@
 									>{tag.namespace}:</span
 								>{/if}{tag.value}
 						</span>
-						<span class="count">{suggestion.count}</span>
+						<span class="count tabular">{suggestion.count}</span>
 					</li>
 				{/each}
 			</ul>
@@ -649,7 +636,7 @@
 		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多 ·</span>{/if}
 		<!-- 批量操作时始终展开各卷，不能切回合并。 -->
 		{#if !selecting && items.some((item) => item.series)}
-			<button class="link" onclick={toggleSeries}
+			<button class="btn-reset link" onclick={toggleSeries}
 				>{data.group ? '系列已合并，展开各卷' : '按系列合并'}</button
 			>
 		{/if}
@@ -737,6 +724,7 @@
 	<!-- 输入时提示书库里已有的标签，选中就收藏，不用先打开一本书。 -->
 	<form class="add-tag" onsubmit={(event) => event.preventDefault()}>
 		<input
+			class="input-box"
 			bind:value={newTag}
 			oninput={suggestPinned}
 			placeholder="收藏标签…"
@@ -746,12 +734,12 @@
 			spellcheck="false"
 		/>
 		{#if pinChoices.length > 0}
-			<ul class="suggestions">
+			<ul class="suggestions popover-box">
 				{#each pinChoices as choice (choice.tag)}
 					<li>
-						<button type="button" onclick={() => pinTag(choice.tag)}>
+						<button class="btn-reset" type="button" onclick={() => pinTag(choice.tag)}>
 							<span class={namespaceClass(splitTag(choice.tag).namespace)}>{choice.tag}</span>
-							<span class="count">{choice.count}</span>
+							<span class="count tabular">{choice.count}</span>
 						</button>
 					</li>
 				{/each}
@@ -836,12 +824,12 @@
 				{#if series}
 					<a class="title" href="/s/{series.id}" title={series.name}>{series.name}</a>
 				{:else}
-					<button class="title" onclick={() => openDrawer(item)} title={item.title}>{item.title}</button>
+					<button class="btn-reset title clamp-2" onclick={() => openDrawer(item)} title={item.title}>{item.title}</button>
 				{/if}
 				<a
-					class="cover"
+					class="cover cover-box outlined"
 					class:stack={series}
-					class:selected={drawer?.id === item.id}
+					class:is-active={drawer?.id === item.id}
 					aria-label={series ? `查看系列 ${series.name}` : `阅读 ${item.title}`}
 					data-sveltekit-preload-data={series ? undefined : 'off'}
 					href={series ? `/s/${series.id}` : `/a/${item.id}/read`}>
@@ -851,14 +839,14 @@
 					<span class="badge pages">{series ? `${series.volumes} 卷` : `${item.page_count}P`}</span>
 					{#if !series && item.progress && item.page_count > 0}
 						<div
-							class="progress"
+							class="cover-progress"
 							style:width="{((item.progress.page + 1) / item.page_count) * 100}%"
 						></div>
 					{/if}
 				</a>
 				{#if item.tags.length > 0}
 					<button
-						class="tags"
+						class="btn-reset tags"
 						aria-label="查看全部标签"
 						aria-expanded={tagView?.item.id === item.id}
 						onpointerdown={(event) => (tagPointer = event.pointerType)}
@@ -884,26 +872,27 @@
 			{@const series = seriesOf(item)}
 			{@const href = series ? `/s/${series.id}` : `/a/${item.id}/read`}
 			{@const read = item.progress ? item.progress.page + 1 : 0}
+			{@const author = byline(item.tags)}
 			<article class="row" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
-				<a class="thumb" data-sveltekit-preload-data={series ? undefined : 'off'} {href} aria-label="阅读 {series?.name ?? item.title}">
+				<a class="thumb cover-box" data-sveltekit-preload-data={series ? undefined : 'off'} {href} aria-label="阅读 {series?.name ?? item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
 				</a>
 				<div class="main">
 					{#if series}
-						<a class="title" {href}>{series.name}</a>
+						<a class="title trunc" {href}>{series.name}</a>
 					{:else}
-						<button class="title" onclick={() => openDrawer(item)}>{item.title}</button>
+						<button class="btn-reset title trunc" onclick={() => openDrawer(item)}>{item.title}</button>
 					{/if}
-					{#if byline(item.tags)}<span class="byline">{byline(item.tags)}</span>{/if}
+					{#if author}<span class="byline trunc">{author}</span>{/if}
 				</div>
 				<div class="chips">
 					{#each rowTags(item.tags, 4) as tag, index (index)}
-						<span class="chip {namespaceClass(tag.namespace)}">{tag.text}</span>
+						<span class="chip chip-pill trunc {namespaceClass(tag.namespace)}">{tag.text}</span>
 					{/each}
 				</div>
-				<span class="pages">{series ? `${series.volumes} 卷` : `${item.page_count} 页`}</span>
-				<span class="added">{formatDate(item.date_added)}</span>
-				<span class="reading">
+				<span class="pages tabular">{series ? `${series.volumes} 卷` : `${item.page_count} 页`}</span>
+				<span class="added tabular">{formatDate(item.date_added)}</span>
+				<span class="reading tabular">
 					{#if !series}
 						<span class="track"
 							><span
@@ -1013,8 +1002,6 @@
 		padding: 0.6rem 1rem;
 		padding-top: max(0.6rem, env(safe-area-inset-top));
 		background: color-mix(in srgb, var(--bg) 92%, transparent);
-		backdrop-filter: blur(8px);
-		-webkit-backdrop-filter: blur(8px);
 		border-bottom: 1px solid var(--border);
 	}
 
@@ -1037,7 +1024,7 @@
 		text-decoration: none;
 	}
 
-	form {
+	.search {
 		position: relative;
 		flex: 1;
 		display: flex;
@@ -1053,7 +1040,7 @@
 		color: var(--muted);
 	}
 
-	input {
+	.search input {
 		flex: 1;
 		min-width: 0;
 		border: none;
@@ -1104,7 +1091,7 @@
 
 	/* 手机上搜索框单独占一行，品牌和控制台入口在上面一行。 */
 	@media (max-width: 599px) {
-		form {
+		.search {
 			order: 3;
 			flex-basis: 100%;
 			max-width: none;
@@ -1120,10 +1107,6 @@
 		margin: 0;
 		padding: 0.25rem 0;
 		list-style: none;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--raised);
-		box-shadow: 0 6px 18px rgb(0 0 0 / 0.25);
 		color: var(--fg);
 	}
 
@@ -1133,7 +1116,6 @@
 		gap: 0.75rem;
 		padding: 0.35rem 0.7rem;
 		cursor: pointer;
-		overflow-wrap: anywhere;
 	}
 
 	.suggestions li.active,
@@ -1149,7 +1131,6 @@
 		flex: none;
 		color: var(--faint);
 		font-size: 0.8rem;
-		font-variant-numeric: tabular-nums;
 	}
 
 	/* 放不下时换行。手机上原来是一排横向滑动，最右边的“编辑”和“隐藏读完的”要滑到头才看得见。 */
@@ -1230,24 +1211,15 @@
 		color: var(--danger);
 	}
 
-	/* 顶栏搜索框的 form 样式（边框、底色、固定高度）在这里不要。 */
 	.add-tag {
 		position: relative;
-		display: block;
 		width: min(20rem, calc(100% - 2rem));
-		height: auto;
 		margin: 0.4rem 1rem 0;
-		padding: 0;
-		border: none;
-		background: none;
 	}
 
 	.add-tag input {
-		width: 100%;
 		height: 2rem;
 		padding: 0 0.6rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
 		background: var(--surface);
 		color: var(--fg);
 	}
@@ -1258,12 +1230,7 @@
 		gap: 0.75rem;
 		width: 100%;
 		padding: 0.35rem 0.7rem;
-		border: none;
-		background: none;
-		color: inherit;
-		font: inherit;
 		text-align: left;
-		cursor: pointer;
 	}
 
 	.add-tag .suggestions button:hover {
@@ -1350,12 +1317,7 @@
 	}
 
 	.status .link {
-		padding: 0;
-		border: 0;
-		background: none;
 		color: var(--link);
-		font: inherit;
-		cursor: pointer;
 	}
 
 	.grid {
@@ -1385,16 +1347,6 @@
 		text-decoration: none;
 	}
 
-	/* 标题是按钮（打开详情抽屉），去掉按钮自带的样式，看起来和原来的链接一样。 */
-	button.title {
-		padding: 0;
-		border: none;
-		background: none;
-		color: inherit;
-		font: inherit;
-		cursor: pointer;
-	}
-
 	button.title:hover {
 		color: var(--link);
 	}
@@ -1406,28 +1358,11 @@
 		font-weight: 600;
 		line-height: 1.25;
 		text-align: center;
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
 	}
 
 	.cover {
-		display: block;
-		position: relative;
 		aspect-ratio: 5 / 7;
-		overflow: hidden;
-		border-radius: 6px;
-		background: var(--chip);
-		outline: 2px solid transparent;
-		outline-offset: 2px;
 		transition: outline-color 200ms ease;
-	}
-
-	/* 详情抽屉里正在看的那本。 */
-	.cover.selected {
-		outline-color: var(--accent);
 	}
 
 	.tags {
@@ -1435,11 +1370,7 @@
 		display: flex;
 		align-items: flex-start;
 		-webkit-tap-highlight-color: transparent;
-		padding: 0;
-		border: none;
-		background: none;
 		text-align: left;
-		cursor: pointer;
 	}
 
 	.tags:hover :global(.tagline),
@@ -1456,11 +1387,7 @@
 	}
 
 	.cover img {
-		display: block;
-		width: 100%;
 		height: 100%;
-		object-fit: cover;
-		object-position: center top;
 	}
 
 	/* 系列卡的封面后面错开两层，看起来是一叠书。 */
@@ -1498,14 +1425,6 @@
 		bottom: 0.45rem;
 		background: rgb(0 0 0 / 0.6);
 		color: #eee;
-	}
-
-	.progress {
-		position: absolute;
-		left: 0;
-		bottom: 0;
-		height: 4px;
-		background: var(--accent);
 	}
 
 	.list {
@@ -1567,16 +1486,8 @@
 	.thumb {
 		grid-area: thumb;
 		align-self: start;
-	}
-
-	.thumb img {
-		display: block;
 		width: 44px;
-		aspect-ratio: 5 / 7;
-		object-fit: cover;
-		object-position: center top;
 		border-radius: 4px;
-		background: var(--chip);
 	}
 
 	.main {
@@ -1588,21 +1499,15 @@
 	}
 
 	.main .title {
-		overflow: hidden;
 		font-weight: 600;
 		line-height: 1.35;
 		text-align: left;
 		text-decoration: none;
-		white-space: nowrap;
-		text-overflow: ellipsis;
 	}
 
 	.byline {
-		overflow: hidden;
 		color: var(--artist);
 		font-size: 0.75rem;
-		white-space: nowrap;
-		text-overflow: ellipsis;
 	}
 
 	/* 只显示一行：放不下的标签换到被藏起来的第二行，不切掉半个；单个太长的标签用省略号。 */
@@ -1619,13 +1524,7 @@
 	.chips .chip {
 		flex: 0 1 auto;
 		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 		padding: 0 0.35rem;
-		border: 1px solid var(--chip-border);
-		border-radius: 5px;
-		background: var(--chip);
 		font-size: 0.7rem;
 		line-height: 1.2rem;
 	}
@@ -1635,7 +1534,6 @@
 	.reading {
 		color: var(--muted);
 		font-size: 0.75rem;
-		font-variant-numeric: tabular-nums;
 		white-space: nowrap;
 	}
 

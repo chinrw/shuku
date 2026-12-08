@@ -35,6 +35,15 @@
 		['star', 'star（可选）'],
 		['igneous', 'igneous（可选，ExHentai 用）']
 	];
+	type EhToggle = 'exhentai' | 'use_thumbnail' | 'search_gid' | 'japanese_title' | 'extra_tags' | 'expunged';
+	const ehAdvanced: [EhToggle, string][] = [
+		['exhentai', '在 ExHentai 上搜索'],
+		['use_thumbnail', '先用封面图搜索'],
+		['search_gid', '标题里有 [画廊 ID] 时先按 ID 搜索'],
+		['japanese_title', '有日文标题时用日文标题'],
+		['extra_tags', '另加上传者和发布时间标签'],
+		['expunged', '也搜索已删除的画廊']
+	];
 
 	const onOff = (value: boolean) => (value ? '开' : '关');
 
@@ -187,12 +196,9 @@
 			</div>
 			<details class="adm-advanced">
 				<summary>高级</summary>
-				<Check bind:checked={form.ehentai.exhentai} label="在 ExHentai 上搜索" />
-				<Check bind:checked={form.ehentai.use_thumbnail} label="先用封面图搜索" />
-				<Check bind:checked={form.ehentai.search_gid} label="标题里有 [画廊 ID] 时先按 ID 搜索" />
-				<Check bind:checked={form.ehentai.japanese_title} label="有日文标题时用日文标题" />
-				<Check bind:checked={form.ehentai.extra_tags} label="另加上传者和发布时间标签" />
-				<Check bind:checked={form.ehentai.expunged} label="也搜索已删除的画廊" />
+				{#each ehAdvanced as [key, label] (key)}
+					<Check bind:checked={form.ehentai[key]} {label} />
+				{/each}
 				<Setting label="搜索限定语言" id="eh-language" help="例如 chinese，留空不限。">
 					<input id="eh-language" class="adm-input" bind:value={form.ehentai.language} spellcheck="false" />
 				</Setting>

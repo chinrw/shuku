@@ -35,7 +35,7 @@
 	<title>{data.series.name} · Shuku</title>
 </svelte:head>
 
-<nav>
+<nav class="back-nav">
 	<a class="icon-button" href="/" onclick={back} aria-label="返回书库"><Icon name="back" /></a>
 </nav>
 <main>
@@ -43,7 +43,7 @@
 		<h1>{data.series.name}</h1>
 		<p class="meta">共 {volumes.length} 卷{#if finished}，读完 {finished} 卷{/if}</p>
 		{#if resume}
-			<a class="primary" data-sveltekit-preload-data="off" href="/a/{resume.id}/read">
+			<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{resume.id}/read">
 				{resume.progress ? '继续阅读' : '开始阅读'} · {label(resume)}
 			</a>
 		{/if}
@@ -53,10 +53,10 @@
 			{@const page = item.progress?.page ?? -1}
 			<li>
 				<a class="volume" data-sveltekit-preload-data="off" href="/a/{item.id}/read" title={item.title}>
-					<span class="cover" class:current={item.id === resume?.id}>
+					<span class="cover-box outlined" class:is-active={item.id === resume?.id}>
 						<img src={item.cover_url} alt="" loading="lazy" />
 						{#if item.progress && item.page_count > 0}
-							<span class="progress" style:width="{((page + 1) / item.page_count) * 100}%"></span>
+							<span class="cover-progress" style:width="{((page + 1) / item.page_count) * 100}%"></span>
 						{/if}
 					</span>
 					<span class="label">{label(item)}</span>
@@ -71,11 +71,6 @@
 </main>
 
 <style>
-	nav {
-		padding: 0.6rem 1rem 0;
-		padding-top: max(0.6rem, env(safe-area-inset-top));
-	}
-
 	main {
 		max-width: 64rem;
 		margin: 0 auto;
@@ -96,12 +91,6 @@
 	}
 
 	.primary {
-		display: inline-block;
-		padding: 0.5rem 0.9rem;
-		border-radius: 6px;
-		background: var(--accent);
-		color: var(--on-accent);
-		text-decoration: none;
 		font-size: 0.9rem;
 	}
 
@@ -126,38 +115,6 @@
 		gap: 0.3rem;
 		text-decoration: none;
 		font-size: 0.85rem;
-	}
-
-	.cover {
-		position: relative;
-		display: block;
-		overflow: hidden;
-		border-radius: 6px;
-		background: var(--chip);
-		outline: 2px solid transparent;
-		outline-offset: 2px;
-		transition: outline-color 0.15s;
-	}
-
-	/* 接下来该读的那一卷描一圈强调色。 */
-	.cover.current {
-		outline-color: var(--accent);
-	}
-
-	.cover img {
-		display: block;
-		width: 100%;
-		aspect-ratio: 5 / 7;
-		object-fit: cover;
-		object-position: center top;
-	}
-
-	.progress {
-		position: absolute;
-		left: 0;
-		bottom: 0;
-		height: 4px;
-		background: var(--accent);
 	}
 
 	.label {
