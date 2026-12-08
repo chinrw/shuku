@@ -108,5 +108,6 @@ pub fn lrr_pending(lrr_id: &str, progress: Option<(u32, i64)>) -> LrrPending {
         progress,
         categories: vec![],
         tankoubons: vec![],
+        max_page: None,
     }
 }

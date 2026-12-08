@@ -53,7 +53,7 @@ pub struct LrrArchive {
 }
 
 /// 导入时还没扫描到的归档，扫描新增它时由 [`crate::Writer::apply_lrr_pending`] 套用。
-/// 用 postcard 按字段顺序编码存进数据库，改字段要加迁移重写或清空 `lrr_pending` 表。
+/// 用 postcard 按字段顺序编码存进数据库；末尾可选扩展字段需在读取端兼容旧编码或加迁移。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LrrPending {
     pub archive: LrrArchive,
@@ -63,6 +63,9 @@ pub struct LrrPending {
     pub categories: Vec<String>,
     /// 所属 Tankoubon 的 LRR ID 和在其中的位置。
     pub tankoubons: Vec<(String, u32)>,
+    /// 同路径多条 LRR 记录中见过的最高页码（从 0 开始），用于在重读回前页时保留已读完状态。
+    #[serde(default)]
+    pub max_page: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

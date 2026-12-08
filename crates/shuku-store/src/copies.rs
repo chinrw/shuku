@@ -136,8 +136,6 @@ impl Writer<'_> {
              SELECT category_id, ?1 FROM category_archive WHERE archive_id=?2 ON CONFLICT DO NOTHING",
             "INSERT INTO tankoubon_archive (tankoubon_id, archive_id, position)
              SELECT tankoubon_id, ?1, position FROM tankoubon_archive WHERE archive_id=?2 ON CONFLICT DO NOTHING",
-            "INSERT INTO metadata_queue (archive_id, provider)
-             SELECT ?1, provider FROM metadata_queue WHERE archive_id=?2 ON CONFLICT DO NOTHING",
             "INSERT INTO metadata_candidate (archive_id, provider, found, fetched_at)
              SELECT ?1, provider, found, fetched_at FROM metadata_candidate WHERE archive_id=?2
              ON CONFLICT(archive_id, provider) DO UPDATE SET
@@ -154,6 +152,16 @@ impl Writer<'_> {
             "UPDATE archive_redirect SET archive_id=?1 WHERE archive_id=?2",
         ] {
             exec(self.connection, sql, [keep, other])?;
+        }
+        // 通过统一入队方法转移来源队列，避免裸插默认 version=0 被旧在途 worker 误消费。
+        let queued_providers: Vec<String> = query_vec(
+            self.connection,
+            "SELECT provider FROM metadata_queue WHERE archive_id=?1 ORDER BY provider",
+            [other],
+            |r| r.get(0),
+        )?;
+        for provider in queued_providers {
+            self.queue_metadata(keep, &provider)?;
         }
         exec(
             self.connection,

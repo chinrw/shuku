@@ -7,7 +7,7 @@ mod jpeg;
 
 pub use fingerprint::{
     ArchiveFingerprints, content_hash, content_hash_file, fingerprint_folder, fingerprint_zip_file,
-    page_set_signature, quick_hash, quick_hash_file, verified_page_set,
+    page_set_signature, quick_hash, quick_hash_file, verified_page_set, verified_page_set_serial,
 };
 pub use folder::{
     FolderInspection, Identity, folder_content_hash, folder_quick_hash, identity, inspect_folder,
@@ -188,7 +188,7 @@ pub fn list_pages_with_broken(path: impl AsRef<Path>) -> Result<(Vec<Page>, Vec<
 
 fn pick_named(best: &mut Option<(usize, usize)>, name: &str, wanted: &str, i: usize) {
     let base = name.rsplit('/').next().unwrap_or(name);
-    let eq = if wanted.is_ascii() {
+    let eq = if wanted.is_ascii() && base.is_ascii() {
         base.eq_ignore_ascii_case(wanted)
     } else {
         base.to_lowercase() == wanted
