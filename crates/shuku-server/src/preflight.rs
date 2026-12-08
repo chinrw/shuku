@@ -191,7 +191,9 @@ impl App {
         if before.modified != mtime || before.size != book.metadata.file_size {
             return Ok(None);
         }
-        let Some((count, digest)) = shuku_archive::verified_page_set(&path, expected)? else {
+        // 批量补算外层已有 rayon 书级并发，单本走顺序页指纹接口避免嵌套派发原生线程。
+        let Some((count, digest)) = shuku_archive::verified_page_set_serial(&path, expected)?
+        else {
             return Ok(None);
         };
         if count != book.page_count as usize || shuku_archive::identity(&path)? != before {

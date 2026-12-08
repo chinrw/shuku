@@ -325,4 +325,52 @@ mod tests {
         let s4 = db.stamp().unwrap();
         assert_ne!(s3, s4);
     }
+
+    #[test]
+    fn db_stamp_and_storage_bytes_preserve_cross_connection_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.sqlite");
+        let db = Database::open(&path).unwrap();
+        let contender = shuku_store::open_connection(&path).unwrap();
+        contender.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        // 1) 在主库 write() 持有 BEGIN IMMEDIATE 写事务期间观测 DbStamp 与 storage_bytes()，
+        // 独立连接尝试 BEGIN IMMEDIATE 必须仍报 DatabaseBusy，证明写锁未被释放。
+        db.write(|w| {
+            w.set_setting("k", &"inside")?;
+            let _ = db.stamp()?;
+            let _ = db.storage_bytes()?;
+            let err = contender
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(shuku_store::Error::from)
+                .unwrap_err();
+            assert!(err.is_busy(), "预期 SQLITE_BUSY，实际收到：{err}");
+            Ok(())
+        })
+        .unwrap();
+
+        // 2) 在外部独立连接持有 BEGIN IMMEDIATE 期间同样验证 DbStamp / storage_bytes 不破坏写锁。
+        let holder = shuku_store::open_connection(&path).unwrap();
+        let before = db.stamp().unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        holder
+            .execute(
+                "INSERT INTO setting (key, value) VALUES ('k', '\"ext\"')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        let _ = db.stamp().unwrap();
+        let _ = db.storage_bytes().unwrap();
+        let err = contender
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(shuku_store::Error::from)
+            .unwrap_err();
+        assert!(
+            err.is_busy(),
+            "外部事务期间预期 SQLITE_BUSY，实际收到：{err}"
+        );
+        holder.execute_batch("COMMIT").unwrap();
+        assert_ne!(db.stamp().unwrap(), before);
+    }
 }

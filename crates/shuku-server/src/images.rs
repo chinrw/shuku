@@ -74,6 +74,14 @@ impl ImageCache {
         }
         None
     }
+
+    #[cfg(test)]
+    fn waiter_count(&self, key: &str) -> usize {
+        // flights 表和领航者的 FlightGuard 各持有一份 Arc，多出来的即等待中的并发请求数。
+        lock(&self.flights)
+            .get(key)
+            .map_or(0, |f| Arc::strong_count(f).saturating_sub(2))
+    }
 }
 
 #[derive(Deserialize)]
@@ -276,7 +284,18 @@ fn serve_resized(
     key: &str,
     width: u32,
     thumbnail: bool,
+    read_original: impl FnMut() -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, &'static str)> {
+    serve_resized_with(app, key, width, thumbnail, read_original, resize)
+}
+
+fn serve_resized_with(
+    app: &App,
+    key: &str,
+    width: u32,
+    thumbnail: bool,
     mut read_original: impl FnMut() -> Result<Vec<u8>>,
+    mut transcode: impl FnMut(&[u8], u32) -> Result<Vec<u8>>,
 ) -> Result<(Vec<u8>, &'static str)> {
     let dir = app.0.config.data_dir.join("cache/images");
     let cache_path = dir.join(format!("{key}.jpg"));
@@ -298,7 +317,7 @@ fn serve_resized(
         if flight.is_none() {
             continue;
         }
-        let bytes = resize(&original, width)?;
+        let bytes = transcode(&original, width)?;
         fs::create_dir_all(&dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
         tmp.write_all(&bytes)?;
@@ -431,5 +450,112 @@ mod tests {
         };
         assert!(animated(&webp(0x02)) && !animated(&webp(0x10)));
         assert!(!animated(b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\0\0\0"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_cold_resize_transcodes_exactly_once() {
+        use super::{resize, serve_resized_with};
+        use crate::{App, Config};
+        use std::{
+            io::Cursor,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            time::{Duration, Instant},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        std::fs::create_dir(&config.content_dir).unwrap();
+        let app = App::open(config).await.unwrap();
+
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(600, 400))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let source = Arc::new(png.into_inner());
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let transcode_calls = Arc::new(AtomicUsize::new(0));
+        let (leader_entered_tx, leader_entered_rx) = mpsc::channel();
+        let key = "singleflight-cold-w200";
+
+        let t1 = std::thread::spawn({
+            let app = app.clone();
+            let source = source.clone();
+            let read_calls = read_calls.clone();
+            let transcode_calls = transcode_calls.clone();
+            move || {
+                serve_resized_with(
+                    &app,
+                    key,
+                    200,
+                    false,
+                    || {
+                        read_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok((*source).clone())
+                    },
+                    |bytes, w| {
+                        transcode_calls.fetch_add(1, Ordering::SeqCst);
+                        leader_entered_tx.send(()).unwrap();
+                        let started = Instant::now();
+                        while app.0.image_cache.waiter_count(key) < 1 {
+                            assert!(
+                                started.elapsed() < Duration::from_secs(5),
+                                "等待第二条并发请求进入 singleflight 超时"
+                            );
+                            std::thread::yield_now();
+                        }
+                        resize(bytes, w)
+                    },
+                )
+            }
+        });
+
+        let t2 = std::thread::spawn({
+            let app = app.clone();
+            let source = source.clone();
+            let read_calls = read_calls.clone();
+            let transcode_calls = transcode_calls.clone();
+            move || {
+                leader_entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                serve_resized_with(
+                    &app,
+                    key,
+                    200,
+                    false,
+                    || {
+                        read_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok((*source).clone())
+                    },
+                    |bytes, w| {
+                        transcode_calls.fetch_add(1, Ordering::SeqCst);
+                        resize(bytes, w)
+                    },
+                )
+            }
+        });
+
+        let (b1, m1) = t1.join().unwrap().unwrap();
+        let (b2, m2) = t2.join().unwrap().unwrap();
+        assert_eq!((m1, m2), ("image/jpeg", "image/jpeg"));
+        assert!(!b1.is_empty());
+        assert_eq!(b1, b2);
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transcode_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_dir(app.0.config.data_dir.join("cache/images"))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 }

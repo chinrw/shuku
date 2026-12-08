@@ -74,26 +74,23 @@ impl App {
         let name = provider.as_str();
         let result = match self.run_network(provider, id, None).await {
             Ok(found) => {
-                // 联网结束后重读 review 设置，并按 `(id, provider, version)` 原子条件出队并落盘，
-                // 清空再入队时旧在途任务绝不消费新条目或写入旧结果。
+                // 在同一个 SQLite 写事务内读取已提交的 review 设置并按 `(id, provider, version)` 原子条件出队落盘，
+                // 避免开启审核后在途任务绕过候选直改归档，也防止清空再入队时旧任务消费新条目。
                 self.blocking(move |app| {
-                    let review = app.metadata_settings().review(provider);
-                    let candidate_json = if review {
-                        super::edit_from(found.clone(), false, false).validate()?;
-                        Some(
-                            serde_json::to_string(&found)
-                                .map_err(|e| Error::Write(e.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
                     let (dequeued, applied) = app.write(|writer| {
                         if !writer.dequeue_metadata_version(id, name, version)? {
                             return Ok((false, false));
                         }
-                        if let Some(json) = &candidate_json {
+                        let review = writer
+                            .setting::<super::Settings>(super::SETTING_KEY)?
+                            .unwrap_or_default()
+                            .review(provider);
+                        if review {
+                            super::edit_from(found.clone(), false, false).validate()?;
+                            let json = serde_json::to_string(&found)
+                                .map_err(|e| Error::Write(e.to_string()))?;
                             writer.archive(id)?.ok_or_else(Error::not_found)?;
-                            writer.save_metadata_candidate(id, name, json, now_ms())?;
+                            writer.save_metadata_candidate(id, name, &json, now_ms())?;
                             Ok((true, false))
                         } else {
                             super::apply_in(writer, id, found)?;

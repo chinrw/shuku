@@ -326,6 +326,9 @@ async fn download_range_pixel_limit_animated_gif_and_exif() {
         .await
         .is(S::RANGE_NOT_SATISFIABLE);
     assert!(!pre_oob.headers.contains_key("content-disposition"));
+    e.gh(&uri, &[("range", "bytes=0-4, 6-9")])
+        .await
+        .is(S::RANGE_NOT_SATISFIABLE);
 
     e.rm("作品/第1卷.cbz");
     assert!(e.gs(&uri, S::NOT_FOUND).await.parse_json()["error"].is_string());
