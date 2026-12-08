@@ -261,20 +261,24 @@ fn load_snapshot(reader: &Reader, label: &str) {
     let heap = heap_bytes();
     let (library, read) = timed(|| reader.library().unwrap());
     let listing = heap_bytes() - heap;
+    let (index_dense, build_dense) = timed(|| library.build_index().unwrap());
+    let index_mib = mib((heap_bytes() - heap - listing) as f64);
+    drop(index_dense);
     let (index, build) = timed(|| Index::build(library.index_records()).unwrap());
     report(
         &format!("{label}.read_s"),
         format!("{:.2}", read.as_secs_f64()),
     );
     report(
+        &format!("{label}.build_dense_s"),
+        format!("{:.2}", build_dense.as_secs_f64()),
+    );
+    report(
         &format!("{label}.build_s"),
         format!("{:.2}", build.as_secs_f64()),
     );
     report(&format!("{label}.library_mib"), mib(listing as f64));
-    report(
-        &format!("{label}.index_mib"),
-        mib((heap_bytes() - heap - listing) as f64),
-    );
+    report(&format!("{label}.index_mib"), index_mib);
     drop(index);
 }
 
@@ -389,6 +393,24 @@ fn main() {
     evict(&path);
     let reader = Reader::open(&path).unwrap();
     load_snapshot(&reader, "cold");
+    let (_, d) = timed(|| reader.stats().unwrap());
+    report("stats_ms", format!("{:.2}", d.as_secs_f64() * 1e3));
+    for (name, dur) in [
+        (
+            "unhashed_count_us",
+            timed(|| reader.unhashed_count().unwrap()).1,
+        ),
+        (
+            "missing_hash_batch_us",
+            timed(|| reader.missing_content_hashes(0, 64).unwrap()).1,
+        ),
+        (
+            "broken_archives_us",
+            timed(|| reader.broken_archives(64).unwrap()).1,
+        ),
+    ] {
+        report(name, format!("{:.1}", dur.as_secs_f64() * 1e6));
+    }
     point_reads(&reader, archives);
     drop(reader);
 
