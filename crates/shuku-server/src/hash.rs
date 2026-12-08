@@ -1,4 +1,4 @@
-use crate::{App, Result, db, scan::unix_seconds};
+use crate::{App, Result, db};
 use shuku_store::ScanEntry;
 use std::{
     fs::File,
@@ -18,37 +18,51 @@ pub struct HashReport {
     pub failed: usize,
 }
 
+struct ComputedHash {
+    content_hash: String,
+    page_fingerprint: Option<(usize, [u8; 32], Option<i64>)>,
+}
+
 impl App {
-    /// 给还没有完整指纹的归档补算整文件 BLAKE3。逐本顺序读，不和读页争抢磁盘；
-    /// 结果经写队列合并提交，写入时再核对文件身份。调用 [`App::stop`] 后在
-    /// 当前文件算完时返回，所以可以随时中断，下次从没算过的归档继续。
+    /// 给还没有完整指纹的归档单遍补算整文件 BLAKE3 与页面指纹；结果经写队列合并提交。
+    /// 调用 [`App::stop`] 后在当前文件算完时返回，下次从未算过的归档继续。
     pub async fn hash_contents(&self) -> Result<HashReport> {
-        self.blocking(|app| app.hash_contents_blocking()).await
+        self.blocking(|app| app.hash_contents_blocking(false)).await
     }
 
-    fn hash_contents_blocking(&self) -> Result<HashReport> {
+    pub(crate) async fn hash_contents_claimed(&self) -> Result<HashReport> {
+        self.blocking(|app| app.hash_contents_blocking(true)).await
+    }
+
+    fn hash_contents_blocking(&self, claimed: bool) -> Result<HashReport> {
+        if !claimed {
+            self.tasks(|t| {
+                t.hash.pending += 1;
+                t.hash.run.running = true;
+            });
+        }
+        let _interrupted = crate::admin::FailOnUnwind::hash(self);
         let Ok(_hash) = self.0.hash_lock.lock() else {
-            self.tasks(|tasks| tasks.hash.fail(&crate::Error::Lock));
+            self.tasks(|t| t.hash.fail(&crate::Error::Lock));
             return Err(crate::Error::Lock);
         };
-        // 和扫描一样，结束状态在持有锁时写入。
-        let _interrupted = crate::admin::FailOnUnwind::hash(self);
-        let result = self.hash_pending().and_then(|pending| {
-            self.tasks(|tasks| tasks.hash.start(pending));
-            self.hash_contents_running()
+        self.tasks(|t| {
+            t.hash.run.start();
+            t.hash.total = 0;
         });
-        self.tasks(|tasks| tasks.hash.finish(&result));
+        let result = self
+            .reader()
+            .and_then(|r| Ok(r.unhashed_count()?))
+            .and_then(|pending| {
+                self.tasks(|t| t.hash.total = pending);
+                self.hash_contents_running()
+            });
+        self.tasks(|t| t.hash.finish(&result));
         result
-    }
-
-    fn hash_pending(&self) -> Result<u64> {
-        let stats = self.reader()?.stats()?;
-        Ok(stats.archives.saturating_sub(stats.hashed))
     }
 
     fn hash_contents_running(&self) -> Result<HashReport> {
         let mut report = HashReport::default();
-        // 算好的指纹交给写队列合并提交，不等它写完就算下一本；回复在这里清点。
         let (reply, replies) = mpsc::channel();
         let mut queued = 0;
         let mut after = 0;
@@ -62,10 +76,11 @@ impl App {
                 }
                 let path = self.0.config.content_dir.join(&entry.path);
                 match hash_unchanged(&path, &entry) {
-                    Ok(Some(hash)) => {
+                    Ok(Some(computed)) => {
                         self.enqueue(db::Request::ContentHash(db::HashRequest {
                             entry,
-                            hash,
+                            hash: computed.content_hash,
+                            page_fingerprint: computed.page_fingerprint,
                             reply: reply.clone(),
                         }))?;
                         queued += 1;
@@ -81,14 +96,13 @@ impl App {
                 count(&mut report, written?);
                 queued -= 1;
             }
-            self.tasks(|tasks| tasks.hash.report = report.clone());
+            self.tasks(|t| t.hash.run.report = report.clone());
         }
         drop(reply);
         for written in replies {
             count(&mut report, written?);
             queued -= 1;
         }
-        // 写队列线程退出时会丢掉没回复的请求。
         if queued > 0 {
             return Err(db::queue_stopped());
         }
@@ -108,10 +122,8 @@ fn count(report: &mut HashReport, written: bool) {
     }
 }
 
-/// 文件仍是扫描时记录的大小、修改时间和快速指纹，并且读的过程中没有变化时，返回整文件指纹。
-/// 元数据核对和两种指纹都在同一个打开的句柄上做：按路径分几次打开的话，
-/// 路径中途被原子替换成大小和修改时间都相同的另一个文件时，会把它的指纹存到这条记录上。
-fn hash_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String>> {
+/// 在同一打开的句柄上核对元数据，单遍并行算出整文件 BLAKE3 与页面指纹。
+fn hash_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<ComputedHash>> {
     if path.is_dir() {
         return hash_folder_unchanged(path, entry);
     }
@@ -123,17 +135,29 @@ fn hash_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String>> {
     let before = file.metadata()?;
     let stamp = crate::copies::file_stamp(&before)?;
     if before.len() != entry.file_size
-        || unix_seconds(before.modified()?)? != entry.mtime
+        || shuku_archive::unix_seconds(before.modified()?) != entry.mtime
         || entry.copy_stamp.is_some_and(|known| known != stamp)
     {
         return Ok(None);
     }
-    // 修改时间只记到秒，扫描后同一秒内被等长重写的文件靠大小和修改时间认不出来，
-    // 再核对快速指纹，免得把新内容的指纹写到描述旧内容的记录上。
-    if shuku_archive::quick_hash_file(&mut file)? != entry.quick_hash {
-        return Ok(None);
-    }
-    let hash = shuku_archive::content_hash_file(&mut file)?;
+    let computed = match shuku_archive::fingerprint_zip_file(&mut file, Some(&entry.quick_hash)) {
+        Ok(Some(fp)) => ComputedHash {
+            content_hash: fp.content_hash,
+            page_fingerprint: Some((fp.page_count, fp.page_signature, Some(stamp))),
+        },
+        Ok(None) => return Ok(None),
+        // ZIP 条目损坏时退回纯整文件指纹，让副本去重仍可工作。
+        Err(error) if error.is_format_error() => {
+            if shuku_archive::quick_hash_file(&mut file)? != entry.quick_hash {
+                return Ok(None);
+            }
+            ComputedHash {
+                content_hash: shuku_archive::content_hash_file(&mut file)?,
+                page_fingerprint: None,
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
     let after = file.metadata()?;
     if after.len() != before.len()
         || after.modified()? != before.modified()?
@@ -141,13 +165,10 @@ fn hash_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String>> {
     {
         return Ok(None);
     }
-    Ok(Some(hash))
+    Ok(Some(computed))
 }
 
-/// 散放图片的文件夹：没法像单个文件那样在同一个句柄上核对，就在读之前和之后各核对一次
-/// 文件夹的大小和修改时间，再核对快速指纹。期间有图片被等长替换且修改时间不变的情况认不出来，
-/// 这和扫描判断文件夹是否变过的依据一致。
-fn hash_folder_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String>> {
+fn hash_folder_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<ComputedHash>> {
     let identity = |path: &Path| -> Result<Option<(u64, i64)>> {
         match shuku_archive::identity(path) {
             Ok(identity) => Ok(Some((identity.size, identity.modified))),
@@ -156,14 +177,17 @@ fn hash_folder_unchanged(path: &Path, entry: &ScanEntry) -> Result<Option<String
         }
     };
     let before = identity(path)?;
-    if before != Some((entry.file_size, entry.mtime))
-        || shuku_archive::folder_quick_hash(path)? != entry.quick_hash
-    {
+    if before != Some((entry.file_size, entry.mtime)) {
         return Ok(None);
     }
-    let hash = shuku_archive::folder_content_hash(path)?;
+    let Some(fp) = shuku_archive::fingerprint_folder(path, Some(&entry.quick_hash))? else {
+        return Ok(None);
+    };
     if identity(path)? != before {
         return Ok(None);
     }
-    Ok(Some(hash))
+    Ok(Some(ComputedHash {
+        content_hash: fp.content_hash,
+        page_fingerprint: Some((fp.page_count, fp.page_signature, None)),
+    }))
 }

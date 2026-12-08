@@ -3,14 +3,10 @@
 //! 一批在一个事务里提交，要么全改，要么都不改。
 
 use crate::{
-    App, Error, Result,
+    App, Error, Result, ValidJson,
     edit::{ArchiveEdit, TagEdit, parse_tag},
 };
-use axum::{
-    Json, Router,
-    extract::{State, rejection::JsonRejection},
-    routing::post,
-};
+use axum::{Json, Router, extract::State, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shuku_store::Tag;
@@ -148,9 +144,8 @@ impl App {
 
 async fn batch(
     State(app): State<App>,
-    body: std::result::Result<Json<BatchBody>, JsonRejection>,
+    ValidJson(body): ValidJson<BatchBody>,
 ) -> Result<Json<Value>> {
-    let Json(body) = body.map_err(Error::bad_request)?;
     let parse = |texts: &[String]| -> Result<Vec<Tag>> {
         if texts.len() > TAG_LIMIT {
             return Err(Error::bad_request(format!("一次最多 {TAG_LIMIT} 个标签")));

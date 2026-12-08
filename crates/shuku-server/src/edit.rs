@@ -1,17 +1,9 @@
-//! 改一本书的标题、简介和标签，标签改名合并，删除记录（可以连同原文件一起删除）。
-//! 网页端、以后的内置插件和 MCP 都经过 [`App::edit_archive`] 写元数据，校验只在这里做一次。
-//! M1 没有认证，这些写操作和进度上报一样只在局域网里用。
-//!
-//! 写入提交后只安排一次延迟的快照刷新：详情直接读库，马上是新的；搜索结果和列表最多
-//! 落后一个刷新延迟。插件一次改很多本时，这些改动合并成一次重建。
+//! 单本元数据编辑、标签改名合并与记录/文件删除。
 
-use crate::{App, Error, Result, files};
+use crate::{App, Error, Result, ValidJson, ValidPath, ValidQuery, files};
 use axum::{
     Json, Router,
-    extract::{
-        Path, Query, State,
-        rejection::{JsonRejection, PathRejection, QueryRejection},
-    },
+    extract::State,
     http::StatusCode,
     routing::{get, post},
 };
@@ -20,21 +12,16 @@ use serde_json::{Value, json};
 use shuku_store::Tag;
 use std::sync::TryLockError;
 
-/// 标题的长度上限（字符数）。E-Hentai 的标题一般在 300 字以内。
-const TITLE_LIMIT: usize = 1000;
+pub(crate) const TITLE_LIMIT: usize = 1000;
 const SUMMARY_LIMIT: usize = 20_000;
-const SOURCE_LIMIT: usize = 2000;
-/// 单个标签（含命名空间）的长度上限。
+pub(crate) const SOURCE_LIMIT: usize = 2000;
 const TAG_LIMIT: usize = 500;
-/// 一次请求里最多给出的标签数，也是一次最多删除的记录数。
-const BATCH_LIMIT: usize = 1000;
+pub(crate) const BATCH_LIMIT: usize = 1000;
 
-/// 一本书的元数据改动，`None` 的字段不变。
 #[derive(Debug, Default)]
 pub(crate) struct ArchiveEdit {
     pub(crate) title: Option<String>,
     pub(crate) summary: Option<String>,
-    /// `Some(None)` 清除来源。
     pub(crate) source_url: Option<Option<String>>,
     pub(crate) tags: TagEdit,
 }
@@ -43,17 +30,24 @@ pub(crate) struct ArchiveEdit {
 pub(crate) enum TagEdit {
     #[default]
     Keep,
-    /// 整体替换全部标签，网页端的编辑表单用它。
     Replace(Vec<Tag>),
-    /// 先加后删，插件补标签时用它，不碰用户自己加的标签。
-    Merge { add: Vec<Tag>, remove: Vec<Tag> },
+    Merge {
+        add: Vec<Tag>,
+        remove: Vec<Tag>,
+    },
 }
 
 impl ArchiveEdit {
-    /// 字段要求已经去掉首尾空白，[`EditBody`] 在解析请求时做了这一步。
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(title) = &self.title {
-            valid_title(title)?;
+            if title.trim().is_empty() || title.trim() != title {
+                return Err(Error::bad_request("标题为空或带首尾空白"));
+            }
+            if title.chars().count() > TITLE_LIMIT {
+                return Err(Error::bad_request(format!(
+                    "标题不能超过 {TITLE_LIMIT} 个字"
+                )));
+            }
         }
         if let Some(summary) = &self.summary
             && summary.chars().count() > SUMMARY_LIMIT
@@ -63,7 +57,14 @@ impl ArchiveEdit {
             )));
         }
         if let Some(Some(url)) = &self.source_url {
-            valid_source(url)?;
+            if url.trim() != url || url.is_empty() || url.contains(char::is_whitespace) {
+                return Err(Error::bad_request("来源不能为空或含空白"));
+            }
+            if url.chars().count() > SOURCE_LIMIT {
+                return Err(Error::bad_request(format!(
+                    "来源不能超过 {SOURCE_LIMIT} 个字"
+                )));
+            }
         }
         match &self.tags {
             TagEdit::Keep => Ok(()),
@@ -75,8 +76,6 @@ impl ArchiveEdit {
         }
     }
 
-    /// 在调用方的事务里写入，不校验，也不安排快照刷新。扫描在自己的批次事务里
-    /// 套用插件结果时用它，之前要先调用 [`ArchiveEdit::validate`]。
     pub(crate) fn apply(&self, writer: &mut shuku_store::Writer<'_>, id: i64) -> Result<()> {
         if self.title.is_some() || self.summary.is_some() {
             writer.edit_archive(id, self.title.as_deref(), self.summary.as_deref())?;
@@ -96,11 +95,9 @@ impl ArchiveEdit {
     }
 }
 
-/// 删除一条记录的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Deletion {
     Deleted,
-    /// 文件还在内容目录里，或者无法确认它不在。删了记录，下次扫描会把它当作新书入库。
     FilePresent,
     NotFound,
 }
@@ -117,17 +114,13 @@ impl App {
             .layer(axum::middleware::from_fn(crate::admin::same_origin))
     }
 
-    /// 校验后在一个事务里写入，阻塞调用。
     pub(crate) fn edit_archive(&self, id: i64, edit: &ArchiveEdit) -> Result<()> {
         edit.validate()?;
-        self.write(|writer| edit.apply(writer, id))?;
+        self.write(|w| edit.apply(w, id))?;
         self.listing_changed();
         Ok(())
     }
 
-    /// 删除文件已经不在内容目录里的记录，阻塞调用。扫描进行中时拒绝：扫描开始时读出的
-    /// 记录可能正要被同内容的新文件认领，删掉会让那一批提交失败。持有扫描锁期间检查
-    /// 文件和删除，中间不会有扫描插进来。
     pub(crate) fn delete_missing(&self, ids: &[i64]) -> Result<Vec<Deletion>> {
         let _scan = self.scan_lock_for_delete()?;
         self.content_mounted()?;
@@ -138,10 +131,9 @@ impl App {
                 .map(|&id| {
                     Ok(match reader.archive(id)? {
                         None => Deletion::NotFound,
-                        // 读不了的目录里的文件无法确认不在，按还在处理。
                         Some(archive) => {
-                            if archive.file_paths().all(|(path, ..)| {
-                                matches!(files::try_exists(&content.join(path)), Ok(false))
+                            if archive.file_paths().all(|(p, ..)| {
+                                matches!(files::path_missing(&content.join(p)), Ok(true))
                             }) {
                                 Deletion::Deleted
                             } else {
@@ -152,11 +144,10 @@ impl App {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        // 同一个 ID 给了两次时只删一次，第二次删除会因为找不到记录让整批回滚。
         let mut deleted: Vec<i64> = ids
             .iter()
             .zip(&outcomes)
-            .filter(|(_, outcome)| **outcome == Deletion::Deleted)
+            .filter(|(_, o)| **o == Deletion::Deleted)
             .map(|(&id, _)| id)
             .collect();
         deleted.sort_unstable();
@@ -164,9 +155,9 @@ impl App {
         if deleted.is_empty() {
             return Ok(outcomes);
         }
-        self.write(|writer| {
+        self.write(|w| {
             for &id in &deleted {
-                writer.delete_archive(id)?;
+                w.delete_archive(id)?;
             }
             Ok(())
         })?;
@@ -175,7 +166,6 @@ impl App {
         Ok(outcomes)
     }
 
-    /// 内容目录在网络盘上、没挂载时看起来是空的，这时每本书都像是丢了。
     pub(crate) fn content_mounted(&self) -> Result<()> {
         if std::fs::read_dir(&self.0.config.content_dir)?
             .next()
@@ -195,9 +185,6 @@ impl App {
         }
     }
 
-    /// 从磁盘上删除原文件，再删记录，阻塞调用。文件已经不在时只删记录。先删文件：
-    /// 删完文件后记录没删掉时，它照样作为失踪记录出现在问题页上，还能再删；反过来的话，
-    /// 留下的文件下次扫描会作为新书重新入库。持有扫描锁，理由同 [`App::delete_missing`]。
     pub(crate) fn delete_with_file(&self, id: i64, selected: Option<&str>) -> Result<Deletion> {
         let _scan = self.scan_lock_for_delete()?;
         let Some((archive, pages)) = self.reader()?.archive_with_pages(id)? else {
@@ -213,7 +200,7 @@ impl App {
         let name = selected.unwrap_or(&archive.metadata.path);
         let (_, mtime, _) = archive
             .file_paths()
-            .find(|(path, ..)| *path == name)
+            .find(|(p, ..)| *p == name)
             .ok_or_else(|| conflict("所选路径已不属于这本书"))?;
         let path = content.join(name);
         let mut metadata = archive.metadata.clone();
@@ -230,31 +217,31 @@ impl App {
                 }
                 files::remove_book(content, &path, &metadata, &pages)?;
             }
-            Err(error)
+            Err(e)
                 if matches!(
-                    error.kind(),
+                    e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                self.content_mounted()?
+                self.content_mounted()?;
             }
-            Err(error) => return Err(error.into()),
+            Err(e) => return Err(e.into()),
         }
-        self.write(|writer| {
+        self.write(|w| {
             if archive.copies.is_empty() {
-                writer.delete_archive(id)?;
+                w.delete_archive(id)?;
             } else if name == archive.metadata.path {
                 let (next, t, stamp) = archive
                     .copies
                     .iter()
-                    .find(|(name, ..)| content.join(name).is_file())
+                    .find(|(n, ..)| content.join(n).is_file())
                     .unwrap_or(&archive.copies[0]);
-                writer.set_primary_file(id, next, *t, *stamp)?;
+                w.set_primary_file(id, next, *t, *stamp)?;
                 if matches!(files::try_exists(&content.join(next)), Ok(false)) {
-                    writer.set_missing(id, true)?;
+                    w.set_missing(id, true)?;
                 }
             } else {
-                writer.remove_copy(id, name)?;
+                w.remove_copy(id, name)?;
             }
             Ok(())
         })?;
@@ -264,7 +251,6 @@ impl App {
     }
 
     fn refresh_after_delete(&self) {
-        // 很少删书，删完立即重建快照，回到书库时这本已经不在列表里。
         if let Err(error) = self.refresh_blocking() {
             tracing::error!(%error, "删除后重建快照失败，稍后重试");
             self.listing_changed();
@@ -279,83 +265,65 @@ pub(crate) fn conflict(message: &str) -> Error {
     }
 }
 
-/// 网页端和 API 用 `命名空间:值` 的写法，和 LRR 一样在第一个冒号处分开；没有冒号的
-/// 是不带命名空间的标签。首尾和冒号两边的空白去掉。
 pub(crate) fn parse_tag(text: &str) -> Result<Tag> {
-    let (namespace, value) = text.split_once(':').unwrap_or(("", text));
+    let (ns, val) = text.split_once(':').unwrap_or(("", text));
     let tag = Tag {
-        namespace: namespace.trim().into(),
-        value: value.trim().into(),
+        namespace: ns.trim().into(),
+        value: val.trim().into(),
     };
     valid_tags(std::slice::from_ref(&tag))?;
     Ok(tag)
 }
 
-fn parse_tags(texts: &[String]) -> Result<Vec<Tag>> {
-    texts.iter().map(|text| parse_tag(text)).collect()
-}
-
-fn valid_title(title: &str) -> Result<()> {
-    if title.trim().is_empty() || title.trim() != title {
-        return Err(Error::bad_request("标题为空或带首尾空白"));
-    }
-    if title.chars().count() > TITLE_LIMIT {
-        return Err(Error::bad_request(format!(
-            "标题不能超过 {TITLE_LIMIT} 个字"
-        )));
-    }
-    Ok(())
-}
-
-/// LRR 的来源标签常常不带协议（`exhentai.org/g/…`），所以不要求是完整的 URL。
-fn valid_source(url: &str) -> Result<()> {
-    if url.trim() != url || url.is_empty() || url.contains(char::is_whitespace) {
-        return Err(Error::bad_request("来源不能为空或含空白"));
-    }
-    if url.chars().count() > SOURCE_LIMIT {
-        return Err(Error::bad_request(format!(
-            "来源不能超过 {SOURCE_LIMIT} 个字"
-        )));
-    }
-    Ok(())
-}
-
-/// LRR 用逗号分隔标签，网页端的编辑框也是，所以标签里不能有逗号，也不能有换行。
 pub(crate) fn valid_tags(tags: &[Tag]) -> Result<()> {
     if tags.len() > BATCH_LIMIT {
         return Err(Error::bad_request(format!("一次最多 {BATCH_LIMIT} 个标签")));
     }
-    for tag in tags {
-        let shown = if tag.namespace.is_empty() {
-            tag.value.clone()
+    let show = |t: &Tag| {
+        if t.namespace.is_empty() {
+            t.value.clone()
         } else {
-            format!("{}:{}", tag.namespace, tag.value)
-        };
+            format!("{}:{}", t.namespace, t.value)
+        }
+    };
+    for tag in tags {
         if tag.value.trim().is_empty() || tag.value.trim() != tag.value {
             return Err(Error::bad_request(format!(
-                "标签“{shown}”的值为空或带首尾空白"
+                "标签“{}”的值为空或带首尾空白",
+                show(tag)
             )));
         }
         if tag.namespace.trim() != tag.namespace {
             return Err(Error::bad_request(format!(
-                "标签“{shown}”的命名空间带首尾空白"
+                "标签“{}”的命名空间带首尾空白",
+                show(tag)
             )));
         }
-        if shown.contains(',') {
-            return Err(Error::bad_request(format!("标签“{shown}”里不能有逗号")));
-        }
-        // 网页端的编辑框是一段文本，标签里的换行等控制字符没法原样改回去。
-        if shown.chars().any(char::is_control) {
+        if tag.namespace.contains(',') || tag.value.contains(',') {
             return Err(Error::bad_request(format!(
-                "标签“{shown}”里有换行或控制字符"
+                "标签“{}”里不能有逗号",
+                show(tag)
+            )));
+        }
+        if tag.namespace.chars().any(char::is_control) || tag.value.chars().any(char::is_control) {
+            return Err(Error::bad_request(format!(
+                "标签“{}”里有换行或控制字符",
+                show(tag)
             )));
         }
         if tag.namespace.contains(':') {
             return Err(Error::bad_request(format!(
-                "标签“{shown}”的命名空间里不能有冒号"
+                "标签“{}”的命名空间里不能有冒号",
+                show(tag)
             )));
         }
-        if shown.chars().count() > TAG_LIMIT {
+        let len = tag.value.chars().count()
+            + if tag.namespace.is_empty() {
+                0
+            } else {
+                tag.namespace.chars().count() + 1
+            };
+        if len > TAG_LIMIT {
             return Err(Error::bad_request(format!("标签不能超过 {TAG_LIMIT} 个字")));
         }
     }
@@ -367,7 +335,6 @@ pub(crate) fn valid_tags(tags: &[Tag]) -> Result<()> {
 struct EditBody {
     title: Option<String>,
     summary: Option<String>,
-    /// 空字符串清除来源。
     source_url: Option<String>,
     tags: Option<Vec<String>>,
     add_tags: Option<Vec<String>>,
@@ -376,12 +343,13 @@ struct EditBody {
 
 impl EditBody {
     fn into_edit(self) -> Result<ArchiveEdit> {
+        let parse = |xs: &[String]| xs.iter().map(|s| parse_tag(s)).collect::<Result<Vec<_>>>();
         let tags = match (self.tags, self.add_tags, self.remove_tags) {
             (None, None, None) => TagEdit::Keep,
-            (Some(tags), None, None) => TagEdit::Replace(parse_tags(&tags)?),
-            (None, add, remove) => TagEdit::Merge {
-                add: parse_tags(&add.unwrap_or_default())?,
-                remove: parse_tags(&remove.unwrap_or_default())?,
+            (Some(t), None, None) => TagEdit::Replace(parse(&t)?),
+            (None, add, rem) => TagEdit::Merge {
+                add: parse(&add.unwrap_or_default())?,
+                remove: parse(&rem.unwrap_or_default())?,
             },
             (Some(_), _, _) => {
                 return Err(Error::bad_request(
@@ -390,24 +358,21 @@ impl EditBody {
             }
         };
         Ok(ArchiveEdit {
-            title: self.title.map(|title| title.trim().to_owned()),
+            title: self.title.map(|t| t.trim().to_owned()),
             summary: self.summary,
             source_url: self
                 .source_url
-                .map(|url| Some(url.trim().to_owned()).filter(|url| !url.is_empty())),
+                .map(|u| Some(u.trim().to_owned()).filter(|u| !u.is_empty())),
             tags,
         })
     }
 }
 
-/// 返回改完的详情，格式同 `GET /api/archives/{id}`。
 async fn edit(
     State(app): State<App>,
-    id: std::result::Result<Path<i64>, PathRejection>,
-    body: std::result::Result<Json<EditBody>, JsonRejection>,
+    ValidPath(id): ValidPath<i64>,
+    ValidJson(body): ValidJson<EditBody>,
 ) -> Result<Json<Value>> {
-    let Path(id) = id.map_err(Error::bad_request)?;
-    let Json(body) = body.map_err(Error::bad_request)?;
     let edit = body.into_edit()?;
     app.blocking(move |app| {
         app.edit_archive(id, &edit)?;
@@ -419,7 +384,6 @@ async fn edit(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteQuery {
-    /// 连同原文件一起删除。不给时只删文件已经不在的记录。
     #[serde(default)]
     file: bool,
     path: Option<String>,
@@ -427,11 +391,9 @@ struct DeleteQuery {
 
 async fn delete(
     State(app): State<App>,
-    id: std::result::Result<Path<i64>, PathRejection>,
-    query: std::result::Result<Query<DeleteQuery>, QueryRejection>,
+    ValidPath(id): ValidPath<i64>,
+    ValidQuery(query): ValidQuery<DeleteQuery>,
 ) -> Result<StatusCode> {
-    let Path(id) = id.map_err(Error::bad_request)?;
-    let Query(query) = query.map_err(Error::bad_request)?;
     if !query.file && query.path.is_some() {
         return Err(Error::bad_request("只有删除文件时才能指定路径"));
     }
@@ -462,9 +424,8 @@ struct DeleteMissingBody {
 
 async fn delete_missing(
     State(app): State<App>,
-    body: std::result::Result<Json<DeleteMissingBody>, JsonRejection>,
+    ValidJson(body): ValidJson<DeleteMissingBody>,
 ) -> Result<Json<Value>> {
-    let Json(body) = body.map_err(Error::bad_request)?;
     if body.ids.len() > BATCH_LIMIT {
         return Err(Error::bad_request(format!(
             "一次最多删除 {BATCH_LIMIT} 条记录"
@@ -476,7 +437,7 @@ async fn delete_missing(
             body.ids
                 .iter()
                 .zip(&outcomes)
-                .filter(|(_, outcome)| **outcome == wanted)
+                .filter(|(_, o)| **o == wanted)
                 .map(|(&id, _)| id)
                 .collect()
         };
@@ -495,16 +456,13 @@ struct RenameBody {
     to: String,
 }
 
-/// 改名很少用，提交后立即重建快照，控制台的标签统计和搜索马上是新的。
 async fn rename_tag(
     State(app): State<App>,
-    body: std::result::Result<Json<RenameBody>, JsonRejection>,
+    ValidJson(body): ValidJson<RenameBody>,
 ) -> Result<Json<Value>> {
-    let Json(body) = body.map_err(Error::bad_request)?;
-    let from = parse_tag(&body.from)?;
-    let to = parse_tag(&body.to)?;
+    let (from, to) = (parse_tag(&body.from)?, parse_tag(&body.to)?);
     app.blocking(move |app| {
-        let archives = app.write(|writer| Ok(writer.rename_tag(&from, &to)?))?;
+        let archives = app.write(|w| Ok(w.rename_tag(&from, &to)?))?;
         tracing::info!(from = %body.from, to = %body.to, archives, "标签改名");
         if let Err(error) = app.refresh_blocking() {
             tracing::error!(%error, "改名后重建快照失败，稍后重试");

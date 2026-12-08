@@ -1,53 +1,48 @@
 //! 一个书库条目可以从几份逐字节相同的 ZIP 读取。目录书不参与文件副本合并。
+
+use crate::{App, Error, Result, ValidJson, edit::conflict, files};
+use axum::{Json, extract::State};
+use serde::Deserialize;
+use shuku_store::Archive;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
 };
 
-use axum::{Json, extract::State};
-use serde::Deserialize;
-use shuku_store::Archive;
-
-use crate::{App, Error, Result, edit::conflict, files};
-
 impl App {
-    /// 阅读不等下次扫描。不同下载的修改时间可能不同，要和各自路径入库时的值比较。
     pub(crate) fn source_file<'a>(&self, book: &'a Archive) -> Result<(&'a str, i64)> {
         let primary = (book.metadata.path.as_str(), book.metadata.mtime);
         if book.copies.is_empty() {
             return Ok(primary);
         }
-        let mut changed = false;
-        let mut recheck = Vec::new();
+        let (mut changed, mut recheck) = (false, Vec::new());
         for (name, mtime, stamp) in book.file_paths() {
             let path = self.0.config.content_dir.join(name);
             match path.symlink_metadata() {
-                Ok(metadata)
-                    if metadata.is_file()
-                        && metadata.len() == book.metadata.file_size
-                        && Some(file_stamp(&metadata)?) == stamp =>
+                Ok(m)
+                    if m.is_file()
+                        && m.len() == book.metadata.file_size
+                        && Some(file_stamp(&m)?) == stamp =>
                 {
                     return Ok((name, mtime));
                 }
-                Ok(metadata) => {
+                Ok(m) => {
                     changed = true;
-                    if metadata.is_file() && metadata.len() == book.metadata.file_size {
+                    if m.is_file() && m.len() == book.metadata.file_size {
                         recheck.push(name);
                     }
                 }
-                Err(error)
+                Err(e)
                     if matches!(
-                        error.kind(),
+                        e.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) => {}
-                Err(error) => {
-                    tracing::debug!(%error,path=%path.display(),"不能读取副本");
+                Err(e) => {
+                    tracing::debug!(error = %e, path = %path.display(), "不能读取副本");
                     changed = true;
                 }
             }
         }
-        // 删除一个硬链接也会改变其余链接的 ctime。没有可直接用的路径时再验完整指纹，
-        // 不让仍在磁盘上的同一份内容一直等到下次扫描。
         if let Some(hash) = &book.metadata.content_hash {
             for name in recheck {
                 if let Ok(Some((mtime, _))) =
@@ -63,19 +58,17 @@ impl App {
         Ok(primary)
     }
 
-    /// 调用方持有扫描锁。在主文件失踪或变成别的内容时，先让原 ID 跟着旧内容，
-    /// 再把改写的路径交给普通扫描作为新书处理。
     pub(crate) fn reconcile_copies(
         &self,
         files: &mut Vec<PathBuf>,
         folders: &std::collections::BTreeSet<PathBuf>,
         report: &mut crate::ScanReport,
-    ) -> Result<HashSet<i64>> {
+    ) -> Result<(HashSet<i64>, bool)> {
         let reader = self.reader()?;
         let books = reader.books_with_copies()?;
-        let mut unknown = HashSet::new();
+        let (mut unknown, mut changed) = (HashSet::new(), false);
         if books.is_empty() {
-            return Ok(unknown);
+            return Ok((unknown, false));
         }
         let walked: HashSet<_> = files.iter().map(PathBuf::as_path).collect();
         let mut skip = HashSet::new();
@@ -87,9 +80,7 @@ impl App {
                 .content_hash
                 .as_deref()
                 .ok_or_else(|| Error::File("副本记录缺少完整指纹".into()))?;
-            let mut retained = Vec::new();
-            let mut detached = Vec::new();
-            let mut updated = Vec::new();
+            let (mut retained, mut detached, mut updated) = (Vec::new(), Vec::new(), Vec::new());
             for (name, mtime, stamp) in &book.copies {
                 let path = root.join(name);
                 if !walked.contains(path.as_path()) {
@@ -101,44 +92,40 @@ impl App {
                     continue;
                 }
                 match matching_file(&path, &book, *stamp, hash) {
-                    Ok(Some((current, current_stamp))) => {
-                        if current != *mtime || *stamp != Some(current_stamp) {
-                            updated.push((name.as_str(), current, Some(current_stamp)));
+                    Ok(Some((cur, cur_stamp))) => {
+                        if cur != *mtime || *stamp != Some(cur_stamp) {
+                            updated.push((name.as_str(), cur, Some(cur_stamp)));
                         }
-                        retained.push((name.as_str(), current, Some(current_stamp)));
+                        retained.push((name.as_str(), cur, Some(cur_stamp)));
                         skip.insert(path);
                     }
                     Ok(None) => detached.push(name.as_str()),
-                    Err(error) => {
-                        self.scan_file_failed(&path, &error, report);
+                    Err(e) => {
+                        self.scan_file_failed(&path, &e, report);
                         unknown.insert(id);
                         skip.insert(path);
                     }
                 }
             }
             let primary = root.join(&book.metadata.path);
-            let mut promote = None;
-            let mut primary_time = None;
-            let mut keep_old = false;
+            let (mut promote, mut primary_time, mut keep_old) = (None, None, false);
             let replacement = || {
                 retained.first().copied().or_else(|| {
                     book.copies
                         .iter()
-                        .find(|(name, ..)| !detached.contains(&name.as_str()))
-                        .map(|(name, t, stamp)| (name.as_str(), *t, *stamp))
+                        .find(|(n, ..)| !detached.contains(&n.as_str()))
+                        .map(|(n, t, s)| (n.as_str(), *t, *s))
                 })
             };
             if walked.contains(primary.as_path()) {
                 match matching_file(&primary, &book, book.copy_stamp, hash) {
-                    Ok(Some((t, stamp)))
-                        if t != book.metadata.mtime || Some(stamp) != book.copy_stamp =>
-                    {
-                        primary_time = Some((t, stamp))
+                    Ok(Some((t, s))) if t != book.metadata.mtime || Some(s) != book.copy_stamp => {
+                        primary_time = Some((t, s));
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => promote = replacement(),
-                    Err(error) => {
-                        self.scan_file_failed(&primary, &error, report);
+                    Err(e) => {
+                        self.scan_file_failed(&primary, &e, report);
                         unknown.insert(id);
                         skip.insert(primary.clone());
                     }
@@ -154,25 +141,25 @@ impl App {
                 || promote.is_some()
                 || primary_time.is_some()
             {
-                self.write(|writer| {
+                changed = true;
+                self.write(|w| {
                     for name in detached {
-                        writer.remove_copy(id, name)?;
+                        w.remove_copy(id, name)?;
                     }
                     for (name, t, stamp) in updated {
-                        writer.record_copy(id, name, t, stamp)?;
+                        w.record_copy(id, name, t, stamp)?;
                     }
                     if let Some((t, stamp)) = primary_time {
-                        writer.set_primary_file(id, &book.metadata.path, t, Some(stamp))?;
+                        w.set_primary_file(id, &book.metadata.path, t, Some(stamp))?;
                     }
                     if let Some((name, t, stamp)) = promote {
-                        writer.set_primary_file(id, name, t, stamp)?;
-                        // 主路径让给改写的新文件；旧书只有未经核对的备用路径时仍保持失踪。
+                        w.set_primary_file(id, name, t, stamp)?;
                         if book.missing && retained.is_empty() {
-                            writer.set_missing(id, true)?;
+                            w.set_missing(id, true)?;
                         }
                         skip.remove(&root.join(name));
                         if keep_old {
-                            writer.record_copy(
+                            w.record_copy(
                                 id,
                                 &book.metadata.path,
                                 book.metadata.mtime,
@@ -185,7 +172,7 @@ impl App {
             }
         }
         files.retain(|p| !skip.contains(p));
-        Ok(unknown)
+        Ok((unknown, changed))
     }
 
     pub(crate) fn group_hashed_copies(&self) -> Result<()> {
@@ -198,9 +185,7 @@ impl App {
             }
             match self.merge_verified_copies(keep, &[other], None) {
                 Ok(()) => changed = true,
-                Err(Error::Http { status, .. }) if status == axum::http::StatusCode::CONFLICT => {
-                    continue;
-                }
+                Err(Error::Http { status, .. }) if status == axum::http::StatusCode::CONFLICT => {}
                 Err(error) => {
                     if changed {
                         self.listing_changed();
@@ -215,7 +200,6 @@ impl App {
         Ok(())
     }
 
-    /// 磁盘验证不占写锁。一次手动合并选中的所有归档在同一个事务内迁移。
     fn merge_verified_copies(
         &self,
         keep: i64,
@@ -229,7 +213,7 @@ impl App {
             .content_hash
             .as_deref()
             .ok_or_else(|| conflict("尚未计算完整指纹"))?;
-        if expected.is_some_and(|expected| expected != hash) {
+        if expected.is_some_and(|e| e != hash) {
             return Err(conflict("文件指纹已经变化，请刷新预览"));
         }
         if others.is_empty() || others.contains(&keep) {
@@ -242,11 +226,14 @@ impl App {
             {
                 return Err(conflict("完整指纹不一致，不能合并"));
             }
-            if reader
-                .pages(book.id)?
-                .first()
-                .is_none_or(|page| page.data_offset == 0)
-            {
+            let is_folder = match reader.pages(book.id)?.first() {
+                Some(p) => p.data_offset == 0,
+                None => {
+                    book.copy_stamp.is_none()
+                        && self.0.config.content_dir.join(&book.metadata.path).is_dir()
+                }
+            };
+            if is_folder {
                 return Err(conflict("目录书不按文件副本合并"));
             }
             let mut primary_stamp = None;
@@ -278,18 +265,18 @@ impl App {
         if available.is_none() {
             self.content_mounted()?;
         }
-        self.write(|writer| {
+        self.write(|w| {
             for (other, stamp) in checked {
-                if !writer.merge_copy(keep, other, hash, target_stamp, stamp, expected.is_none())? {
+                if !w.merge_copy(keep, other, hash, target_stamp, stamp, expected.is_none())? {
                     return Err(conflict("归档已变化，请刷新后再合并"));
                 }
             }
-            writer.set_missing(keep, available.is_none())?;
+            w.set_missing(keep, available.is_none())?;
             if let Some((name, t, stamp)) = available
                 && name != target.metadata.path
             {
-                writer.set_primary_file(keep, &name, t, Some(stamp))?;
-                writer.record_copy(
+                w.set_primary_file(keep, &name, t, Some(stamp))?;
+                w.record_copy(
                     keep,
                     &target.metadata.path,
                     target.metadata.mtime,
@@ -301,7 +288,6 @@ impl App {
     }
 }
 
-/// 扫描身份中的 mtime 只有秒级精度。副本在同一秒被等长替换时也要重新核对完整指纹。
 #[cfg(unix)]
 pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> Result<i64> {
     use std::os::unix::fs::MetadataExt;
@@ -316,7 +302,7 @@ pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> Result<i64> {
     let modified = metadata
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| Error::File(error.to_string()))?;
+        .map_err(|e| Error::File(e.to_string()))?;
     Ok(modified.as_nanos() as i64)
 }
 
@@ -339,7 +325,7 @@ fn matching_file(
             return Err(Error::File("核对副本期间文件发生变化".into()));
         }
     }
-    Ok(Some((crate::scan::unix_seconds(meta.modified()?)?, stamp)))
+    Ok(Some((shuku_archive::unix_seconds(meta.modified()?), stamp)))
 }
 
 #[derive(Deserialize)]
@@ -351,18 +337,17 @@ pub(crate) struct MergeRequest {
 
 pub(crate) async fn merge(
     State(app): State<App>,
-    Json(req): Json<MergeRequest>,
+    ValidJson(req): ValidJson<MergeRequest>,
 ) -> Result<Json<serde_json::Value>> {
     app.blocking(move |app| {
         let _scan = app.0.scan_lock.lock().map_err(|_| Error::Lock)?;
         app.merge_verified_copies(req.keep, &req.others, Some(&req.hash))?;
         app.refresh_blocking()?;
-        Ok(Json(serde_json::json!({"id":req.keep})))
+        Ok(Json(serde_json::json!({"id": req.keep})))
     })
     .await
 }
 
-/// 仅给已合并 ID 的读取请求续上旧链接。过期的删除请求不能替用户删除保留的书。
 pub(crate) async fn redirect_old_link(
     State(app): State<App>,
     request: axum::extract::Request,

@@ -1,13 +1,11 @@
 //! 入库前只读查重。查到相同页面不是整文件相同的证据，不能据此合并副本。
-use axum::{
-    Json,
-    extract::{State, rejection::JsonRejection},
-};
+use axum::{Json, extract::State};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use shuku_store::Archive;
 use std::sync::atomic::Ordering;
 
-use crate::{App, Error, Result, copies::file_stamp};
+use crate::{App, Error, Result, ValidJson, copies::file_stamp};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,9 +55,8 @@ fn sha256_bytes(hex: &str) -> Result<[u8; 32]> {
 
 pub(crate) async fn check(
     State(app): State<App>,
-    body: std::result::Result<Json<Request>, JsonRejection>,
+    ValidJson(body): ValidJson<Request>,
 ) -> Result<Json<Response>> {
-    let Json(body) = body.map_err(Error::bad_request)?;
     if body.page_sha256.is_empty() {
         return Err(Error::bad_request("至少需要一页的 SHA-256"));
     }
@@ -141,20 +138,29 @@ impl App {
             let batch = self.reader()?.pending_page_fingerprints(after, 32)?;
             let Some(&last) = batch.last() else { break };
             after = last;
-            let mut verified = Vec::new();
-            for id in batch {
-                if self.0.stopping.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Some(book) = self.reader()?.archive(id)? else {
-                    continue;
-                };
-                match self.page_fingerprint(&book) {
-                    Ok(Some((digest, stamp))) => verified.push((book, digest, stamp)),
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(id,%error,"没有取得完整的页面指纹"),
-                }
-            }
+            let books: Vec<Archive> = {
+                let reader = self.reader()?;
+                batch
+                    .into_iter()
+                    .filter_map(|id| reader.archive(id).transpose())
+                    .collect::<shuku_store::Result<_>>()?
+            };
+            let verified: Vec<_> = books
+                .into_par_iter()
+                .filter_map(|book| {
+                    if self.0.stopping.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    match self.page_fingerprint(&book) {
+                        Ok(Some((digest, stamp))) => Some((book, digest, stamp)),
+                        Ok(None) => None,
+                        Err(error) => {
+                            tracing::warn!(id = book.id, %error, "没有取得完整的页面指纹");
+                            None
+                        }
+                    }
+                })
+                .collect();
             if !verified.is_empty() {
                 self.write(|writer| {
                     for (book, digest, stamp) in &verified {

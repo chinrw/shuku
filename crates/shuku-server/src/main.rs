@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use shuku_server::{App, Config};
+use shuku_server::{App, Config, TokenStore};
 use std::{net::SocketAddr, path::PathBuf};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -89,20 +89,23 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::filter::LevelFilter::INFO)
         .try_init()
         .map_err(|error| anyhow::anyhow!(error))?;
+    let data_dir = cli
+        .data_dir
+        .context("请设置 --data-dir 或 SHUKU_DATA_DIR")?;
+    if let Some(Command::Token(command)) = cli.command {
+        // 令牌命令直接读写 SQLite，不加载书库内存快照，毫秒级返回。
+        let mut store = TokenStore::open(&data_dir)?;
+        return token_command(&mut store, command);
+    }
     let config = Config {
         content_dir: cli
             .content_dir
             .context("请设置 --content-dir 或 SHUKU_CONTENT_DIR")?,
-        data_dir: cli
-            .data_dir
-            .context("请设置 --data-dir 或 SHUKU_DATA_DIR")?,
+        data_dir,
         web_dir: cli.web_dir,
         listen: cli.listen,
     };
     let app = App::open(config).await?;
-    if let Some(Command::Token(command)) = cli.command {
-        return token_command(&app, command);
-    }
     if let Some(path) = &cli.settings {
         app.apply_settings_file(path)
             .with_context(|| format!("套用设置文件 {} 失败", path.display()))?;
@@ -145,10 +148,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn token_command(app: &App, command: TokenCommand) -> Result<()> {
+fn token_command(store: &mut TokenStore, command: TokenCommand) -> Result<()> {
     match command {
         TokenCommand::Create { name } => {
-            let (record, token) = app.create_device_token(&name)?;
+            let (record, token) = store.create(&name)?;
             println!("{token}");
             eprintln!(
                 "已为“{}”新建令牌（ID {}），只显示这一次。",
@@ -156,7 +159,7 @@ fn token_command(app: &App, command: TokenCommand) -> Result<()> {
             );
         }
         TokenCommand::List => {
-            for token in app.device_tokens()? {
+            for token in store.list()? {
                 let used = token.last_used_at.map_or("从未使用".to_owned(), |ms| {
                     let at = std::time::UNIX_EPOCH
                         + std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0));
@@ -166,7 +169,7 @@ fn token_command(app: &App, command: TokenCommand) -> Result<()> {
             }
         }
         TokenCommand::Revoke { id } => {
-            app.revoke_device_token(id)?;
+            store.revoke(id)?;
             eprintln!("已吊销令牌 {id}");
         }
     }

@@ -1,12 +1,8 @@
 //! 收藏的标签：钉在书库筛选行上、点一下就按它筛选的标签。所有设备共用，按收藏的先后
 //! 存在设置表里。认证打开前和分类一样只在局域网里用，写请求要求同源。
 
-use crate::{App, Error, Result};
-use axum::{
-    Json, Router,
-    extract::{State, rejection::JsonRejection},
-    routing::get,
-};
+use crate::{App, Error, Result, ValidJson};
+use axum::{Json, Router, extract::State, routing::get};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -37,27 +33,19 @@ async fn list(State(app): State<App>) -> Result<Json<Value>> {
     .await
 }
 
-async fn add(
-    State(app): State<App>,
-    body: std::result::Result<Json<TagBody>, JsonRejection>,
-) -> Result<Json<Value>> {
+async fn add(State(app): State<App>, ValidJson(body): ValidJson<TagBody>) -> Result<Json<Value>> {
     change(app, body, true).await
 }
 
 async fn remove(
     State(app): State<App>,
-    body: std::result::Result<Json<TagBody>, JsonRejection>,
+    ValidJson(body): ValidJson<TagBody>,
 ) -> Result<Json<Value>> {
     change(app, body, false).await
 }
 
 /// 在同一个写事务里读出、改、写回整个列表，两台设备同时改不会丢掉一边。
-async fn change(
-    app: App,
-    body: std::result::Result<Json<TagBody>, JsonRejection>,
-    saved: bool,
-) -> Result<Json<Value>> {
-    let Json(body) = body.map_err(Error::bad_request)?;
+async fn change(app: App, body: TagBody, saved: bool) -> Result<Json<Value>> {
     let tag = valid_tag(&body.tag)?;
     app.blocking(move |app| {
         let tags = app.write(|writer| {
@@ -81,14 +69,52 @@ async fn change(
     .await
 }
 
-/// 搜索按小写匹配标签，收藏也存小写的完整标签名，同一个标签只收藏一次。
-fn valid_tag(tag: &str) -> Result<String> {
-    let tag = tag.trim().to_lowercase();
-    if tag.is_empty() {
+fn split_tag(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    match trimmed.split_once(':') {
+        Some((ns, val)) => (ns.trim().to_lowercase(), val.trim().to_lowercase()),
+        None => (String::new(), trimmed.to_lowercase()),
+    }
+}
+
+/// 和 `edit::parse_tag` 一致地规范化标签：去首尾空白、去冒号两侧空白并转小写。
+pub(crate) fn normalize_tag(raw: &str) -> String {
+    let (ns, val) = split_tag(raw);
+    if ns.is_empty() {
+        val
+    } else {
+        format!("{ns}:{val}")
+    }
+}
+
+/// 搜索按小写匹配标签，收藏也存规范化的小写完整标签名，同一个标签只收藏一次。
+fn valid_tag(raw: &str) -> Result<String> {
+    let (ns, val) = split_tag(raw);
+    if val.is_empty() {
         return Err(Error::bad_request("标签不能为空"));
     }
+    let tag = if ns.is_empty() {
+        val
+    } else {
+        format!("{ns}:{val}")
+    };
     if tag.chars().count() > TAG_LIMIT {
         return Err(Error::bad_request(format!("标签最多 {TAG_LIMIT} 个字")));
     }
     Ok(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_tag;
+
+    #[test]
+    fn valid_tag_allows_trailing_colon_in_value_and_rejects_empty_value() {
+        assert_eq!(valid_tag("title:Re:").unwrap(), "title:re:");
+        assert_eq!(valid_tag(":Re:").unwrap(), "re:");
+        assert_eq!(valid_tag(" artist : Foo ").unwrap(), "artist:foo");
+        for bad in ["", "   ", ":", "artist:", "artist:   "] {
+            assert!(valid_tag(bad).is_err(), "{bad}");
+        }
+    }
 }
