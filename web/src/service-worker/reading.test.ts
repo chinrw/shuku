@@ -19,10 +19,9 @@ function basic(body: unknown) {
 	return response;
 }
 
-async function setup() {
+async function setup(stores = new Map<string, Map<string, Response>>()) {
 	vi.resetModules();
 	worker.addEventListener.mockClear();
-	const stores = new Map<string, Map<string, Response>>();
 	const getStore = (name: string) => {
 		let store = stores.get(name);
 		if (!store) {
@@ -378,6 +377,121 @@ it('P1#2: cache purge errors never swallow 204/401 responses, block stale hits, 
 	await expect(request(detail)).rejects.toThrow('offline');
 	expect(stores.get('api-v1')?.size ?? 0).toBe(0);
 	expect(stores.get('pages-v1')?.size ?? 0).toBe(0);
+	expect(stores.has('shuku-purge-pending')).toBe(false);
+});
+
+it('R3-P1#1: persisted purge-pending marker survives SW idle restart, blocks stale offline hits, and auto-recovers when storage works', async () => {
+	const first = await setup();
+	const pageUrl = worker.location.origin + '/api/archives/7/pages/0?v=abc';
+	const pageBytes = () => {
+		const res = new Response(new Uint8Array(16), { headers: { 'content-length': '16' } });
+		Object.defineProperty(res, 'type', { value: 'basic' });
+		return res;
+	};
+	first.network.mockResolvedValueOnce(
+		basic({ id: 7, page_count: 10, progress: { page: 2, client_time: 100, finished: false } })
+	);
+	await first.request(first.detail);
+	first.network.mockResolvedValueOnce(pageBytes());
+	await first.request(pageUrl);
+	expect(first.stores.get('api-v1')?.has(first.detail)).toBe(true);
+	expect(first.stores.get('pages-v1')?.has(pageUrl)).toBe(true);
+
+	// 登出清盘遭遇磁盘 I/O 错误：返回 204，持久化 shuku-purge-pending 标记且旧缓存暂留盘上。
+	first.hooks.onDelete = async () => { throw new Error('disk-io-error'); };
+	first.network.mockResolvedValueOnce(new Response(null, { status: 204 }));
+	const logoutRes = await first.dispatch(worker.location.origin + '/api/auth/session', 'DELETE')!.response;
+	expect(logoutRes.status).toBe(204);
+	expect(first.stores.has('shuku-purge-pending')).toBe(true);
+	expect(first.stores.get('api-v1')?.has(first.detail)).toBe(true);
+
+	// 模拟 SW 空闲重启：重新加载全新模块状态，沿用同一份持久化 Cache Storage。
+	const restarted = await setup(first.stores);
+	restarted.hooks.onDelete = async () => { throw new Error('disk-io-error'); };
+
+	// 重启后存储仍异常：必须根据持久化标记继续屏蔽旧缓存，绝不命中旧会话的详情或页面。
+	await expect(restarted.request(restarted.detail)).rejects.toThrow('offline');
+	await expect(restarted.request(pageUrl)).rejects.toThrow('offline');
+	expect(restarted.stores.has('shuku-purge-pending')).toBe(true);
+
+	// 存储恢复后自动重试清盘并删除标记；旧缓存清干净后，新会话在线拉取恢复正常缓存。
+	restarted.hooks.onDelete = undefined;
+	await expect(restarted.request(restarted.detail)).rejects.toThrow('offline');
+	expect(restarted.stores.get('api-v1')?.size ?? 0).toBe(0);
+	expect(restarted.stores.get('pages-v1')?.size ?? 0).toBe(0);
+	expect(restarted.stores.has('shuku-purge-pending')).toBe(false);
+
+	restarted.network.mockResolvedValueOnce(
+		basic({ id: 7, page_count: 10, progress: { page: 0, client_time: 200, finished: false } })
+	);
+	await restarted.request(restarted.detail);
+	expect(await (await restarted.request(restarted.detail))!.json()).toEqual({
+		id: 7,
+		page_count: 10,
+		progress: { page: 0, client_time: 200, finished: false }
+	});
+});
+
+it('R3-P1#3: delayed PUT /finished never restores old page onto a 0-page rescanned or progress-cleared archive', async () => {
+	const { dispatch, request, network, detail } = await setup();
+	const delayBody = (body: unknown) => {
+		const gate = Promise.withResolvers<void>();
+		const res = basic(body);
+		const origClone = res.clone.bind(res);
+		res.clone = () => {
+			const cloned = origClone();
+			const origJson = cloned.json.bind(cloned);
+			cloned.json = async () => {
+				await gate.promise;
+				return origJson();
+			};
+			return cloned;
+		};
+		return { res, gate };
+	};
+
+	// 场景 A：重扫变 0 页清空进度，新 GET 先落盘，迟到的旧 PUT /finished 响应体绝不写回旧页码。
+	network.mockResolvedValueOnce(
+		basic({ id: 7, page_count: 10, progress: { page: 5, client_time: 1000, finished: false } })
+	);
+	await request(detail);
+
+	const slowA = delayBody({ progress: { page: 5, client_time: 1000, finished: true } });
+	network.mockResolvedValueOnce(slowA.res);
+	const putA = dispatch(detail + '/finished', 'PUT')!;
+	await Promise.resolve();
+	await Promise.resolve();
+
+	network.mockResolvedValueOnce(basic({ id: 7, page_count: 0, progress: null }));
+	await request(detail);
+	expect(await (await request(detail))!.json()).toEqual({ id: 7, page_count: 0, progress: null });
+
+	slowA.gate.resolve();
+	await putA.settled;
+	expect(await (await request(detail))!.json()).toEqual({ id: 7, page_count: 0, progress: null });
+
+	// 场景 B：0 页清进度后文件补回页数（page_count 恢复为 10 但 progress 仍为 null），旧 PUT 迟到亦不得复活进度。
+	const detail2 = worker.location.origin + '/api/archives/8';
+	network.mockResolvedValueOnce(
+		basic({ id: 8, page_count: 10, progress: { page: 3, client_time: 2000, finished: false } })
+	);
+	await request(detail2);
+
+	const slowB = delayBody({ progress: { page: 3, client_time: 2000, finished: true } });
+	network.mockResolvedValueOnce(slowB.res);
+	const putB = dispatch(detail2 + '/finished', 'PUT')!;
+	await Promise.resolve();
+	await Promise.resolve();
+
+	network.mockResolvedValueOnce(basic({ id: 8, page_count: 0, progress: null }));
+	await request(detail2);
+	network.mockResolvedValueOnce(basic({ id: 8, page_count: 10, progress: null }));
+	await request(detail2);
+	expect(await (await request(detail2))!.json()).toEqual({ id: 8, page_count: 10, progress: null });
+
+	slowB.gate.resolve();
+	await putB.settled;
+	expect(await (await request(detail2))!.json()).toEqual({ id: 8, page_count: 10, progress: null });
 });
 
 it('property: truly concurrent out-of-order interleavings preserve SW-2 purge, SW-3/P1#7 monotonicity, and SW-5 no-resurrection', async () => {

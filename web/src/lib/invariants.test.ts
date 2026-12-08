@@ -177,6 +177,35 @@ describe('SW-2b & P1#1: active SW is sole cache cleaner; direct caches.delete on
 		expect(postMessage).toHaveBeenCalledOnce();
 		expect(cacheDelete).not.toHaveBeenCalled();
 	});
+
+	it('R3-P1#2: logout still invokes forgetOfflineData when clients.claim() attaches controller while DELETE is in flight', async () => {
+		const deleteGate = Promise.withResolvers<Response>();
+		const postMessage = vi.fn((msg: unknown, ports?: MessagePort[]) => {
+			if (msg === 'forget' && ports?.[0]) ports[0].postMessage({ ok: true });
+		});
+		const cacheDelete = vi.fn();
+		const serviceWorker: {
+			controller: { postMessage: typeof postMessage } | null;
+			getRegistration: () => Promise<{ active: null }>;
+		} = {
+			controller: null,
+			getRegistration: async () => ({ active: null })
+		};
+		vi.stubGlobal('caches', { delete: cacheDelete });
+		vi.stubGlobal('navigator', { serviceWorker });
+		vi.stubGlobal('fetch', vi.fn().mockReturnValue(deleteGate.promise));
+
+		const loggingOut = logout();
+		await Promise.resolve();
+		// DELETE 已在无 controller 状态下发出，此时 SW 刚通过 clients.claim() 接管页面。
+		serviceWorker.controller = { postMessage };
+		deleteGate.resolve(new Response(null, { status: 204 }));
+		await loggingOut;
+
+		expect(postMessage).toHaveBeenCalledOnce();
+		expect(postMessage.mock.calls[0][0]).toBe('forget');
+		expect(cacheDelete).not.toHaveBeenCalled();
+	});
 });
 
 describe('WEB-6b, P1#5 & Phase D perf: membership reconciliation and per-archive bucketing', () => {

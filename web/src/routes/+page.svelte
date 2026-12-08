@@ -569,7 +569,7 @@
 	{#if serverList}
 		<a class="brand" href={serverList} title="切换服务器">{data.libraryName}</a>
 	{:else}
-		<a class="brand" href="/" onclick={() => (query = '')}>{data.libraryName}</a>
+		<a class="brand" href="/" data-sveltekit-preload-data="off" onclick={() => (query = '')}>{data.libraryName}</a>
 	{/if}
 	<form class="search" onsubmit={submit} role="search">
 		<Icon name="search" size={16} />
@@ -631,7 +631,7 @@
 {:else if data.result && (hiddenFilter || data.result.degraded || (!selecting && items.some((item) => item.series)))}
 	<p class="status">
 		{#if hiddenFilter && data.filter}
-			<a class="link" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}">筛选：{hiddenFilter} ×</a>
+			<a class="link" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}">筛选：{hiddenFilter} ×</a>
 		{/if}
 		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多 ·</span>{/if}
 		<!-- 批量操作时始终展开各卷，不能切回合并。 -->
@@ -690,7 +690,7 @@
 	{/each}
 {/snippet}
 
-<nav class="facets" aria-label="筛选和分类">
+<nav class="facets" data-sveltekit-preload-data="off" aria-label="筛选和分类">
 	<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
 		<span class="dot" aria-hidden="true"></span>
 		<span>新书</span>
@@ -814,7 +814,7 @@
 	</div>
 </div>
 
-<Pager page={data.page} {pages} href={pageHref} />
+<div data-sveltekit-preload-data="off"><Pager page={data.page} {pages} href={pageHref} /></div>
 
 {#if prefs.view === 'grid'}
 	<main class="grid" onclickcapture={pickCard}>
@@ -953,7 +953,7 @@
 	}}
 />
 
-<Pager page={data.page} {pages} href={pageHref} />
+<div data-sveltekit-preload-data="off"><Pager page={data.page} {pages} href={pageHref} /></div>
 {#if data.result && data.result.total > PAGE_SIZES[0]}
 	<p class="page-size">
 		<label>
@@ -970,7 +970,7 @@
 	</p>
 {/if}
 {#if items.length === 0 && data.result && data.page > 1}
-	<p class="footer">这一页没有书了，<a href={pageHref(1)}>回到第一页</a></p>
+	<p class="footer">这一页没有书了，<a data-sveltekit-preload-data="off" href={pageHref(1)}>回到第一页</a></p>
 {/if}
 
 {#if selecting}

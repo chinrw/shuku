@@ -29,7 +29,9 @@ function share(fraction: number, max: number) {
 const pages = new BoundedCache(OFFLINE_CACHES[0], share(0.25, 1024 * MiB));
 const thumbnails = new BoundedCache(OFFLINE_CACHES[1], share(0.05, 200 * MiB));
 const api = new BoundedCache(OFFLINE_CACHES[2], share(0.02, 30 * MiB));
-const KEPT = new Set<string>([SHELL, ...OFFLINE_CACHES]);
+/** 持久化待清理标记缓存：若登出/401 清理失败后 SW 空闲重启，新进程凭此标记继续屏蔽旧缓存并重试清盘。 */
+const PURGE_PENDING = 'shuku-purge-pending';
+const KEPT = new Set<string>([SHELL, PURGE_PENDING, ...OFFLINE_CACHES]);
 
 self.addEventListener('install', (event) => {
 	event.waitUntil(
@@ -92,14 +94,56 @@ const manualWrites = new Map<string, Promise<Response>>();
 /** 记录每本归档最近一次本地 `PUT /finished` 完成与最近一次写入缓存的 GET 发起序号。 */
 const manualDone = new Map<string, number>();
 const latestReadSeq = new Map<string, number>();
-/** 最近一次缓存清理的完成信号与在途清理任务；清理失败时保持 `cleanedGeneration < generation` 脏状态。 */
+/** 最近一次缓存清理的完成信号与在途清理任务；清理失败时保持 `cleanedGeneration < generation` 及持久化标记。 */
 let activePurge: Promise<void> | null = null;
 let forgetting: Promise<void> = Promise.resolve();
+let bootChecked = false;
+let bootCheck: Promise<boolean> | null = null;
+
+async function markPurgePending(): Promise<void> {
+	try {
+		const marker = await caches.open(PURGE_PENDING);
+		await marker.put('/pending', new Response('1'));
+	} catch {
+		// 即使标记写入失败仍继续执行清盘，内存中的 cleanedGeneration < generation 仍保持屏蔽。
+	}
+}
+
+async function hasPurgePending(): Promise<boolean> {
+	if (typeof caches.has === 'function') return caches.has(PURGE_PENDING);
+	return (await caches.keys()).includes(PURGE_PENDING);
+}
+
+async function checkBootPurge(): Promise<boolean> {
+	if (bootChecked) return true;
+	if (bootCheck) return bootCheck;
+	const check = (async () => {
+		const pending = await hasPurgePending();
+		bootChecked = true;
+		if (pending && cleanedGeneration >= generation) generation++;
+		return true;
+	})().catch((error) => {
+		console.warn('检查待清理离线缓存标记失败', error);
+		return false;
+	});
+	bootCheck = check;
+	try {
+		return await check;
+	} finally {
+		if (bootCheck === check) bootCheck = null;
+	}
+}
 
 function runPurge(target: number): Promise<void> {
-	const work = Promise.all([pages, thumbnails, api].map((cache) => cache.clear())).then(() => {
+	const previous = activePurge;
+	const work = (async () => {
+		if (previous) await previous.catch(() => {});
+		await markPurgePending();
+		await Promise.all([pages, thumbnails, api].map((cache) => cache.clear()));
+		if (target === generation) await caches.delete(PURGE_PENDING);
+		bootChecked = true;
 		if (target > cleanedGeneration) cleanedGeneration = target;
-	});
+	})();
 	const tracked = work.finally(() => {
 		if (activePurge === tracked) activePurge = null;
 	});
@@ -126,8 +170,9 @@ async function safeForget(): Promise<void> {
 	}
 }
 
-/** 若上次清理失败留有脏状态（`cleanedGeneration < generation`），屏蔽旧缓存并重试清理。 */
+/** 若上次清理失败留有脏状态（含 SW 重启后的持久化标记），屏蔽旧缓存并重试清盘。 */
 async function ensureClean(): Promise<boolean> {
+	if (!(await checkBootPurge())) return false;
 	if (cleanedGeneration >= generation) return true;
 	try {
 		if (activePurge) await activePurge;
@@ -210,12 +255,17 @@ async function sendProgress(event: FetchEvent, detail: string, manual: boolean, 
 		const updated = response.clone().json().then(async ({ progress }) => {
 			if (!progress || !(await ensureClean())) return;
 			return api.update(detail, () => generation === started && cleanedGeneration >= generation, async (cached) => {
-				// 在写队列内解析完响应体后再核对 latestReadSeq：若本条 PUT 发出后已有更新的鲜活 GET 落盘，
-				// 慢到的旧手动标记响应体不再享有同戳 manual 覆写权，避免把更新的服务端详情回滚。
+				// 在写队列内解析完响应体后再核对缓存归档与 latestReadSeq：
+				// ① 0 页归档无合法页码，禁止写回非空进度；
+				// ② 若本条 PUT 完成后已有更新的鲜活 GET 落盘并将 progress 明确清空（null），旧 PUT 绝不可将其复活；
+				// ③ 若已有更新的鲜活 GET 落盘，慢到的旧手动标记不再享有同戳 manual 覆写权。
 				const lastRead = latestReadSeq.get(detail) ?? 0;
+				const archive = cached && (await cached.json());
+				if (archive && (archive.page_count === 0 || (lastRead > completedSeq && archive.progress == null))) {
+					return;
+				}
 				const effectiveManual = manual && lastRead <= completedSeq;
 				const incoming: RecordedProgress = { progress, manual: effectiveManual, seq: completedSeq };
-				const archive = cached && await cached.json();
 				const cachedState: RecordedProgress | undefined = archive?.progress
 					? { progress: archive.progress, manual: false, seq: 0 }
 					: undefined;
@@ -298,6 +348,10 @@ async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Res
 		latestReadSeq.set(read.url, read.startedSeq);
 		const lastManual = manualDone.get(read.url);
 		if (lastManual !== undefined && read.startedSeq > lastManual) manualDone.delete(read.url);
+		if (archive.page_count === 0) {
+			archive.progress = null;
+			return Response.json(archive);
+		}
 
 		const previous = cached && (await cached.json()).progress;
 		if (previous && (!archive.progress || previous.client_time > archive.progress.client_time))

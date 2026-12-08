@@ -8,7 +8,15 @@
 	// 系列页：一部作品的各卷按卷号排列，“继续阅读”打开接下来该读的那一卷。
 	let { data } = $props();
 	let volumes = $derived(data.series.items);
-	let resume = $derived(nextVolume(volumes));
+	let resume = $derived(
+		nextVolume(
+			volumes.map((item) =>
+				item.progress
+					? { ...item, progress: { ...item.progress, finished: finishedOf(item.id, item.progress) } }
+					: item
+			)
+		)
+	);
 	let finished = $derived(volumes.filter((item) => finishedOf(item.id, item.progress)).length);
 	$effect.pre(() => {
 		const fetchedAt = data.fetchedAt;
