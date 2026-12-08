@@ -11,7 +11,11 @@ pub mod http;
 pub mod series;
 pub mod translate;
 
+#[cfg(test)]
+mod props;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use shuku_store::Tag;
 
 /// 一次元数据查找的结果。和 LRR 的插件一样，标签只会加到已有标签上，不删旧标签。
@@ -42,18 +46,10 @@ pub struct Volume {
 impl Metadata {
     /// 后来的结果追加在后面，标题和来源以后来的为准。
     pub fn merge(&mut self, other: Metadata) {
-        if other.title.is_some() {
-            self.title = other.title;
-        }
-        if other.summary.is_some() {
-            self.summary = other.summary;
-        }
-        if other.source_url.is_some() {
-            self.source_url = other.source_url;
-        }
-        if other.volume.is_some() {
-            self.volume = other.volume;
-        }
+        self.title = other.title.or(self.title.take());
+        self.summary = other.summary.or(self.summary.take());
+        self.source_url = other.source_url.or(self.source_url.take());
+        self.volume = other.volume.or(self.volume.take());
         self.tags.extend(other.tags);
     }
 
@@ -98,43 +94,159 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// 把 `命名空间:值` 拆成标签，没有冒号的是不带命名空间的标签。两边去掉空白，
 /// 值为空的返回 `None`。和 LRR 一样只在第一个冒号处拆开。
 pub fn parse_tag(text: &str) -> Option<Tag> {
-    let (namespace, value) = match text.split_once(':') {
-        Some((namespace, value)) => (namespace.trim(), value.trim()),
-        None => ("", text.trim()),
-    };
-    if value.is_empty() {
-        return None;
-    }
-    Some(Tag {
-        namespace: namespace.into(),
-        value: value.into(),
+    let (ns, val) = text.split_once(':').unwrap_or(("", text));
+    let val = val.trim();
+    (!val.is_empty()).then(|| Tag {
+        namespace: ns.trim().into(),
+        value: val.into(),
     })
 }
 
-/// 按逗号拆开的标签列表，LRR 插件返回标签的格式。
 pub(crate) fn parse_tag_list(text: &str) -> impl Iterator<Item = Tag> + '_ {
     text.split(',').filter_map(parse_tag)
 }
 
+pub(crate) fn non_empty(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn json_opt_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+pub(crate) fn json_str<'a>(value: &'a Value, key: &str) -> &'a str {
+    json_opt_str(value, key).unwrap_or("")
+}
+
+pub(crate) fn json_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+pub(crate) fn json_bool(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub(crate) fn json_arr<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn push_tag(tags: &mut Vec<Tag>, namespace: &str, value: &str) {
+    let value = value.trim();
+    if !value.is_empty()
+        && !tags
+            .iter()
+            .any(|t| t.namespace == namespace && t.value == value)
+    {
+        tags.push(Tag {
+            namespace: namespace.into(),
+            value: value.into(),
+        });
+    }
+}
+
+pub(crate) fn resolve_id<T>(
+    explicit: Option<&str>,
+    source: Option<&str>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Option<T>> {
+    match explicit {
+        Some(url) => Ok(Some(
+            parse(url).ok_or_else(|| Error::GalleryUrl(url.into()))?,
+        )),
+        None => Ok(source.and_then(parse)),
+    }
+}
+
+/// 只接受白名单主机和 `http`/`https` 协议并校验首段路径，防止 SSRF。
+pub(crate) fn parse_host_url(raw: &str, hosts: &[&str], prefix: &str) -> Option<url::Url> {
+    let raw = raw.trim();
+    let url = if raw.contains("://") {
+        url::Url::parse(raw)
+    } else {
+        url::Url::parse(&format!("https://{raw}"))
+    }
+    .ok()?;
+    let ok = matches!(url.scheme(), "http" | "https") && hosts.contains(&url.host_str()?);
+    (ok && url.path_segments()?.next()? == prefix).then_some(url)
+}
+
+pub(crate) fn parse_host_id(raw: &str, hosts: &[&str], prefix: &str) -> Option<u64> {
+    parse_host_url(raw, hosts, prefix)?
+        .path_segments()?
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// 单遍解码常见命名与数字 HTML 实体，不做二次反转义。
+pub(crate) fn unescape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let e = &rest[1..end];
+            let ch = match e {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => e
+                    .strip_prefix("#x")
+                    .or_else(|| e.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| e.strip_prefix('#').and_then(|n| n.parse().ok()))
+                    .and_then(char::from_u32),
+            }?;
+            Some((ch, end))
+        });
+        if let Some((ch, end)) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_util {
     use super::*;
+
+    pub(crate) fn tag(ns: &str, val: &str) -> Tag {
+        Tag {
+            namespace: ns.into(),
+            value: val.into(),
+        }
+    }
+
+    pub(crate) fn join_tags(tags: &[Tag]) -> String {
+        tags.iter()
+            .map(|t| format!("{}:{}", t.namespace, t.value))
+            .collect::<Vec<_>>()
+            .join("|")
+    }
 
     #[test]
     fn a_tag_splits_at_the_first_colon_and_drops_empty_values() {
         assert_eq!(
             parse_tag(" female : big breasts "),
-            Some(Tag {
-                namespace: "female".into(),
-                value: "big breasts".into()
-            })
+            Some(tag("female", "big breasts"))
         );
         assert_eq!(
             parse_tag("source:https://example.org/g/1/a").unwrap().value,
             "https://example.org/g/1/a"
         );
         assert_eq!(parse_tag("full color").unwrap().namespace, "");
-        assert_eq!(parse_tag("artist: "), None);
-        assert_eq!(parse_tag("  "), None);
+        assert!(parse_tag("artist: ").is_none() && parse_tag("  ").is_none());
     }
 }

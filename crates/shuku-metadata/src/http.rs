@@ -4,8 +4,9 @@ use crate::{Error, Result};
 use serde_json::Value;
 use std::time::Duration;
 
-/// 对方慢的时候一页要好几秒，超过这么久算失败。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 防止异常上游返回超大响应体耗尽内存。
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Bangumi 要求带能联系到作者的 User-Agent。
 const USER_AGENT: &str = concat!(
     "shuku/",
@@ -19,7 +20,6 @@ pub trait Http {
 }
 
 /// 每个请求都带上同一个请求头（E-Hentai 的 cookie、Bangumi 的令牌）的客户端。
-/// 一个客户端只给一个来源用，请求头不会发到别的站。
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -28,21 +28,18 @@ pub struct Client {
 
 impl Client {
     pub fn new(header: Option<(reqwest::header::HeaderName, String)>) -> Result<Self> {
-        Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .user_agent(USER_AGENT)
-                .build()?,
-            header,
-        })
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .build()?;
+        Ok(Self { http, header })
     }
 
-    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<String> {
-        let builder = match &self.header {
-            Some((name, value)) => builder.header(name, value),
-            None => builder,
-        };
-        let response = builder.send().await?;
+    async fn send(&self, mut builder: reqwest::RequestBuilder) -> Result<String> {
+        if let Some((name, value)) = &self.header {
+            builder = builder.header(name, value);
+        }
+        let mut response = builder.send().await?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(Error::Throttled);
@@ -50,7 +47,20 @@ impl Client {
         if !status.is_success() {
             return Err(Error::Status(status.as_u16()));
         }
-        Ok(response.text().await?)
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BODY_BYTES as u64)
+        {
+            return Err(Error::Api("对方返回的内容太大".into()));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                return Err(Error::Api("对方返回的内容太大".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 }
 
@@ -83,12 +93,16 @@ pub(crate) mod fake {
             }
         }
 
+        pub(crate) fn ok(replies: &[&str]) -> Self {
+            Self::new(replies.iter().map(|s| Ok((*s).into())).collect())
+        }
+
         pub(crate) fn requests(&self) -> Vec<String> {
             self.requests.lock().unwrap().clone()
         }
 
-        fn reply(&self, request: String) -> Result<String> {
-            self.requests.lock().unwrap().push(request);
+        fn reply(&self, req: String) -> Result<String> {
+            self.requests.lock().unwrap().push(req);
             self.replies.lock().unwrap().pop().expect("多出来的请求")
         }
     }
