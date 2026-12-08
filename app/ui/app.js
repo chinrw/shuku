@@ -246,7 +246,7 @@ function start() {
 	const serverHint = extractServerContext(from, params.get('server'));
 	if (window.shukuApp?.android && window.shukuApp.offline) setupOffline(params, serverHint);
 	if (from) {
-		const remembered = rememberPage(servers, from, serverHint ?? current);
+		const remembered = rememberPage(servers, from, serverHint ?? current, serverHint !== null);
 		servers = remembered.servers;
 		current = remembered.current ?? current;
 		persist();
@@ -297,7 +297,7 @@ function setupOffline(params, serverHint = null) {
 	} catch {
 		return;
 	}
-	const server = findServerByOrigin(servers, origin, serverHint ?? current);
+	const server = findServerByOrigin(servers, origin, serverHint ?? current, serverHint !== null);
 	if (!server) {
 		showError('请先在客户端保存这台服务器，再从书的详情页下载。');
 		return;

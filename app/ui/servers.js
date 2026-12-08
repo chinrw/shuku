@@ -76,13 +76,17 @@ export function extractServerContext(from, explicitServerId = null) {
 }
 
 /**
- * 按 ID 优先匹配同源服务器，避免同源多令牌记录混淆。
+ * 按 ID 优先匹配同源服务器，避免同源多令牌记录混淆；`strict` 为真时只允许匹配显式绑定的 ID。
  * @param {Server[]} servers
  * @param {string} origin
  * @param {string | null} [preferredId]
+ * @param {boolean} [strict]
  * @returns {Server | null}
  */
-export function findServerByOrigin(servers, origin, preferredId) {
+export function findServerByOrigin(servers, origin, preferredId, strict = false) {
+	if (strict) {
+		return preferredId ? servers.find((server) => server.id === preferredId && server.url === origin) || null : null;
+	}
 	return (
 		(preferredId && servers.find((server) => server.id === preferredId && server.url === origin)) ||
 		servers.find((server) => server.url === origin) ||
@@ -95,17 +99,20 @@ export function findServerByOrigin(servers, origin, preferredId) {
  * @param {Server[]} servers
  * @param {string} from
  * @param {string | null} [preferredId]
+ * @param {boolean} [strict]
  * @returns {{ servers: Server[], current: string | null }}
  */
-export function rememberPage(servers, from, preferredId) {
+export function rememberPage(servers, from, preferredId, strict = false) {
 	let page;
 	try {
 		page = new URL(from);
 	} catch {
 		return { servers, current: null };
 	}
-	const boundId = readHashParam(page.hash, '_shuku_server');
-	const match = findServerByOrigin(servers, page.origin, preferredId ?? boundId);
+	const boundId = readHashParam(page.hash, '_shuku_server') ?? (page.searchParams.get('_shuku_server') || null);
+	const explicit = strict || boundId !== null;
+	const targetId = strict ? preferredId : boundId ?? preferredId;
+	const match = findServerByOrigin(servers, page.origin, targetId, explicit);
 	if (!match) return { servers, current: null };
 	if (page.searchParams.has('_shuku_open')) page.searchParams.delete('_shuku_open');
 	page.hash = stripHashParam(page.hash, '_shuku_server');

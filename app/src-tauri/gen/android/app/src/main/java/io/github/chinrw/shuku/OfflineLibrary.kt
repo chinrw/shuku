@@ -101,12 +101,7 @@ class OfflineLibrary(filesDir: File) {
             base.rawPath in listOf("", "/") && base.rawQuery == null && base.rawFragment == null) { "书库地址无效" }
         val key = serverKey(serverId, base)
         val destination = directory(key, archiveId)
-        synchronized(publication) {
-            if (destination.isDirectory) return readBook(destination)
-        }
-        if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) throw IOException("不能创建离线书架")
-        val stage = File(root, ".download-${UUID.randomUUID()}")
-        if (!stage.mkdir()) throw IOException("不能创建下载目录")
+        var stage: File? = null
         var staleAlias: File? = null
         try {
             checkCancelled()
@@ -114,14 +109,16 @@ class OfflineLibrary(filesDir: File) {
             val canonicalId = detail.getLong("id")
             require(canonicalId > 0) { "归档 ID 无效" }
             val target = directory(key, canonicalId)
-            if (canonicalId != archiveId) {
-                synchronized(publication) {
-                    if (target.isDirectory) {
-                        staleAlias = trashAlias(destination)
-                        return readBook(target)
-                    }
+            synchronized(publication) {
+                if (target.isDirectory) {
+                    if (canonicalId != archiveId) staleAlias = trashAlias(destination)
+                    return readBook(target)
                 }
             }
+            if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) throw IOException("不能创建离线书架")
+            val dir = File(root, ".download-${UUID.randomUUID()}")
+            if (!dir.mkdir()) throw IOException("不能创建下载目录")
+            stage = dir
             val prefix = "/api/archives/$canonicalId/pages"
             val pages = json(base.resolve(prefix), token).getJSONArray("pages")
             val total = pages.length()
@@ -155,7 +152,7 @@ class OfflineLibrary(filesDir: File) {
                 published
             }
         } finally {
-            if (stage.exists()) stage.deleteRecursively()
+            stage?.let { if (it.exists()) it.deleteRecursively() }
             staleAlias?.let { if (it.exists()) it.deleteRecursively() }
         }
     }
