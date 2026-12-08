@@ -1,11 +1,7 @@
 //! 进程内最近的日志，控制台的日志页从这里读。只是一个环形缓冲区，重启后清空。
 
-use std::{
-    collections::VecDeque,
-    fmt::Write,
-    sync::{Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use crate::{lock, now_ms};
+use std::{collections::VecDeque, fmt::Write, sync::Mutex};
 use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
@@ -46,10 +42,8 @@ impl<S: Subscriber> Layer<S> for LogLayer {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let mut message = Message::default();
         event.record(&mut message);
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as i64);
-        let mut buffer = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
+        let time = now_ms();
+        let mut buffer = lock(&BUFFER);
         let seq = buffer.next_seq;
         buffer.next_seq += 1;
         if buffer.entries.len() == CAPACITY {
@@ -92,7 +86,7 @@ impl Visit for Message {
 
 /// 序号大于 `after`、级别不低于 `level` 的日志，最多 `limit` 条，取最新的那些，按时间顺序。
 pub(crate) fn recent(level: Level, after: u64, limit: usize) -> Vec<LogEntry> {
-    let buffer = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
+    let buffer = lock(&BUFFER);
     // tracing 的 Level 越详细越“大”：ERROR < WARN < INFO。
     let mut entries: Vec<LogEntry> = buffer
         .entries

@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, Result, images::too_many_pixels};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
@@ -6,9 +6,18 @@ pub(crate) fn is_jxl(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\xff\x0a") || bytes.starts_with(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<DynamicImage> {
+fn check_pixels(width: u32, height: u32, max_pixels: u64) -> Result<()> {
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(too_many_pixels());
+    }
+    Ok(())
+}
+
+pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<DynamicImage> {
     if is_jxl(bytes) {
         let mut decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))?;
+        let (width, height) = decoder.dimensions();
+        check_pixels(width, height, max_pixels)?;
         decoder.set_limits(Limits::default())?;
         return Ok(DynamicImage::from_decoder(decoder)?);
     }
@@ -17,6 +26,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DynamicImage> {
         let mut decoder = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()?
             .into_decoder()?;
+        let (width, height) = decoder.dimensions();
+        check_pixels(width, height, max_pixels)?;
         let orientation = decoder.orientation()?;
         let mut image = DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
@@ -26,6 +37,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     macro_rules! convert {
         ($pixels:expr, $variant:ident) => {{
             let (pixels, width, height) = $pixels.into_contiguous_buf();
+            check_pixels(width as u32, height as u32, max_pixels)?;
             let buffer = image::ImageBuffer::from_raw(
                 width as u32,
                 height as u32,

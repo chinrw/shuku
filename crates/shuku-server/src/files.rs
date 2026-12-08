@@ -153,6 +153,37 @@ pub(crate) fn deletable(file: &Path) -> bool {
     file.parent().is_some_and(writable_dir)
 }
 
+/// 文件已不存在，或散图文件夹里已无可入库图片（与 `scan::classify` 保持一致，排除点文件与伪装 ZIP）时返回 `Ok(true)`。
+pub(crate) fn path_missing(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if entry.file_type()?.is_file()
+                    && let Some(name) = name.to_str()
+                    && !name.starts_with('.')
+                    && shuku_archive::is_image(name)
+                    && !shuku_archive::has_zip_magic(entry.path()).unwrap_or(true)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// 用 access(2) 而不是看权限位：只读挂载（EROFS）只有它能报出来，它也按服务进程的
 /// 用户和组判断。
 #[cfg(unix)]
@@ -199,5 +230,16 @@ mod tests {
             assert!(!can_delete(&file));
         }
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn path_missing_treats_dotfile_or_zip_magic_only_dir_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(path_missing(dir.path()).unwrap());
+        std::fs::write(dir.path().join(".hidden.jpg"), b"\xff\xd8\xff").unwrap();
+        std::fs::write(dir.path().join("fake.jpg"), b"PK\x03\x04rest").unwrap();
+        assert!(path_missing(dir.path()).unwrap());
+        std::fs::write(dir.path().join("1.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(!path_missing(dir.path()).unwrap());
     }
 }
