@@ -34,6 +34,10 @@ impl Channel {
         };
         valid_tag
             && url.origin().ascii_serialization() == "https://github.com"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
             && url
                 .path()
                 .strip_prefix(&format!("/chinrw/shuku/releases/download/{tag}/"))
@@ -65,6 +69,28 @@ fn number(version: &Version) -> Result<u32, String> {
         .ok()
         .filter(|n| (1..=2_100_000_000).contains(n))
         .ok_or_else(|| "客户端版本缺少有效构建号".into())
+}
+
+fn expected_build(version: &Version) -> Result<u32, String> {
+    if !version.pre.is_empty() {
+        return Err("客户端更新版本不能包含预发布标识".into());
+    }
+    if version.minor >= 1000 || version.patch >= 1000 {
+        return Err("客户端更新版本号超出 Android 构建号编码范围".into());
+    }
+    let expected = version
+        .major
+        .checked_mul(1_000_000)
+        .and_then(|n| n.checked_add(version.minor * 1000))
+        .and_then(|n| n.checked_add(version.patch + 1))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=2_100_000_000).contains(n))
+        .ok_or_else(|| "客户端更新构建号超出范围".into())?;
+    let actual = number(version)?;
+    if actual != expected {
+        return Err("客户端版本构建号与版本号不匹配".into());
+    }
+    Ok(actual)
 }
 
 fn is_newer(installed: &Version, candidate: &Version) -> bool {
@@ -152,7 +178,7 @@ async fn fetch(channel: Channel) -> Result<Option<(Manifest, Value)>, String> {
         .map_err(|e| e.to_string())?;
     let manifest: Manifest = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
     if manifest.channel != channel
-        || number(&manifest.version)? != manifest.build
+        || expected_build(&manifest.version)? != manifest.build
         || !channel.asset(&manifest.android, &manifest.tag)
         || !manifest
             .android
@@ -256,6 +282,54 @@ mod tests {
         assert!(!is_newer(&public, &published));
         assert!(!is_newer(&public, &legacy));
         assert!(is_newer(&public, &v("0.1.4+1005")));
+    }
+
+    #[test]
+    fn channel_asset_rejects_userinfo_query_fragment_and_mismatched_tags() {
+        let ok = Url::parse(
+            "https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk",
+        )
+        .unwrap();
+        assert!(Channel::Nightly.asset(&ok, "nightly"));
+        for bad in [
+            "https://evil:pw@github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk",
+            "https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk?x=1",
+            "https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk#y",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(!Channel::Nightly.asset(&url, "nightly"), "{bad}");
+        }
+        let stable = Url::parse(
+            "https://github.com/chinrw/shuku/releases/download/v0.1.3/shuku-android-arm64.apk",
+        )
+        .unwrap();
+        assert!(Channel::Stable.asset(&stable, "v0.1.3"));
+        assert!(!Channel::Stable.asset(&stable, "v0.01.3"));
+        assert!(!Channel::Stable.asset(&stable, "nightly"));
+    }
+
+    #[test]
+    fn expected_build_enforces_release_formula_and_monotonic_order() {
+        let mut seed = 0x5348_554b_5503_u64;
+        let mut next = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for _ in 0..200 {
+            let maj = next() % 2099;
+            let min = next() % 1000;
+            let pat = next() % 1000;
+            let b = maj * 1_000_000 + min * 1000 + pat + 1;
+            let v = Version::parse(&format!("{maj}.{min}.{pat}+{b}")).unwrap();
+            assert_eq!(expected_build(&v).unwrap(), b as u32);
+            let wrong = Version::parse(&format!("{maj}.{min}.{pat}+{}", b + 1)).unwrap();
+            assert!(expected_build(&wrong).is_err());
+            let pre = Version::parse(&format!("{maj}.{min}.{pat}-rc.1+{b}")).unwrap();
+            assert!(expected_build(&pre).is_err());
+        }
     }
 }
 

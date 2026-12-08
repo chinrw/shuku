@@ -14,8 +14,11 @@ MAC = 'shuku-macos-universal.app.tar.gz'
 LINUX = 'shuku-linux-x86_64.AppImage'
 
 
+SEMVER_CORE = r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}'
+
+
 def build_number(version):
-    if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
+    if not re.fullmatch(SEMVER_CORE, version):
         raise ValueError('expected a client version in MAJOR.MINOR.PATCH format')
     major, minor, patch = map(int, version.split('.'))
     # Tauri 的 Android 编码加一，让 0.1.3 能覆盖已发布的 0.1.2+1003。
@@ -47,7 +50,7 @@ def manifest(version, tag, assets):
     build = build_number(version)
     version = update_version(version)
     channel = 'nightly' if tag == 'nightly' else 'stable'
-    if channel == 'stable' and not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+    if channel == 'stable' and not re.fullmatch(f'v{SEMVER_CORE}', tag):
         raise ValueError('Stable requires a vMAJOR.MINOR.PATCH tag')
     base = f'https://github.com/chinrw/shuku/releases/download/{tag}/'
     def signed(name):
@@ -55,7 +58,9 @@ def manifest(version, tag, assets):
             raise ValueError(f'missing updater payload: {name}')
         sig = (assets / (name + '.sig')).read_text().strip()
         comment = base64.b64decode(sig, validate=True).decode().splitlines()[2]
-        if not comment.startswith('trusted comment: ') or f'version:{version}' not in comment.split('\t'):
+        prefix = 'trusted comment: '
+        fields = comment[len(prefix):].split('\t') if comment.startswith(prefix) else []
+        if f'version:{version}' not in fields:
             raise ValueError(f'{name} has no signature bound to client version {version}')
         return {'url': base + name, 'signature': sig}
 

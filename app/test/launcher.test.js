@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { forall } from './prop.js';
 
 // 直接加载启动页模块：手选和冷启动必须走相同的导航，不能只测生成 URL 的函数。
 class Element extends EventTarget {
@@ -25,7 +26,7 @@ const info = (name, requireToken = false) => Response.json({
 	name, archives: 3, version: '1', require_token: requireToken
 });
 
-function launcher(t, { servers, started, fetcher, offline = false, search = '', invoke }) {
+function launcher(t, { servers, current = servers[0]?.id, started, fetcher, offline = false, search = '', invoke }) {
 	const ids = new Map();
 	const document = {
 		body: { prepend() {} },
@@ -39,7 +40,7 @@ function launcher(t, { servers, started, fetcher, offline = false, search = '', 
 	const globals = {
 		document,
 		window: { shukuApp: { android: true, offline }, ...(invoke ? { __TAURI__: { core: { invoke } } } : {}) },
-		localStorage: storage(servers.length ? [['shuku.servers', JSON.stringify(servers)], ['shuku.current', servers[0].id]] : []),
+		localStorage: storage(servers.length ? [['shuku.servers', JSON.stringify(servers)], ...(current ? [['shuku.current', current]] : [])] : []),
 		sessionStorage: storage(started ? [['shuku.started', '1']] : []),
 		history: { replaceState() {} },
 		location: { search, pathname: '/index.html', assign: (url) => navigations.push(new URL(url)) },
@@ -149,3 +150,115 @@ for (const known of [true, false]) {
 		assert.equal(calls.at(-1)[0], 'plugin:offline|open_library');
 	});
 }
+
+test('属性 55ea837：乱序探测结果与表单切换不能把旧探测写进当前表单', async (t) => {
+	await forall('55ea837', (rng) => {
+		const steps = rng.array(2, 5, () => ({
+			host: `srv-${rng.int(1, 99)}`,
+			name: `库-${rng.int(1, 99)}`,
+			requireToken: rng.bool(),
+			fail: rng.bool(),
+			editInputAfter: rng.bool(),
+			resetFormAfter: rng.bool()
+		}));
+		const customName = rng.bool() ? `自定-${rng.int(1, 99)}` : '';
+		const resolveOrder = steps.map((_, idx) => idx);
+		for (let i = resolveOrder.length - 1; i > 0; i--) {
+			const j = rng.int(0, i);
+			[resolveOrder[i], resolveOrder[j]] = [resolveOrder[j], resolveOrder[i]];
+		}
+		return { steps, customName, resolveOrder };
+	}, async ({ steps, customName, resolveOrder }, run) => {
+		const deferred = new Map();
+		const { document } = launcher(t, {
+			servers: [],
+			started: true,
+			fetcher: (url) => new Promise((resolve, reject) => {
+				const origin = new URL(url).origin;
+				if (!deferred.has(origin)) deferred.set(origin, []);
+				deferred.get(origin).push({ resolve, reject });
+			})
+		});
+		await import(`../ui/app.js?prop55=${run}`);
+		if (customName) document.getElementById('name').value = customName;
+		let expectedActive = null;
+		const queue = [];
+		for (const step of steps) {
+			const origin = `http://${step.host}`;
+			document.getElementById('url').value = origin;
+			document.getElementById('url').dispatchEvent(new Event('change'));
+			queue.push({ origin, step, ticket: deferred.get(origin).at(-1) });
+			expectedActive = step;
+			if (step.editInputAfter) {
+				document.getElementById('url').value = `${origin}/edit`;
+				document.getElementById('url').dispatchEvent(new Event('input'));
+				expectedActive = null;
+			}
+			if (step.resetFormAfter) {
+				document.getElementById('back').dispatchEvent(new Event('click'));
+				document.getElementById('add').dispatchEvent(new Event('click'));
+				if (customName) document.getElementById('name').value = customName;
+				expectedActive = null;
+			}
+		}
+		for (const idx of resolveOrder) {
+			const { step, ticket } = queue[idx];
+			if (step.fail) ticket.reject(new TypeError('Failed to fetch'));
+			else ticket.resolve(info(step.name, step.requireToken));
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		assert.equal(document.getElementById('name').value, customName);
+		if (expectedActive && !expectedActive.fail) {
+			assert.equal(document.getElementById('name').placeholder, expectedActive.name);
+			assert.equal(document.getElementById('token-field').hidden, !expectedActive.requireToken);
+		} else if (!expectedActive) {
+			assert.equal(document.getElementById('status').hidden, true);
+			assert.equal(document.getElementById('name').placeholder, '');
+		}
+	}, { runs: 25 });
+});
+
+test('属性 OFF-4：同源多服务器启动页离线下载严格路由到 current 对应服务器与令牌', async (t) => {
+	await forall('OFF-4-launcher', (rng) => ({
+		host: `nas-${rng.int(1, 50)}`,
+		port: rng.int(3000, 9000),
+		pickSecond: rng.bool(),
+		archiveId: rng.int(1, 500),
+		tok1: `tokA-${rng.int(100, 999)}`,
+		tok2: `tokB-${rng.int(100, 999)}`
+	}), async ({ host, port, pickSecond, archiveId, tok1, tok2 }, run) => {
+		const origin = `http://${host}:${port}`;
+		const servers = [
+			{ id: 's1', name: '书库一', url: origin, token: tok1, lastUrl: `${origin}/a/1` },
+			{ id: 's2', name: '书库二', url: origin, token: tok2, lastUrl: `${origin}/a/2` }
+		];
+		const chosen = servers[pickSecond ? 1 : 0];
+		const calls = [];
+		const { document } = launcher(t, {
+			servers,
+			current: chosen.id,
+			started: false,
+			offline: true,
+			search: `?from=${encodeURIComponent(`${origin}/a/${archiveId}`)}&offline=${archiveId}`,
+			fetcher: async () => info(chosen.name),
+			invoke: async (cmd, payload) => {
+				if (cmd === 'client_info') return { channel: 'stable', version: '0.1.4' };
+				if (cmd.startsWith('plugin:offline|')) calls.push([cmd, payload]);
+				return null;
+			}
+		});
+		await import(`../ui/app.js?propoff=${run}`);
+		document.getElementById('confirm-offline').dispatchEvent(new Event('click'));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.deepEqual(calls, [['plugin:offline|download_book', {
+			serverId: chosen.id,
+			serverName: chosen.name,
+			origin,
+			archiveId,
+			token: chosen.token
+		}]]);
+		const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+		assert.equal(saved[pickSecond ? 1 : 0].lastUrl, `${origin}/a/${archiveId}`);
+		assert.equal(saved[pickSecond ? 0 : 1].lastUrl, servers[pickSecond ? 0 : 1].lastUrl);
+	}, { runs: 25 });
+});
