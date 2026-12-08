@@ -60,7 +60,8 @@ def manifest(version, tag, assets):
         comment = base64.b64decode(sig, validate=True).decode().splitlines()[2]
         prefix = 'trusted comment: '
         fields = comment[len(prefix):].split('\t') if comment.startswith(prefix) else []
-        if f'version:{version}' not in fields:
+        versions = [field for field in fields if field.startswith('version:')]
+        if versions != [f'version:{version}']:
             raise ValueError(f'{name} has no signature bound to client version {version}')
         return {'url': base + name, 'signature': sig}
 

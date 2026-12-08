@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from '../ui/servers.js';
+import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from '../ui/servers.js';
 import { forall } from './prop.js';
 
 const server = (fields) => ({ id: 'a', name: '本子', url: 'http://nas:3002', token: null, lastUrl: null, ...fields });
@@ -152,13 +152,21 @@ test('属性 OFF-4：同源多服务器按 preferredId 隔离 findServerByOrigin
 		return { origin, list, targetIdx: rng.int(0, count - 1), newArchive: rng.int(10, 99) };
 	}, ({ origin, list, targetIdx, newArchive }) => {
 		const target = list[targetIdx];
+		const sibling = list[(targetIdx + 1) % list.length];
 		assert.equal(findServerByOrigin(list, origin, target.id)?.id, target.id);
-		const { servers, current } = rememberPage(list, `${origin}/a/${newArchive}?_shuku_open=1`, target.id);
+		const bound = bindServerContext(openTarget(target, 1), target.id);
+		const parsedBound = new URL(bound);
+		assert.equal(parsedBound.search.includes(target.token), false);
+		assert.equal(extractServerContext(bound), target.id);
+		const fromUrl = bindServerContext(`${origin}/a/${newArchive}?_shuku_open=1#here`, target.id);
+		// 从页面片段恢复目标 ID，覆盖过期全局状态。
+		const { servers, current } = rememberPage(list, fromUrl, extractServerContext(fromUrl));
 		assert.equal(current, target.id);
+		assert.notEqual(current, sibling.id);
 		for (let i = 0; i < list.length; i++) {
 			assert.equal(servers[i].token, list[i].token);
 			if (i === targetIdx) {
-				assert.equal(servers[i].lastUrl, `${origin}/a/${newArchive}`);
+				assert.equal(servers[i].lastUrl, `${origin}/a/${newArchive}#here`);
 			} else {
 				assert.equal(servers[i].lastUrl, list[i].lastUrl);
 			}

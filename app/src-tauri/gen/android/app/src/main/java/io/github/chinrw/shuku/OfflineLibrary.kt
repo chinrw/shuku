@@ -26,6 +26,7 @@ class OfflineLibrary(filesDir: File) {
         // 同进程可有多个 Activity。临时目录只在进程首次打开书架时清理，不能删掉另一个下载。
         private val initialized = mutableSetOf<File>()
         private val publication = Any()
+        private val ARCHIVE_DETAIL_PATH = Regex("^/api/archives/[1-9][0-9]*$")
     }
 
     init {
@@ -106,15 +107,19 @@ class OfflineLibrary(filesDir: File) {
         if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) throw IOException("不能创建离线书架")
         val stage = File(root, ".download-${UUID.randomUUID()}")
         if (!stage.mkdir()) throw IOException("不能创建下载目录")
+        var staleAlias: File? = null
         try {
             checkCancelled()
-            val detail = json(base.resolve("/api/archives/$archiveId"), token)
+            val detail = json(base.resolve("/api/archives/$archiveId"), token, archiveBase = base)
             val canonicalId = detail.getLong("id")
             require(canonicalId > 0) { "归档 ID 无效" }
             val target = directory(key, canonicalId)
             if (canonicalId != archiveId) {
                 synchronized(publication) {
-                    if (target.isDirectory) return readBook(target)
+                    if (target.isDirectory) {
+                        staleAlias = trashAlias(destination)
+                        return readBook(target)
+                    }
                 }
             }
             val prefix = "/api/archives/$canonicalId/pages"
@@ -140,15 +145,25 @@ class OfflineLibrary(filesDir: File) {
             return synchronized(publication) {
                 checkCancelled()
                 // 同一卷的两个下载先完成的获胜，任何时刻书架都不会指向半本书。
-                if (target.isDirectory) readBook(target)
-                else {
+                val published = if (target.isDirectory) {
+                    readBook(target)
+                } else {
                     if (!stage.renameTo(target)) throw IOException("不能保存离线卷")
                     book
                 }
+                if (canonicalId != archiveId) staleAlias = trashAlias(destination)
+                published
             }
         } finally {
             if (stage.exists()) stage.deleteRecursively()
+            staleAlias?.let { if (it.exists()) it.deleteRecursively() }
         }
+    }
+
+    private fun trashAlias(alias: File): File? {
+        if (!alias.isDirectory) return null
+        val trash = File(root, ".remove-${UUID.randomUUID()}")
+        return if (alias.renameTo(trash)) trash else null
     }
 
     private fun checkCancelled() {
@@ -224,22 +239,53 @@ class OfflineLibrary(filesDir: File) {
         }
     }
 
-    private fun json(url: URI, token: String?): JSONObject = request(url, token) { connection ->
-        connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
-    }
-
-    private fun <T> request(url: URI, token: String?, read: (HttpURLConnection) -> T): T {
-        val connection = url.toURL().openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 20_000
-            if (!token.isNullOrEmpty()) connection.setRequestProperty("Authorization", "Bearer $token")
-            val status = connection.responseCode
-            if (status != HttpURLConnection.HTTP_OK) throw IOException("书库返回 HTTP $status")
-            return read(connection)
-        } finally {
-            connection.disconnect()
+    private fun json(url: URI, token: String?, archiveBase: URI? = null): JSONObject =
+        request(url, token, archiveBase) { connection ->
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
         }
+
+    private fun isSafeArchiveRedirect(base: URI, next: URI): Boolean =
+        next.scheme.equals(base.scheme, true) &&
+            next.host.equals(base.host, ignoreCase = true) &&
+            port(next) == port(base) &&
+            next.userInfo == null &&
+            next.rawQuery == null &&
+            next.rawFragment == null &&
+            ARCHIVE_DETAIL_PATH.matches(next.rawPath.orEmpty())
+
+    private fun <T> request(
+        url: URI,
+        token: String?,
+        archiveBase: URI? = null,
+        read: (HttpURLConnection) -> T,
+    ): T {
+        var current = url
+        var hops = 0
+        while (true) {
+            val connection = current.toURL().openConnection() as HttpURLConnection
+            var followNext: URI? = null
+            try {
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 20_000
+                if (!token.isNullOrEmpty()) connection.setRequestProperty("Authorization", "Bearer $token")
+                val status = connection.responseCode
+                if (archiveBase != null && (status == 307 || status == 308)) {
+                    if (hops >= 2) throw IOException("书库跳转次数过多")
+                    val location = connection.getHeaderField("Location") ?: throw IOException("书库返回 HTTP $status")
+                    val next = current.resolve(location)
+                    require(isSafeArchiveRedirect(archiveBase, next)) { "拒绝非归档或跨源重定向" }
+                    hops++
+                    followNext = next
+                } else {
+                    if (status != HttpURLConnection.HTTP_OK) throw IOException("书库返回 HTTP $status")
+                    return read(connection)
+                }
+            } finally {
+                connection.disconnect()
+            }
+            current = followNext ?: break
+        }
+        throw IOException("书库跳转异常")
     }
 }

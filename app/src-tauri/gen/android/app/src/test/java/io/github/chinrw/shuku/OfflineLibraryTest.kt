@@ -211,4 +211,33 @@ class OfflineLibraryTest {
             } finally { release.countDown() }
         }
     }
+
+    @Test fun canonicalArchiveRedirectStoresSingleCopyAndBlocksUnsafeRedirects() {
+        val px = bmp(7)
+        val library = OfflineLibrary(files.root)
+        Server { _, _ -> Reply(200, "application/json", """{"id":99}""".toByteArray()) }.use { other ->
+            Server { path, _ -> when (path) {
+                "/api/archives/5" -> Reply(307, "text/plain", byteArrayOf(), "/api/archives/99")
+                "/api/archives/99" -> Reply(200, "application/json", """{"id":99,"title":"合并卷","page_count":1}""".toByteArray())
+                "/api/archives/99/pages" -> Reply(200, "application/json", JSONObject().put("pages", JSONArray().put(
+                    JSONObject().put("url", "/api/archives/99/pages/0?v=c").put("size", px.size)
+                )).toString().toByteArray())
+                "/api/archives/99/pages/0?v=c" -> Reply(200, "image/bmp", px)
+                "/api/archives/7" -> Reply(307, "text/plain", byteArrayOf(), other.origin + "/api/archives/99")
+                "/api/archives/8" -> Reply(307, "text/plain", byteArrayOf(), "/api/archives/99/pages")
+                else -> Reply(404, "text/plain", byteArrayOf())
+            } }.use { server ->
+                val book = library.download("p", "测试", server.origin, 5, null) { _, _ -> }
+                assertEquals(99L, book.archiveId)
+                assertEquals(1, library.books().size)
+                assertThrows(IllegalArgumentException::class.java) {
+                    library.download("p", "测试", server.origin, 7, null) { _, _ -> }
+                }
+                assertThrows(IllegalArgumentException::class.java) {
+                    library.download("p", "测试", server.origin, 8, null) { _, _ -> }
+                }
+                assertTrue(other.requests.isEmpty())
+            }
+        }
+    }
 }
