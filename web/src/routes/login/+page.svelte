@@ -7,6 +7,7 @@
 	import { ApiError } from '#lib/api.ts';
 	import { login } from '#lib/auth.ts';
 	import { handoffToken, serverListHref } from '#lib/nativeApp.ts';
+	import { safeNext } from '#lib/url.ts';
 	import { onMount } from 'svelte';
 
 	let token = $state('');
@@ -17,8 +18,7 @@
 
 	/** 只回到本站的路径，`next` 是地址栏里的参数，不能让它把人带到别的网站。 */
 	function target() {
-		const next = page.url.searchParams.get('next') ?? '/';
-		return next.startsWith('/') && !next.startsWith('//') ? next : '/';
+		return safeNext(page.url.searchParams.get('next'), page.url.origin);
 	}
 
 	onMount(() => {

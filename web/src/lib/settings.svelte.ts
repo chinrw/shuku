@@ -23,116 +23,144 @@ const KEY = 'shuku.settings';
 /** 条漫宽度滑块的范围和默认值。 */
 export const WEBTOON_WIDTH = { min: 480, max: 1200, step: 40, default: 800 } as const;
 
+const DEFAULTS = {
+	mode: 'paged' as ReaderMode,
+	direction: 'rtl' as Direction,
+	fit: 'screen' as Fit,
+	spread: true,
+	splitWide: true,
+	quality: 'auto' as Quality,
+	wheelTurn: true,
+	view: 'grid' as LibraryView,
+	groupSeries: true,
+	sort: 'date' as Sort,
+	order: null as Order | null,
+	hideFinished: false,
+	pageSize: DEFAULT_PAGE_SIZE as PageSize,
+	webtoonWidth: WEBTOON_WIDTH.default as number,
+	theme: 'system' as ThemeChoice,
+	darkTheme: DEFAULT_DARK,
+	lightTheme: DEFAULT_LIGHT,
+	motion: 'system' as Motion
+};
+
+export type StoredSettings = typeof DEFAULTS & { webtoon: Record<number, boolean> };
+
+/** 解析本地存储里的设置 JSON；任何损坏、截断或非法字段都回落到合法默认值，永不抛错。 */
+export function parseSettings(raw: string | null): StoredSettings {
+	const result: StoredSettings = { ...DEFAULTS, webtoon: {} };
+	let saved: Record<string, unknown>;
+	try {
+		const parsed = JSON.parse(raw ?? '{}');
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
+		saved = parsed as Record<string, unknown>;
+	} catch {
+		return result;
+	}
+	if (saved.mode === 'paged' || saved.mode === 'scroll') result.mode = saved.mode;
+	if (saved.direction === 'rtl' || saved.direction === 'ltr') result.direction = saved.direction;
+	if (saved.fit === 'screen' || saved.fit === 'width') result.fit = saved.fit;
+	if (typeof saved.splitWide === 'boolean') result.splitWide = saved.splitWide;
+	if (typeof saved.spread === 'boolean') result.spread = saved.spread;
+	if (saved.quality === 'auto' || saved.quality === 'original') result.quality = saved.quality;
+	if (typeof saved.wheelTurn === 'boolean') result.wheelTurn = saved.wheelTurn;
+	if (saved.view === 'grid' || saved.view === 'list') result.view = saved.view;
+	if (typeof saved.groupSeries === 'boolean') result.groupSeries = saved.groupSeries;
+	if (typeof saved.hideFinished === 'boolean') result.hideFinished = saved.hideFinished;
+	if (isPageSize(saved.pageSize)) result.pageSize = saved.pageSize;
+	const sort = typeof saved.sort === 'string' ? parseSort(saved.sort) : null;
+	if (sort) {
+		result.sort = sort;
+		result.order = parseOrder(typeof saved.order === 'string' ? saved.order : null);
+	}
+	if (
+		typeof saved.webtoonWidth === 'number' &&
+		Number.isFinite(saved.webtoonWidth) &&
+		saved.webtoonWidth >= WEBTOON_WIDTH.min &&
+		saved.webtoonWidth <= WEBTOON_WIDTH.max
+	) {
+		result.webtoonWidth = saved.webtoonWidth;
+	}
+	if (saved.theme === 'system' || (typeof saved.theme === 'string' && findTheme(saved.theme))) {
+		result.theme = saved.theme;
+	}
+	if (typeof saved.darkTheme === 'string' && findTheme(saved.darkTheme, 'dark')) {
+		result.darkTheme = saved.darkTheme;
+	}
+	if (typeof saved.lightTheme === 'string' && findTheme(saved.lightTheme, 'light')) {
+		result.lightTheme = saved.lightTheme;
+	}
+	if (saved.motion === 'system' || saved.motion === 'on' || saved.motion === 'off') {
+		result.motion = saved.motion;
+	}
+	if (saved.webtoon && typeof saved.webtoon === 'object' && !Array.isArray(saved.webtoon)) {
+		for (const [id, value] of Object.entries(saved.webtoon)) {
+			const num = Number(id);
+			if (typeof value === 'boolean' && Number.isSafeInteger(num) && num > 0) {
+				result.webtoon[num] = value;
+			}
+		}
+	}
+	return result;
+}
+
 class Settings {
-	mode = $state<ReaderMode>('paged');
-	direction = $state<Direction>('rtl');
-	fit = $state<Fit>('screen');
+	mode = $state<ReaderMode>(DEFAULTS.mode);
+	direction = $state<Direction>(DEFAULTS.direction);
+	fit = $state<Fit>(DEFAULTS.fit);
 	/** 横屏时把相邻两页并排显示。 */
-	spread = $state(true);
-	splitWide = $state(true);
-	quality = $state<Quality>('auto');
+	spread = $state(DEFAULTS.spread);
+	splitWide = $state(DEFAULTS.splitWide);
+	quality = $state<Quality>(DEFAULTS.quality);
 	/** 翻页模式里用滚轮翻页。 */
-	wheelTurn = $state(true);
-	view = $state<LibraryView>('grid');
+	wheelTurn = $state(DEFAULTS.wheelTurn);
+	view = $state<LibraryView>(DEFAULTS.view);
 	/** 书库页同一系列的各卷合成一张卡。 */
-	groupSeries = $state(true);
+	groupSeries = $state(DEFAULTS.groupSeries);
 	/** 书库的排序，地址里没写排序时用它。默认按加入时间、最新的在前。 */
-	sort = $state<Sort>('date');
+	sort = $state<Sort>(DEFAULTS.sort);
 	/** `null` 是这种排序的默认方向。 */
-	order = $state<Order | null>(null);
+	order = $state<Order | null>(DEFAULTS.order);
 	/** 书库页不显示读到最后一页的书，和别的筛选同时生效。 */
-	hideFinished = $state(false);
+	hideFinished = $state(DEFAULTS.hideFinished);
 	/** 书库每页的本数。 */
-	pageSize = $state<PageSize>(DEFAULT_PAGE_SIZE);
+	pageSize = $state<PageSize>(DEFAULTS.pageSize);
 	/**
 	 * 批量操作时临时展开各卷，不保存：系列卡只代表一卷，按它选择或按合并后的总数全选，
 	 * 都和服务端实际修改的书对不上。
 	 */
 	ungroupForBatch = false;
 	/** 电脑和 iPad 横屏上条漫那一栏的最大宽度（CSS 像素）。 */
-	webtoonWidth = $state<number>(WEBTOON_WIDTH.default);
+	webtoonWidth = $state<number>(DEFAULTS.webtoonWidth);
 	/** 手动指定的条漫开关，按归档 ID 记。没有记录的书按页面宽高比自动判断。 */
 	webtoon = $state<Record<number, boolean>>({});
 	/** 配色，见 themes.ts。跟随系统时深色和浅色各用 darkTheme、lightTheme。 */
-	theme = $state<ThemeChoice>('system');
-	darkTheme = $state<string>(DEFAULT_DARK);
-	lightTheme = $state<string>(DEFAULT_LIGHT);
-	motion = $state<Motion>('system');
+	theme = $state<ThemeChoice>(DEFAULTS.theme);
+	darkTheme = $state<string>(DEFAULTS.darkTheme);
+	lightTheme = $state<string>(DEFAULTS.lightTheme);
+	motion = $state<Motion>(DEFAULTS.motion);
 
 	constructor() {
-		const saved = load();
-		if (saved.mode === 'paged' || saved.mode === 'scroll') this.mode = saved.mode;
-		if (saved.direction === 'rtl' || saved.direction === 'ltr') this.direction = saved.direction;
-		if (saved.fit === 'screen' || saved.fit === 'width') this.fit = saved.fit;
-		if (typeof saved.splitWide === 'boolean') this.splitWide = saved.splitWide;
-		if (typeof saved.spread === 'boolean') this.spread = saved.spread;
-		if (saved.quality === 'auto' || saved.quality === 'original') this.quality = saved.quality;
-		if (typeof saved.wheelTurn === 'boolean') this.wheelTurn = saved.wheelTurn;
-		if (saved.view === 'grid' || saved.view === 'list') this.view = saved.view;
-		if (typeof saved.groupSeries === 'boolean') this.groupSeries = saved.groupSeries;
-		if (typeof saved.hideFinished === 'boolean') this.hideFinished = saved.hideFinished;
-		if (isPageSize(saved.pageSize)) this.pageSize = saved.pageSize;
-		const sort = typeof saved.sort === 'string' ? parseSort(saved.sort) : null;
-		if (sort) {
-			this.sort = sort;
-			this.order = parseOrder(saved.order ?? null);
-		}
-		if (
-			typeof saved.webtoonWidth === 'number' &&
-			saved.webtoonWidth >= WEBTOON_WIDTH.min &&
-			saved.webtoonWidth <= WEBTOON_WIDTH.max
-		) {
-			this.webtoonWidth = saved.webtoonWidth;
-		}
-		if (saved.theme === 'system' || findTheme(saved.theme)) this.theme = saved.theme;
-		if (findTheme(saved.darkTheme, 'dark')) this.darkTheme = saved.darkTheme;
-		if (findTheme(saved.lightTheme, 'light')) this.lightTheme = saved.lightTheme;
-		if (saved.motion === 'system' || saved.motion === 'on' || saved.motion === 'off') this.motion = saved.motion;
-		if (saved.webtoon && typeof saved.webtoon === 'object') {
-			for (const [id, value] of Object.entries(saved.webtoon)) {
-				if (typeof value === 'boolean') this.webtoon[Number(id)] = value;
-			}
-		}
+		Object.assign(this, parseSettings(readRaw()));
 	}
 
 	save() {
-		const { mode, direction, fit, spread, view, groupSeries, hideFinished, webtoonWidth, webtoon } =
-			this;
-		const { sort, order, quality, wheelTurn, pageSize, theme, darkTheme, lightTheme, motion } = this;
-		localStorage.setItem(
-			KEY,
-			JSON.stringify({
-				mode,
-				direction,
-				fit,
-				spread,
-				splitWide: this.splitWide,
-				quality,
-				wheelTurn,
-				view,
-				groupSeries,
-				hideFinished,
-				pageSize,
-				sort,
-				order,
-				webtoonWidth,
-				webtoon,
-				theme,
-				darkTheme,
-				lightTheme,
-				motion
-			})
-		);
+		const data: Record<string, unknown> = { webtoon: this.webtoon };
+		for (const key of Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[]) data[key] = this[key];
+		try {
+			localStorage.setItem(KEY, JSON.stringify(data));
+		} catch {
+			// 存储被禁用或配额已满时保留内存状态，不中断当前交互。
+		}
 	}
 }
 
 // 根布局一打开就读设置，存储被禁用或内容损坏时用默认值，不能让整个网页端打不开。
-function load(): Record<string, any> {
+function readRaw(): string | null {
 	try {
-		const saved = JSON.parse(localStorage.getItem(KEY) ?? '{}');
-		return saved && typeof saved === 'object' ? saved : {};
+		return localStorage.getItem(KEY);
 	} catch {
-		return {};
+		return null;
 	}
 }
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { forAll } from '../lib/prop.test-util';
 import { route } from './routes';
 
 const origin = 'https://shuku.example.ts.net';
@@ -66,5 +67,67 @@ describe('route', () => {
 		expect(route(get('/api/recent'), 'https://other.example')).toBeNull();
 		expect(route(get('/_app/immutable/entry/app.js'), origin)).toBe('static');
 		expect(route(get('/manifest.webmanifest'), origin)).toBe('static');
+	});
+
+	it('property: enforces origin isolation, API/MCP never navigate, and strict caching whitelist', () => {
+		const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'];
+		const modes = ['cors', 'no-cors', 'navigate', 'same-origin'];
+		const origins = [origin, 'https://evil.example', 'http://shuku.example.ts.net'];
+		const paths = [
+			'/api', '/api/admin/status', '/api/admin/tokens', '/api/auth', '/api/auth/session',
+			'/api/info', '/api/batch', '/api/tags', '/api/search', '/api/recent', '/api/categories',
+			'/api/saved-tags', '/api/series/42', '/api/archives/7', '/api/archives/7/pages',
+			'/api/archives/7/similar', '/api/archives/7/file', '/api/archives/7/metadata',
+			'/api/archives/7/progress', '/api/archives/7/finished', '/api/archives/7/pages/3',
+			'/api/archives/7/thumbnail', '/api/archives/7/pages/3/thumbnail',
+			'/mcp', '/mcp/call', '/a/7/read', '/login', '/_app/immutable/app.js'
+		];
+		const queries = ['', '?v=abc', '?v=abc&w=1080', '?w=1080', '?q=test'];
+		forAll(
+			'sw-route',
+			(rng) => ({
+				method: rng.pick(methods),
+				mode: rng.pick(modes),
+				reqOrigin: rng.pick(origins),
+				path: rng.pick(paths),
+				query: rng.pick(queries)
+			}),
+			({ method, mode, reqOrigin, path, query }) => {
+				const kind = route({ method, mode, url: `${reqOrigin}${path}${query}` }, origin);
+				if (reqOrigin !== origin) {
+					expect(kind).toBeNull();
+					return;
+				}
+				if (path === '/api' || path.startsWith('/api/') || path === '/mcp' || path.startsWith('/mcp/')) {
+					expect(kind).not.toBe('navigate');
+					expect(kind).not.toBe('static');
+				}
+				if (
+					path.startsWith('/api/admin') ||
+					path === '/api/info' ||
+					path === '/api/auth' ||
+					path === '/api/batch' ||
+					path.endsWith('/file') ||
+					path.endsWith('/metadata') ||
+					path === '/mcp' ||
+					path.startsWith('/mcp/')
+				) {
+					expect(kind).toBeNull();
+				}
+				if (kind === 'page' || kind === 'thumbnail') {
+					expect(method).toBe('GET');
+					expect(new URLSearchParams(query).has('v')).toBe(true);
+				}
+				if (kind === 'logout') {
+					expect(method).toBe('DELETE');
+					expect(path).toBe('/api/auth/session');
+				}
+				if (kind === 'progress') {
+					expect(method).toBe('PUT');
+					expect(path).toMatch(/^\/api\/archives\/\d+\/(?:progress|finished)$/);
+				}
+			},
+			{ runs: 400 }
+		);
 	});
 });

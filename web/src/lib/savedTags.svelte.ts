@@ -11,6 +11,7 @@ class SavedTags {
 	private ops = new SvelteMap<string, boolean>();
 	private server: string[] = [];
 	private loaded = false;
+	private loading: Promise<void> | null = null;
 	/** 每次本地改动开始和写完各加一。读取开始后有过改动，读到的列表可能比写完的旧，就不用。 */
 	private version = 0;
 	// 写请求排队一个一个发：服务端每次返回整个列表，并发时晚到的旧列表会盖掉新的。
@@ -38,13 +39,20 @@ class SavedTags {
 	/** 还没取过时取一次；书库页之外（阅读器、详情页）第一次显示收藏按钮时用。 */
 	async ensure() {
 		if (this.loaded) return;
-		this.loaded = true;
+		if (this.loading) return this.loading;
 		const mark = this.mark();
+		const task = (async () => {
+			try {
+				this.set(await fetchSavedTags(fetch), mark);
+			} catch (cause) {
+				console.warn('加载收藏的标签失败', cause);
+			}
+		})();
+		this.loading = task;
 		try {
-			this.set(await fetchSavedTags(fetch), mark);
-		} catch (cause) {
-			this.loaded = false;
-			console.warn('加载收藏的标签失败', cause);
+			await task;
+		} finally {
+			if (this.loading === task) this.loading = null;
 		}
 	}
 
@@ -69,9 +77,13 @@ class SavedTags {
 				this.loaded = true;
 			} catch (cause) {
 				this.error = cause instanceof ApiError ? cause.message : '网络错误';
-				// 失败的写请求没带回列表；这时手里的列表可能还是空的（首次读取因为这次改动被丢掉），
-				// 重新取一次服务端的。
-				this.server = await fetchSavedTags(fetch).catch(() => this.server);
+				// 失败的写请求没带回列表；重新取一次服务端的，只有取成功才视为已加载。
+				try {
+					this.server = await fetchSavedTags(fetch);
+					this.loaded = true;
+				} catch {
+					// 保持 loaded 不变，后续 ensure() 可重试加载。
+				}
 			} finally {
 				// 失败时去掉这一项就是撤销：显示回到服务端的列表加上其余还没提交完的操作。
 				this.ops.delete(tag);
