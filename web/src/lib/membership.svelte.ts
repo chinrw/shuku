@@ -44,6 +44,11 @@ export function setMember(archive: number, category: number, member: boolean) {
 	revs.set(category, rev);
 }
 
+/** 写请求提交成功后再次推进对账版本，防止写前已发出的旧详情 GET 误撤已确认的分类改动。 */
+export function confirmMember(archive: number, category: number, member: boolean) {
+	setMember(archive, category, member);
+}
+
 /** 开始拉取归档详情前取一个版本标记，响应返回后交给 `reconcileMembers`。 */
 export function memberMark(): number {
 	return rev;

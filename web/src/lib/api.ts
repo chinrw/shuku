@@ -1,6 +1,7 @@
 // 接口格式见仓库的 docs/api.md。
+import { OFFLINE_HEADER } from '../service-worker/routes';
 import { redirectToLogin } from './auth';
-import { memberMark, reconcileMembers } from './membership.svelte';
+import { confirmMember, memberMark, reconcileMembers } from './membership.svelte';
 
 export interface Progress {
 	page: number;
@@ -218,11 +219,12 @@ export async function setSavedTag(tag: string, saved: boolean): Promise<string[]
 	return body.tags;
 }
 
-/** 把归档加进静态分类或移出。 */
+/** 把归档加进静态分类或移出；写成功后推进本地对账版本，防写前在途旧详情撤销改动。 */
 export async function setCategoryMember(category: number, archive: number, member: boolean) {
 	await send(fetch, `/api/categories/${category}/archives/${archive}`, {
 		method: member ? 'PUT' : 'DELETE'
 	});
+	confirmMember(archive, category, member);
 }
 
 /** 搜索结果里随机的一本，没有结果时返回 `null`。 */
@@ -338,9 +340,13 @@ export async function suggestTags(
 
 export async function archive(fetch: Fetch, id: number): Promise<ArchiveDetail> {
 	const mark = memberMark();
-	const detail = await request<ArchiveDetail>(fetch, `/api/archives/${id}`);
-	reconcileMembers(detail.id, detail.categories, mark);
-	if (detail.id !== id) reconcileMembers(id, detail.categories, mark);
+	const response = await send(fetch, `/api/archives/${id}`);
+	const detail: ArchiveDetail = await response.json();
+	// 仅用来自服务端的新鲜详情对账，跳过 SW 断网回退的离线缓存响应。
+	if (!response.headers.has(OFFLINE_HEADER)) {
+		reconcileMembers(detail.id, detail.categories, mark);
+		if (detail.id !== id) reconcileMembers(id, detail.categories, mark);
+	}
 	return detail;
 }
 

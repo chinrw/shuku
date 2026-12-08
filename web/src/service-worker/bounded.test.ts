@@ -137,7 +137,7 @@ describe('BoundedCache', () => {
 		expect(fake.entries.size).toBe(4);
 	});
 
-	it('SW-1: pre-trims before put, deletes stale entry when oversized, strips Content-Encoding, and recovers from QuotaExceededError', async () => {
+	it('SW-1 & P1#3/#4: pre-trims, deletes stale oversized entry, accounts decoded gzip bytes, and caps QuotaExceededError eviction', async () => {
 		const { fake: current, cache } = setup(100);
 		const fake = current();
 		for (let n = 0; n < 5; n++) await cache.put(url(n), image(20));
@@ -150,20 +150,47 @@ describe('BoundedCache', () => {
 		await cache.put(url(5), image(30));
 		expect(await cache.match(url(5))).toBeUndefined();
 
-		// 无 Content-Length 且带 Content-Encoding 时，读 blob 重算长度并移除矛盾的 Content-Encoding。
-		const compressed = new Response(new Uint8Array(12), {
-			headers: { 'content-encoding': 'gzip' }
+		// 即使带了压缩后的 Content-Length，只要存在 Content-Encoding 就必须按解压后 blob 真实字节计账并剥离头。
+		const compressedWithLength = new Response(new Uint8Array(18), {
+			headers: { 'content-encoding': 'gzip', 'content-length': '4' }
 		});
-		await cache.put(url(6), compressed);
+		await cache.put(url(6), compressedWithLength);
 		const stored = await fake.match(url(6));
-		expect(stored?.headers.get('content-length')).toBe('12');
+		expect(stored?.headers.get('content-length')).toBe('18');
 		expect(stored?.headers.get('content-encoding')).toBeNull();
 
-		// 实际配额收紧抛 QuotaExceededError 时应淘汰旧条目并重试成功，不陷入死锁。
-		fake.hardCap = 30;
+		// 适度配额收紧抛 QuotaExceededError 时在单次上限内淘汰旧条目并重试成功。
+		fake.hardCap = 58;
 		await cache.put(url(7), image(20));
-		expect(fake.totalBytes()).toBeLessThanOrEqual(30);
+		expect(fake.totalBytes()).toBeLessThanOrEqual(58);
 		expect(await cache.match(url(7))).toBeDefined();
+
+		// 外部满盘（不可能塞进单条）时限制淘汰上限并放弃本次写入，保住已有离线书而非淘空全库。
+		const { fake: current2, cache: cache2 } = setup(200);
+		const fake2 = current2();
+		for (let n = 0; n < 8; n++) await cache2.put(url(n), image(20));
+		expect(fake2.entries.size).toBe(8);
+		fake2.hardCap = 10;
+		await expect(cache2.put(url(9), image(20))).rejects.toMatchObject({ name: 'QuotaExceededError' });
+		expect(fake2.entries.size).toBeGreaterThanOrEqual(5);
+		expect(await cache2.match(url(7))).toBeDefined();
+	});
+
+	it('P1#3: cold-start entrySize measures decoded body for pre-existing encoded entries', async () => {
+		const { fake: current, cache } = setup(100);
+		const fake = current();
+		// 模拟重启前遗留在 Cache Storage 中带 Content-Encoding 与压缩 Content-Length 的条目（实际 25 字节）。
+		for (let n = 0; n < 4; n++) {
+			await fake.put(
+				url(n),
+				new Response(new Uint8Array(25), {
+					headers: { 'content-encoding': 'gzip', 'content-length': '5' }
+				})
+			);
+		}
+		// 实际已占 100 字节；再存 20 字节应触发淘汰而非误判为仅占 20 字节。
+		await cache.put(url(4), image(20));
+		expect(fake.entries.size).toBeLessThan(5);
 	});
 
 	it('Phase D perf: avoids cache.keys() / cache.match() scans during trim after initial load', async () => {
@@ -265,7 +292,7 @@ describe('BoundedCache', () => {
 						} else if (op.current && !threwQuota && (cap === null || op.size <= cap)) {
 							const got = await cache.match(url(op.key));
 							expect(got).toBeDefined();
-							if (!op.sized || op.size <= 0) {
+							if (op.gzip || !op.sized || op.size <= 0) {
 								expect(got?.headers.get('content-encoding')).toBeNull();
 								expect(got?.headers.get('content-length')).toBe(String(op.size));
 							}
