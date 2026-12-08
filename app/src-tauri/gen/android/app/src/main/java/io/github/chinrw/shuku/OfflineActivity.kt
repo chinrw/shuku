@@ -290,6 +290,11 @@ class OfflineActivity : ComponentActivity() {
             .putBoolean("$key:rtl", picture.rtl).apply()
     }
 
+    private fun clearPosition(book: OfflineBook) {
+        val key = key(book)
+        prefs.edit().remove("$key:page").remove("$key:half").remove("$key:rtl").apply()
+    }
+
     private fun turn(delta: Int) {
         val book = currentBook ?: return
         if (loadingPage) return
@@ -330,14 +335,14 @@ class OfflineActivity : ComponentActivity() {
             .setMessage("只移除本机文件和本机阅读记录，服务器上的书不受影响。")
             .setNegativeButton("取消", null)
             .setPositiveButton("移除") { _, _ ->
+                atShelf = true
+                currentBook = null
                 root.removeAllViews()
                 heading("正在移除本机副本…")
-                runJob({ library.remove(book) }, { message ->
+                runJob({ library.remove(book) { clearPosition(book) } }, { message ->
                     showShelf()
                     AlertDialog.Builder(this).setMessage("移除失败：$message").setPositiveButton("关闭", null).show()
                 }) {
-                    val key = key(book)
-                    prefs.edit().remove("$key:page").remove("$key:half").remove("$key:rtl").apply()
                     showShelf()
                 }
             }.show()

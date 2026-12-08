@@ -45,6 +45,74 @@ class ManifestTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.manifest(version, 'unstable', assets)
 
+    def test_properties_upd1_upd3(self):
+        state = 0x5EED1234
+
+        def next_u64():
+            nonlocal state
+            state = (state + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+            z = state
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+            return (z ^ (z >> 31)) & ((1 << 64) - 1)
+
+        def rand_int(lo, hi):
+            return lo + (next_u64() % (hi - lo + 1))
+
+        # UPD-1：随机版本对严格保序，且越界/前置零/Unicode 数字必拒。
+        for _ in range(120):
+            v1 = (rand_int(0, 2099), rand_int(0, 999), rand_int(0, 999))
+            v2 = (rand_int(0, 2099), rand_int(0, 999), rand_int(0, 999))
+            s1, s2 = f'{v1[0]}.{v1[1]}.{v1[2]}', f'{v2[0]}.{v2[1]}.{v2[2]}'
+            b1, b2 = release.build_number(s1), release.build_number(s2)
+            self.assertTrue(1 <= b1 <= 2_100_000_000 and 1 <= b2 <= 2_100_000_000)
+            self.assertEqual(v1 < v2, b1 < b2)
+            self.assertEqual(v1 == v2, b1 == b2)
+        for bad in ['0.1.٣', '00.1.2', '1.02.3', '1.2.1000', '2100.0.0', '1.2.3-rc.1']:
+            with self.assertRaises(ValueError):
+                release.build_number(bad)
+
+        # UPD-3a / UPD-3b：严格稳定版 tag 与 trusted comment 首字段/乱序字段验签绑定。
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            for name in [release.APK, release.WINDOWS, release.MAC, 'shuku-macos-universal.dmg']:
+                (assets / name).write_bytes(b'installer fixture')
+            for i in range(60):
+                maj, min_, pat = rand_int(0, 50), rand_int(0, 999), rand_int(0, 999)
+                ver = f'{maj}.{min_}.{pat}'
+                full_ver = f'{ver}+{release.build_number(ver)}'
+                fields = [f'version:{full_ver}', f'timestamp:{1000 + i}', f'file:{release.WINDOWS}']
+                # 轮换 version 字段位置，包含 index 0（紧跟 trusted comment: ）
+                shift = i % len(fields)
+                rotated = fields[shift:] + fields[:shift]
+                good_sig = base64.b64encode(
+                    f'untrusted comment: test\nx\ntrusted comment: {"\t".join(rotated)}\nx'.encode()
+                ).decode()
+                for name in [release.WINDOWS, release.MAC]:
+                    (assets / (name + '.sig')).write_text(good_sig)
+                tag = f'v{rand_int(0, 20)}.{rand_int(0, 99)}.{rand_int(0, 99)}'
+                data = release.manifest(ver, tag, assets)
+                self.assertEqual((data['channel'], data['version']), ('stable', full_ver))
+
+                bad_tags = [
+                    f'v0{maj}.{min_}.{pat}' if maj > 0 else f'v{maj}.0{min_ or 1}.{pat}',
+                    f'v{maj}.{min_}.٣',
+                    f'v{ver}-rc.1',
+                    f'v{ver}+100',
+                    f'release-{ver}',
+                ]
+                for bad_tag in bad_tags:
+                    with self.assertRaises(ValueError):
+                        release.manifest(ver, bad_tag, assets)
+
+                # 缺少 trusted comment: 前缀或版本不匹配必须拒绝
+                bad_sig = base64.b64encode(
+                    f'untrusted comment: test\nx\n{"\t".join(rotated)}\nx'.encode()
+                ).decode()
+                (assets / (release.MAC + '.sig')).write_text(bad_sig)
+                with self.assertRaises(ValueError):
+                    release.manifest(ver, tag, assets)
+
 
 if __name__ == '__main__':
     unittest.main()

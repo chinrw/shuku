@@ -1,6 +1,6 @@
 // 服务器列表页：添加、编辑、删除服务器，选中后跳到那个服务器的网页端。服务器和令牌只存在
 // 这台设备上（这个页面的 localStorage），服务器的页面是别的源，读不到。
-import { fetchInfo, normalizeUrl, openTarget, rememberPage, upsert } from './servers.js';
+import { fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from './servers.js';
 
 import { setupUpdates } from './updates.js';
 
@@ -10,6 +10,7 @@ const CURRENT_KEY = 'shuku.current';
 const STARTED_KEY = 'shuku.started';
 
 const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
+const field = (id) => /** @type {HTMLInputElement} */ ($(id));
 
 /** @type {import('./servers.js').Server[]} */
 let servers = JSON.parse(localStorage.getItem(SERVERS_KEY) ?? '[]');
@@ -130,9 +131,9 @@ function showForm(server) {
 	$('form').hidden = false;
 	$('back').hidden = servers.length === 0;
 	$('form-title').textContent = server ? '修改服务器' : '添加服务器';
-	/** @type {HTMLInputElement} */ ($('url')).value = server?.url ?? '';
-	/** @type {HTMLInputElement} */ ($('token')).value = server?.token ?? '';
-	/** @type {HTMLInputElement} */ ($('name')).value = server?.name ?? '';
+	field('url').value = server?.url ?? '';
+	field('token').value = server?.token ?? '';
+	field('name').value = server?.name ?? '';
 	$('name').placeholder = '';
 	$('token-field').hidden = !server?.token;
 	$('remove').hidden = !server;
@@ -148,7 +149,7 @@ async function check(interactive = false) {
 	const version = ++checkVersion;
 	let origin;
 	try {
-		origin = normalizeUrl(/** @type {HTMLInputElement} */ ($('url')).value);
+		origin = normalizeUrl(field('url').value);
 	} catch (error) {
 		setStatus(true, error.message, '');
 		checked = null;
@@ -198,14 +199,14 @@ async function save(event) {
 	try {
 		const result = await check(true);
 		if (!result || formServer !== target || $('form').hidden) return;
-		const token = /** @type {HTMLInputElement} */ ($('token')).value.trim() || null;
+		const token = field('token').value.trim() || null;
 		if (result.info.require_token && !token) {
 			setStatus(true, '这个服务器要求令牌', '在控制台的“设置 › 设备令牌”里新建一个，填到上面。');
 			$('token').focus();
 			return;
 		}
-		const name = /** @type {HTMLInputElement} */ ($('name')).value.trim() || result.info.name;
-		if (normalizeUrl(/** @type {HTMLInputElement} */ ($('url')).value) !== result.origin) return;
+		const name = field('name').value.trim() || result.info.name;
+		if (normalizeUrl(field('url').value) !== result.origin) return;
 		const server = {
 			id: formServer?.id ?? newId(),
 			name,
@@ -243,7 +244,7 @@ function start() {
 	const from = params.get('from');
 	if (window.shukuApp?.android && window.shukuApp.offline) setupOffline(params);
 	if (from) {
-		const remembered = rememberPage(servers, from);
+		const remembered = rememberPage(servers, from, current);
 		servers = remembered.servers;
 		current = remembered.current ?? current;
 		persist();
@@ -294,7 +295,7 @@ function setupOffline(params) {
 	} catch {
 		return;
 	}
-	const server = servers.find((entry) => entry.url === origin);
+	const server = findServerByOrigin(servers, origin, current);
 	if (!server) {
 		showError('请先在客户端保存这台服务器，再从书的详情页下载。');
 		return;

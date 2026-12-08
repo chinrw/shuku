@@ -71,14 +71,18 @@ class OfflineLibrary(filesDir: File) {
         return File(dir, "$index.$extension")
     }
 
-    fun remove(book: OfflineBook) {
+    fun remove(book: OfflineBook, onRemoved: () -> Unit = {}) {
         val removed = synchronized(publication) {
             val dir = directory(book.serverId, book.archiveId)
-            if (!dir.exists()) return
+            if (!dir.exists()) {
+                onRemoved()
+                return
+            }
             val trash = File(root, ".remove-${UUID.randomUUID()}")
             if (!dir.renameTo(trash)) throw IOException("不能移除离线卷")
             trash
         }
+        onRemoved()
         if (!removed.deleteRecursively()) throw IOException("不能清理离线卷的文件")
     }
 
@@ -106,6 +110,13 @@ class OfflineLibrary(filesDir: File) {
             checkCancelled()
             val detail = json(base.resolve("/api/archives/$archiveId"), token)
             val canonicalId = detail.getLong("id")
+            require(canonicalId > 0) { "归档 ID 无效" }
+            val target = directory(key, canonicalId)
+            if (canonicalId != archiveId) {
+                synchronized(publication) {
+                    if (target.isDirectory) return readBook(target)
+                }
+            }
             val prefix = "/api/archives/$canonicalId/pages"
             val pages = json(base.resolve(prefix), token).getJSONArray("pages")
             val total = pages.length()
@@ -118,10 +129,10 @@ class OfflineLibrary(filesDir: File) {
                 extensions.put(downloadPage(stage, base, "$prefix/$index", index, entry, token))
                 onProgress(index + 1, total)
             }
-            val book = OfflineBook(key, archiveId, detail.getString("title"), total, serverName)
+            val book = OfflineBook(key, canonicalId, detail.getString("title"), total, serverName)
             File(stage, "book.json").writeText(JSONObject().apply {
                 put("serverId", key)
-                put("archiveId", archiveId)
+                put("archiveId", canonicalId)
                 put("serverName", serverName)
                 put("title", book.title)
                 put("pages", extensions)
@@ -129,9 +140,9 @@ class OfflineLibrary(filesDir: File) {
             return synchronized(publication) {
                 checkCancelled()
                 // 同一卷的两个下载先完成的获胜，任何时刻书架都不会指向半本书。
-                if (destination.isDirectory) readBook(destination)
+                if (target.isDirectory) readBook(target)
                 else {
-                    if (!stage.renameTo(destination)) throw IOException("不能保存离线卷")
+                    if (!stage.renameTo(target)) throw IOException("不能保存离线卷")
                     book
                 }
             }

@@ -24,19 +24,35 @@ export function normalizeUrl(input) {
 }
 
 /**
+ * 按 ID 优先匹配同源服务器，避免同源多令牌记录混淆。
+ * @param {Server[]} servers
+ * @param {string} origin
+ * @param {string | null} [preferredId]
+ * @returns {Server | null}
+ */
+export function findServerByOrigin(servers, origin, preferredId) {
+	return (
+		(preferredId && servers.find((server) => server.id === preferredId && server.url === origin)) ||
+		servers.find((server) => server.url === origin) ||
+		null
+	);
+}
+
+/**
  * 从服务器的网页端回到列表时，记下当时的页面，切回这个服务器时从这里继续。
  * @param {Server[]} servers
  * @param {string} from
+ * @param {string | null} [preferredId]
  * @returns {{ servers: Server[], current: string | null }}
  */
-export function rememberPage(servers, from) {
+export function rememberPage(servers, from, preferredId) {
 	let page;
 	try {
 		page = new URL(from);
 	} catch {
 		return { servers, current: null };
 	}
-	const match = servers.find((server) => server.url === page.origin);
+	const match = findServerByOrigin(servers, page.origin, preferredId);
 	if (!match) return { servers, current: null };
 	if (page.searchParams.has('_shuku_open')) page.searchParams.delete('_shuku_open');
 	return {
