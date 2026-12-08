@@ -19,20 +19,20 @@
 
 > **严格已证合计**：**60 / 77**（22 项基线无回归 + 38 项无残留边界修复转证）；**17 / 77** 项主反例已清零并明确标注其范围限定、上游库、架构分层、既有测试兼容、威胁模型（`AGENTS.md`）或外部 API 边界；**0 项**存在未修复的回归或可修复反例。
 
-### 2. Phase 3 独立复核与 Round 1–2 审阅闭环清单
+### 2. Phase 3 独立复核与 Round 1–3 审阅闭环清单
 
-Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回归与残留反例，并校准全部边界声明（均已完成源码逐行复验）：
+Phase 3 源码级复核与三轮代码审阅期间共闭环修复以下关键回归与残留反例，并校准全部边界声明（均已完成源码逐行复验）：
 
 1. **`INV-V1`（P0 回归）**：`metadata/routes.rs:52,60` 曾持 `database.store` 写锁内调 `self.metadata_settings()` 构成 AB-BA 死锁 → 改为写事务内直读 `writer.setting::<Settings>(SETTING_KEY)` 消除逆向边；`DbStamp` 新增常驻只读 `observer: Mutex<Reader>` 叶锁，不引入环路。
 2. **`INV-V10`（P0 回归）**：`images.rs` 曾新增目录书 `folders` 缓存误将 BLAKE3 哈希 `mtime` 当 Unix 秒比较致绕过 409 → 已移除目录缓存；移除 `thread_local! RESIZER` 消除线程常驻大内存，并补齐冷缓存单飞同步精确计数测试。
-3. **`INV-I2` / `INV-V12`（P1 回归）**：`ngram.rs`、`natural.rs`、`shuku-store/src/models.rs` 与 `saved_tags.rs` 非 ASCII 路径曾逐字符/分段小写化破坏希腊词尾 `Σ -> ς` → 全部统一对完整串调 `str::to_lowercase()`；`TitleIndex` 构建改为分片内直写压缩 `RoaringBitmap` 降低峰值内存；`saved_tags.rs` 按规范化键匹配增删与去重旧格式标签。
+3. **`INV-I2` / `INV-V12`（P1 回归）**：`ngram.rs`、`natural.rs`、`shuku-store/src/models.rs` 与 `saved_tags.rs` 非 ASCII 路径曾逐字符/分段小写化破坏希腊词尾 `Σ -> ς` → 全部统一对完整串调 `str::to_lowercase()`；`TitleIndex` 构建改为分片内直写内联 `ChunkPosting`（`<=16` 内联，超阈值升级压缩 `RoaringBitmap`）压低峰值内存与稀疏分配；`saved_tags.rs` 按规范化键匹配增删与去重旧格式标签。
 4. **`INV-V12`（SQLite POSIX 锁安全）**：`db.rs` 曾以裸 `File::open/read/close` 读主库/`-shm`（Unix 关闭同 inode 任一 fd 会释放进程 POSIX 锁）→ 已改为常驻只读 `observer: Mutex<Reader>` 查 `PRAGMA data_version` + `write_gen`，文件大小仅用 `stat(2)`，并补充跨连接写锁保持单测。
 5. **`INV-V5`（P0/P1 残留）**：`files::path_missing` 与 `scan::classify` 补齐点文件及 `has_zip_magic` 排除，且不再把权限/I/O 错误（如 `chmod 000` 或 `WalkDir` 子项报错）误判为失踪，同步将不可读子项父目录记入 `unreadable_folders` 防止误标 `missing=1` 或误删在场书记录。
 6. **`INV-V8` / `INV-Q3` / `INV-S6`**：`HashTask::claim()` 原子置 `pending = 1`；`metadata_queue` 引入单调 `version` 列（`017_perf_indexes.sql`），`merge_copy` 经 `queue_metadata` 分配新版本不再复用 `version=0`，`queue.rs` 在同一写事务内读 `review` 并按 `(id, provider, version)` 条件出队；迁移 `017` 同步清理旧库越界进度并移除重复索引。
-7. **`INV-A5` / `INV-A6` / `INV-V11`**：`shuku-archive` 恢复单遍并行 `flate2::Crc` 校验并引入 `TrackIo` 将 Deflate 流损坏映为 `Error::CorruptEntry`，新增 `verified_page_set_serial` 供 `preflight.rs` 避免 `rayon` 嵌套派发线程，修正 `pick_named` 双 ASCII 判定（保留 `Key.xml` 匹配）；`download.rs` 改为单次打开句柄异步流式传输、统一多段 Range 返回 `416` 并安全支持 1970 年前文件。
-8. **`INV-L2` / `INV-L5` / `INV-P1` / `INV-P4`**：`shuku-migrate-lrr` 按 `lrr_id` 排序并以 `Coalesced` 统一归并同路径多记录，结合 `LrrPending.max_page` + `Writer::write_lrr_progress` 实现双序等价且保留曾到达末页的 `finished=true`；补齐 `parse_tag` 控制符/限长与 `source_url` 空白/超长校验；`shuku-metadata::unescape_html` 限定 11 字节前瞻且 `series::strip_brackets` 用分类型索引栈保证严格 $O(N)$。
-9. **`INV-SW-1` / `SW-2` / `SW-3` / `WEB-3` / `WEB-6`**：`bounded.ts` 对 `content-encoding` 一律走 `blob()` 并剥离头，且 `QuotaExceededError` 对含首项在内的每条待删项严格限额 `maxEvictBytes`；`auth.ts` 确立活跃 SW 为唯一清理者绝不越权 `caches.delete`；`service-worker/index.ts` 增加 `cleanedGeneration`/`safeForget`/`ensureClean` 失败保留 `204`/`401` 并屏蔽旧缓存自动重试，在 `api.update` 写队列内对慢 `PUT /finished` 响应体做 `latestReadSeq` 裁决；`libraryCache.ts` + `routes/+page.ts` 移除非法导出、先调 `getLibraryShell`（跨路由/30s TTL 均递增代次）再取 `gen`；`progress.ts` 严格递增时间戳并检 `result?.accepted`；`membership.svelte.ts` 新增 `confirmMember`。
-10. **`INV-OFF-2` / `OFF-4` / `UPD-3`**：`OfflineLibrary.kt` 改为先联网解析 `canonicalId`（仅详情允许 2 跳同源 `^/api/archives/[1-9][0-9]*$` 307/308）再于 `publication` 锁内 `trashAlias` 清理旧别名目录（修复重复 `companion object` 编译错并接入 Android CI）；`servers.js`/`app.js`/`src-tauri/src/lib.rs` 绑定页面级服务器上下文且显式绑定失效时 `strict=true` 拒回退同源兄弟记录；`release.py` 拒绝重复 `version:` 签名注释字段。
+7. **`INV-A3` / `A4` / `A5` / `A6` / `INV-V11`**：`shuku-archive` 将 `DeflateHeaderReader` 前缀缓存封顶 `PREFIX_CAP = 16 KiB` 并以定长 4 KiB 滑窗/重扫实现 $O(1)$ 内存 JPEG 回退，循环补足跨块短读（同步为 `probe_seekable` 接入 `FullBufReader`）修复 JXL 偏移 4095 误判；恢复单遍并行 `flate2::Crc` 校验并引入 `TrackIo` 将 Deflate 流损坏映为 `Error::CorruptEntry`，新增 `verified_page_set_serial` 供 `preflight.rs` 避免 `rayon` 嵌套派发线程，修正 `pick_named` 双 ASCII 判定；`copies.rs` `open_download_file` + `download.rs` 统一单一 FD 打开校验、签发强 `ETag`（支持 `If-Range` 精确匹配）、异步流式传输、统一多段 Range 返回 `416` 并安全支持 1970 年前文件。
+8. **`INV-L2` / `INV-L5` / `INV-P1` / `INV-P4`**：`shuku-migrate-lrr` 按 `lrr_id` 排序并以 `Coalesced` 统一归并同路径多记录，结合 `LrrPending.max_page` + `Writer::write_lrr_progress`（支持同时间戳重跑补齐 `finished=1`）实现双序等价；补齐 `parse_tag` 控制符/限长与 `source_url` 空白/超长校验；`shuku-metadata::unescape_html` 限定 11 字节前瞻且 `series::strip_brackets` 用分类型索引栈保证严格 $O(N)$。
+9. **`INV-SW-1` / `SW-2` / `SW-3` / `WEB-3` / `WEB-6`**：`bounded.ts` 对 `content-encoding` 一律走 `blob()` 并剥离头，且 `QuotaExceededError` 对含首项在内的每条待删项严格限额 `maxEvictBytes`；`auth.ts` 确立活跃 SW 为唯一清理者且发 `DELETE` 前捕获 `hadController` 防 `clients.claim()` 漏清；`service-worker/index.ts` 增加持久化 `shuku-purge-pending` 标记跨 SW 空闲重启并保留 `204`/`401`，在 `api.update` 写队列内对慢 `PUT /finished` 响应体做 `latestReadSeq` 与 0 页/清空进度拦截；`libraryCache.ts` + `routes/+page.ts` + `+page.svelte` 移除非法导出、先调 `getLibraryShell`（跨路由/30s TTL 均递增代次）再取 `gen` 并关闭首页内部导航/分页 `data-sveltekit-preload-data="off"`；`routes/s/[id]/+page.svelte` 同步 `finishedOf` 给 `nextVolume`；`progress.ts` 严格递增时间戳并检 `result?.accepted`；`membership.svelte.ts` 新增 `confirmMember`。
+10. **`INV-OFF-2` / `OFF-4` / `UPD-3`**：`OfflineLibrary.kt` 改为先联网解析 `canonicalId`（仅详情允许 2 跳同源 `^/api/archives/[1-9][0-9]*$` 307/308），复用规范卷时严格先 `checkCancelled()` 与 `readBook(target)` 再 `trashAlias` 清理旧别名目录（修复重复 `companion object` 并将 Android CI 任务修正为 `:app:testArm64DebugUnitTest`）；`servers.js`/`app.js`/`src-tauri/src/lib.rs` 绑定页面级服务器上下文且显式绑定失效时 `strict=true` 拒回退同源兄弟记录；`release.py` 拒绝重复 `version:` 签名注释字段。
 
 ### 3. 符号、判定与证明方法约定
 
@@ -82,8 +82,8 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 - **形式化陈述**：$\forall (a, p) \in \text{progress}.\ 0 \le p.\text{page} < a.\text{page\_count}$，且读取端计算 `p.page + 1` 永不溢出 `u32`。
 - **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
 - **证明**：遍历全部写入 `progress` 的路径及旧库迁移：
-  1. `Writer::write_progress` / `write_lrr_progress` / `write_progress_inner`（`crates/shuku-store/src/store.rs:621-669`）：先查 `page_count`，若 `page_count == 0` 直接返回 `Ok(false)` 不插行；否则钳制 `page = page.min(page_count - 1)`，故 $0 \le \text{page} < \text{page\_count} \le \text{u32::MAX}$ 且 `page + 1` 永不溢出。`apply_lrr_pending`（554 行）与 `shuku-migrate-lrr`（`lib.rs:217`）均经此入口。
-  2. `Writer::set_finished`（`store.rs:672-690`）：`finished == true` 且 `page_count == 0` 直接返回 `Ok(())` 不插行；否则写 `page_count - 1`；`finished == false` 仅更新已有合法行。
+  1. `Writer::write_progress` / `write_lrr_progress` / `write_progress_inner`（`crates/shuku-store/src/store.rs:621-679`）：先查 `page_count`，若 `page_count == 0` 直接返回 `Ok(false)` 不插行；否则钳制 `page = page.min(page_count - 1)`，故 $0 \le \text{page} < \text{page\_count} \le \text{u32::MAX}$ 且 `page + 1` 永不溢出。`apply_lrr_pending`（554 行）与 `shuku-migrate-lrr`（`lib.rs:217`）均经此入口。
+  2. `Writer::set_finished`（`store.rs:682-700`）：`finished == true` 且 `page_count == 0` 直接返回 `Ok(())` 不插行；否则写 `page_count - 1`；`finished == false` 仅更新已有合法行。
   3. `Writer::save_archive`（`store.rs:259-267`）：更新已有归档时，若 `pages.is_empty()` 删除其 `progress` 行，否则将 `page > pages.len() - 1` 的进度钳制到末页并标 `finished = 1`。
   4. `Writer::merge_copy`（`copies.rs:144-150`）：仅合并整文件 `content_hash` 相同的归档（页数一致）。
   5. 旧库升级修复与读取端保护：`crates/shuku-store/src/migrations/017_perf_indexes.sql:8-19` 在迁移至 v17 时删除 `page_count = 0` 归档的旧进度行，并将 `page >= page_count` 的旧进度钳制至 `page_count - 1` 且置 `finished = 1`；`crates/shuku-server/src/snapshot.rs:108,146` 全部使用 `progress.page.saturating_add(1)` 永不溢出。
@@ -117,13 +117,13 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 ### `INV-I2` 连续标题缓冲与 n-gram 标题倒排精确等价（无跨界误匹配与无下标越界）
 - **形式化陈述**：对任意非空查询词 `needle`，`Index::title_index.search(&scan_text(needle), ...)` 返回的文档集合严格等于 $\{d \mid \text{scan\_text}(\text{title}_d)\text{.contains}(\text{scan\_text}(\text{needle}))\}$，且绝不下溢 panic。
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：Phase 2 将标题搜索升级为 `TitleIndex`（`crates/shuku-index/src/ngram.rs:652-686,690-1052`）；Phase 3 修复非 ASCII 逐字小写回归（`ngram.rs:750-752` 改用整串 `raw.to_lowercase()`），Round 2 改为分片内直写压缩 `RoaringBitmap` 降低构建峰值内存且保持位图完全等价：
-  1. **归一化一致与哨兵隔离**：每条标题经与 `scan_text()` 完全相同的 `to_lowercase()` + `\n -> ' '` 写入 `titles` 并追加 `b'\n'` 哨兵（`ngram.rs:740-758`），`title_start` 严格递增且 `title_start[0] = 0`。
-  2. **1/2/3-gram 与 `linear_scan` 精确性**：单字符非 ASCII 查 `gram_char1`、双字符含非 ASCII 查 `gram_char2`、三字符纯 ASCII 查 `gram_ascii3`（因 UTF-8 多字节均 $\ge \text{0x80}$，三连续 ASCII 字节必为三连续 ASCII 字符）；1–2 字符纯 ASCII 走 `linear_scan`（`ngram.rs:1022-1052`），其指数搜索满足不变式 `title_start[doc] <= hit < title_start[hi]`，`partition_point >= 1` 永不下溢，且 `\n` 哨兵阻止跨标题匹配。
-  3. **唯一枢轴定理（$\ge 3$ 字符长串，`ngram.rs:958-1012`）**：
-     - 若 `all_non_ascii_pivots == true`：所有内部枢轴 $c_1, \dots, c_{m-2}$ 均为非 ASCII 且所有相邻 2-gram $(c_k, c_{k+1})$ 均在交集 `candidates` 中。对任意 $T \in \text{candidates} \setminus \text{suspect}$，每个内部枢轴 $c_j$ 在 $T$ 中至多出现一次（因重复出现者已记入 `dup_non_ascii`）。由 $(c_0, c_1)$ 命中位置 $i$ 对 $j = 1 \dots m-2$ 归纳：$T[i+j] = c_j$ 且 $c_j$ 在 $T$ 中唯一，故 $(c_j, c_{j+1})$ 必落在 $i+j$ 处从而 $T[i+j+1] = c_{j+1}$，证得 $T$ 必含 `needle`；凡 `suspect` 均经 `verify_subset`（`ngram.rs:1014-1020`, `memmem`）精确复核。
+- **证明**：Phase 2 将标题搜索升级为 `TitleIndex`（`crates/shuku-index/src/ngram.rs:272-310,730-764,768-1127`）；Phase 3 修复非 ASCII 逐字小写回归（`ngram.rs:828-830` 改用整串 `raw.to_lowercase()`），Round 2–3 改为分片内直写内联 `ChunkPosting::{One, Small, Bitmap}` 降低构建峰值内存与稀疏分配并保持位图完全等价：
+  1. **归一化一致与哨兵隔离**：每条标题经与 `scan_text()` 完全相同的 `to_lowercase()` + `\n -> ' '` 写入 `titles` 并追加 `b'\n'` 哨兵（`ngram.rs:818-836`），`title_start` 严格递增且 `title_start[0] = 0`。
+  2. **1/2/3-gram 与 `linear_scan` 精确性**：单字符非 ASCII 查 `gram_char1`、双字符含非 ASCII 查 `gram_char2`、三字符纯 ASCII 查 `gram_ascii3`（因 UTF-8 多字节均 $\ge \text{0x80}$，三连续 ASCII 字节必为三连续 ASCII 字符）；1–2 字符纯 ASCII 走 `linear_scan`（`ngram.rs:1097-1127`），其指数搜索满足不变式 `title_start[doc] <= hit < title_start[hi]`，`partition_point >= 1` 永不下溢，且 `\n` 哨兵阻止跨标题匹配。
+  3. **唯一枢轴定理（$\ge 3$ 字符长串，`ngram.rs:1033-1087`）**：
+     - 若 `all_non_ascii_pivots == true`：所有内部枢轴 $c_1, \dots, c_{m-2}$ 均为非 ASCII 且所有相邻 2-gram $(c_k, c_{k+1})$ 均在交集 `candidates` 中。对任意 $T \in \text{candidates} \setminus \text{suspect}$，每个内部枢轴 $c_j$ 在 $T$ 中至多出现一次（因重复出现者已记入 `dup_non_ascii`）。由 $(c_0, c_1)$ 命中位置 $i$ 对 $j = 1 \dots m-2$ 归纳：$T[i+j] = c_j$ 且 $c_j$ 在 $T$ 中唯一，故 $(c_j, c_{j+1})$ 必落在 $i+j$ 处从而 $T[i+j+1] = c_{j+1}$，证得 $T$ 必含 `needle`；凡 `suspect` 均经 `verify_subset`（`ngram.rs:1089-1095`, `memmem`）精确复核。
      - 若 `needle.is_ascii()`（$m \ge 4$）：所有相邻 3-gram 交叠的内部 2 字节枢轴 `bytes[1..m-1].windows(2)` 若在 $T$ 中唯一（不在 `dup_ascii2`），同理归纳必含 `needle`；其余混合串全部经 `verify_subset`（`memmem`）精确校验。
-  4. **掩码下推一致性**：`lib.rs:628-654,688-691` 与 `ngram.rs:919-1052` 所有分支均对 `mask` 取交，结果与暴力扫描 100% 代数等价。
+  4. **掩码下推一致性**：`lib.rs:628-654,688-691` 与 `ngram.rs:994-1127` 所有分支均对 `mask` 取交，结果与暴力扫描 100% 代数等价。
 
 ### `INV-I3` `facets` 稀疏与稠密双路径代数等价性
 - **形式化陈述**：对任意合法索引、`matches: &RoaringBitmap` 与 `limit`，`top_tags_per_doc(matches, limit).into_sorted() == top_tags_by_size(matches, limit).into_sorted()`，且输出严格按 `(count DESC, tag_name ASC)` 排列。
@@ -170,15 +170,15 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
 - **证明**：全 crate 无写/删系统调用；`folder.rs:32-46`（`candidate_entries`）用 `e.file_type()?.is_file()`（不跟随符号链接）；`folder.rs:48-58`（`open_image`）以 Unix `O_NOFOLLOW` 打开并检 `file.metadata()?.is_file()`；`folder.rs:248-268`（`read_folder_page`）校验单段 `Component::Normal(p)` 且 `p == name.as_str()`。（注记不变：`identity(path)` 第 94 行 `fs::metadata` 会跟随归档根目录自身符号链接。）
 
-### `INV-A3` 单页读取与尺寸探测内存受 `MAX_PAGE_SIZE` 上界约束
-- **形式化陈述**：任意恶意构造的 ZIP 中央目录声明大小或压缩炸弹，单页解压/探测分配不超过 `MAX_PAGE_SIZE = 256 MiB`（`+1` 哨兵字节）。
+### `INV-A3` 单页读取与尺寸探测内存受 `MAX_PAGE_SIZE` 上界约束（探测恒 $O(1)$）
+- **形式化陈述**：任意恶意构造的 ZIP 中央目录声明大小或压缩炸弹，单页解压分配不超过 `MAX_PAGE_SIZE = 256 MiB`（`+1` 哨兵字节），且扫描尺寸探测与 Deflate JPEG 杂字节回退保持 $O(1)$ 有界内存。
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`validate_zip_entry`（`lib.rs:165`）、`pick_named`（`lib.rs:189-202`，仅当 `wanted.is_ascii() && base.is_ascii()` 走 ASCII 快路径，否则回退 `to_lowercase()` 兼容 `Key.xml`）、`read_named_by_index`（204-215 行）、`read_zip_page`（303-320 行）、`scan_folder`（`folder.rs:144`）、`hash_folder_full`（`folder.rs:223`）、`read_folder_page`（`folder.rs:252-266`）均拒收 `size > MAX_PAGE_SIZE` 或以 `.take(size.saturating_add(1))` 截断；Phase 2 新增 `DeflateHeaderReader::fill_buf`（`header.rs:44-75`）将 `want` 钳制至 `self.size - self.buf.len()` 使 `buf.len() <= size <= MAX_PAGE_SIZE` 恒成立且每轮单调推进输入或输出必终止；`hash_stream`（`fingerprint.rs:90-120`）以 64 KiB 复用缓冲流式计算（单本至多 8 线程；外层已并发的批量补算通过 `verified_page_set_serial` 顺序计算，避免线程嵌套爆炸）。
+- **证明**：`validate_zip_entry`（`lib.rs:165`）、`pick_named`（`lib.rs:189-202`，仅当 `wanted.is_ascii() && base.is_ascii()` 走 ASCII 快路径，否则回退 `to_lowercase()` 兼容 `Key.xml`）、`read_named_by_index`（204-215 行）、`read_zip_page`（300-317 行）、`scan_folder`（`folder.rs:144`）、`hash_folder_full`（`folder.rs:223`）、`read_folder_page`（`folder.rs:252-266`）均拒收 `size > MAX_PAGE_SIZE` 或以 `.take(size.saturating_add(1))` 截断；`DeflateHeaderReader`（`crates/shuku-archive/src/header.rs:5,56-130`）将前缀缓存封顶于 `PREFIX_CAP = 16 KiB` 并以定长 4 KiB 滑窗 `win` 推进，遇 JPEG 回退时若 `stream_pos <= prefix.len()` 关闭缓存回放前缀后定长流式扫描，若已超 `16 KiB` 返回 `NeedJpegRescan` 由 `inspect_zip_file`（`lib.rs:262-266`）调用 `probe_deflate_jpeg`（`header.rs:109-113`）走定长 4 KiB 流式扫描，对 256 MiB 坏 JPEG 亦恒为 $O(1)$ 内存；`hash_stream`（`fingerprint.rs:90-120`）以 64 KiB 复用缓冲流式计算（单本至多 8 线程；外层已并发的批量补算通过 `verified_page_set_serial` 顺序计算，避免线程嵌套爆炸）。
 
-### `INV-A4` 坏页宽高 `0` 判定一致性
-- **形式化陈述**：任意扫描产出的 `Page` 应满足 `width == 0 ⇔ height == 0 ⇔ 在 broken 列表中`。
+### `INV-A4` 坏页宽高 `0` 判定一致性（含跨块边界防短读）
+- **形式化陈述**：任意扫描产出的 `Page` 应满足 `width == 0 ⇔ height == 0 ⇔ 在 broken 列表中`，且合法图片头跨越 4 KiB 解压/缓冲边界时不得因短读被误判为坏页。
 - **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-archive/src/lib.rs:117-142` 的 `valid_size` 强制 `(Ok(w), Ok(h)) if w > 0 && h > 0`，`jpeg::size`（`jpeg.rs:48`）同样强制 `w > 0 && h > 0`。`inspect_zip_file`（`lib.rs:266-273`）与 `scan_folder`（`folder.rs:161-176`）在 `Ok((w, h))` 时写入双正宽高、在 `Err(reason)` 时保留 `(0, 0)` 并加入 `broken`，故 `width == 0 ⇔ height == 0 ⇔ ∈ broken` 严格成立。
+- **证明**：`crates/shuku-archive/src/lib.rs:117-142` 的 `valid_size` 强制 `(Ok(w), Ok(h)) if w > 0 && h > 0`，`jpeg::size`（`jpeg.rs:48`）同样强制 `w > 0 && h > 0`。`DeflateHeaderReader::read`（`header.rs:115-130`）与 `FullBufReader::read`（`header.rs:8-34`，接入 `lib.rs:132` `probe_seekable` 覆盖 Stored ZIP 与文件夹书 `folder.rs:157`）均循环调用 `fill_buf()` 补足调用方缓冲直至填满或 EOF，彻底消除偏移 4095 处 JXL `jxlc` 盒头短读误判；`inspect_zip_file`（`lib.rs:262-275`）与 `scan_folder`（`folder.rs:157-176`）在 `Ok((w, h))` 时写入双正宽高、在 `Err(reason)` 时保留 `(0, 0)` 并加入 `broken`，故 `width == 0 ⇔ height == 0 ⇔ ∈ broken` 严格成立。
 
 ### `INV-A5` 页面指纹 CRC32 完整性校验与查重覆盖率契约权衡
 - **形式化陈述**：`verified_page_set` / `fingerprint_zip_file` 对 ZIP 每页实施完整性校验（拒绝 Stored 位翻转与 CRC32 损坏条目），防止损坏字节写入 `page_fingerprint` 导致 `check-duplicate` 误报 `no_duplicate`。
@@ -192,7 +192,7 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 - **形式化陈述**：① 凡 `shuku_archive::identity` 成功读取的文件时间戳，服务端扫描/哈希/副本核对与下载均应接受且无 panic；② `folder_content_hash` 不得在文件并发截断或增长时返回无效摘要。
 - **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
 - **证明**：
-  1. `crates/shuku-archive/src/folder.rs:74-85` 导出 `unix_seconds(SystemTime) -> i64`，经 `i128::div_euclid(1_000_000_000)` 向下取整并支持 1970 年前负时间戳；`shuku-server` 已删除旧 `scan::unix_seconds`，`scan.rs:505,529,544,574,615`、`hash.rs:132`、`copies.rs:328`、`images.rs:147` 全线统一调用 `shuku_archive::unix_seconds`（仅 `copies.rs:304` `#[cfg(not(unix))]` 非 Unix 回退仍用 `duration_since(UNIX_EPOCH)`）；`download.rs:31-138` 统一单次打开 `tokio::fs::File` 异步流式传输，仅当 `mtime >= UNIX_EPOCH` 时格式化 `Last-Modified`（避免 `httpdate 1.0.3` 负时间戳 panic）并完整支持 1970 年前文件 GET/HEAD/Range/If-Range。
+  1. `crates/shuku-archive/src/folder.rs:74-85` 导出 `unix_seconds(SystemTime) -> i64`，经 `i128::div_euclid(1_000_000_000)` 向下取整并支持 1970 年前负时间戳；`shuku-server` 已删除旧 `scan::unix_seconds`，`scan.rs:505,529,544,574,615`、`hash.rs:132`、`copies.rs:462`、`images.rs:147` 全线统一调用 `shuku_archive::unix_seconds`（仅 `copies.rs:406` `#[cfg(not(unix))]` 非 Unix 回退仍用 `duration_since(UNIX_EPOCH)`）；`copies.rs:22-115` + `download.rs:18-124` 统一单一 FD 打开并异步流式传输，仅当 `mtime >= UNIX_EPOCH` 时格式化 `Last-Modified`（避免 `httpdate 1.0.3` 负时间戳 panic）并完整支持 1970 年前文件 GET/HEAD/Range/强 ETag `If-Range`。
   2. `folder.rs:60-72,211-246`（`open_non_zip` + `hash_folder_full`，被 `folder_content_hash`/`verified_page_set`/`verified_page_set_serial`/`fingerprint_folder` 共用）与 `fingerprint.rs:90-120`（`hash_stream`）使用 `.take(size.saturating_add(1))` 并严格校验 `len == size`，并发截断与并发增长均返回 `Err(Error::CorruptEntry)`。
 
 ---
@@ -203,7 +203,7 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 - **形式化陈述**：服务端所有同步/异步互斥锁的嵌套获取关系图无有向环。
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
 - **证明**：Phase 3 全量扫描 `crates/shuku-server/src/` 所有 `.lock(` / `lock(` / `.write(` 调用，捕获并修复了 `approve_candidate` 曾引入的 `database.store → metadata.settings` 逆向边（`metadata/mod.rs:363-379` 改为写事务内直读 `writer.setting` 零锁查询）。当前全仓完整锁边集为：
-  - `hash_lock → {scan_lock, tasks, database.store}`（`hash.rs:39-60`, `copies.rs:179`, `preflight.rs:165`）；
+  - `hash_lock → {scan_lock, tasks, database.store}`（`hash.rs:39-60`, `copies.rs:282`, `preflight.rs:165`）；
   - `scan_lock → {refresh_lock, tasks, settings, metadata.settings, database.store, database.observer}`（`scan.rs`, `copies.rs`, `edit.rs`）；
   - `watcher → settings → database.store`（`watch.rs:62-84`, `settings.rs:265-270`）；
   - `auth.settings → database.store`（`auth.rs:179-180`）；`metadata.settings → database.store`（`metadata/mod.rs:310-355`）；
@@ -242,7 +242,7 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 ### `INV-V7` 0 页空 ZIP 与文件夹书分类无歧义
 - **形式化陈述**：合法入库的 0 页 ZIP（`PK\x05\x06`）在副本合并与跳过路径判断中仍被识别为 ZIP 文件而非文件夹书。
 - **基线判定**：`反例违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`scan.rs:577` 对所有 ZIP（含 0 页 ZIP）写入 `copy_stamp = Some(...)`；`copies.rs:229-238` 在 `pages.first()` 为 `None` 时仅当 `book.copy_stamp.is_none() && path.is_dir()` 才判为目录书；`scan.rs:140-151` 的 `record_excluded` 优先检 `symlink_metadata().is_file()`、次检 `entry.copy_stamp.is_some()`、末按 `first().is_none_or(|p| p.data_offset > 0)` 判 ZIP，均正确归类 0 页空 ZIP。
+- **证明**：`scan.rs:577` 对所有 ZIP（含 0 页 ZIP）写入 `copy_stamp = Some(...)`；`copies.rs:333-342` 在 `pages.first()` 为 `None` 时仅当 `book.copy_stamp.is_none() && path.is_dir()` 才判为目录书；`scan.rs:140-151` 的 `record_excluded` 优先检 `symlink_metadata().is_file()`、次检 `entry.copy_stamp.is_some()`、末按 `first().is_none_or(|p| p.data_offset > 0)` 判 ZIP，均正确归类 0 页空 ZIP。
 
 ### `INV-V8` 扫描/哈希后台任务互斥与 `tasks.*.running` 状态机一致
 - **形式化陈述**：任意时刻 `tasks.hash.running == false` 蕴含既无正在运行也无排队等待 `hash_lock` 的哈希任务；`tasks.scan.running == true` 时任务面板不暴露上次旧结果。
@@ -270,12 +270,12 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
     4. JXL 与常见格式预解码像素检查：`decode.rs:16-35` 在 `from_decoder` 前先查 `decoder.dimensions()` 并执行 `check_pixels(..., MAX_PIXELS)`。
   - **留存上游库边界**：`decode.rs:37-57` 因 `avif_decode::Decoder` 仅提供 `to_image()` 无预解码尺寸查询接口，对伪造小容器头的恶意 AVIF 只能在解码后由 `check_pixels`（40 行）返回 422（前置内存上限依赖扫描期 `imagesize` 与 `MAX_PAGE_SIZE`）。
 
-### `INV-V11` 原文件下载 `Range` + `If-Range` 断点续传与流式语义
-- **形式化陈述**：单次打开同一文件句柄并按需流式传输（不整文件读入内存、无二次打开 TOCTOU）；带合法 `If-Range` 命中当前文件且 `Range` 越界或为不支持的多段 `Range` 时统一返回 `416`；`If-Range` 不匹配时返回完整 `200`；1970 年前文件安全下载不 panic；RFC 9110 §8.8.2.2 弱 `Last-Modified` 语义边界明确。
+### `INV-V11` 原文件下载单 FD 校验、强 `ETag` 与 `Range`/`If-Range` 流式语义
+- **形式化陈述**：在副本校验阶段即以单一 FD 完成打开与验证，并基于同一 FD 流式传输（无二次按路径打开 TOCTOU、不整文件读内存）；支持强 `ETag` 与 `If-Range` 精确匹配（防同秒替换拼接，拒弱 `W/`）；带合法 `If-Range` 命中且 `Range` 越界或为多段 `Range` 时统一返回 `416`；`If-Range` 不匹配时返回完整 `200`；1970 年前文件安全下载不 panic；RFC 9110 §8.8.2.2 弱 `Last-Modified` 兼容边界明确。
 - **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`部分修复（留存既有测试兼容边界）`
 - **证明与留存边界**：
-  - **已证修复**：`crates/shuku-server/src/download.rs:15-228` 统一单次打开 `tokio::fs::File` 并由同一句柄 `file.metadata()` 读取大小与 mtime，通过 `seek` + `file.take(len)` + `AsyncReadBody::with_capacity(..., 64 KiB)` 异步流式响应；仅当 `mtime >= UNIX_EPOCH` 时格式化 `Last-Modified` 并参与 `If-Unmodified-Since`/`If-Modified-Since`/`If-Range` 校验（1970 年前文件跳过 `Last-Modified`，带 `If-Range` 恒回退 `200`）；`evaluate_range` + `parse_byte_range`（160-228 行）对越界、多个 `Range` 头或含 `,` 的多段 `Range` 统一返回 `416`。
-  - **留存兼容边界**：`download.rs:262-268`（`same_version`）仍按 1 秒精度 HTTP 日期直接判等，未排除同秒内弱 `Last-Modified`；经确认系有意兼容既有测试 `crates/shuku-server/tests/suite/images.rs:266-271`（同秒建文件后立即发 `If-Range: <Last-Modified>` 断言返 `206`）。
+  - **已证修复**：`crates/shuku-server/src/copies.rs:14-115`（`App::open_download_file`）以 `O_NOFOLLOW` 打开并在单一 FD 上完成文件类型、大小、`file_stamp` 与多副本 `content_hash_file` 复验（回 `seek(0)` 移交同一 `File` 句柄，校验不符试下一副本或返 `409`）；`crates/shuku-server/src/download.rs:15-248` 复用该 FD 的 `metadata()` 签发强 `ETag`（127-143 行，BLAKE3 绑定 `quick_hash` + `len` + `file_stamp` + Unix `dev/ino/mtime/mtime_nsec`），在 `200`/`206`/`304` 上返回 `ETag`，支持 `If-None-Match` 与 `If-Range` 强 `ETag` 精确匹配（287-300 行 `same_version` 按 RFC 9110 §13.1.5 拒弱 `W/`），通过 `tokio::fs::File::from_std` + `seek` + `take(len)` + `AsyncReadBody::with_capacity(..., 64 KiB)` 异步流式响应；仅当 `mtime >= UNIX_EPOCH` 时输出 `Last-Modified`（1970 年前文件跳过日期头且仍支持强 `ETag` 续传）；`evaluate_range` + `parse_byte_range`（180-248 行）对越界、多 `Range` 头或含 `,` 多段统一返回 `416`。
+  - **留存兼容边界**：`download.rs:298-299`（`same_version` 的 HTTP-date 分支）仍对客户端未用 `ETag` 而显式发 `If-Range: <Last-Modified>` 的请求按 1 秒精度判等，以兼容既有测试 `crates/shuku-server/tests/suite/images.rs:266-271`（同秒建文件后立即发 `If-Range: <Last-Modified>` 断言返 `206`）；现代客户端使用返回的强 `ETag` 续传则完全无同秒拼接风险。
 
 ### `INV-V12` `ArcSwap` 快照刷新线性化、SQLite 锁安全与列表/详情契约一致
 - **形式化陈述**：① 任意 SQLite 提交（含外部 `Store` 写入后触发扫描）的快照刷新单调不倒退、不丢变更且绝不裸 `open/close` 数据库文件破坏 POSIX 锁；② 缺失归档不出现在搜索、分类计数、最近阅读、近 7 日阅读统计、系列与推荐；③ `ArchiveItem` 与 `Archive` 详情的 `categories` 顺序、非 ASCII 标签大小写与收藏标签标准化一致（含旧格式标签删除与去重）。
@@ -417,10 +417,10 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 ### `INV-L2` 路径剥离归一化、防穿越与 `lrr_pending`/直写等价性
 - **形式化陈述**：合法前缀下路径应产出规范化相对路径（无前导 `/`、`.`、`..`、`//`）；目录外路径归入 `unmatched`；先迁移后扫描与先扫描后迁移在分类/Tankoubon 归属、位置及进度（含历史曾到达末页的 `finished = true`）上等价。
 - **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-migrate-lrr/src/lib.rs:73-81,95-106,183-280` 与 `crates/shuku-store/src/store.rs:547-557,626-669`。
+- **证明**：`crates/shuku-migrate-lrr/src/lib.rs:73-81,95-106,183-280` 与 `crates/shuku-store/src/store.rs:547-557,626-679`。
   1. 第 95-101 行拒绝空/空白 `--lrr-content-dir`；`normalize_path`（263-280 行）按 `/` 分段归并空段与 `.`，遇 `..` 弹出父段（越根 `pop()?` 返 `None` 归 `unmatched`），拒绝空结果（面向 POSIX `/` 路径格式）。
   2. 第 106 行按 `lrr_id` 排序，第 183-209 行在单一 `Coalesced` 归并阶段对同路径多 LRR 记录统一合并 `cats` 去重并集、`tanks` 每合集最小 `position`（与 `store.rs:491` `ON CONFLICT DO NOTHING` 一致）、最新 `(client_time, page)` 的 `progress`，并跨全部同路径记录累计最高页 `max_page = max(page)`（207 行）。
-  3. 直写路径（`lib.rs:217`）调用 `writer.write_lrr_progress(id, item.progress, item.max_page)?`；暂存路径（224-233 行）写入带 `#[serde(default)] max_page` 的 `LrrPending`，扫描认领时 `apply_lrr_pending`（`store.rs:552-555`）调用同一 `write_lrr_progress`（`store.rs:626-647`，当 `max_page + 1 >= page_count` 时传 `force_finished = true` 写入 `write_progress_inner`）。由此两条路径在分组、位置、页码与已读完标记上 100% 等价（且 `decode_lrr_pending` 向后兼容旧 4 字段 postcard 数据）。
+  3. 直写路径（`lib.rs:217`）调用 `writer.write_lrr_progress(id, item.progress, item.max_page)?`；暂存路径（224-233 行）写入带 `#[serde(default)] max_page` 的 `LrrPending`，扫描认领时 `apply_lrr_pending`（`store.rs:552-555`）调用同一 `write_lrr_progress`（`store.rs:626-657`：当 `max_page + 1 >= page_count` 时传 `force_finished = true` 写入 `write_progress_inner`，并在 640-648 行追加 `UPDATE progress SET finished = 1 WHERE archive_id = ?1 AND client_time <= ?2 AND finished = 0`，确保同时间戳重跑也能补齐 `finished = 1` 且不覆写更新的 Shuku 进度）。由此两条路径在分组、位置、页码、已读完标记及重跑幂等性上 100% 等价（且 `decode_lrr_pending` 向后兼容旧 4 字段 postcard 数据）。
 
 ### `INV-L3` 进度与时间戳解析无算术溢出 / Panic
 - **形式化陈述**：对 Redis 中任意 `progress`、`lastreadtime` 字节串，`progress()` 仅返回 `Ok` 或 `Err(InvalidField)`，绝不 panic 或整数回绕。
@@ -460,32 +460,32 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
   2. `#write`（61-88 行）与 `entrySize`（228-236 行）：只要响应含 `content-encoding`（即便同时带 `content-length`）或 `content-length` 缺失/非法/$\le 0$，一律走 `response.blob()` 按解压后真实字节计账、覆写 `content-length` 并删除 `content-encoding`（63-78 行）；`budget <= 0 || size > 0.25B` 调 `#removeNow(url)` 删同址陈旧缓存（79-83 行）。
   3. `#store` + `#putWithEviction`（147-216 行）：写入前先按 FIFO 驱逐非 `url` 项至 `#total - replaced + size <= 0.9B` 消除瞬态超限；遇 `QuotaExceededError` 将单次累计淘汰严格限制在 `maxEvictBytes = Math.max(size * 2, budget * 0.25)` 与至多 `MAX_QUOTA_RETRIES = 4` 轮，**对含每轮首项在内的每一条待删项均先检查 `evictedBytes + entryBytes > maxEvictBytes`（201 行）**，剩余预算装不下最旧项立即停止淘汰并抛错放弃本次写入，保住其余离线缓存并同步维护 `#sizes`/`#total`、取消 `backup.body` 流。
 
-#### `INV-SW-2` 登出 / 401 离线缓存清理完备性（限定 SW 缓存范围）
-- **形式化陈述**：`DELETE /api/auth/session` 返回 2xx 或任意 API 返回 401 向页面返回后，服务端原始 `204`/`401` 响应不被本地清理异常吞掉，且任意后续请求均不得命中旧会话的 Service Worker 离线 Cache Storage（`pages-v1` / `thumbnails-v1` / `api-v1`）与页面内存 `libraryCache`。
+#### `INV-SW-2` 登出 / 401 离线缓存清理完备性（限定 SW 缓存范围，跨 SW 空闲重启）
+- **形式化陈述**：`DELETE /api/auth/session` 返回 2xx 或任意 API 返回 401 向页面返回后，服务端原始 `204`/`401` 响应不被本地清理异常吞掉，且即使清理失败并经历 SW 空闲重启，任意后续请求均不得命中旧会话的 Service Worker 离线 Cache Storage（`pages-v1` / `thumbnails-v1` / `api-v1`）与页面内存 `libraryCache`。
 - **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`部分修复（SW 离线缓存已证 + 留存私网 HTTP 缓存契约边界）`
 - **证明与威胁模型边界**：
-  - **SW 离线缓存与内存壳层清理已证**：`web/src/service-worker/index.ts:83-140,155-177,253-346`、`bounded.ts:29-32,91-103`、`web/src/lib/auth.ts:24-84,115-122`、`web/src/lib/libraryCache.ts:43-47`。
-    1. `logout`（`index.ts:172-177`）与 `forgetOnDenied`（166-170 行）均调用 `safeForget()`（121-127 行），捕获本地 Cache Storage 删除异常，**始终保留并返回服务端原始 `204`/`401`**；`forget()`（111-118 行）同步递增 `generation`、清空 `reads`/`manualWrites`/`manualDone`/`latestReadSeq` 并启动 `runPurge(target)`（99-109 行）。
-    2. **失败脏态屏蔽与自动重试**：仅在三缓存 `clear()` 全部成功时更新 `cleanedGeneration = target`（101 行）；若清理失败则保持 `cleanedGeneration < generation`，后续 `cacheFirst`（270-273 行）、`networkFirst` 离线回退（333-335 行）、`store`（257-261 行）、`saveApiRead`（282-283 行）与 `sendProgress`（211-212 行）均先调 `ensureClean()`（130-140 行）自动重试清盘，并在 `cleanedGeneration < generation` 期间严格屏蔽未删旧缓存，绝不把旧缓存命中出去。
-    3. **活跃 Worker 独占清理**：`auth.ts:67-84` 同步调 `clearLibraryCache()`；存在活跃 SW（`controller` 或 Shift-Reload 下的 `reg.active`）时经 `notifyWorker(worker, 1500)` 委托其独占清理并返回 `'ok' | 'failed' | 'timeout'`，**页面侧绝不绕过活跃 SW 直接调 `caches.delete` 破坏 `#sizes`**；仅在确认无活跃 SW 时直接删除 `OFFLINE_CACHES` 并返回 `'direct'`。
-  - **显式威胁模型契约边界（见 `AGENTS.md:7-11`）**：Shuku 面向个人自用设备与受控私网，非公网多租户共用浏览器；为保障局域网 HTTP 与移动端零往返读图体验，服务端对带 `?v=` 的受保护图片与缩略图有意保留 `Cache-Control: private, max-age=31536000, immutable`（`images.rs:235-238`, `auth.rs:270-279`），SW `cacheFirst`（`index.ts:275`）亦保留 `fetch(event.request)` 不强制 `no-cache` 回源重验。因此本不变量的清理保证**严格限定于 Service Worker 离线 Cache Storage 与内存壳层缓存，不覆盖同一个人浏览器中未清空的 HTTP 磁盘缓存**。
+  - **SW 离线缓存与内存壳层清理已证**：`web/src/service-worker/index.ts:32-34,85-185,200-222,303-395`、`bounded.ts:29-32,91-103`、`web/src/lib/auth.ts:24-84,115-125`、`web/src/lib/libraryCache.ts:43-47`。
+    1. `logout`（`index.ts:217-222`）与 `forgetOnDenied`（211-215 行）均调用 `safeForget()`（165-171 行），捕获本地 Cache Storage 删除异常，**始终保留并返回服务端原始 `204`/`401`**；`forget()`（155-162 行）同步递增 `generation`、清空 `reads`/`manualWrites`/`manualDone`/`latestReadSeq` 并启动串行化 `runPurge(target)`（137-153 行）。
+    2. **持久化待清理标记跨 SW 空闲重启**：`runPurge` 在清理三份 `OFFLINE_CACHES` 前先写入持久化标记缓存 `PURGE_PENDING = 'shuku-purge-pending'`（33-34 行已加入 `KEPT` 防止 `activate` 误删，103-110,141 行），仅当三份缓存全部清理成功且 `target === generation` 时才删除该标记并更新 `cleanedGeneration = target`（142-145 行）；冷启动及每次 `ensureClean()` 前先调 `checkBootPurge()`（117-135,174-185 行，读取失败 fail-closed 返 `false`），命中标记立即推进 `generation` 屏蔽旧缓存并自动重试清盘直至彻底删除标记，覆盖 `cacheFirst`/`networkFirst`/`store`/`saveApiRead`/`sendProgress` 全路径。
+    3. **活跃 Worker 独占清理与 `hadController` 防竞态**：`auth.ts:115-125` 在发出 `DELETE /api/auth/session` **之前**捕获 `hadController = Boolean(navigator.serviceWorker?.controller)`，只要发出时未受控（即便在途被 `clients.claim()` 接管）返回后必调 `await forgetOfflineData()`；`forgetOfflineData`（67-84 行）同步清 `libraryCache`，存在活跃 SW（`controller` 或 `reg.active`）时经 `notifyWorker(worker, 1500)` 委托其独占清理绝不页面侧越权 `caches.delete` 破坏 `#sizes`，仅无活跃 SW 时直删并返回 `'direct'`。
+  - **显式威胁模型契约边界（见 `AGENTS.md:7-11`）**：Shuku 面向个人自用设备与受控私网，非公网多租户共用浏览器；为保障局域网 HTTP 与移动端零往返读图体验，服务端对带 `?v=` 的受保护图片与缩略图有意保留 `Cache-Control: private, max-age=31536000, immutable`（`images.rs:235-238`, `auth.rs:270-279`），SW `cacheFirst`（`index.ts:325`）亦保留 `fetch(event.request)` 不强制 `no-cache` 回源重验。因此本不变量的清理保证**严格限定于 Service Worker 离线 Cache Storage 与内存壳层缓存，不覆盖同一个人浏览器中未清空的 HTTP 磁盘缓存**。
 
 #### `INV-SW-3` `sendProgress` 与 `saveApiRead` 并发交错单调性（单客户端范围）
-- **形式化陈述**：在单客户端并发交错中，同一归档提交 `PUT /progress` 与 `PUT /finished` 时，无论响应头或响应体抵达 SW 的先后顺序，离线详情缓存不得被旧在途 `GET`、慢到响应体的旧 `PUT /finished` 或同时间戳普通翻页回滚；且本地 `PUT /finished` 完成后新发起的鲜活 `GET` 须能刷新缓存为服务端最新状态。
+- **形式化陈述**：在单客户端并发交错中，同一归档提交 `PUT /progress` 与 `PUT /finished` 时，无论响应头或响应体抵达 SW 的先后顺序，离线详情缓存不得被旧在途 `GET`、慢到响应体的旧 `PUT /finished` 或同时间戳普通翻页回滚，且不得向 0 页归档或已被新鲜 `GET` 清空进度的归档写回旧页码；本地 `PUT /finished` 完成后新发起的鲜活 `GET` 须能刷新缓存为服务端最新状态。
 - **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`部分修复（单客户端交错与鲜活刷新已证 + 留存跨设备同毫秒边界）`
 - **证明与协议边界**：
-  - **单客户端并发交错与鲜活 GET 刷新已证**：`web/src/service-worker/index.ts:85-94,146-152,180-234,281-330`。引入单调 `opSeq`、`manualDone`、`latestReadSeq` 与 `supersedes()`：① `reportProgress` 按归档串行化 `PUT /finished` 并等待 `updated`；② `sendProgress`（206-229 行）记 `completedSeq = ++opSeq`，仅对 `read.startedSeq < completedSeq` 的在途并发 `GET` 附加覆盖，且在 `response.clone().json()` 解析完毕进入 `api.update` 写队列后再次校验 `effectiveManual = manual && (latestReadSeq.get(detail) ?? 0) <= completedSeq`（215-217 行），确保若已有更新的鲜活 `GET` 落盘，慢到的旧 `PUT /finished` 响应体失去同戳 `manual` 覆写权，绝不回滚更新的详情；③ `saveApiRead`（294-316 行）先以 `read.startedSeq < latestReadSeq` 拒收晚到旧 `GET` 回滚较新 `GET`，对 `read.startedSeq > manualDone` 的鲜活 `GET` 清理旧 `manualDone` 并以服务端状态刷新。
+  - **单客户端并发交错与鲜活 GET 刷新已证**：`web/src/service-worker/index.ts:87-96,191-197,225-284,331-385`。引入单调 `opSeq`、`manualDone`、`latestReadSeq` 与 `supersedes()`：① `reportProgress` 按归档串行化 `PUT /finished` 并等待 `updated`；② `sendProgress`（251-279 行）记 `completedSeq = ++opSeq`，仅对 `read.startedSeq < completedSeq` 的在途并发 `GET` 附加覆盖，且在 `response.clone().json()` 解析完毕进入 `api.update` 写队列后先拦截 `archive.page_count === 0` 或 `lastRead > completedSeq && archive.progress == null`（262-266 行，彻底杜绝迟到旧 `PUT` 复活 0 页或已清空进度），再以 `effectiveManual = manual && lastRead <= completedSeq`（267 行）剥夺旧手动标记对更新详情的同戳覆写权；③ `saveApiRead`（344-370 行）先以 `read.startedSeq < latestReadSeq` 拒收晚到旧 `GET` 回滚较新 `GET`，对 `archive.page_count === 0` 强制写入 `progress: null`（351-354 行），对 `read.startedSeq > manualDone` 的鲜活 `GET` 清理旧 `manualDone` 并以服务端状态刷新。
   - **显式跨设备协议边界**：`Progress` 协议未携带服务端单调修订号，仅含 `client_time` 与 `finished`；若两台不同设备在相同毫秒 `client_time`（或存在时钟偏移）并发切换同一归档的读完状态，客户端无法仅凭时间戳区分跨设备先后顺序。
 
 #### `INV-SW-4` Service Worker 路由分类安全白名单
 - **形式化陈述**：跨域、写接口（除登出/进度拦截）、`/api/admin/*`、`/api/auth*`、`/api/info`、`/api/archives/*/file`、`/mcp*` 永不被缓存；不同 `v`/`w` 参数图片键互不冲突。
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`web/src/service-worker/routes.ts:35-56` 正向白名单与 `index.ts:251-279` 完整 URL 键均无回归。
+- **证明**：`web/src/service-worker/routes.ts:35-56` 正向白名单与 `index.ts:301-329` 完整 URL 键均无回归。
 
 #### `INV-SW-5` 404/410 删除不复活与 `manualWrites` 代次隔离
 - **形式化陈述**：某 URL 的 `GET` 返回 404/410 后，早先在途 `GET` 不得将其写回缓存；`forget()` 后旧会话排队的手动标记写请求不得发送到新会话。
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`web/src/service-worker/index.ts:188-199,281-290` 均无回归（404/410 时同步清理 `manualDone` 与 `latestReadSeq`）。
+- **证明**：`web/src/service-worker/index.ts:233-244,331-340` 均无回归（404/410 时同步清理 `manualDone` 与 `latestReadSeq`）。
 
 #### `INV-SW-6` `warmUp` 路由过滤与观察器生命周期
 - **形式化陈述**：`warmUp` 仅补取接管前且属 `'api'` 路由的请求，且不无限泄漏观察器或集合内存。
@@ -503,7 +503,7 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 - **形式化陈述**：不同 `(serverId, origin)` 的同号归档互不冲突；任意输入或服务端响应不得造成路径遍历或令牌外泄；经旧 ID 重定向下载或对同一规范 ID 并发下载收敛至唯一规范目录。
 - **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`部分修复（安全重定向与旧 ID 清理已证 + 留存新 ID 直下并存及进度未迁移边界）`
 - **证明与留存边界**：
-  - **已证部分**：`OfflineLibrary.kt:25-30,90-164,244-288`（并经 `.github/workflows/clients.yml` 接入 Android JVM 单测 `testReleaseUnitTest`）。① 仅 `GET /api/archives/{id}` 详情请求允许跟随最多 2 跳 307/308（269-277 行），`isSafeArchiveRedirect`（244-251 行）严格校验同源（协议/主机/端口）、无 `userInfo`/`query`/`fragment` 且路径匹配 `^/api/archives/[1-9][0-9]*$`，页面清单与图片下载仍严格禁重定向（`archiveBase = null`）；② `download()` 先联网解析 `canonicalId > 0`（108-110 行），不再在联网前提前返回本地旧目录，而是在 `synchronized(publication)` 锁内检查 `target = directory(key, canonicalId)`：无论直接复用已有 `target`（112-117 行）还是新卷发布完成（142-153 行），只要 `canonicalId != archiveId` 均调用 `trashAlias(destination)` 原子移走并清理旧别名目录；③ `serverKey`/`directory`/`pageUrl`/`app/src-tauri/src/lib.rs:118-160` ACL 无回归。
+  - **已证部分**：`OfflineLibrary.kt:25-30,90-166,246-290`（`.github/workflows/clients.yml:229` 已接入 `./gradlew :app:testArm64DebugUnitTest`，需由 GitHub Actions `android` 任务实跑验证）。① 仅 `GET /api/archives/{id}` 详情请求允许跟随最多 2 跳 307/308（271-279 行），`isSafeArchiveRedirect`（246-253 行）严格校验同源（协议/主机/端口）、无 `userInfo`/`query`/`fragment` 且路径匹配 `^/api/archives/[1-9][0-9]*$`，页面清单与图片下载仍严格禁重定向（`archiveBase = null`）；② `download()` 先联网解析 `canonicalId > 0`（108-110 行），不再在联网前提前返回本地旧目录，而是在 `synchronized(publication)` 锁内检查 `target = directory(key, canonicalId)`：复用已有 `target` 时严格按序先 `checkCancelled()`、再 `val existing = readBook(target)` 验证规范清单完好可读、最后才在 `canonicalId != archiveId` 时调用 `trashAlias(destination)`（112-119 行，避免规范卷损坏或取消时误删旧副本），新卷发布完成同理（144-155 行）；③ `serverKey`/`directory`/`pageUrl`/`app/src-tauri/src/lib.rs:118-160` ACL 无回归。
   - **显式留存边界**：① 上述去重仅覆盖**经旧 ID 重定向下载**与**对同一规范 ID 的并发下载**；若此前已按旧 ID（如 `5`）下载至本机，服务端合并至 `99` 后用户直接从新 ID `99` 的详情页发起下载，因服务端 `GET /api/archives/99` 不返回历史旧别名 ID 列表，本机可能同时保留 `5` 与 `99` 两份目录；② `trashAlias(destination)` 清理旧别名目录时，不会将 `OfflineActivity.kt:216,287-296` 保存在 `SharedPreferences` 中旧键 `"$key:$archiveId:*"` 的本地阅读进度自动迁移或清除。
 
 #### `INV-OFF-3` 离线阅读器页界、采样终止、防除零与移除清理（进程存活路径）
@@ -553,11 +553,11 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 - **证明与留存边界**：
   - **已证修复**：
     1. `web/src/lib/finished.svelte.ts:9-68` 每书独立串行 `queues` + `versions` + `epoch` 消除连点乱序。
-    2. `membership.svelte.ts:14-84` + `api.ts:223-228,341-351,385-390` + `service-worker/{routes.ts:20,index.ts:335-343}`：两级 `SvelteMap` + `reconcileMembers` 清理过时覆盖；`setCategoryMember` 成功后调用 `confirmMember` 推进对账版本防止写前在途旧详情撤销已提交修改；SW 离线回退附加 `x-shuku-offline: 1`（`OFFLINE_HEADER`），`api.ts:archive` 见该头跳过 `reconcileMembers`。
+    2. `membership.svelte.ts:14-84` + `api.ts:223-228,341-351,385-390` + `service-worker/{routes.ts:20,index.ts:389-397}`：两级 `SvelteMap` + `reconcileMembers` 清理过时覆盖；`setCategoryMember` 成功后调用 `confirmMember` 推进对账版本防止写前在途旧详情撤销已提交修改；SW 离线回退附加 `x-shuku-offline: 1`（`OFFLINE_HEADER`），`api.ts:archive` 见该头跳过 `reconcileMembers`。
     3. `savedTags.svelte.ts:32-94` 分离 `loaded` 与在途 `loading` Promise，双失败保持 `loaded = false` 可重试。
-    4. `web/src/lib/libraryCache.ts:1-51` + `web/src/routes/+page.ts:12-17,61-170` + `web/src/lib/auth.ts:68,117`：`+page.ts` 仅保留标准 `load` 导出，先调用 `getLibraryShell(fromPathname)`（当 `fromPathname !== '/'` 或超出 `LIBRARY_SHELL_TTL_MS = 30_000` 时立即调用 `clearLibraryCache()` 递增 `currentGen` 清缓存隔离跨路由前在途旧加载），**随后**才记录 `const gen = currentLibraryShellGeneration()`（63-64 行）；仅主 `search()` 与 4 项壳层请求**全部成功**且代次未变时写入缓存（失败降级值永不缓存），登出/401 或非 400 错误立即 `clearLibraryCache()` 阻断晚到回填。（另已修复 `routes/a/[id]/read/+page.svelte:1647-1661` 面板 `z-index: 20` 高于 `.scrim-layer` `19`，以及 `routes/+page.svelte` 系列卡片标题补齐 `clamp-2`。）
-    5. `series.ts:16` 改为 `progress.finished && page + 1 >= page_count`，修复末页手动取消读完误跳下一卷并保留 `docs/api.md:102` / `series.test.ts:40-43`（读完后重读前页应留在当前卷）语义。
-  - **留存契约与视图注记**：因 `Progress` 无字段区分“已读完卷重读前页”与“非末页手动标读完（`docs/web.md:12` 保留原页码）”，第 50/100 页手动标读完时 `nextVolume` 仍返回当前卷；另 `routes/s/[id]/+page.svelte:11` 传 `volumes` 给 `nextVolume` 未套 `finishedOf`。
+    4. `web/src/lib/libraryCache.ts:1-51` + `web/src/routes/+page.ts:12-17,61-170` + `web/src/routes/+page.svelte:572,634,693,817,956,973` + `web/src/lib/auth.ts:68,121`：`+page.ts` 仅保留标准 `load` 导出，先调用 `getLibraryShell(fromPathname)`（当 `fromPathname !== '/'` 或超出 `LIBRARY_SHELL_TTL_MS = 30_000` 时立即调用 `clearLibraryCache()` 递增 `currentGen` 清缓存隔离跨路由前在途旧加载），**随后**才记录 `const gen = currentLibraryShellGeneration()`（63-64 行）；仅主 `search()` 与 4 项壳层请求**全部成功**且代次未变时写入缓存（失败降级值永不缓存），登出/401 或非 400 错误立即 `clearLibraryCache()` 阻断晚到回填；`+page.svelte` 对首页内部复用壳层导航/筛选/分类/分页链接统一关闭 `data-sveltekit-preload-data="off"` 堵住过期前沿边悬停预加载绕过 30 秒 TTL。（另已修复 `routes/a/[id]/read/+page.svelte:1647-1661` 面板 `z-index: 20` 高于 `.scrim-layer` `19`，以及 `routes/+page.svelte` 系列卡片标题补齐 `clamp-2`。）
+    5. `series.ts:16` 改为 `progress.finished && page + 1 >= page_count`，修复末页手动取消读完误跳下一卷并保留 `docs/api.md:102` / `series.test.ts:40-43`（读完后重读前页应留在当前卷）语义；`web/src/routes/s/[id]/+page.svelte:11-20` 传给 `nextVolume` 前按 `finishedOf(item.id, item.progress)` 同步每卷 `progress.finished`，统一系列页读完计数与“继续阅读”入口状态。
+  - **留存契约边界**：因 `Progress` 无字段区分“已读完卷重读前页”与“非末页手动标读完（`docs/web.md:12` 保留原页码）”，第 50/100 页手动标读完时 `nextVolume` 仍返回当前卷。
 
 ### 4. 客户端更新验证与发布管线（`INV-UPD-1`–`INV-UPD-3`）
 
@@ -601,8 +601,8 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 | `INV-I7` | `Query::limit == 0` 仅统计 `total` 契约 | 反例违背 | P2 | 已修复转证（严格已证） |
 | `INV-A1` | `page_order` 构成与枚举序无关的严格全序 | 已证明 | — | 已证明（基线成立，无回归） |
 | `INV-A2` | 归档只读保证与目录书路径遍历/符号链接防护 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-A3` | 单页读取与 `DeflateHeaderReader` 受 `MAX_PAGE_SIZE` 约束 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-A4` | `valid_size` 保证 `width == 0 ⇔ height == 0 ⇔ broken` | 反例违背 | P1 | 已修复转证（严格已证） |
+| `INV-A3` | 单页读取受 `MAX_PAGE_SIZE` 约束，`DeflateHeaderReader` $O(1)$ 内存有界回退 | 已证明 | — | 已证明（基线成立，无回归） |
+| `INV-A4` | `valid_size` 与 `FullBufReader` 防短读保证 `width == 0 ⇔ height == 0 ⇔ broken` | 反例违背 | P1 | 已修复转证（严格已证） |
 | `INV-A5` | `verified_page_set` 单遍并行 CRC32 + `TrackIo` Deflate 损坏映射 | 反例违背 | P0 | 契约权衡（已验证设计边界） |
 | `INV-A6` | 跨 crate 负时间戳 `unix_seconds`、1970 前安全下载与流式长度校验 | 反例违背 | P1 | 已修复转证（严格已证） |
 | `INV-V1` | 服务端全局锁层次构成无环 DAG（含 `database.observer` 叶锁） | 已证明 | — | 已证明（基线成立，无回归） |
@@ -615,7 +615,7 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 | `INV-V8` | 扫描/哈希统一 `claim` + `pending` 计数防竞态 | 反例违背 | P1 | 已修复转证（严格已证） |
 | `INV-V9` | `same_origin`、`hosts::strip_port`、`allowed_hosts` 与令牌事务复核 | 反例违背 | P1 | 已修复转证（严格已证） |
 | `INV-V10` | 长条漫 `u16::MAX` 钳制、304 顺序、目录书复核（留 `avif_decode` 上游边界） | 部分成立 + 边界违背 | P0 | 部分修复（留存上游解码边界） |
-| `INV-V11` | `download.rs` 单次打开流式下载、多段 416 与 1970 前安全分支（留同秒兼容边界） | 反例违背 | P1 | 部分修复（留存既有测试兼容边界） |
+| `INV-V11` | `copies`/`download` 单 FD 校验、强 `ETag` `If-Range` 与流式多段 416（留日期兼容边界） | 反例违背 | P1 | 部分修复（留存既有测试兼容边界） |
 | `INV-V12` | 快照线性化、`PRAGMA data_version` 锁安全、`categories` 排序与希腊词尾小写 | 部分成立 + 边界违背 | P1 | 已修复转证（严格已证） |
 | `INV-V13` | MCP 路由安全、空 `provider` 返 `-32602` 与 `MAX_BATCH = 64` | 部分成立 + 边界违背 | P2 | 已修复转证（严格已证） |
 | `INV-V14` | `scan_hidden` 切换后 `sync_watcher` 立即重建监视器 | 反例违背 | P1 | 已修复转证（严格已证） |
@@ -643,8 +643,8 @@ Phase 3 源码级复核与两轮代码审阅期间共闭环修复以下关键回
 | `INV-L5` | `parse_tag` trim/拒空/拒控制符/限长与 `source_url` 拒空白 | 反例违背 | P0 | 已修复转证（严格已证） |
 | `INV-L6` | 同路径重复迁移幂等（受限外部 `shuku-store` 公开 API 边界） | 部分成立 + 边界违背 | P1 | 部分修复（受限外部 `shuku-store` 公开 API 边界） |
 | `INV-SW-1` | 先驱逐后写、配额受限淘汰、去 `Content-Encoding` 与内存索引同步 | 部分成立 + 边界违背 | P1 | 已修复转证（严格已证） |
-| `INV-SW-2` | SW 离线缓存与壳层清理完备（按 `AGENTS.md` 不含私网 HTTP 缓存） | 反例违背 | P0 | 部分修复（SW 离线缓存已证 + 留存私网 HTTP 缓存契约边界） |
-| `INV-SW-3` | `opSeq`/`manualDone`/`supersedes` 单客户端交错与鲜活刷新（留跨设备同毫秒边界） | 反例违背 | P0 | 部分修复（单客户端交错与鲜活刷新已证 + 留存跨设备同毫秒边界） |
+| `INV-SW-2` | SW 持久化待清理标记跨重启 + `hadController` 独占清盘（不含私网 HTTP 缓存） | 反例违背 | P0 | 部分修复（SW 离线缓存已证 + 留存私网 HTTP 缓存契约边界） |
+| `INV-SW-3` | `opSeq`/`latestReadSeq`/0 页拦截单客户端交错与鲜活刷新（留跨设备同毫秒边界） | 反例违背 | P0 | 部分修复（单客户端交错与鲜活刷新已证 + 留存跨设备同毫秒边界） |
 | `INV-SW-4` | Service Worker 路由分类严格白名单 | 已证明 | — | 已证明（基线成立，无回归） |
 | `INV-SW-5` | 404/410 不复活与 `manualWrites` 代次隔离 | 已证明 | — | 已证明（基线成立，无回归） |
 | `INV-SW-6` | `warmUp` 路由过滤与 30s 窗口/`stop()` 自动断开观察器 | 部分成立 + 边界违背 | P2 | 已修复转证（严格已证） |
