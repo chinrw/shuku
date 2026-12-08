@@ -111,8 +111,10 @@ class OfflineLibrary(filesDir: File) {
             val target = directory(key, canonicalId)
             synchronized(publication) {
                 if (target.isDirectory) {
+                    checkCancelled()
+                    val existing = readBook(target)
                     if (canonicalId != archiveId) staleAlias = trashAlias(destination)
-                    return readBook(target)
+                    return existing
                 }
             }
             if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) throw IOException("不能创建离线书架")
