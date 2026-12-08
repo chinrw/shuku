@@ -4,7 +4,7 @@ import { self } from '$app/service-worker';
 import { immutable, assets } from '$app/manifest';
 import { version } from '$app/env';
 import { BoundedCache } from './bounded.ts';
-import { DETAIL, route } from './routes.ts';
+import { DETAIL, OFFLINE_CACHES, route } from './routes.ts';
 
 const SHELL = `shell-${version}`;
 const SHELL_FILES = ['/index.html', ...[...immutable, ...assets].map(({ path }) => `/${path}`)];
@@ -26,10 +26,10 @@ function share(fraction: number, max: number) {
 }
 
 // 名字带版本号是为了以后改格式时能整个丢掉；网页端升级时不清这几个缓存。
-const pages = new BoundedCache('pages-v1', share(0.25, 1024 * MiB));
-const thumbnails = new BoundedCache('thumbnails-v1', share(0.05, 200 * MiB));
-const api = new BoundedCache('api-v1', share(0.02, 30 * MiB));
-const KEPT = new Set([SHELL, 'pages-v1', 'thumbnails-v1', 'api-v1']);
+const pages = new BoundedCache(OFFLINE_CACHES[0], share(0.25, 1024 * MiB));
+const thumbnails = new BoundedCache(OFFLINE_CACHES[1], share(0.05, 200 * MiB));
+const api = new BoundedCache(OFFLINE_CACHES[2], share(0.02, 30 * MiB));
+const KEPT = new Set<string>([SHELL, ...OFFLINE_CACHES]);
 
 self.addEventListener('install', (event) => {
 	event.waitUntil(
@@ -82,28 +82,51 @@ self.addEventListener('fetch', (event) => {
 // 网页端自己的文件不含书库数据，留着。请求开始时记下代次，清掉之后才返回的旧请求不再写入。
 let generation = 0;
 // 只在 GET 尚未返回时记住交错的写入和删除，不让慢请求挡住其它读写。
-type PendingRead = { url: string; gone?: boolean; progress?: { client_time: number } };
+type ProgressSnapshot = { client_time: number; [key: string]: unknown };
+type RecordedProgress = { progress: ProgressSnapshot; manual: boolean };
+type PendingRead = { url: string; gone?: boolean; progress?: RecordedProgress };
 const reads = new Set<PendingRead>();
 const manualWrites = new Map<string, Promise<Response>>();
-async function forget() {
+/** 最近一次缓存清理的完成信号，确保同代并发 401 都等到清理完成才返回页面。 */
+let forgetting: Promise<void> = Promise.resolve();
+function forget(): Promise<void> {
 	generation++;
 	reads.clear();
 	manualWrites.clear();
-	await Promise.all([pages, thumbnails, api].map((cache) => cache.clear()));
+	const work = Promise.all([pages, thumbnails, api].map((cache) => cache.clear())).then(() => {});
+	forgetting = work.catch(() => {});
+	return work;
+}
+
+/**
+ * 同一归档进度的新旧判定：翻页时间更新者胜；同时间戳下只有显式手动标记（`PUT /finished`，
+ * 已按归档串行化）能覆盖，普通 `PUT /progress` 绝不覆盖同时间戳的手动标记或更新的详情。
+ */
+function supersedes(candidate: RecordedProgress, current?: RecordedProgress): boolean {
+	if (!current) return true;
+	if (candidate.progress.client_time !== current.progress.client_time) {
+		return candidate.progress.client_time > current.progress.client_time;
+	}
+	return candidate.manual;
 }
 
 // 写接口和控制台的请求不经过这里，它们收到 401 时由网页端发来消息（`#lib/auth.ts`）。
 self.addEventListener('message', (event) => {
-	if (event.data === 'forget') event.waitUntil(forget());
+	if (event.data !== 'forget') return;
+	const port = event.ports?.[0];
+	event.waitUntil(forget().finally(() => port?.postMessage('done')));
 });
 
-function forgetOnDenied(event: FetchEvent, response: Response, started: number) {
-	if (response.status === 401 && started === generation) event.waitUntil(forget());
+async function forgetOnDenied(response: Response, started: number) {
+	if (response.status !== 401) return;
+	if (started === generation) await forget();
+	else await forgetting;
 }
 
 async function logout(event: FetchEvent): Promise<Response> {
 	const response = await fetch(event.request);
-	if (response.ok) event.waitUntil(forget());
+	// 等缓存清理完毕再向页面返回，避免返回后紧接着的请求命中旧会话缓存。
+	if (response.ok) await forget();
 	return response;
 }
 
@@ -132,23 +155,23 @@ async function reportProgress(event: FetchEvent): Promise<Response> {
 
 async function sendProgress(event: FetchEvent, detail: string, manual: boolean, started: number): Promise<Response> {
 	const response = await fetch(event.request);
-	forgetOnDenied(event, response, started);
+	await forgetOnDenied(response, started);
 	if (started === generation && storable(response)) {
 		const pending = [...reads].filter((read) => read.url === detail);
-		// 手动取消读完不改翻页时间，此时只有明确的标记回复能覆盖同时间的位置。
-		const applies = (progress: { client_time: number }, previous?: { client_time: number }) =>
-			!previous || progress.client_time > previous.client_time ||
-			(manual && progress.client_time === previous.client_time);
 		const updated = response.clone().json().then(({ progress }) => {
 			if (!progress) return;
+			const incoming: RecordedProgress = { progress, manual };
 			return api.update(detail, () => generation === started, async (cached) => {
 				const archive = cached && await cached.json();
-				const confirmed = applies(progress, archive?.progress) ? progress : archive.progress;
+				const cachedState: RecordedProgress | undefined = archive?.progress
+					? { progress: archive.progress, manual: false }
+					: undefined;
+				const useIncoming = supersedes(incoming, cachedState);
+				const confirmed = useIncoming ? incoming : cachedState!;
 				for (const read of pending) {
-					if (!read.progress || confirmed.client_time >= read.progress.client_time)
-						read.progress = confirmed;
+					if (supersedes(confirmed, read.progress)) read.progress = confirmed;
 				}
-				if (archive && confirmed === progress) return Response.json({ ...archive, progress });
+				if (archive && useIncoming) return Response.json({ ...archive, progress });
 			});
 		}).catch((error) => console.warn('未更新离线阅读位置', error));
 		event.waitUntil(updated);
@@ -188,10 +211,10 @@ function store(event: FetchEvent, cache: BoundedCache, started: number, response
 async function cacheFirst(event: FetchEvent, cache: BoundedCache): Promise<Response> {
 	const started = generation;
 	const cached = await cache.match(event.request.url);
-	if (cached) return cached;
+	if (cached && started === generation) return cached;
 	// 阅读器翻走时会取消预取，`event.request` 带着它的 signal，取消会一直传到这里的请求。
 	const response = await fetch(event.request);
-	forgetOnDenied(event, response, started);
+	await forgetOnDenied(response, started);
 	store(event, cache, started, response);
 	return response;
 }
@@ -211,8 +234,10 @@ async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Res
 		const previous = cached && (await cached.json()).progress;
 		if (previous && (!archive.progress || previous.client_time > archive.progress.client_time))
 			archive.progress = previous;
-		if (read.progress && (!archive.progress || read.progress.client_time >= archive.progress.client_time))
-			archive.progress = read.progress;
+		const base: RecordedProgress | undefined = archive.progress
+			? { progress: archive.progress, manual: false }
+			: undefined;
+		if (read.progress && supersedes(read.progress, base)) archive.progress = read.progress.progress;
 		return Response.json(archive);
 	});
 }
@@ -224,7 +249,7 @@ async function networkFirst(event: FetchEvent, cache: BoundedCache): Promise<Res
 	reads.add(read);
 	try {
 		const response = await fetch(event.request);
-		forgetOnDenied(event, response, started);
+		await forgetOnDenied(response, started);
 		event.waitUntil(saveApiRead(cache, read, response, started)
 			.catch((error) => console.warn('未更新离线缓存', read.url, error))
 			.finally(() => reads.delete(read)));
@@ -233,7 +258,7 @@ async function networkFirst(event: FetchEvent, cache: BoundedCache): Promise<Res
 		reads.delete(read);
 		if (started !== generation) throw error;
 		const cached = await cache.matchAfterWrites(read.url);
-		if (cached) return cached;
+		if (cached && started === generation) return cached;
 		throw error;
 	}
 }

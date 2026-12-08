@@ -13,6 +13,8 @@ type Send = (
 export class ProgressReporter {
 	#pending: ProgressReport | null = null;
 	#lastPageTime: number | undefined;
+	/** 单调钳制后的最近翻页时刻，防止系统时钟回拨导致 last_page_time > client_time 被服务端 400 拒绝。 */
+	#lastTime = -Infinity;
 	#sending = new Set<Promise<void>>();
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -26,8 +28,10 @@ export class ProgressReporter {
 	) {}
 
 	turn(page: number, now = Date.now()) {
-		this.#pending = { page, client_time: now };
-		if (page === this.lastPage) this.#lastPageTime = now;
+		const time = Math.max(now, this.#lastTime);
+		this.#lastTime = time;
+		this.#pending = { page, client_time: time };
+		if (page === this.lastPage) this.#lastPageTime = time;
 		clearTimeout(this.#timer);
 		this.#timer = setTimeout(() => this.flush().catch(this.onError), this.delay);
 	}

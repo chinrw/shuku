@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { forAll, shrinkArray } from './prop.test-util';
 import { buildSpreads, originalDimensions, pageHalf, turnPage } from './spreads';
 
 const tall = { width: 1200, height: 1700 };
@@ -64,5 +65,72 @@ describe('portrait spread reading', () => {
 		expect(turnPage(0, false, 1, undefined, () => true)).toEqual({ page: 0, second: true });
 		expect(turnPage(0, true, 1, undefined, () => true)).toBeNull();
 		expect(turnPage(0, true, -1, undefined, () => true)).toEqual({ page: 0, second: false });
+	});
+
+	it('property: originalDimensions, buildSpreads, pageHalf and turnPage satisfy full bijective invariants', () => {
+		forAll(
+			'spreads-and-turns',
+			(rng) => ({
+				rtl: rng.bool(),
+				splitPortrait: rng.bool(),
+				pages: rng.array(0, 12, (r) => ({
+					width: r.pick([0, 600, 1000, 1200, 2400]),
+					height: r.pick([0, 600, 1000, 1700, 2400])
+				})),
+				display: { width: rng.int(100, 3000), height: rng.int(100, 3000) }
+			}),
+			({ rtl, splitPortrait, pages, display }) => {
+				for (const page of pages) {
+					const orig = originalDimensions(page, display);
+					expect(orig.width * orig.height).toBe(page.width * page.height);
+					expect((orig.width - orig.height) * (display.width - display.height)).toBeGreaterThanOrEqual(0);
+
+					const firstHalf = pageHalf(page, splitPortrait, rtl, false);
+					const secondHalf = pageHalf(page, splitPortrait, rtl, true);
+					const expectedSplit = splitPortrait && page.height > 0 && page.width > page.height;
+					if (expectedSplit) {
+						expect(new Set([firstHalf, secondHalf])).toEqual(new Set(['left', 'right']));
+					} else {
+						expect(firstHalf).toBeNull();
+						expect(secondHalf).toBeNull();
+					}
+				}
+
+				// buildSpreads 构成 [0..n-1] 的有序无重叠划分，封面与宽页单独成屏。
+				const spreads = buildSpreads(pages);
+				expect(spreads.flat()).toEqual(pages.map((_, i) => i));
+				for (const spread of spreads) {
+					expect(spread.length === 1 || spread.length === 2).toBe(true);
+					if (spread.length === 2) {
+						expect(spread[0]).toBeGreaterThan(0);
+						expect(pages[spread[0]].width <= pages[spread[0]].height).toBe(true);
+						expect(pages[spread[1]].width <= pages[spread[1]].height).toBe(true);
+					}
+				}
+
+				// turnPage 正翻到底再倒翻回起点形成精确双射，不漏半页也不跳页。
+				if (pages.length === 0) return;
+				const isSplit = (i: number) => pageHalf(pages[i], splitPortrait, rtl, false) !== null;
+				const forward: { page: number; second: boolean }[] = [];
+				let pos: { page: number; second: boolean } | null = { page: 0, second: false };
+				while (pos !== null) {
+					forward.push(pos);
+					const adj = pos.page + 1 < pages.length ? pos.page + 1 : undefined;
+					pos = turnPage(pos.page, pos.second, 1, adj, isSplit);
+				}
+				const backward: { page: number; second: boolean }[] = [];
+				pos = forward.at(-1)!;
+				while (pos !== null) {
+					backward.push(pos);
+					const adj = pos.page - 1 >= 0 ? pos.page - 1 : undefined;
+					pos = turnPage(pos.page, pos.second, -1, adj, isSplit);
+				}
+				expect(backward.reverse()).toEqual(forward);
+			},
+			{
+				runs: 200,
+				shrink: (v) => [...shrinkArray(v.pages)].map((pages) => ({ ...v, pages }))
+			}
+		);
 	});
 });

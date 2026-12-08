@@ -1,6 +1,5 @@
 // 控制台的接口，格式见仓库的 docs/api.md 的“控制台”一节。
-import { ApiError } from './api';
-import { redirectToLogin } from './auth';
+import { jsonInit, request, send } from './api';
 
 export interface ScanReport {
 	added: number;
@@ -102,15 +101,10 @@ export interface LogEntry {
 	message: string;
 }
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
-	const response = await fetch(path, init);
-	if (response.status === 401) redirectToLogin();
-	if (!response.ok) {
-		const body = await response.json().catch(() => null);
-		throw new ApiError(response.status, body?.error ?? response.statusText);
-	}
-	return response.json();
-}
+const call = <T>(path: string, init?: RequestInit) => request<T>(fetch, path, init);
+const post = <T>(path: string, body?: unknown) =>
+	call<T>(path, body === undefined ? { method: 'POST' } : jsonInit('POST', body));
+const put = <T>(path: string, patch: unknown) => call<T>(path, jsonInit('PUT', patch));
 
 /** 扫描设置，存在服务端数据库里，所有设备共用。 */
 export interface ScanSettings {
@@ -133,14 +127,6 @@ export interface ServerSettings {
 	allowed_hosts: string[];
 }
 
-function put<T>(path: string, patch: Partial<T>) {
-	return call<T>(path, {
-		method: 'PUT',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(patch)
-	});
-}
-
 export const status = () => call<Status>('/api/admin/status');
 export const scanSettings = () => call<ScanSettings>('/api/admin/settings/scan');
 export const updateScanSettings = (patch: Partial<ScanSettings>) =>
@@ -154,10 +140,7 @@ export const duplicates = (limit = 100) =>
 		`/api/admin/duplicates?limit=${limit}`
 	);
 export const mergeDuplicates = (keep: number, others: number[], hash: string) =>
-	call<{ id: number }>('/api/admin/duplicates/merge', {
-		method: 'POST', headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ keep, others, hash })
-	});
+	post<{ id: number }>('/api/admin/duplicates/merge', { keep, others, hash });
 export const namespaces = async () =>
 	(await call<{ namespaces: NamespaceCount[] }>('/api/admin/namespaces')).namespaces;
 /** `started_at` 标识服务端进程，序号每次启动从 1 开始。 */
@@ -165,28 +148,17 @@ export const logs = (level: LogLevel, after: number) =>
 	call<{ entries: LogEntry[]; started_at: number }>(
 		`/api/admin/logs?${new URLSearchParams({ level, after: String(after), limit: '1000' })}`
 	);
-export const startScan = () => call<{ started: boolean }>('/api/admin/scan', { method: 'POST' });
-export const startHash = () => call<{ started: boolean }>('/api/admin/hash', { method: 'POST' });
-export const refreshSnapshot = () => call<unknown>('/api/admin/refresh', { method: 'POST' });
+export const startScan = () => post<{ started: boolean }>('/api/admin/scan');
+export const startHash = () => post<{ started: boolean }>('/api/admin/hash');
+export const refreshSnapshot = () => post<unknown>('/api/admin/refresh');
 export const clearCache = () =>
 	call<{ removed_files: number; removed_bytes: number }>('/api/admin/cache', { method: 'DELETE' });
 /** 删除文件已经不在的记录，一次最多 1000 条。文件还在的和已经没有的分别列出，不删。 */
 export const deleteMissing = (ids: number[]) =>
-	call<{ deleted: number[]; present: number[]; not_found: number[] }>(
-		'/api/admin/missing/delete',
-		{
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ ids })
-		}
-	);
+	post<{ deleted: number[]; present: number[]; not_found: number[] }>('/api/admin/missing/delete', { ids });
 /** 标签改名，目标已经存在时合并。返回原来用到这个标签的本数。 */
 export const renameTag = (from: string, to: string) =>
-	call<{ archives: number }>('/api/admin/tags/rename', {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ from, to })
-	});
+	post<{ archives: number }>('/api/admin/tags/rename', { from, to });
 
 /** 元数据功能的设置。cookie 和令牌只写不读，读到的是有没有设置。 */
 export interface MetadataSettings {
@@ -257,21 +229,12 @@ export interface MetadataStatus {
 	cookies: boolean;
 }
 
-const json = (method: string, body: unknown): RequestInit => ({
-	method,
-	headers: { 'content-type': 'application/json' },
-	body: JSON.stringify(body)
-});
-
 export const metadataSettings = () => call<MetadataSettings>('/api/admin/settings/metadata');
 export const saveMetadataSettings = (patch: MetadataPatch) =>
-	call<MetadataSettings>('/api/admin/settings/metadata', json('PUT', patch));
+	put<MetadataSettings>('/api/admin/settings/metadata', patch);
 export const metadataStatus = () => call<MetadataStatus>('/api/admin/metadata');
 export const resumeMetadataQueue = async (provider: OnlineProvider) => {
-	const response = await fetch(`/api/admin/metadata/resume?provider=${provider}`, {
-		method: 'POST'
-	});
-	if (!response.ok) throw new ApiError(response.status, response.statusText);
+	await send(fetch, `/api/admin/metadata/resume?provider=${provider}`, { method: 'POST' });
 };
 export const clearMetadataQueue = (provider: OnlineProvider) =>
 	call<{ removed: number }>(`/api/metadata/queue?provider=${provider}`, { method: 'DELETE' });

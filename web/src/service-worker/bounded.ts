@@ -10,9 +10,12 @@ const MAX_ENTRY = 0.25;
  * 命中缓存时不调整顺序（那要把整张图再写一遍），所以是先进先出，近似“最近读的书留着”。
  */
 export class BoundedCache {
-	/** 已存的字节数。第一次存入时数一遍，之后累加；删除时重新数，顺带修正累加的误差。 */
-	#total: number | null = null;
+	/** 内存索引（按写入先后排序），避免每次淘汰全量扫描 Cache Storage。 */
+	#sizes: Map<string, number> | null = null;
+	#total = 0;
 	#queue: Promise<void> = Promise.resolve();
+	/** 有清空操作排队或进行中时，`match` 必须等它结束，防止命中清理前的旧缓存。 */
+	#clearing: Promise<void> | null = null;
 
 	constructor(
 		private readonly name: string,
@@ -22,6 +25,7 @@ export class BoundedCache {
 	) {}
 
 	async match(url: string): Promise<Response | undefined> {
+		while (this.#clearing) await this.#clearing;
 		return (await this.storage.open(this.name)).match(url);
 	}
 
@@ -36,43 +40,45 @@ export class BoundedCache {
 	 * 用来丢掉退出登录之前发出、之后才返回的请求。
 	 */
 	put(url: string, response: Response, current: () => boolean = () => true): Promise<void> {
-		return this.#enqueue(() => current() ? this.#write(url, response) : undefined);
+		return this.#enqueue(() => (current() ? this.#write(url, response) : undefined));
 	}
 
 	/** 在同一写队列里读、改、写，较早的进度回复不能盖掉新位置。 */
 	update(url: string, current: () => boolean, change: (cached?: Response) => Promise<Response | undefined>) {
 		return this.#enqueue(async () => {
 			if (!current()) return;
-			const response = await change(await this.match(url));
+			const response = await change(await (await this.storage.open(this.name)).match(url));
 			if (response) await this.#write(url, response);
 		});
 	}
 
 	remove(url: string, current: () => boolean) {
-		return this.#enqueue(async () => {
-			if (!current()) return;
-			const cache = await this.storage.open(this.name);
-			const size = await entrySize(cache, url);
-			if (await cache.delete(url) && this.#total !== null) this.#total -= size;
-		});
+		return this.#enqueue(() => (current() ? this.#removeNow(url) : undefined));
 	}
 
 	async #write(url: string, response: Response) {
 		const budget = await this.budget();
-		let size = Number(response.headers.get('content-length'));
+		const rawLength = response.headers.get('content-length');
+		let size = rawLength === null || rawLength.trim() === '' ? NaN : Number(rawLength);
 		if (!Number.isFinite(size) || size <= 0) {
 			// 服务端的图片和 JSON 都带 Content-Length，没有时才读完整个响应来数。
 			const body = await response.blob();
 			size = body.size;
 			const headers = new Headers(response.headers);
 			headers.set('content-length', String(size));
+			// blob() 已经解压正文，去掉原 Content-Encoding 避免头与正文长度语义矛盾。
+			headers.delete('content-encoding');
 			response = new Response(body, {
 				status: response.status,
 				statusText: response.statusText,
 				headers
 			});
 		}
-		if (size > budget * MAX_ENTRY) return;
+		if (budget <= 0 || size > budget * MAX_ENTRY) {
+			// 响应涨过单条上限时清掉同地址旧缓存，免得离线回退返回过期数据。
+			await this.#removeNow(url);
+			return;
+		}
 		// 存入、计数和删除整个排队：并发替换同一个地址时，各自读到的旧大小才不会重复扣减。
 		// 阅读器一次最多预取两张图，除了动图，同时取两张时都是一两 MB 的缩小的图，排队不会
 		// 让多少响应积在内存里。
@@ -81,10 +87,17 @@ export class BoundedCache {
 
 	/** 删掉整个缓存。排在已经开始的写入后面，所以删完以后不会再有旧的写入。 */
 	clear(): Promise<void> {
-		return this.#enqueue(async () => {
+		const step = this.#enqueue(async () => {
 			await this.storage.delete(this.name);
-			this.#total = null;
+			this.#sizes = new Map();
+			this.#total = 0;
 		});
+		const done = step.catch(() => {});
+		this.#clearing = done;
+		void done.finally(() => {
+			if (this.#clearing === done) this.#clearing = null;
+		});
+		return step;
 	}
 
 	#enqueue(task: () => Promise<void> | undefined): Promise<void> {
@@ -93,36 +106,102 @@ export class BoundedCache {
 		return step;
 	}
 
+	async #index(cache: Cache): Promise<Map<string, number>> {
+		if (this.#sizes !== null) return this.#sizes;
+		const keys = await cache.keys();
+		const sizes = await Promise.all(keys.map(async (key) => [key.url, await entrySize(cache, key)] as const));
+		const map = new Map<string, number>();
+		let total = 0;
+		for (const [key, size] of sizes) {
+			map.set(key, size);
+			total += size;
+		}
+		this.#sizes = map;
+		this.#total = total;
+		return map;
+	}
+
+	async #deleteEntry(cache: Cache, sizes: Map<string, number>, url: string) {
+		await cache.delete(url);
+		const prev = sizes.get(url);
+		if (prev !== undefined) {
+			sizes.delete(url);
+			this.#total -= prev;
+		}
+	}
+
+	async #removeNow(url: string) {
+		const cache = await this.storage.open(this.name);
+		await cache.delete(url);
+		if (this.#sizes !== null) {
+			const prev = this.#sizes.get(url);
+			if (prev !== undefined) {
+				this.#sizes.delete(url);
+				this.#total -= prev;
+			}
+		}
+	}
+
 	async #store(url: string, response: Response, size: number, budget: number) {
 		const cache = await this.storage.open(this.name);
-		// 同一个地址再存一次（接口的 JSON）会替换旧的，旧的大小要减掉。
-		const replaced = await entrySize(cache, url);
-		await cache.put(url, response);
-		// 第一次数时已经包含了刚存入的这一条。
-		this.#total = this.#total === null ? await sizeOf(cache) : this.#total + size - replaced;
-		if (this.#total > budget) this.#total = await trim(cache, budget * TRIM_TARGET);
+		const sizes = await this.#index(cache);
+		const replaced = sizes.get(url) ?? 0;
+		// 先腾挪再写入，避免瞬态超出上限；写入后总字节不超过 budget * TRIM_TARGET。
+		if (this.#total - replaced + size > budget) {
+			const target = budget * TRIM_TARGET;
+			for (const oldest of [...sizes.keys()]) {
+				if (this.#total - replaced + size <= target) break;
+				if (oldest === url) continue;
+				await this.#deleteEntry(cache, sizes, oldest);
+			}
+		}
+		await this.#putWithEviction(cache, sizes, url, response);
+		const prev = sizes.get(url);
+		if (prev !== undefined) {
+			this.#total -= prev;
+			sizes.delete(url);
+		}
+		sizes.set(url, size);
+		this.#total += size;
 	}
+
+	async #putWithEviction(cache: Cache, sizes: Map<string, number>, url: string, response: Response) {
+		let current = response;
+		while (true) {
+			const backup = sizes.size > 0 ? current.clone() : null;
+			try {
+				await cache.put(url, current);
+				void backup?.body?.cancel().catch(() => {});
+				return;
+			} catch (error) {
+				if (!isQuotaError(error) || sizes.size === 0 || !backup) {
+					void backup?.body?.cancel().catch(() => {});
+					throw error;
+				}
+				// 浏览器实际配额收紧导致写入报 QuotaExceededError：主动腾出至少一半旧缓存后重试。
+				const drop = Math.max(1, Math.ceil(sizes.size / 2));
+				let removed = 0;
+				for (const oldest of [...sizes.keys()]) {
+					if (removed >= drop) break;
+					await this.#deleteEntry(cache, sizes, oldest);
+					removed++;
+				}
+				current = backup;
+			}
+		}
+	}
+}
+
+function isQuotaError(error: unknown): boolean {
+	return (
+		typeof error === 'object' &&
+		error !== null &&
+		'name' in error &&
+		(error as { name: unknown }).name === 'QuotaExceededError'
+	);
 }
 
 async function entrySize(cache: Cache, key: Request | string): Promise<number> {
 	const response = await cache.match(key);
 	return Number(response?.headers.get('content-length')) || 0;
-}
-
-async function sizeOf(cache: Cache): Promise<number> {
-	let total = 0;
-	for (const key of await cache.keys()) total += await entrySize(cache, key);
-	return total;
-}
-
-/** 从最早存入的开始删，直到不超过 `target`。返回剩下的字节数。 */
-async function trim(cache: Cache, target: number): Promise<number> {
-	const keys = await cache.keys();
-	const sizes = await Promise.all(keys.map((key) => entrySize(cache, key)));
-	let total = sizes.reduce((sum, size) => sum + size, 0);
-	for (let i = 0; i < keys.length && total > target; i++) {
-		await cache.delete(keys[i]);
-		total -= sizes[i];
-	}
-	return total;
 }

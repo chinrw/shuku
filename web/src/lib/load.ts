@@ -3,7 +3,7 @@ import { ApiError } from './api';
 
 export function parseId(raw: string): number {
 	const id = Number(raw);
-	if (!Number.isSafeInteger(id)) error(404, '没有这本书');
+	if (!/^\d+$/.test(raw) || !Number.isSafeInteger(id) || id <= 0) error(404, '没有这本书');
 	return id;
 }
 

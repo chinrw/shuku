@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { forAllAsync, shrinkArray } from './prop.test-util';
 import { ProgressReporter } from './progress';
 
 describe('ProgressReporter', () => {
@@ -99,5 +100,91 @@ describe('ProgressReporter', () => {
 		reporter.turn(7, 300);
 		await reporter.flush();
 		expect(send.mock.lastCall?.[1]).toEqual({ page: 7, client_time: 300 });
+	});
+
+	it('WEB-3: clamps wall-clock rollbacks monotonically so last_page_time never exceeds client_time', async () => {
+		const send = vi.fn().mockResolvedValue({ accepted: true });
+		const reporter = new ProgressReporter(7, 9, onError, send);
+		reporter.turn(9, 2000);
+		// 系统时钟回拨 50ms 后翻回前页。
+		reporter.turn(8, 1950);
+		await reporter.flush();
+		const first = send.mock.lastCall?.[1];
+		expect(first).toEqual({ page: 8, client_time: 2000, last_page_time: 2000 });
+		expect(first.last_page_time).toBeLessThanOrEqual(first.client_time);
+		// 成功上报后 #lastPageTime 已清掉，不会毒化后续翻页。
+		reporter.turn(7, 1960);
+		await reporter.flush();
+		expect(send.mock.lastCall?.[1]).toEqual({ page: 7, client_time: 2000 });
+	});
+
+	it('property: arbitrary turn/clock-jump/flush/mark/failure interleavings preserve monotonicity and last-page delivery', async () => {
+		type Step =
+			| { kind: 'turn'; page: number; now: number }
+			| { kind: 'flush'; fail: boolean }
+			| { kind: 'mark' };
+		await forAllAsync(
+			'progress-reporter',
+			(rng) =>
+				rng.array(1, 20, (r): Step => {
+					const roll = r.int(0, 5);
+					if (roll <= 2) return { kind: 'turn', page: r.int(0, 9), now: r.int(500, 3000) };
+					if (roll <= 4) return { kind: 'flush', fail: r.bool(0.3) };
+					return { kind: 'mark' };
+				}),
+			async (steps) => {
+				const sent: { page: number; client_time: number; last_page_time?: number }[] = [];
+				let nextFail = false;
+				let inflight = 0;
+				const send = vi.fn(async (_id, progress) => {
+					expect(
+						progress.last_page_time === undefined || progress.last_page_time <= progress.client_time
+					).toBe(true);
+					inflight++;
+					await Promise.resolve();
+					inflight--;
+					if (nextFail) {
+						nextFail = false;
+						throw new Error('offline');
+					}
+					sent.push({ ...progress });
+					return { accepted: true, progress: { page: progress.page, client_time: progress.client_time, finished: false } };
+				});
+				const reporter = new ProgressReporter(7, 9, () => {}, send, 1000);
+				let maxTime = -Infinity;
+				let unconfirmedLastPage = false;
+				for (const step of steps) {
+					if (step.kind === 'turn') {
+						reporter.turn(step.page, step.now);
+						if (step.page === 9) unconfirmedLastPage = true;
+					} else if (step.kind === 'flush') {
+						nextFail = step.fail;
+						const before = sent.length;
+						try {
+							await reporter.flush();
+							if (sent.length > before) {
+								const last = sent.at(-1)!;
+								expect(last.client_time).toBeGreaterThanOrEqual(maxTime);
+								maxTime = last.client_time;
+								if (unconfirmedLastPage) {
+									expect(last.page === 9 || last.last_page_time !== undefined).toBe(true);
+									unconfirmedLastPage = false;
+								}
+							}
+						} catch {
+							// 失败时未确认的末页必须保留。
+						}
+					} else {
+						nextFail = false;
+						await reporter.mark(async () => {
+							expect(inflight).toBe(0);
+							return true;
+						});
+						unconfirmedLastPage = false;
+					}
+				}
+			},
+			{ runs: 80, shrink: shrinkArray }
+		);
 	});
 });

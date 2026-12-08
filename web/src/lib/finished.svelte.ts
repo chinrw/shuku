@@ -7,6 +7,15 @@ import { setFinished, type Progress } from './api';
 // 服务端的快照刷新延迟（10 秒）加一点余量，和书库页重新加载的延迟一致。
 const SNAPSHOT_LAG = 11_000;
 const overrides = new SvelteMap<number, { finished: boolean; at: number }>();
+const queues = new Map<number, Promise<unknown>>();
+const versions = new Map<number, number>();
+let epoch = 0;
+
+function bump(id: number): number {
+	const next = (versions.get(id) ?? 0) + 1;
+	versions.set(id, next);
+	return next;
+}
 
 /** 这本书现在算不算读完：刚改过的看这里，否则看服务端给的进度。 */
 export function finishedOf(id: number, progress: Progress | null | undefined): boolean {
@@ -16,24 +25,44 @@ export function finishedOf(id: number, progress: Progress | null | undefined): b
 /** 记下一批书已经写进服务端的新标记。 */
 export function noteFinished(ids: number[], finished: boolean) {
 	const at = Date.now();
-	for (const id of ids) overrides.set(id, { finished, at });
+	for (const id of ids) {
+		bump(id);
+		overrides.set(id, { finished, at });
+	}
 }
 
 /** 换上了 `now` 时从搜索快照取的列表：快照已经包含的改动不用再记着。 */
 export function settleFinished(now: number) {
 	for (const [id, { at }] of overrides) {
-		if (now - at >= SNAPSHOT_LAG) overrides.delete(id);
+		if (now - at >= SNAPSHOT_LAG) {
+			overrides.delete(id);
+			if (!queues.has(id)) versions.delete(id);
+		}
 	}
 }
 
 /** 按条件批量改了标记，不知道是哪几本：全部丢掉，等快照刷新。 */
 export function forgetFinished() {
+	epoch++;
 	overrides.clear();
+	versions.clear();
 }
 
-/** 标记读完或取消，按服务端的回复记下，并返回服务端现在的进度。 */
-export async function markFinished(id: number, finished: boolean): Promise<Progress | null> {
-	const progress = await setFinished(id, finished);
-	noteFinished([id], progress?.finished ?? false);
-	return progress;
+/** 标记读完或取消：同一本书的请求串行发出并按版本号防乱序，不同书互不阻塞。 */
+export function markFinished(id: number, finished: boolean): Promise<Progress | null> {
+	const previous = queues.get(id);
+	const run = async (): Promise<Progress | null> => {
+		const startedEpoch = epoch;
+		const token = bump(id);
+		const progress = await setFinished(id, finished);
+		if (epoch === startedEpoch && versions.get(id) === token) {
+			overrides.set(id, { finished: progress?.finished ?? false, at: Date.now() });
+		}
+		return progress;
+	};
+	const task = previous ? previous.then(run, run) : run();
+	queues.set(id, task);
+	return task.finally(() => {
+		if (queues.get(id) === task) queues.delete(id);
+	});
 }

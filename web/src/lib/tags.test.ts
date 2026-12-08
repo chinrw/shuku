@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { forAll } from './prop.test-util';
 import { byline, namespaceClass, parseTagText, rowTags, tagLine, tagRows, tagText } from './tags';
+import { httpUrl } from './url';
 
 const item = {
 	date_added: 1_700_000_000,
@@ -80,6 +82,19 @@ describe('tagLine', () => {
 			'someone'
 		]);
 	});
+
+	it('WEB-5b: preserves stable order when empty and other namespaces share sort key', () => {
+		const aFirst = [
+			{ namespace: '', values: ['bare'] },
+			{ namespace: 'other', values: ['explicit'] }
+		];
+		const bFirst = [
+			{ namespace: 'other', values: ['explicit'] },
+			{ namespace: '', values: ['bare'] }
+		];
+		expect(tagLine(aFirst).map((t) => t.text)).toEqual(['bare', 'explicit']);
+		expect(tagLine(bFirst).map((t) => t.text)).toEqual(['explicit', 'bare']);
+	});
 });
 
 describe('namespaceClass', () => {
@@ -130,5 +145,66 @@ describe('byline and rowTags', () => {
 	it('leaves artists, groups and dates out of the tag column', () => {
 		expect(rowTags(groups, 5).map((tag) => tag.text)).toEqual(['独立', 'original']);
 		expect(rowTags(groups, 1)).toHaveLength(1);
+	});
+});
+
+describe('tag properties', () => {
+	it('property: tagLine maintains non-decreasing group keys, stability, and skips time namespaces', () => {
+		const namespaces = ['', 'other', 'artist', 'group', 'parody', 'female', 'date_added', 'timestamp', 'uploader'];
+		forAll(
+			'tag-line-order',
+			(rng) =>
+				rng.array(0, 14, (r) => ({
+					namespace: r.pick(namespaces),
+					values: r.array(1, 3, (rv) => `v${rv.int(0, 99)}`)
+				})),
+			(tagGroups) => {
+				const line = tagLine(tagGroups);
+				const key = (ns: string) => ns || 'other';
+				for (let i = 0; i < line.length; i++) {
+					expect(/^(date|time)/.test(line[i].namespace)).toBe(false);
+					if (i > 0) expect(key(line[i - 1].namespace) <= key(line[i].namespace)).toBe(true);
+				}
+				// 等价键 "" 与 "other" 必须保持输入顺序（严格弱序稳定性）。
+				const expectedOther = tagGroups
+					.filter((g) => g.namespace === '' || g.namespace === 'other')
+					.flatMap((g) => g.values);
+				const actualOther = line
+					.filter((t) => t.namespace === '' || t.namespace === 'other')
+					.map((t) => t.text);
+				expect(actualOther).toEqual(expectedOther);
+			},
+			{ runs: 250 }
+		);
+	});
+
+	it('property: tagRows produces strictly sorted unique namespaces and only safe source hrefs', () => {
+		const sources = [null, 'https://example.com/1', 'example.com/2', 'javascript:alert(1)', 'data:text/html,x', ''];
+		const namespaces = ['', 'other', 'artist', 'source', 'date_added', 'timestamp'];
+		forAll(
+			'tag-rows',
+			(rng) => ({
+				date_added: rng.int(0, 2_000_000_000),
+				source_url: rng.pick(sources),
+				tags: rng.array(0, 8, (r) => ({
+					namespace: r.pick(namespaces),
+					values: [r.pick(['a', '1700000000', 'javascript:alert(1)', 'example.com/g/3'])]
+				}))
+			}),
+			(entry) => {
+				const rows = tagRows(entry);
+				for (let i = 1; i < rows.length; i++) {
+					expect(rows[i - 1].namespace < rows[i].namespace).toBe(true);
+				}
+				for (const row of rows) {
+					for (const val of row.values) {
+						if (val.external && val.href !== null) {
+							expect(httpUrl(val.href)).toBe(val.href);
+						}
+					}
+				}
+			},
+			{ runs: 200 }
+		);
 	});
 });

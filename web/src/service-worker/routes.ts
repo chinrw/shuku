@@ -14,6 +14,8 @@ export type Route = 'navigate' | 'page' | 'thumbnail' | 'api' | 'static' | 'logo
 const PAGE = /^\/api\/archives\/\d+\/pages\/\d+$/;
 const THUMBNAIL = /^\/api\/archives\/\d+(?:\/pages\/\d+)?\/thumbnail$/;
 export const DETAIL = /^\/api\/archives\/\d+$/;
+/** 存放书库数据的离线缓存名称，登出或 401 时必须一并清空。 */
+export const OFFLINE_CACHES = ['pages-v1', 'thumbnails-v1', 'api-v1'] as const;
 
 // 只缓存书库页、系列页和阅读器读取的接口。控制台、登录状态、服务器信息、下载和
 // 写接口都不缓存，离线时照常报错，免得显示过期的状态或吞掉写入。

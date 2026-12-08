@@ -17,9 +17,9 @@ export function uncachedApiRequests(entries: readonly Entry[], origin: string, b
 /**
  * Service Worker 接管时调用。第一次打开时页面的数据在接管之前就取了，不经过它，也就没进缓存；
  * 把这些接口再取一次，经过 Service Worker 存进缓存，第一次打开的书断网后也能重开。
- * 接管时还没取完的请求不在资源记录里，等它们完成时再补。
+ * 接管时还没取完的请求不在资源记录里，在有限窗口内等它们完成时补取，到期自动断开观察器。
  */
-export function warmUp(origin: string) {
+export function warmUp(origin: string, windowMs = 30_000): () => void {
 	const takeover = performance.now();
 	const fetched = new Set<string>();
 	const refetch = (entries: readonly Entry[]) => {
@@ -30,7 +30,20 @@ export function warmUp(origin: string) {
 		}
 	};
 	refetch(performance.getEntriesByType('resource') as PerformanceResourceTiming[]);
-	new PerformanceObserver((list) => refetch(list.getEntries() as PerformanceResourceTiming[])).observe({
-		type: 'resource'
-	});
+	let observer: PerformanceObserver | null = null;
+	if (typeof PerformanceObserver !== 'undefined') {
+		observer = new PerformanceObserver((list) => refetch(list.getEntries() as PerformanceResourceTiming[]));
+		observer.observe({ type: 'resource' });
+	}
+	let stopped = false;
+	const stop = () => {
+		if (stopped) return;
+		stopped = true;
+		clearTimeout(timer);
+		observer?.disconnect();
+		observer = null;
+		fetched.clear();
+	};
+	const timer = setTimeout(stop, windowMs);
+	return stop;
 }

@@ -12,6 +12,7 @@ export function nextVolume(volumes: ArchiveItem[]): ArchiveItem | undefined {
 	});
 	if (latest < 0) return volumes[0];
 	const volume = volumes[latest];
-	const finished = volume.progress!.page + 1 >= volume.page_count;
+	// 重读已读完的卷时页码在前面，应留在当前卷继续重读；停在末页但被手动取消读完也不应跳过当前卷。
+	const finished = volume.progress!.finished && volume.progress!.page + 1 >= volume.page_count;
 	return finished ? (volumes[latest + 1] ?? volume) : volume;
 }
