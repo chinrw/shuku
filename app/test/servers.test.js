@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fetchInfo, normalizeUrl, openTarget, rememberPage, upsert } from '../ui/servers.js';
+import { fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from '../ui/servers.js';
+import { forall } from './prop.js';
 
 const server = (fields) => ({ id: 'a', name: '本子', url: 'http://nas:3002', token: null, lastUrl: null, ...fields });
 
@@ -97,4 +98,112 @@ test('fetchInfo preserves a permission denial and does not retry an offline serv
 	assert.equal(requests, 2);
 	await assert.rejects(fetchInfo('http://nas', offline, async () => true), /连不上/);
 	assert.equal(requests, 4);
+});
+
+const ALNUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const TOK_CHARS = `${ALNUM}-_/?=&#`;
+
+test('属性 4434c2b：rememberPage 剥离 _shuku_open 且 openTarget 仅把令牌放进 hash', async () => {
+	await forall('4434c2b', (rng) => ({
+		id: rng.string(ALNUM, 1, 8),
+		host: `h-${rng.string(ALNUM, 3, 7)}`,
+		port: rng.bool() ? `:${rng.int(3000, 9000)}` : '',
+		token: rng.bool() ? `tok-${rng.string(TOK_CHARS, 4, 12)}` : null,
+		path: `/${rng.string(ALNUM, 1, 8)}`,
+		extraKey: rng.string(ALNUM, 1, 5),
+		extraVal: rng.string(ALNUM, 1, 5),
+		freshAt: rng.bool() ? rng.int(1, 1_000_000) : undefined
+	}), ({ id, host, port, token, path, extraKey, extraVal, freshAt }) => {
+		const origin = `http://${host}${port}`;
+		const from = `${origin}${path}?${extraKey}=${extraVal}&_shuku_open=999`;
+		const initial = [server({ id, url: origin, token })];
+		const { servers, current } = rememberPage(initial, from, id);
+		assert.equal(current, id);
+		const saved = new URL(servers[0].lastUrl);
+		assert.equal(saved.searchParams.has('_shuku_open'), false);
+		assert.equal(saved.searchParams.get(extraKey), extraVal);
+
+		const target = new URL(openTarget(servers[0], freshAt));
+		assert.equal(target.searchParams.has('token'), false);
+		if (token) {
+			assert.equal(target.search.includes(token), false);
+			assert.equal(target.search.includes(encodeURIComponent(token)), false);
+			assert.equal(new URLSearchParams(target.hash.slice(1)).get('token'), token);
+		} else {
+			assert.equal(target.hash, '');
+		}
+		if (freshAt != null) {
+			assert.equal(target.searchParams.get('_shuku_open'), String(freshAt));
+		}
+	});
+});
+
+test('属性 OFF-4：同源多服务器按 preferredId 隔离 findServerByOrigin 与 rememberPage', async () => {
+	await forall('OFF-4-servers', (rng) => {
+		const count = rng.int(2, 5);
+		const origin = `http://${rng.string(ALNUM, 3, 7)}:3002`;
+		const list = Array.from({ length: count }, (_, idx) => server({
+			id: `srv-${idx}-${rng.string(ALNUM, 2, 4)}`,
+			name: `书库${idx}`,
+			url: origin,
+			token: `tok-${idx}-${rng.string(ALNUM, 4, 8)}`,
+			lastUrl: `${origin}/a/${idx + 1}`
+		}));
+		return { origin, list, targetIdx: rng.int(0, count - 1), newArchive: rng.int(10, 99) };
+	}, ({ origin, list, targetIdx, newArchive }) => {
+		const target = list[targetIdx];
+		assert.equal(findServerByOrigin(list, origin, target.id)?.id, target.id);
+		const { servers, current } = rememberPage(list, `${origin}/a/${newArchive}?_shuku_open=1`, target.id);
+		assert.equal(current, target.id);
+		for (let i = 0; i < list.length; i++) {
+			assert.equal(servers[i].token, list[i].token);
+			if (i === targetIdx) {
+				assert.equal(servers[i].lastUrl, `${origin}/a/${newArchive}`);
+			} else {
+				assert.equal(servers[i].lastUrl, list[i].lastUrl);
+			}
+		}
+	});
+});
+
+test('属性 c91becd：fetchInfo 对 HTTP 错误不重试，对网络错误至多提示并重试一次', async () => {
+	await forall('c91becd', (rng) => ({
+		isHttpError: rng.bool(),
+		status: rng.pick([401, 403, 404, 500, 502]),
+		secondFails: rng.bool(),
+		permissionOutcome: rng.pick(['false', 'true', 'throw'])
+	}), async ({ isHttpError, status, secondFails, permissionOutcome }) => {
+		let requests = 0;
+		let prompts = 0;
+		const fetcher = async () => {
+			requests++;
+			if (isHttpError) return new Response('', { status });
+			if (requests === 1 || secondFails) throw new TypeError('Failed to fetch');
+			return new Response(JSON.stringify({ name: '书库', archives: 3, version: '0.1.0', require_token: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		};
+		const retry = async () => {
+			prompts++;
+			if (permissionOutcome === 'throw') throw new Error('权限被拒');
+			return permissionOutcome === 'true';
+		};
+		if (isHttpError) {
+			await assert.rejects(fetchInfo('http://nas', fetcher, retry), new RegExp(`服务器返回 ${status}`));
+			assert.equal(prompts, 0);
+			assert.equal(requests, 1);
+			return;
+		}
+		if (permissionOutcome === 'true' && !secondFails) {
+			const info = await fetchInfo('http://nas', fetcher, retry);
+			assert.equal(info.require_token, true);
+			assert.equal(prompts, 1);
+			assert.equal(requests, 2);
+		} else {
+			await assert.rejects(fetchInfo('http://nas', fetcher, retry));
+			assert.equal(prompts, 1);
+			assert.equal(requests, permissionOutcome === 'true' ? 2 : 1);
+		}
+	});
 });

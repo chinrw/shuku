@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setupUpdates } from '../ui/updates.js';
+import { forall } from './prop.js';
 
 // 使用与自带页面相同的按钮和事件顺序，不需要启动 WebView 或下载真正的安装包。
 function page(invoke, stored) {
@@ -78,4 +79,54 @@ test('换渠道后晚到的 Nightly 结果不能覆盖 Stable', async () => {
 	await started;
 	assert.equal(el('install-update').hidden,true);
 	assert.match(el('update-status').textContent,/没有可用的新版本/);
+});
+
+test('属性 UPD：乱序渠道切换与检查响应始终以最后一次请求为准', async () => {
+	await forall('updates-race', (rng) => {
+		const initialChannel = rng.pick(['stable', 'nightly']);
+		const switches = rng.array(1, 5, () => rng.pick(['stable', 'nightly']));
+		const outcomes = Array.from({ length: switches.length + 1 }, (_, i) => ({
+			kind: rng.pick(['available', 'current', 'unavailable', 'error']),
+			version: `0.${rng.int(1, 3)}.${i + 1}+${rng.int(1000, 9999)}`
+		}));
+		const resolveOrder = outcomes.map((_, idx) => idx);
+		for (let i = resolveOrder.length - 1; i > 0; i--) {
+			const j = rng.int(0, i);
+			[resolveOrder[i], resolveOrder[j]] = [resolveOrder[j], resolveOrder[i]];
+		}
+		return { initialChannel, switches, outcomes, resolveOrder };
+	}, async ({ initialChannel, switches, outcomes, resolveOrder }) => {
+		const pending = [];
+		const el = page(async (cmd) => {
+			if (cmd === 'client_info') return { channel: initialChannel, version: '0.1.0', managed: false };
+			if (cmd === 'check_client_update') return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+			assert.fail(cmd);
+		});
+		const started = setupUpdates(() => {});
+		await new Promise((resolve) => setImmediate(resolve));
+		for (const nextChannel of switches) {
+			el('channel').value = nextChannel;
+			el('channel').listeners.change();
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		assert.equal(pending.length, outcomes.length);
+		for (const idx of resolveOrder) {
+			const o = outcomes[idx];
+			if (o.kind === 'error') pending[idx].reject(new Error('network down'));
+			else if (o.kind === 'available') pending[idx].resolve({ status: 'available', version: o.version });
+			else pending[idx].resolve({ status: o.kind });
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		await started;
+		const last = outcomes.at(-1);
+		if (last.kind === 'available') {
+			assert.equal(el('install-update').hidden, false);
+			assert.equal(el('update-status').textContent, `可更新到 ${last.version.split('+')[0]}`);
+		} else {
+			assert.equal(el('install-update').hidden, true);
+			if (last.kind === 'current') assert.match(el('update-status').textContent, /没有可用的新版本/);
+			else if (last.kind === 'unavailable') assert.match(el('update-status').textContent, /尚无适用的客户端更新包/);
+			else assert.match(el('update-status').textContent, /检查失败：/);
+		}
+	}, { runs: 40 });
 });
