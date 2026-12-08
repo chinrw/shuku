@@ -1,42 +1,310 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+//! 文件快速指纹、完整内容指纹与入库前页集合查重。
 
-use crate::Result;
+use std::{
+    fs::{File, Metadata},
+    io::{self, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
 
-/// 计算 BLAKE3(size_le64 || head || tail)，返回小写十六进制指纹。
-/// 首尾各取最多 64 KiB；小于 128 KiB 时保留两段中重叠的字节。
+use sha2::{Digest, Sha256};
+
+use crate::{
+    CompressionMethod, Page, Result, corrupt, folder, folder_quick_hash, identity, is_image,
+    read_up_to, validate_zip_entry,
+};
+
+pub(crate) const QUICK_SAMPLE_LEN: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveFingerprints {
+    pub quick_hash: String,
+    pub content_hash: String,
+    pub page_count: usize,
+    pub page_signature: [u8; 32],
+}
+
+/// 计算 BLAKE3(size_le64 || head || tail)，首尾各取最多 64 KiB。
 pub fn quick_hash(path: impl AsRef<Path>) -> Result<String> {
     quick_hash_file(&mut File::open(path)?)
 }
 
-/// 同 [`quick_hash`]，但在已打开的句柄上计算，调用方可以用同一个句柄
-/// 核对元数据和算完整指纹，路径在中途被替换也不会混到另一个文件。
-pub fn quick_hash_file(file: &mut File) -> Result<String> {
-    let size = file.metadata()?.len();
-    let mut sample = [0_u8; 64 * 1024];
-    let sample_len = size.min(sample.len() as u64) as usize;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&size.to_le_bytes());
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut sample[..sample_len])?;
-    hasher.update(&sample[..sample_len]);
-    file.seek(SeekFrom::Start(size - sample_len as u64))?;
-    file.read_exact(&mut sample[..sample_len])?;
-    hasher.update(&sample[..sample_len]);
-    Ok(hasher.finalize().to_hex().to_string())
+pub(crate) fn quick_hash_from_head(f: &mut File, size: u64, buf: &mut [u8]) -> Result<String> {
+    let (cap, n) = (
+        QUICK_SAMPLE_LEN as u64,
+        size.min(QUICK_SAMPLE_LEN as u64) as usize,
+    );
+    let mut h = blake3::Hasher::new();
+    h.update(&size.to_le_bytes());
+    h.update(&buf[..n]);
+    if size <= cap {
+        h.update(&buf[..n]);
+    } else if size < cap * 2 {
+        let rem = (size - cap) as usize;
+        h.update(&buf[rem..n]);
+        f.read_exact(&mut buf[..rem])?;
+        h.update(&buf[..rem]);
+    } else {
+        f.seek(SeekFrom::Start(size - n as u64))?;
+        f.read_exact(&mut buf[..n])?;
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().to_hex().to_string())
 }
 
-/// 流式计算整文件 BLAKE3，返回小写十六进制指纹。
+pub fn quick_hash_file(file: &mut File) -> Result<String> {
+    let size = file.metadata()?.len();
+    let n = size.min(QUICK_SAMPLE_LEN as u64) as usize;
+    let mut buf = [0_u8; QUICK_SAMPLE_LEN];
+    if n > 0 {
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut buf[..n])?;
+    }
+    quick_hash_from_head(file, size, &mut buf)
+}
+
+fn hash_blake3(r: impl Read) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(r)?;
+    Ok(h.finalize().to_hex().to_string())
+}
+
 pub fn content_hash(path: impl AsRef<Path>) -> Result<String> {
     content_hash_file(&mut File::open(path)?)
 }
 
-/// 同 [`content_hash`]，但在已打开的句柄上计算。先回到文件开头，
-/// 所以句柄之前读到哪里都不影响结果。
 pub fn content_hash_file(file: &mut File) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(file)?;
-    Ok(hasher.finalize().to_hex().to_string())
+    hash_blake3(file)
+}
+
+/// 固定长度的页摘要按字节排序后再做一次 SHA-256（不去重）。
+pub fn page_set_signature(digests: &mut [[u8; 32]]) -> [u8; 32] {
+    digests.sort_unstable();
+    let mut sig = Sha256::new();
+    for d in digests {
+        sig.update(d);
+    }
+    sig.finalize().into()
+}
+
+pub(crate) fn hash_stream(
+    r: impl Read,
+    name: &str,
+    size: u64,
+    buf: &mut [u8],
+    mut b3: Option<&mut blake3::Hasher>,
+    mut sha: Option<&mut Sha256>,
+    mut crc: Option<&mut flate2::Crc>,
+) -> Result<()> {
+    let (mut src, mut len) = (r.take(size.saturating_add(1)), 0_u64);
+    loop {
+        let n = read_up_to(&mut src, buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(b) = b3.as_deref_mut() {
+            b.update(&buf[..n]);
+        }
+        if let Some(s) = sha.as_deref_mut() {
+            s.update(&buf[..n]);
+        }
+        if let Some(c) = crc.as_deref_mut() {
+            c.update(&buf[..n]);
+        }
+        len += n as u64;
+    }
+    if len != size {
+        return Err(corrupt(name, "页面长度与清单不符"));
+    }
+    Ok(())
+}
+
+fn hash_page(r: impl Read, p: &Page, expected_crc: u32, buf: &mut [u8]) -> Result<[u8; 32]> {
+    let (mut sha, mut crc, n, s) = (Sha256::new(), flate2::Crc::new(), &p.entry_name, p.size);
+    match p.method {
+        CompressionMethod::Stored => {
+            hash_stream(r, n, s, buf, None, Some(&mut sha), Some(&mut crc))?
+        }
+        CompressionMethod::Deflate => {
+            let d = flate2::read::DeflateDecoder::new(r);
+            hash_stream(d, n, s, buf, None, Some(&mut sha), Some(&mut crc))?;
+        }
+    }
+    if crc.sum() != expected_crc {
+        return Err(corrupt(n, "页面 CRC32 校验失败"));
+    }
+    Ok(sha.finalize().into())
+}
+
+#[cfg(unix)]
+struct SliceAt<'a>(&'a File, u64, u64);
+
+#[cfg(unix)]
+impl Read for SliceAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max = self.2.saturating_sub(self.1).min(buf.len() as u64) as usize;
+        if max == 0 {
+            return Ok(0);
+        }
+        let n = std::os::unix::fs::FileExt::read_at(self.0, &mut buf[..max], self.1)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+fn hash_chunk(f: &File, chunk: &[(Page, u32)]) -> Result<Vec<[u8; 32]>> {
+    let (mut buf, mut out) = (
+        vec![0_u8; QUICK_SAMPLE_LEN],
+        Vec::with_capacity(chunk.len()),
+    );
+    for (p, crc) in chunk {
+        let s = SliceAt(f, p.data_offset, p.data_offset + p.compressed_size);
+        out.push(hash_page(s, p, *crc, &mut buf)?);
+    }
+    Ok(out)
+}
+
+fn hash_zip_verified(
+    file: &mut File,
+    before: &Metadata,
+    known: Option<String>,
+) -> Result<Option<(String, usize, [u8; 32])>> {
+    file.rewind()?;
+    let size = before.len();
+    let mut z = zip::ZipArchive::new(BufReader::new(&mut *file))?;
+    let mut pages = Vec::new();
+    for i in 0..z.len() {
+        let Some(raw) = z.name_for_index(i) else {
+            continue;
+        };
+        let raw = raw?;
+        if raw.ends_with('/') || !is_image(&raw) {
+            continue;
+        }
+        let name = raw.into_owned();
+        let e = z.by_index_raw(i)?;
+        if !e.is_dir() {
+            pages.push((validate_zip_entry(&e, name, size)?, e.crc32()));
+        }
+    }
+    drop(z);
+    pages.sort_unstable_by_key(|(p, _)| p.data_offset);
+    #[cfg(unix)]
+    let (content, mut digests) = {
+        let f: &File = file;
+        let total: u64 = pages.iter().map(|(p, _)| p.compressed_size).sum();
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let par = pages.len() >= 4 && total >= 256 * 1024;
+        let w = if par {
+            cpus.min(8).min(pages.len() / 2)
+        } else {
+            1
+        };
+        std::thread::scope(|s| -> Result<_> {
+            let b3 = known
+                .is_none()
+                .then(|| s.spawn(|| hash_blake3(SliceAt(f, 0, size))));
+            let digests = if w <= 1 {
+                hash_chunk(f, &pages)?
+            } else {
+                let step = pages.len().div_ceil(w);
+                let hs: Vec<_> = pages
+                    .chunks(step)
+                    .map(|c| s.spawn(move || hash_chunk(f, c)))
+                    .collect();
+                let mut out = Vec::with_capacity(pages.len());
+                for h in hs {
+                    out.extend(h.join().unwrap()?);
+                }
+                out
+            };
+            let content = known.map_or_else(|| b3.unwrap().join().unwrap(), Ok)?;
+            Ok((content, digests))
+        })?
+    };
+    #[cfg(not(unix))]
+    let (content, mut digests) = {
+        let content = known.map_or_else(|| content_hash_file(file), Ok)?;
+        let (mut buf, mut ds) = (
+            vec![0_u8; QUICK_SAMPLE_LEN],
+            Vec::with_capacity(pages.len()),
+        );
+        for (p, crc) in &pages {
+            file.seek(SeekFrom::Start(p.data_offset))?;
+            ds.push(hash_page(
+                file.by_ref().take(p.compressed_size),
+                p,
+                *crc,
+                &mut buf,
+            )?);
+        }
+        (content, ds)
+    };
+    let after = file.metadata()?;
+    if before.modified()? != after.modified()? || size != after.len() {
+        return Ok(None);
+    }
+    let sig = page_set_signature(&mut digests);
+    Ok(Some((content, digests.len(), sig)))
+}
+
+pub fn verified_page_set(path: &Path, expected: &str) -> Result<Option<(usize, [u8; 32])>> {
+    if path.is_dir() {
+        let before = identity(path)?;
+        let (c, mut pages) = folder::hash_folder_full(path, true)?;
+        let ok = c == expected && identity(path)? == before;
+        return Ok(ok.then(|| (pages.len(), page_set_signature(&mut pages))));
+    }
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    let ch = content_hash_file(&mut file)?;
+    if ch != expected {
+        return Ok(None);
+    }
+    Ok(hash_zip_verified(&mut file, &before, Some(ch))?.map(|(_, n, sig)| (n, sig)))
+}
+
+pub fn fingerprint_zip_file(
+    file: &mut File,
+    expected_quick_hash: Option<&str>,
+) -> Result<Option<ArchiveFingerprints>> {
+    let before = file.metadata()?;
+    let quick_hash = quick_hash_file(file)?;
+    if expected_quick_hash.is_some_and(|e| e != quick_hash) {
+        return Ok(None);
+    }
+    Ok(
+        hash_zip_verified(file, &before, None)?.map(
+            |(content_hash, page_count, page_signature)| ArchiveFingerprints {
+                quick_hash,
+                content_hash,
+                page_count,
+                page_signature,
+            },
+        ),
+    )
+}
+
+pub fn fingerprint_folder(
+    dir: impl AsRef<Path>,
+    expected_quick_hash: Option<&str>,
+) -> Result<Option<ArchiveFingerprints>> {
+    let dir = dir.as_ref();
+    let before = identity(dir)?;
+    let quick_hash = folder_quick_hash(dir)?;
+    if expected_quick_hash.is_some_and(|e| e != quick_hash) {
+        return Ok(None);
+    }
+    let (content_hash, mut pages) = folder::hash_folder_full(dir, true)?;
+    if identity(dir)? != before {
+        return Ok(None);
+    }
+    let (page_count, page_signature) = (pages.len(), page_set_signature(&mut pages));
+    Ok(Some(ArchiveFingerprints {
+        quick_hash,
+        content_hash,
+        page_count,
+        page_signature,
+    }))
 }
