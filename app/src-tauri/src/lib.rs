@@ -18,7 +18,26 @@ fn main_window(app: &tauri::AppHandle) -> WebviewWindowBuilder<'_, tauri::Wry, t
     // 回到服务器列表。脚本在每次加载页面前运行，服务器的页面也有它。
     let android = cfg!(target_os = "android");
     let script = format!(
-        "window.shukuApp = Object.freeze({{ home: {HOME:?}, android: {android}, offline: {android} }});"
+        "(function(){{\
+var home={HOME:?},hOrigin=new URL(home).origin;\
+var parts=location.hash.slice(1).split('&').filter(Boolean);\
+var hit=parts.find(function(p){{return p.indexOf('_shuku_server=')===0;}});\
+var sid=hit?decodeURIComponent(hit.slice(14)):(history.state&&history.state.__shukuServer)||null;\
+if(!sid&&location.origin!==hOrigin){{try{{sid=sessionStorage.getItem('shuku.serverId');}}catch(_){{}}}}\
+if(sid&&location.origin!==hOrigin){{\
+try{{sessionStorage.setItem('shuku.serverId',sid);}}catch(_){{}}\
+if(hit||!(history.state&&history.state.__shukuServer===sid)){{\
+var kept=parts.filter(function(p){{return p.indexOf('_shuku_server=')!==0;}}).join('&');\
+var st=(history.state&&typeof history.state==='object')?Object.assign({{}},history.state,{{__shukuServer:sid}}):{{__shukuServer:sid}};\
+history.replaceState(st,'',location.pathname+location.search+(kept?'#'+kept:''));\
+}}\
+var wrap=function(fn){{return function(s,t,u){{var n=(s&&typeof s==='object')?Object.assign({{}},s,{{__shukuServer:sid}}):{{__shukuServer:sid}};return fn.call(history,n,t,u);}};}};\
+history.pushState=wrap(history.pushState);\
+history.replaceState=wrap(history.replaceState);\
+home=home+'?server='+encodeURIComponent(sid);\
+}}\
+window.shukuApp=Object.freeze({{home:home,android:{android},offline:{android}}});\
+}})();"
     );
     let handle = app.clone();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

@@ -105,13 +105,18 @@ class ManifestTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         release.manifest(ver, bad_tag, assets)
 
-                # 缺少 trusted comment: 前缀或版本不匹配必须拒绝
-                bad_sig = base64.b64encode(
-                    f'untrusted comment: test\nx\n{"\t".join(rotated)}\nx'.encode()
-                ).decode()
-                (assets / (release.MAC + '.sig')).write_text(bad_sig)
-                with self.assertRaises(ValueError):
-                    release.manifest(ver, tag, assets)
+                # 缺少 trusted comment: 前缀、版本不匹配或含重复 version: 字段必须拒绝
+                for bad_comment in [
+                    "\t".join(rotated),
+                    f'trusted comment: version:0.0.1\tversion:{full_ver}',
+                    f'trusted comment: version:{full_ver}\tversion:{full_ver}',
+                ]:
+                    bad_sig = base64.b64encode(
+                        f'untrusted comment: test\nx\n{bad_comment}\nx'.encode()
+                    ).decode()
+                    (assets / (release.MAC + '.sig')).write_text(bad_sig)
+                    with self.assertRaises(ValueError):
+                        release.manifest(ver, tag, assets)
 
 
 if __name__ == '__main__':

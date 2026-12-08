@@ -1,6 +1,6 @@
 // 服务器列表页：添加、编辑、删除服务器，选中后跳到那个服务器的网页端。服务器和令牌只存在
 // 这台设备上（这个页面的 localStorage），服务器的页面是别的源，读不到。
-import { fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from './servers.js';
+import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from './servers.js';
 
 import { setupUpdates } from './updates.js';
 
@@ -55,7 +55,8 @@ function open(server) {
 	pendingOpen = null;
 	current = server.id;
 	persist();
-	location.assign(openTarget(server, window.shukuApp?.android ? Date.now() : undefined));
+	const target = openTarget(server, window.shukuApp?.android ? Date.now() : undefined);
+	location.assign(bindServerContext(target, server.id));
 }
 
 function showList() {
@@ -242,9 +243,10 @@ function remove() {
 function start() {
 	const params = new URLSearchParams(location.search);
 	const from = params.get('from');
-	if (window.shukuApp?.android && window.shukuApp.offline) setupOffline(params);
+	const serverHint = extractServerContext(from, params.get('server'));
+	if (window.shukuApp?.android && window.shukuApp.offline) setupOffline(params, serverHint);
 	if (from) {
-		const remembered = rememberPage(servers, from, current);
+		const remembered = rememberPage(servers, from, serverHint ?? current);
 		servers = remembered.servers;
 		current = remembered.current ?? current;
 		persist();
@@ -270,7 +272,7 @@ function start() {
 	}
 }
 
-function setupOffline(params) {
+function setupOffline(params, serverHint = null) {
 	const section = $('offline');
 	const status = $('offline-status');
 	const request = $('offline-request');
@@ -295,7 +297,7 @@ function setupOffline(params) {
 	} catch {
 		return;
 	}
-	const server = findServerByOrigin(servers, origin, current);
+	const server = findServerByOrigin(servers, origin, serverHint ?? current);
 	if (!server) {
 		showError('请先在客户端保存这台服务器，再从书的详情页下载。');
 		return;

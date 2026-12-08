@@ -233,16 +233,24 @@ test('属性 OFF-4：同源多服务器启动页离线下载严格路由到 curr
 			{ id: 's2', name: '书库二', url: origin, token: tok2, lastUrl: `${origin}/a/2` }
 		];
 		const chosen = servers[pickSecond ? 1 : 0];
+		const staleGlobal = servers[pickSecond ? 0 : 1];
+		const useQueryParam = run % 2 === 0;
+		const fromUrl = useQueryParam
+			? `${origin}/a/${archiveId}`
+			: `${origin}/a/${archiveId}#_shuku_server=${encodeURIComponent(chosen.id)}`;
+		const search = useQueryParam
+			? `?server=${encodeURIComponent(chosen.id)}&from=${encodeURIComponent(fromUrl)}&offline=${archiveId}`
+			: `?from=${encodeURIComponent(fromUrl)}&offline=${archiveId}`;
 		const calls = [];
-		const { document } = launcher(t, {
+		const { document, navigations } = launcher(t, {
 			servers,
-			current: chosen.id,
+			current: staleGlobal.id,
 			started: false,
 			offline: true,
-			search: `?from=${encodeURIComponent(`${origin}/a/${archiveId}`)}&offline=${archiveId}`,
+			search,
 			fetcher: async () => info(chosen.name),
 			invoke: async (cmd, payload) => {
-				if (cmd === 'client_info') return { channel: 'stable', version: '0.1.4' };
+				if (cmd === 'client_info') return { channel: 'stable', version: '0.1.5' };
 				if (cmd.startsWith('plugin:offline|')) calls.push([cmd, payload]);
 				return null;
 			}
@@ -260,5 +268,13 @@ test('属性 OFF-4：同源多服务器启动页离线下载严格路由到 curr
 		const saved = JSON.parse(localStorage.getItem('shuku.servers'));
 		assert.equal(saved[pickSecond ? 1 : 0].lastUrl, `${origin}/a/${archiveId}`);
 		assert.equal(saved[pickSecond ? 0 : 1].lastUrl, servers[pickSecond ? 0 : 1].lastUrl);
+		assert.equal(localStorage.getItem('shuku.current'), chosen.id);
+		// 选服重开时导航 URL 必须把 server.id 绑在片段内且不泄露进查询串。
+		const listBtns = document.getElementById('servers').children;
+		listBtns[pickSecond ? 0 : 1].children[0].dispatchEvent(new Event('click'));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(navigations.length, 1);
+		assert.equal(navigations[0].search.includes('_shuku_server'), false);
+		assert.ok(navigations[0].hash.includes(`_shuku_server=${encodeURIComponent(staleGlobal.id)}`));
 	}, { runs: 25 });
 });

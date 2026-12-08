@@ -23,6 +23,58 @@ export function normalizeUrl(input) {
 	return url.origin;
 }
 
+function splitHash(hash) {
+	return hash.startsWith('#') ? hash.slice(1).split('&').filter(Boolean) : [];
+}
+
+function stripHashParam(hash, key) {
+	const prefix = `${key}=`;
+	const kept = splitHash(hash).filter((part) => !part.startsWith(prefix));
+	return kept.length ? `#${kept.join('&')}` : '';
+}
+
+function readHashParam(hash, key) {
+	const prefix = `${key}=`;
+	const hit = splitHash(hash).find((part) => part.startsWith(prefix));
+	if (!hit) return null;
+	try {
+		return decodeURIComponent(hit.slice(prefix.length)) || null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * 把当前打开的服务器 ID 绑定到片段上下文，跨记录后退时仍能精准归属，且不污染查询串。
+ * @param {string} href
+ * @param {string} serverId
+ * @returns {string}
+ */
+export function bindServerContext(href, serverId) {
+	const url = new URL(href);
+	const base = stripHashParam(url.hash, '_shuku_server').slice(1);
+	const entry = `_shuku_server=${encodeURIComponent(serverId)}`;
+	url.hash = base ? `${base}&${entry}` : entry;
+	return url.href;
+}
+
+/**
+ * 从回跳参数或页面片段读取显式绑定的服务器 ID。
+ * @param {string | null} from
+ * @param {string | null} [explicitServerId]
+ * @returns {string | null}
+ */
+export function extractServerContext(from, explicitServerId = null) {
+	if (explicitServerId) return explicitServerId;
+	if (!from) return null;
+	try {
+		const page = new URL(from);
+		return readHashParam(page.hash, '_shuku_server') ?? (page.searchParams.get('_shuku_server') || null);
+	} catch {
+		return null;
+	}
+}
+
 /**
  * 按 ID 优先匹配同源服务器，避免同源多令牌记录混淆。
  * @param {Server[]} servers
@@ -52,9 +104,11 @@ export function rememberPage(servers, from, preferredId) {
 	} catch {
 		return { servers, current: null };
 	}
-	const match = findServerByOrigin(servers, page.origin, preferredId);
+	const boundId = readHashParam(page.hash, '_shuku_server');
+	const match = findServerByOrigin(servers, page.origin, preferredId ?? boundId);
 	if (!match) return { servers, current: null };
 	if (page.searchParams.has('_shuku_open')) page.searchParams.delete('_shuku_open');
+	page.hash = stripHashParam(page.hash, '_shuku_server');
 	return {
 		servers: servers.map((server) => (server === match ? { ...server, lastUrl: page.href } : server)),
 		current: match.id
