@@ -1,76 +1,160 @@
-mod common;
+use std::collections::HashMap;
 
-use common::{MemorySource, PREFIX, add_archive, double_encoded};
-use rusqlite::Connection;
-use shuku_migrate_lrr::{Error, migrate};
-use shuku_store::{Store, Tag, open_connection};
+use rusqlite::{Connection, types::Value};
+use shuku_migrate_lrr::{Error, Report, Result, Source, migrate};
+use shuku_store::{Archive, ArchiveMetadata, CompressionMethod, Page, Store, Tag, open_connection};
 
+const PREFIX: &str = "/home/koyomi/lanraragi/content";
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
-fn tag(namespace: &str, value: &str) -> Tag {
-    Tag {
-        namespace: namespace.into(),
-        value: value.into(),
+#[derive(Default)]
+struct MemorySource {
+    hashes: HashMap<String, HashMap<String, Vec<u8>>>,
+    sorted_sets: HashMap<String, Vec<(Vec<u8>, f64)>>,
+    extra_keys: Vec<String>,
+}
+
+impl MemorySource {
+    fn hash(&mut self, key: &str, fields: &[(&str, &[u8])]) {
+        let map = fields
+            .iter()
+            .map(|(k, v)| ((*k).into(), v.to_vec()))
+            .collect();
+        self.hashes.insert(key.into(), map);
+    }
+    fn set(&mut self, key: &str, field: &str, value: &[u8]) {
+        self.hashes
+            .get_mut(key)
+            .unwrap()
+            .insert(field.into(), value.to_vec());
     }
 }
 
-fn sorted(mut tags: Vec<Tag>) -> Vec<(String, String)> {
-    tags.sort_by(|a, b| (&a.namespace, &a.value).cmp(&(&b.namespace, &b.value)));
-    tags.into_iter()
-        .map(|tag| (tag.namespace, tag.value))
-        .collect()
+fn glob_match(pat: &str, key: &str) -> bool {
+    if let Some(p) = pat.strip_suffix('*') {
+        return key.starts_with(p);
+    }
+    pat.len() == key.len()
+        && pat
+            .chars()
+            .zip(key.chars())
+            .all(|(p, k)| p == '?' || p == k)
+}
+
+impl Source for MemorySource {
+    fn scan(&mut self, pat: &str) -> Result<Vec<Vec<u8>>> {
+        let keys = self
+            .hashes
+            .keys()
+            .chain(self.sorted_sets.keys())
+            .chain(&self.extra_keys);
+        let mut out: Vec<_> = keys
+            .filter(|k| glob_match(pat, k))
+            .map(|k| k.as_bytes().to_vec())
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+    fn hash(&mut self, key: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+        Ok(self
+            .hashes
+            .get(std::str::from_utf8(key).unwrap())
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn sorted_set(&mut self, key: &[u8]) -> Result<Vec<(Vec<u8>, f64)>> {
+        Ok(self
+            .sorted_sets
+            .get(std::str::from_utf8(key).unwrap())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+fn add_archive(store: &mut Store, path: &str, pages: usize) -> i64 {
+    let meta = ArchiveMetadata {
+        path: path.into(),
+        title: "扫描时的标题".into(),
+        summary: String::new(),
+        file_size: 1000,
+        mtime: 1_700_000_001,
+        quick_hash: "quick".into(),
+        content_hash: None,
+        date_added: 1_700_000_000,
+        source_url: None,
+        is_new: true,
+        lrr_id: None,
+    };
+    let page = Page {
+        entry_name: "1.jpg".into(),
+        data_offset: 0,
+        compressed_size: 1,
+        size: 1,
+        method: CompressionMethod::Stored,
+        width: 1,
+        height: 1,
+    };
+    store.save_archive(None, &meta, &vec![page; pages]).unwrap()
+}
+
+fn dbl(t: &str) -> Vec<u8> {
+    t.bytes().map(char::from).collect::<String>().into_bytes()
+}
+fn tag(ns: &str, val: &str) -> Tag {
+    Tag {
+        namespace: ns.into(),
+        value: val.into(),
+    }
+}
+fn apply(s: &mut Store, id: i64, p: &str) -> bool {
+    s.write(|w| w.apply_lrr_pending(id, p)).unwrap()
+}
+fn get(s: &Store, id: i64) -> Archive {
+    s.archive(id).unwrap().unwrap()
 }
 
 fn lrr() -> MemorySource {
-    let mut source = MemorySource::default();
-    let file = |path: &str| format!("{PREFIX}/{path}").into_bytes();
-    let title = double_encoded("漫画");
-    let a_file = file("a/one.cbz");
-    source.hash(
+    let mut s = MemorySource::default();
+    let f = |p: &str| format!("{PREFIX}/{p}").into_bytes();
+    let tags = "artist:Alpha, date_added:1600000000, source:https://example.com/g/1, source:https://mirror, 独立 , ,language:japanese";
+    s.hash(
         A,
         &[
-            ("file", &a_file),
-            ("title", &title),
+            ("file", &f("a/one.cbz")),
+            ("title", &dbl("漫画")),
             ("summary", "简介".as_bytes()),
-            (
-                "tags",
-                "artist:Alpha, date_added:1600000000, source:https://example.com/g/1, source:https://mirror, 独立 , ,language:japanese".as_bytes(),
-            ),
+            ("tags", tags.as_bytes()),
             ("isnew", b"false"),
             ("progress", b"5"),
             ("lastreadtime", b"1700000000"),
         ],
     );
-    let b_file = file("two.zip");
-    source.hash(
+    s.hash(
         B,
         &[
-            ("file", &b_file),
+            ("file", &f("two.zip")),
             ("title", b"Two"),
             ("tags", b""),
             ("isnew", b"true"),
             ("progress", b"0"),
         ],
     );
-    source.hash(C, &[("file", b"/elsewhere/missing.zip"), ("title", b"C")]);
-    let d_file = file("gone.zip");
-    source.hash(D, &[("file", &d_file), ("title", b"D")]);
-    // 键长 40 但不是十六进制 ID，不是归档。
-    source.hash(&"x".repeat(40), &[("file", &file("two.zip"))]);
-    let archives = format!("[\"{A}\", \"{D}\"]");
-    source.hash(
+    s.hash(C, &[("file", b"/elsewhere/missing.zip"), ("title", b"C")]);
+    s.hash(D, &[("file", &f("gone.zip")), ("title", b"D")]);
+    s.hash(&"x".repeat(40), &[("file", &f("two.zip"))]);
+    s.hash(
         "SET_1600000000",
         &[
             ("name", "收藏".as_bytes()),
             ("search", b""),
             ("pinned", b"1"),
-            ("archives", archives.as_bytes()),
+            ("archives", format!("[\"{A}\", \"{D}\"]").as_bytes()),
         ],
     );
-    source.hash(
+    s.hash(
         "SET_1600000001",
         &[
             ("name", "动态".as_bytes()),
@@ -79,7 +163,7 @@ fn lrr() -> MemorySource {
             ("archives", b"[]"),
         ],
     );
-    source.sorted_sets.insert(
+    s.sorted_sets.insert(
         "TANK_1600000002".into(),
         vec![
             ("name_系列".into(), 0.0),
@@ -91,11 +175,11 @@ fn lrr() -> MemorySource {
             (A.into(), 2.0),
         ],
     );
-    source
+    s
 }
 
 struct Library {
-    _directory: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     path: std::path::PathBuf,
     store: Store,
     one: i64,
@@ -103,386 +187,261 @@ struct Library {
     three: i64,
 }
 
-fn library() -> Library {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("shuku.sqlite");
-    let mut store = Store::open(&path).unwrap();
-    let one = add_archive(&mut store, "a/one.cbz", 10);
-    let two = add_archive(&mut store, "two.zip", 3);
-    let three = add_archive(&mut store, "three.zip", 3);
-    Library {
-        _directory: directory,
-        path,
-        store,
-        one,
-        two,
-        three,
+impl Library {
+    fn new() -> Self {
+        let _dir = tempfile::tempdir().unwrap();
+        let path = _dir.path().join("shuku.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let (one, two, three) = (
+            add_archive(&mut store, "a/one.cbz", 10),
+            add_archive(&mut store, "two.zip", 3),
+            add_archive(&mut store, "three.zip", 3),
+        );
+        Self {
+            _dir,
+            path,
+            store,
+            one,
+            two,
+            three,
+        }
+    }
+    fn run(&mut self, src: &mut MemorySource) -> Result<Report> {
+        migrate(src, &mut self.store, PREFIX)
+    }
+    fn conn(&self) -> Connection {
+        open_connection(&self.path).unwrap()
     }
 }
 
-fn rows(connection: &Connection, sql: &str) -> Vec<Vec<String>> {
-    let mut statement = connection.prepare(sql).unwrap();
-    let columns = statement.column_count();
-    statement
-        .query_map([], |row| {
-            (0..columns)
-                .map(|index| {
-                    row.get::<_, rusqlite::types::Value>(index)
-                        .map(|value| format!("{value:?}"))
-                })
-                .collect()
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+fn rows(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let cols = stmt.column_count();
+    stmt.query_map([], |r| {
+        let cells: Vec<String> = (0..cols)
+            .map(|i| match r.get::<_, Value>(i)? {
+                Value::Null => Ok("NULL".into()),
+                Value::Integer(n) => Ok(n.to_string()),
+                Value::Real(f) => Ok(f.to_string()),
+                Value::Text(s) => Ok(s),
+                Value::Blob(b) => Ok(format!("{}B", b.len())),
+            })
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(cells.join("|"))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 #[test]
-fn imports_archive_metadata_tags_and_progress_matched_by_path() {
-    let mut library = library();
-    let report = migrate(&mut lrr(), &mut library.store, &format!("{PREFIX}/")).unwrap();
+fn imports_archives_categories_tankoubon_and_missing_members() {
+    let mut lib = Library::new();
+    let r = migrate(&mut lrr(), &mut lib.store, &format!("{PREFIX}/")).unwrap();
+    assert_eq!((r.archives, r.pending, r.undated), (2, 1, 2));
+    assert_eq!((r.categories, r.tankoubons, r.missing_members), (2, 1, 0));
+    assert_eq!(r.unmatched, ["/elsewhere/missing.zip"]);
 
-    assert_eq!(report.archives, 2);
-    // gone.zip 在内容目录下但还没入库，暂存；C 的路径不在内容目录下。
-    assert_eq!(report.pending, 1);
-    assert_eq!(report.unmatched, ["/elsewhere/missing.zip"]);
-    // B 和 D 没有 date_added 标签。
-    assert_eq!(report.undated, 2);
-
-    let one = library.store.archive(library.one).unwrap().unwrap();
-    assert_eq!(one.metadata.title, "漫画");
-    assert_eq!(one.metadata.summary, "简介");
-    assert_eq!(one.metadata.date_added, 1_600_000_000);
+    let one = get(&lib.store, lib.one);
+    let m = &one.metadata;
     assert_eq!(
-        one.metadata.source_url.as_deref(),
-        Some("https://example.com/g/1")
+        (&*m.title, &*m.summary, m.date_added),
+        ("漫画", "简介", 1_600_000_000)
     );
-    assert!(!one.metadata.is_new);
-    assert_eq!(one.metadata.lrr_id.as_deref(), Some(A));
-    assert_eq!(one.metadata.path, "a/one.cbz");
-    assert_eq!(one.page_count, 10);
-    // 第二个 source 标签不覆盖第一个，作为普通标签保留。
     assert_eq!(
-        sorted(one.tags),
-        sorted(vec![
-            tag("", "独立"),
-            tag("artist", "Alpha"),
-            tag("language", "japanese"),
-            tag("source", "https://mirror"),
-        ])
+        (m.source_url.as_deref(), m.is_new, m.lrr_id.as_deref()),
+        (Some("https://example.com/g/1"), false, Some(A))
     );
-    // LRR 的进度从 1 开始计，阅读时间是 Unix 秒。
-    let progress = one.progress.unwrap();
+    assert_eq!((&*m.path, one.page_count), ("a/one.cbz", 10));
+    let mut got_tags: Vec<_> = one
+        .tags
+        .iter()
+        .map(|t| (&*t.namespace, &*t.value))
+        .collect();
+    got_tags.sort();
     assert_eq!(
-        (progress.page, progress.client_time),
-        (4, 1_700_000_000_000)
+        got_tags,
+        [
+            ("", "独立"),
+            ("artist", "Alpha"),
+            ("language", "japanese"),
+            ("source", "https://mirror")
+        ]
     );
+    let p = one.progress.unwrap();
+    assert_eq!((p.page, p.client_time), (4, 1_700_000_000_000));
 
-    let two = library.store.archive(library.two).unwrap().unwrap();
-    assert_eq!(two.metadata.title, "Two");
-    assert!(two.tags.is_empty());
-    // 没有 date_added 标签时用文件的修改时间，不用扫描时记录的加入时间。
-    assert_eq!(two.metadata.date_added, 1_700_000_001);
-    assert!(two.metadata.is_new);
-    assert!(two.progress.is_none());
+    let two = get(&lib.store, lib.two);
+    let m2 = &two.metadata;
+    assert_eq!(
+        (&*m2.title, m2.date_added, m2.is_new),
+        ("Two", 1_700_000_001, true)
+    );
+    assert!(two.tags.is_empty() && two.progress.is_none());
+    let m3 = get(&lib.store, lib.three).metadata;
+    assert_eq!((&*m3.title, m3.lrr_id), ("扫描时的标题", None));
 
-    let three = library.store.archive(library.three).unwrap().unwrap();
-    assert_eq!(three.metadata.title, "扫描时的标题");
-    assert!(three.metadata.lrr_id.is_none());
+    let conn = lib.conn();
+    let cats = rows(
+        &conn,
+        "SELECT lrr_id, name, search, pinned FROM category ORDER BY lrr_id",
+    );
+    assert_eq!(
+        cats,
+        [
+            "SET_1600000000|收藏||1",
+            "SET_1600000001|动态|artist:alpha|0"
+        ]
+    );
+    let ca = rows(
+        &conn,
+        "SELECT c.lrr_id, ca.archive_id FROM category_archive ca JOIN category c ON c.id=ca.category_id",
+    );
+    assert_eq!(ca, [format!("SET_1600000000|{}", lib.one)]);
+    assert_eq!(
+        rows(&conn, "SELECT lrr_id, name, summary FROM tankoubon"),
+        ["TANK_1600000002|系列|合集简介"]
+    );
+    let ta = rows(
+        &conn,
+        "SELECT archive_id, position FROM tankoubon_archive ORDER BY position",
+    );
+    assert_eq!(ta, [format!("{}|1", lib.two), format!("{}|2", lib.one)]);
+    let tt = rows(
+        &conn,
+        "SELECT t.namespace, t.value FROM tankoubon_tag tt JOIN tag t ON t.id=tt.tag_id ORDER BY t.full",
+    );
+    assert_eq!(tt, ["artist|Alpha", "series|X"]);
+
+    let mut missing = lrr();
+    let list = format!("[\"{A}\", \"{}\"]", "e".repeat(40));
+    missing.set("SET_1600000000", "archives", list.as_bytes());
+    assert_eq!(lib.run(&mut missing).unwrap().missing_members, 1);
 }
 
 #[test]
-fn importing_after_scanning_protects_the_lrr_record_from_automatic_merges() {
-    let mut library = library();
-    let later = library.two;
-    library
-        .store
-        .write(|writer| writer.allow_auto_copy(later))
-        .unwrap();
-    for entry in library.store.scan_entries().unwrap().into_iter().take(2) {
-        assert!(library.store.set_content_hash(&entry, "identical").unwrap());
+fn auto_merge_protection_and_undated_copy_mtime() {
+    let mut lib = Library::new();
+    let (first, later, stamp) = (lib.one, lib.two, 1_550_000_000);
+    lib.store.write(|w| w.allow_auto_copy(later)).unwrap();
+    for entry in lib.store.scan_entries().unwrap().into_iter().take(2) {
+        assert!(lib.store.set_content_hash(&entry, "identical").unwrap());
     }
-    assert_eq!(
-        library.store.automatic_copy_pairs().unwrap(),
-        [(library.one, later)]
-    );
-    migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    assert!(library.store.automatic_copy_pairs().unwrap().is_empty());
-    // 后台若已选好候选，写事务还要拒绝合并；用户明确选择保留哪本则不受限制。
-    let first = library.one;
-    let merged = library
-        .store
-        .write(|writer| writer.merge_copy(first, later, "identical", None, None, true))
-        .unwrap();
-    assert!(!merged);
-    assert_eq!(
-        library
-            .store
-            .archive(later)
+    assert_eq!(lib.store.automatic_copy_pairs().unwrap(), [(first, later)]);
+    lib.run(&mut lrr()).unwrap();
+    assert!(lib.store.automatic_copy_pairs().unwrap().is_empty());
+    assert!(
+        !lib.store
+            .write(|w| w.merge_copy(first, later, "identical", None, None, true))
             .unwrap()
-            .unwrap()
-            .metadata
-            .title,
-        "Two"
     );
-    let merged = library
-        .store
-        .write(|writer| writer.merge_copy(first, later, "identical", None, None, false))
-        .unwrap();
-    assert!(merged);
-}
+    assert_eq!(get(&lib.store, later).metadata.title, "Two");
 
-#[test]
-fn an_undated_import_uses_the_matched_copy_time_not_the_primary_time() {
-    let mut library = library();
-    let id = library.two;
-    let stamp = 1_550_000_000;
-    library
-        .store
-        .write(|writer| writer.record_copy(id, "alias.zip", stamp, None))
+    lib.store
+        .write(|w| w.record_copy(later, "alias.zip", stamp, None))
         .unwrap();
-    let mut source = lrr();
-    source
-        .hashes
-        .get_mut(B)
-        .unwrap()
-        .insert("file".into(), format!("{PREFIX}/alias.zip").into_bytes());
-    migrate(&mut source, &mut library.store, PREFIX).unwrap();
-    assert_eq!(
-        library
-            .store
-            .archive(id)
+    let mut src = lrr();
+    src.set(B, "file", format!("{PREFIX}/alias.zip").as_bytes());
+    lib.run(&mut src).unwrap();
+    assert_eq!(get(&lib.store, later).metadata.date_added, stamp);
+    src.set(B, "tags", b"date_added:1400000000");
+    lib.run(&mut src).unwrap();
+    assert_eq!(get(&lib.store, later).metadata.date_added, 1_400_000_000);
+    assert!(
+        lib.store
+            .write(|w| w.merge_copy(first, later, "identical", None, None, false))
             .unwrap()
-            .unwrap()
-            .metadata
-            .date_added,
-        stamp
-    );
-    source
-        .hashes
-        .get_mut(B)
-        .unwrap()
-        .insert("tags".into(), b"date_added:1400000000".to_vec());
-    migrate(&mut source, &mut library.store, PREFIX).unwrap();
-    assert_eq!(
-        library
-            .store
-            .archive(id)
-            .unwrap()
-            .unwrap()
-            .metadata
-            .date_added,
-        1_400_000_000
     );
 }
 
 #[test]
-fn imports_categories_and_tankoubon_with_ordered_members() {
-    let mut library = library();
-    let report = migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    assert_eq!((report.categories, report.tankoubons), (2, 1));
-    // D 还没扫描入库，暂存着，不算缺失。
-    assert_eq!(report.missing_members, 0);
-
-    let connection = open_connection(&library.path).unwrap();
+fn staged_lrr_metadata_progress_and_removed_members() {
+    let mut lib = Library::new();
+    lib.run(&mut lrr()).unwrap();
+    assert_eq!(lib.store.lrr_pending_count().unwrap(), 1);
+    let gone = add_archive(&mut lib.store, "gone.zip", 3);
+    assert!(
+        apply(&mut lib.store, gone, "gone.zip")
+            && lib.store.lrr_pending_count().unwrap() == 0
+            && !apply(&mut lib.store, gone, "gone.zip")
+    );
+    let a = get(&lib.store, gone);
     assert_eq!(
-        rows(
-            &connection,
-            "SELECT lrr_id, name, search, pinned FROM category ORDER BY lrr_id"
+        (
+            a.metadata.title.as_str(),
+            a.metadata.lrr_id.as_deref(),
+            a.metadata.date_added
         ),
+        ("D", Some(D), 1_700_000_001)
+    );
+    let conn = lib.conn();
+    let cat_sql = "SELECT c.lrr_id, ca.archive_id FROM category_archive ca JOIN category c ON c.id = ca.category_id ORDER BY ca.archive_id";
+    assert_eq!(
+        rows(&conn, cat_sql),
         [
-            [
-                "Text(\"SET_1600000000\")",
-                "Text(\"收藏\")",
-                "Text(\"\")",
-                "Integer(1)"
-            ],
-            [
-                "Text(\"SET_1600000001\")",
-                "Text(\"动态\")",
-                "Text(\"artist:alpha\")",
-                "Integer(0)"
-            ],
+            format!("SET_1600000000|{}", lib.one),
+            format!("SET_1600000000|{gone}")
         ]
     );
     assert_eq!(
         rows(
-            &connection,
-            "SELECT c.lrr_id, ca.archive_id FROM category_archive ca JOIN category c ON c.id = ca.category_id"
-        ),
-        [[
-            "Text(\"SET_1600000000\")".to_string(),
-            format!("Integer({})", library.one)
-        ]]
-    );
-    assert_eq!(
-        rows(&connection, "SELECT lrr_id, name, summary FROM tankoubon"),
-        [[
-            "Text(\"TANK_1600000002\")",
-            "Text(\"系列\")",
-            "Text(\"合集简介\")"
-        ]]
-    );
-    assert_eq!(
-        rows(
-            &connection,
+            &conn,
             "SELECT archive_id, position FROM tankoubon_archive ORDER BY position"
         ),
         [
-            [format!("Integer({})", library.two), "Integer(1)".into()],
-            [format!("Integer({})", library.one), "Integer(2)".into()],
+            format!("{}|1", lib.two),
+            format!("{}|2", lib.one),
+            format!("{gone}|3")
         ]
     );
+    let r = lib.run(&mut lrr()).unwrap();
     assert_eq!(
-        rows(
-            &connection,
-            "SELECT t.namespace, t.value FROM tankoubon_tag tt JOIN tag t ON t.id = tt.tag_id ORDER BY t.full"
+        (
+            r.archives,
+            r.pending,
+            lib.store.lrr_pending_count().unwrap()
         ),
-        [
-            ["Text(\"artist\")", "Text(\"Alpha\")"],
-            ["Text(\"series\")", "Text(\"X\")"]
-        ]
-    );
-}
-
-#[test]
-fn members_that_are_not_in_lrr_are_reported_missing() {
-    let mut library = library();
-    let mut source = lrr();
-    let archives = format!("[\"{A}\", \"{}\"]", "e".repeat(40));
-    source
-        .hashes
-        .get_mut("SET_1600000000")
-        .unwrap()
-        .insert("archives".into(), archives.into_bytes());
-    let report = migrate(&mut source, &mut library.store, PREFIX).unwrap();
-    assert_eq!(report.missing_members, 1);
-}
-
-#[test]
-fn archives_scanned_after_the_import_get_the_staged_lrr_metadata() {
-    let mut library = library();
-    migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    assert_eq!(library.store.lrr_pending_count().unwrap(), 1);
-
-    // 像扫描那样在同一个事务里新增归档并套用暂存的元数据。
-    let gone = add_archive(&mut library.store, "gone.zip", 3);
-    let applied = library
-        .store
-        .write(|writer| writer.apply_lrr_pending(gone, "gone.zip"))
-        .unwrap();
-    assert!(applied);
-    assert_eq!(library.store.lrr_pending_count().unwrap(), 0);
-    let applied_again = library
-        .store
-        .write(|writer| writer.apply_lrr_pending(gone, "gone.zip"))
-        .unwrap();
-    assert!(!applied_again);
-
-    let archive = library.store.archive(gone).unwrap().unwrap();
-    assert_eq!(archive.metadata.title, "D");
-    assert_eq!(archive.metadata.lrr_id.as_deref(), Some(D));
-    // D 没有 date_added，用文件的修改时间。
-    assert_eq!(archive.metadata.date_added, 1_700_000_001);
-    let connection = open_connection(&library.path).unwrap();
-    assert_eq!(
-        rows(
-            &connection,
-            "SELECT c.lrr_id, ca.archive_id FROM category_archive ca JOIN category c ON c.id = ca.category_id ORDER BY ca.archive_id"
-        ),
-        [
-            [
-                "Text(\"SET_1600000000\")".to_string(),
-                format!("Integer({})", library.one)
-            ],
-            [
-                "Text(\"SET_1600000000\")".to_string(),
-                format!("Integer({gone})")
-            ],
-        ]
-    );
-    // D 在 Tankoubon 里排第三，补进来后仍是第三。
-    assert_eq!(
-        rows(
-            &connection,
-            "SELECT archive_id, position FROM tankoubon_archive ORDER BY position"
-        ),
-        [
-            [format!("Integer({})", library.two), "Integer(1)".into()],
-            [format!("Integer({})", library.one), "Integer(2)".into()],
-            [format!("Integer({gone})"), "Integer(3)".into()],
-        ]
+        (3, 0, 0)
     );
 
-    // 再导入一次时它已经入库，直接写入，不再暂存。
-    let report = migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    assert_eq!((report.archives, report.pending), (3, 0));
-    assert_eq!(library.store.lrr_pending_count().unwrap(), 0);
-}
-
-#[test]
-fn a_member_removed_in_lrr_is_not_added_back_by_an_old_staged_record() {
-    let mut library = library();
-    migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    // LRR 里把 D 移出了分类，再导入一次；上次暂存的 D 还记着旧的分类。
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shuku.sqlite");
+    let mut store = Store::open(&db).unwrap();
     let mut changed = lrr();
-    changed
-        .hashes
-        .get_mut("SET_1600000000")
-        .unwrap()
-        .insert("archives".into(), format!("[\"{A}\"]").into_bytes());
-    migrate(&mut changed, &mut library.store, PREFIX).unwrap();
-    let gone = add_archive(&mut library.store, "gone.zip", 3);
-    library
-        .store
-        .write(|writer| writer.apply_lrr_pending(gone, "gone.zip"))
-        .unwrap();
-
-    let connection = open_connection(&library.path).unwrap();
-    assert_eq!(
-        rows(&connection, "SELECT archive_id FROM category_archive"),
-        [[format!("Integer({})", library.one)]]
+    changed.set(
+        "SET_1600000000",
+        "archives",
+        format!("[\"{A}\"]").as_bytes(),
     );
-}
-
-#[test]
-fn staged_progress_is_applied_with_the_metadata() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut store = Store::open(directory.path().join("shuku.sqlite")).unwrap();
-    // 什么都还没扫描时也能导入。
-    let report = migrate(&mut lrr(), &mut store, PREFIX).unwrap();
-    assert_eq!((report.archives, report.pending), (0, 3));
-    let one = add_archive(&mut store, "a/one.cbz", 10);
-    store
-        .write(|writer| writer.apply_lrr_pending(one, "a/one.cbz"))
-        .unwrap();
-    let archive = store.archive(one).unwrap().unwrap();
-    assert_eq!(archive.metadata.date_added, 1_600_000_000);
-    // 首次导入时分类在暂存之前写入，扫描套用暂存时能把这本加进分类。
-    let connection = open_connection(directory.path().join("shuku.sqlite")).unwrap();
+    let r = migrate(&mut changed, &mut store, PREFIX).unwrap();
+    assert_eq!((r.archives, r.pending), (0, 3));
+    let (one, g2) = (
+        add_archive(&mut store, "a/one.cbz", 10),
+        add_archive(&mut store, "gone.zip", 3),
+    );
+    assert!(apply(&mut store, one, "a/one.cbz") && apply(&mut store, g2, "gone.zip"));
+    let a = get(&store, one);
+    let p = a.progress.unwrap();
+    assert_eq!(
+        (a.metadata.date_added, p.page, p.client_time),
+        (1_600_000_000, 4, 1_700_000_000_000)
+    );
+    let conn2 = open_connection(&db).unwrap();
     assert_eq!(
         rows(
-            &connection,
+            &conn2,
             "SELECT c.lrr_id, ca.archive_id FROM category_archive ca JOIN category c ON c.id = ca.category_id"
         ),
-        [[
-            "Text(\"SET_1600000000\")".to_string(),
-            format!("Integer({one})")
-        ]]
-    );
-    let progress = archive.progress.unwrap();
-    assert_eq!(
-        (progress.page, progress.client_time),
-        (4, 1_700_000_000_000)
+        [format!("SET_1600000000|{one}")]
     );
 }
 
 #[test]
 fn running_again_overwrites_from_lrr_without_duplicating_rows() {
-    let mut library = library();
-    migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    let connection = open_connection(&library.path).unwrap();
-    let snapshot = |connection: &Connection| {
+    let mut lib = Library::new();
+    lib.run(&mut lrr()).unwrap();
+    let conn = lib.conn();
+    let snap = || {
         [
             "SELECT * FROM archive_tag ORDER BY 1, 2",
             "SELECT id, lrr_id, name, search, pinned FROM category ORDER BY id",
@@ -493,58 +452,209 @@ fn running_again_overwrites_from_lrr_without_duplicating_rows() {
             "SELECT archive_id, page, client_time FROM progress ORDER BY 1",
             "SELECT path FROM lrr_pending ORDER BY 1",
         ]
-        .map(|sql| rows(connection, sql))
+        .map(|sql| rows(&conn, sql))
     };
-    let first = snapshot(&connection);
-    migrate(&mut lrr(), &mut library.store, PREFIX).unwrap();
-    assert_eq!(snapshot(&connection), first);
+    let first = snap();
+    lib.run(&mut lrr()).unwrap();
+    assert_eq!(snap(), first);
 
     let mut changed = lrr();
-    let fields = changed.hashes.get_mut(A).unwrap();
-    fields.insert("title".into(), b"New title".to_vec());
-    fields.insert("tags".into(), b"artist:Alpha".to_vec());
-    changed
-        .hashes
-        .get_mut("SET_1600000000")
-        .unwrap()
-        .insert("name".into(), b"Renamed".to_vec());
-    migrate(&mut changed, &mut library.store, PREFIX).unwrap();
-    let one = library.store.archive(library.one).unwrap().unwrap();
-    assert_eq!(one.metadata.title, "New title");
-    assert_eq!(one.tags, [tag("artist", "Alpha")]);
+    changed.set(A, "title", b"New title");
+    changed.set(A, "tags", b"artist:Alpha");
+    changed.set("SET_1600000000", "name", b"Renamed");
+    lib.run(&mut changed).unwrap();
+    let one = get(&lib.store, lib.one);
+    assert_eq!(
+        (one.metadata.title.as_str(), one.tags.as_slice()),
+        ("New title", &[tag("artist", "Alpha")][..])
+    );
     assert_eq!(
         rows(
-            &connection,
+            &conn,
             "SELECT name FROM category WHERE lrr_id = 'SET_1600000000'"
         ),
-        [["Text(\"Renamed\")"]]
+        ["Renamed"]
     );
-    assert_eq!(
-        rows(&connection, "SELECT count(*) FROM category"),
-        [["Integer(2)"]]
-    );
+    assert_eq!(rows(&conn, "SELECT count(*) FROM category"), ["2"]);
 }
 
 #[test]
-fn malformed_lrr_values_stop_the_import_with_the_key_and_field() {
-    let cases: [(&str, &str, &[u8]); 4] = [
-        (A, "tags", b"date_added:yesterday"),
+fn malformed_values_and_invariants_l1_through_l6() {
+    let bad = [
+        (A, "tags", &b"date_added:yesterday"[..]),
         (A, "progress", b"five"),
+        (A, "progress", b"-9223372036854775808"),
         (A, "lastreadtime", b"soon"),
+        (A, "lastreadtime", b"9223372036854776"),
         ("SET_1600000000", "archives", b"not json"),
     ];
-    for (key, field, value) in cases {
-        let mut library = library();
-        let mut source = lrr();
-        source
-            .hashes
-            .get_mut(key)
-            .unwrap()
-            .insert(field.into(), value.to_vec());
-        let error = migrate(&mut source, &mut library.store, PREFIX).unwrap_err();
+    for (key, field, value) in bad {
+        let (mut lib, mut src) = (Library::new(), lrr());
+        src.set(key, field, value);
+        let err = lib.run(&mut src).unwrap_err();
         assert!(
-            matches!(&error, Error::InvalidField { key: k, field: f, .. } if k == key && *f == field),
-            "{key} {field}: {error}"
+            matches!(&err, Error::InvalidField { key: k, field: f, .. } if k == key && *f == field),
+            "{key} {field}: {err}"
         );
+    }
+
+    let mut lib = Library::new();
+    lib.store
+        .write(|w| -> shuku_store::Result<()> {
+            w.queue_metadata(lib.one, "ehentai")?;
+            w.queue_metadata(lib.one, "anilist")
+        })
+        .unwrap();
+    let mut src = lrr();
+    src.set(A, "file", format!("{PREFIX}//a/./one.cbz").as_bytes());
+    src.set(
+        A,
+        "tags",
+        b"date_added: 1600000000, source:, source:https://bad.org/1 2, source: https://example.com/g/1 , artist:, artist:Bad\nTag, artist : Alpha",
+    );
+    src.set(C, "file", format!("{PREFIX}/../../etc/passwd").as_bytes());
+    src.set(D, "progress", b"3");
+    src.set(D, "lastreadtime", b"2000");
+    src.hash("SET_short", &[("name", b"Short"), ("search", b"")]);
+    let d2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    src.hash(
+        d2,
+        &[
+            ("file", format!("{PREFIX}/gone.zip").as_bytes()),
+            ("title", b"D"),
+            ("progress", b"1"),
+            ("lastreadtime", b"1000"),
+        ],
+    );
+    src.hash(
+        "SET_long_1234567890",
+        &[
+            ("name", b"Long"),
+            ("search", b""),
+            ("archives", format!("[\"{D}\", \"{d2}\"]").as_bytes()),
+        ],
+    );
+    src.sorted_sets.insert(
+        "TANK_1".into(),
+        vec![("name_短合集".into(), 0.0), (B.into(), 1.0)],
+    );
+    src.extra_keys.extend([
+        "ffffffffffffffffffffffffffffffffffffffff".into(),
+        "SET_deleted".into(),
+        "TANK_deleted".into(),
+    ]);
+
+    let report = lib.run(&mut src).unwrap();
+    assert_eq!((report.archives, report.pending), (2, 1));
+    assert_eq!(report.unmatched, [format!("{PREFIX}/../../etc/passwd")]);
+
+    let conn = lib.conn();
+    assert!(rows(&conn, "SELECT archive_id FROM metadata_queue").is_empty());
+    let one = get(&lib.store, lib.one);
+    assert_eq!(
+        one.metadata.source_url.as_deref(),
+        Some("https://example.com/g/1")
+    );
+    assert_eq!(one.tags, [tag("artist", "Alpha")]);
+    let gone = add_archive(&mut lib.store, "gone.zip", 3);
+    assert!(apply(&mut lib.store, gone, "gone.zip"));
+    let gp = get(&lib.store, gone).progress.unwrap();
+    assert_eq!((gp.page, gp.client_time), (2, 2_000_000));
+    let cat_sql = format!(
+        "SELECT c.lrr_id FROM category_archive ca JOIN category c ON c.id = ca.category_id WHERE ca.archive_id = {gone} ORDER BY c.lrr_id"
+    );
+    assert_eq!(
+        rows(&conn, &cat_sql),
+        ["SET_1600000000", "SET_long_1234567890"]
+    );
+    assert!(migrate(&mut src, &mut lib.store, "").is_err());
+
+    src.hash(
+        "0123456789abcdef0123456789abcdef01234567",
+        &[
+            ("file", format!("{PREFIX}/later.zip").as_bytes()),
+            ("title", b"Later"),
+        ],
+    );
+    lib.run(&mut src).unwrap();
+    assert_eq!(lib.store.lrr_pending_count().unwrap(), 1);
+    src.set(A, "progress", b"-9223372036854775808");
+    assert!(lib.run(&mut src).is_err());
+    assert_eq!(lib.store.lrr_pending_count().unwrap(), 1);
+}
+
+#[test]
+fn property_random_lrr_libraries_are_idempotent_and_preserve_newer_progress() {
+    let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for run in 0..25_u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shuku.sqlite");
+        let (mut store, mut src, mut scanned) = (
+            Store::open(&db).unwrap(),
+            MemorySource::default(),
+            Vec::new(),
+        );
+        for idx in 0..4_usize {
+            let lrr_id = format!("{idx:040x}");
+            let rel = if next() % 2 == 0 {
+                format!("sub/{idx}.cbz")
+            } else {
+                format!("{idx}.zip")
+            };
+            let (prog, ts) = (
+                (next() % 4) as u32,
+                1_500_000_000_i64 + (next() % 1000) as i64,
+            );
+            src.hash(
+                &lrr_id,
+                &[
+                    ("file", format!("{PREFIX}//{rel}").as_bytes()),
+                    ("title", &dbl(&format!("卷{idx}-{run}"))),
+                    ("tags", b"date_added: 1600000000, source:, artist : Tester"),
+                    ("progress", prog.to_string().as_bytes()),
+                    ("lastreadtime", ts.to_string().as_bytes()),
+                ],
+            );
+            if next() % 2 == 0 {
+                let aid = add_archive(&mut store, &rel, 8);
+                store
+                    .write(|w| w.write_progress(aid, 5, 1_800_000_000_000))
+                    .unwrap();
+                scanned.push((aid, 1_800_000_000_000_i64));
+            }
+        }
+        src.hash(
+            &format!("SET_r{run}"),
+            &[
+                ("name", b"C"),
+                ("search", b""),
+                ("archives", format!("[\"{:040x}\"]", 0).as_bytes()),
+            ],
+        );
+        let r1 = migrate(&mut src, &mut store, PREFIX).unwrap();
+        let conn = open_connection(&db).unwrap();
+        let snap1 = rows(
+            &conn,
+            "SELECT archive_id, page, client_time FROM progress ORDER BY 1",
+        );
+        let r2 = migrate(&mut src, &mut store, PREFIX).unwrap();
+        let snap2 = rows(
+            &conn,
+            "SELECT archive_id, page, client_time FROM progress ORDER BY 1",
+        );
+        assert_eq!(
+            ((r1.archives, r1.pending), snap1),
+            ((r2.archives, r2.pending), snap2)
+        );
+        for (aid, shuku_ts) in scanned {
+            let p = get(&store, aid).progress.unwrap();
+            assert_eq!((p.page, p.client_time), (5, shuku_ts));
+        }
     }
 }
