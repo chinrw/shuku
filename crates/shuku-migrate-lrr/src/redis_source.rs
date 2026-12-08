@@ -40,15 +40,25 @@ impl Source for RedisSource {
     }
 
     fn hash(&mut self, key: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
-        Ok(redis::cmd("HGETALL").arg(key).query(&mut self.connection)?)
+        ignore_wrongtype(redis::cmd("HGETALL").arg(key).query(&mut self.connection))
     }
 
     fn sorted_set(&mut self, key: &[u8]) -> Result<Vec<(Vec<u8>, f64)>> {
-        Ok(redis::cmd("ZRANGE")
-            .arg(key)
-            .arg(0)
-            .arg(-1)
-            .arg("WITHSCORES")
-            .query(&mut self.connection)?)
+        ignore_wrongtype(
+            redis::cmd("ZRANGE")
+                .arg(key)
+                .arg(0)
+                .arg(-1)
+                .arg("WITHSCORES")
+                .query(&mut self.connection),
+        )
+    }
+}
+
+fn ignore_wrongtype<T: Default>(res: redis::RedisResult<T>) -> Result<T> {
+    match res {
+        Ok(value) => Ok(value),
+        Err(err) if err.code() == Some("WRONGTYPE") => Ok(T::default()),
+        Err(err) => Err(err.into()),
     }
 }

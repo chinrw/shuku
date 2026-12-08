@@ -1,15 +1,20 @@
 //! 把 LANraragi 存在 Redis 里的元数据导入 Shuku 的 SQLite。
 //!
-//! 导入按文件路径把 LRR 记录对应到归档。已经扫描入库的归档直接写入；
+//! 导入按文件路径把 LRR 记录对应到归档。已经扫描入库的归档直接写入，并移出自动在线元数据队列；
 //! 还没扫描到的暂存起来，扫描新增那个路径时再套用，所以导入和扫描谁先谁后都可以。
-//! 可以反复运行，每次都以 LRR 的数据为准覆盖已导入的部分。
+//!
+//! 可以反复运行，在单次写入事务内原子更新分类、Tankoubon 与暂存表，每次以 LRR 为准覆盖。
+//! 注：因仅依赖 `shuku-store` 既有 `find_by_path` / `import_lrr_*` 接口，LRR 删除分类/合集或
+//! 归档在 Shuku 内改路径后重跑不会自动删除废弃分组或按 `lrr_id` 跨路径重匹配。
 
 mod redis_source;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use redis_source::RedisSource;
 use shuku_store::{LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Store, Tag, Writer};
+
+const ONLINE_PROVIDERS: [&str; 3] = ["ehentai", "bangumi", "anilist"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -52,9 +57,6 @@ pub struct Report {
     pub missing_members: usize,
 }
 
-/// 每个事务写这么多本。服务端可能同时在运行，事务短一些，它的写入等得也短。
-const BATCH: usize = 512;
-
 struct Record {
     path: String,
     archive: LrrArchive,
@@ -62,10 +64,11 @@ struct Record {
 }
 
 /// 一本归档所属的分类和 Tankoubon，暂存时随元数据一起保存。
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Memberships {
-    categories: Vec<String>,
-    tankoubons: Vec<(String, u32)>,
+    cats: Vec<String>,
+    tanks: Vec<(String, u32)>,
+    progress: Option<(u32, i64)>,
 }
 
 struct Group<T> {
@@ -80,6 +83,13 @@ pub fn migrate(
     store: &mut Store,
     lrr_content_dir: &str,
 ) -> Result<Report> {
+    if lrr_content_dir.trim().is_empty() {
+        return Err(invalid(
+            "--lrr-content-dir",
+            "lrr_content_dir",
+            lrr_content_dir.into(),
+        ));
+    }
     let prefix = lrr_content_dir.trim_end_matches('/');
     let mut report = Report::default();
     // 先把 LRR 的数据全部读进内存：暂存还没扫描到的归档时要带上它所属的分类和 Tankoubon。
@@ -90,111 +100,125 @@ pub fn migrate(
     let mut memberships: HashMap<&str, Memberships> = HashMap::new();
     for category in &categories {
         for member in &category.members {
-            let entry = memberships.entry(member).or_default();
-            entry.categories.push(category.value.lrr_id.clone());
+            memberships
+                .entry(member)
+                .or_default()
+                .cats
+                .push(category.value.lrr_id.clone());
         }
     }
     for tankoubon in &tankoubons {
-        for (position, member) in positions(&tankoubon.members) {
-            let entry = memberships.entry(member).or_default();
-            entry
-                .tankoubons
+        for (position, member) in (1_u32..).zip(&tankoubon.members) {
+            memberships
+                .entry(member)
+                .or_default()
+                .tanks
                 .push((tankoubon.value.lrr_id.clone(), position));
         }
     }
 
-    // 没有对应 LRR 记录的成员算缺失；暂存的成员不算，扫描到时会补进分类和 Tankoubon。
-    let paths: HashMap<&str, &str> = records
-        .iter()
-        .map(|record| (record.archive.lrr_id.as_str(), record.path.as_str()))
-        .collect();
+    let known: HashSet<&str> = records.iter().map(|r| r.archive.lrr_id.as_str()).collect();
     for members in categories
         .iter()
-        .map(|category| &category.members)
-        .chain(tankoubons.iter().map(|tankoubon| &tankoubon.members))
+        .map(|c| &c.members)
+        .chain(tankoubons.iter().map(|t| &t.members))
     {
         report.missing_members += members
             .iter()
-            .filter(|member| !paths.contains_key(member.as_str()))
+            .filter(|m| !known.contains(m.as_str()))
             .count();
     }
     report.categories = categories.len();
     report.tankoubons = tankoubons.len();
 
-    // 分类和 Tankoubon 先于归档写入，成员按本次 LRR 记录的路径找已入库的归档。服务端可能
-    // 同时在扫描，后面每一步都只往分类里加成员，不会被这里的整体替换覆盖：
-    // - 这个事务之后、所在批次之前被扫描入库的归档，批次里直接写入时补上成员；
-    // - 在批次里暂存、之后被扫描到的归档，扫描套用暂存时分类已经存在，由扫描插入。
-    // 旧的暂存在同一个事务里清掉，扫描不会再按上次的成员关系插回已经移除的成员。
-    store.write(|writer| -> Result<()> {
-        let resolve = |member: &String| -> Result<Option<i64>> {
-            match paths.get(member.as_str()) {
-                Some(path) => Ok(writer.find_by_path(path)?),
-                None => Ok(None),
+    let paths: HashMap<&str, &str> = records
+        .iter()
+        .map(|r| (r.archive.lrr_id.as_str(), r.path.as_str()))
+        .collect();
+
+    // 在单一写事务内先更新分类与 Tankoubon，再清空并立即重写暂存记录，
+    // 消除清空与分批写入窗口期被在线扫描抢跑误入自动元数据队列或半途崩溃丢失暂存的竞态。
+    let (archives, pending, undated) = store.write(|writer| -> Result<(usize, usize, usize)> {
+        let mut path_ids: HashMap<&str, Option<i64>> = HashMap::new();
+        for (&lrr_id, &path) in &paths {
+            if !path_ids.contains_key(path) {
+                path_ids.insert(path, writer.find_by_path(path)?);
             }
+            let _ = lrr_id;
+        }
+        let id_of = |member: &str| {
+            paths
+                .get(member)
+                .and_then(|p| path_ids.get(p).copied().flatten())
         };
-        let mut resolved = Vec::new();
-        for category in &categories {
-            let mut archives = Vec::new();
-            for member in &category.members {
-                archives.extend(resolve(member)?);
-            }
-            resolved.push(archives);
-        }
-        let mut ordered = Vec::new();
-        for tankoubon in &tankoubons {
-            let mut archives = Vec::new();
-            for (position, member) in positions(&tankoubon.members) {
-                archives.extend(resolve(member)?.map(|id| (id, position)));
-            }
-            ordered.push(archives);
-        }
-        for (category, archives) in categories.iter().zip(resolved) {
+        for c in &categories {
+            let archives = c.members.iter().filter_map(|m| id_of(m)).collect();
             writer.import_lrr_category(&LrrCategory {
                 archives,
-                ..category.value.clone()
+                ..c.value.clone()
             })?;
         }
-        for (tankoubon, archives) in tankoubons.iter().zip(ordered) {
+        for t in &tankoubons {
+            let archives = (1_u32..)
+                .zip(&t.members)
+                .filter_map(|(pos, m)| id_of(m).map(|id| (id, pos)))
+                .collect();
             writer.import_lrr_tankoubon(&LrrTankoubon {
                 archives,
-                ..tankoubon.value.clone()
+                ..t.value.clone()
             })?;
         }
         writer.clear_lrr_pending()?;
-        Ok(())
-    })?;
 
-    for batch in records.chunks(BATCH) {
-        store.write(|writer| -> Result<()> {
-            for record in batch {
-                let lrr_id = record.archive.lrr_id.as_str();
-                report.undated += usize::from(record.archive.date_added.is_none());
-                let Memberships {
-                    categories,
-                    tankoubons,
-                } = memberships.get(lrr_id).cloned().unwrap_or_default();
-                if let Some(id) = writer.find_by_path(&record.path)? {
-                    write_archive(writer, id, record)?;
-                    writer.add_lrr_memberships(id, &categories, &tankoubons)?;
-                    report.archives += 1;
-                } else {
-                    writer.stage_lrr_pending(
-                        &record.path,
-                        &LrrPending {
-                            archive: record.archive.clone(),
-                            progress: record.progress,
-                            categories,
-                            tankoubons,
-                        },
-                    )?;
-                    report.pending += 1;
+        let (mut archives, mut pending, mut undated) = (0, 0, 0);
+        let mut staged: HashMap<&str, Memberships> = HashMap::new();
+        for record in &records {
+            undated += usize::from(record.archive.date_added.is_none());
+            let own = memberships.get(record.archive.lrr_id.as_str());
+            let (cats, tanks) = own.map_or((&[][..], &[][..]), |m| (&m.cats, &m.tanks));
+            if let Some(id) = path_ids.get(record.path.as_str()).copied().flatten() {
+                write_archive(writer, id, record)?;
+                writer.add_lrr_memberships(id, cats, tanks)?;
+                for provider in ONLINE_PROVIDERS {
+                    writer.dequeue_metadata(id, provider)?;
                 }
+                archives += 1;
+            } else {
+                let is_new_path = !staged.contains_key(record.path.as_str());
+                let merged = staged.entry(record.path.as_str()).or_default();
+                push_unique(&mut merged.cats, cats);
+                push_unique(&mut merged.tanks, tanks);
+                if let Some((page, ts)) = record.progress
+                    && merged.progress.is_none_or(|(_, prev)| ts > prev)
+                {
+                    merged.progress = Some((page, ts));
+                }
+                writer.stage_lrr_pending(
+                    &record.path,
+                    &LrrPending {
+                        archive: record.archive.clone(),
+                        progress: merged.progress,
+                        categories: merged.cats.clone(),
+                        tankoubons: merged.tanks.clone(),
+                    },
+                )?;
+                pending += usize::from(is_new_path);
             }
-            Ok(())
-        })?;
-    }
+        }
+        Ok((archives, pending, undated))
+    })?;
+    report.archives = archives;
+    report.pending = pending;
+    report.undated = undated;
     Ok(report)
+}
+
+fn push_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) {
+    for item in src {
+        if !dst.contains(item) {
+            dst.push(item.clone());
+        }
+    }
 }
 
 fn write_archive(writer: &mut Writer<'_>, id: i64, record: &Record) -> Result<()> {
@@ -205,9 +229,23 @@ fn write_archive(writer: &mut Writer<'_>, id: i64, record: &Record) -> Result<()
     Ok(())
 }
 
-/// 位置从 1 开始，与 LRR 里的顺序一致。
-fn positions(members: &[String]) -> impl Iterator<Item = (u32, &String)> {
-    (1..).zip(members)
+fn normalize_path(prefix: &str, file: &str) -> Option<String> {
+    let rest = if prefix.is_empty() {
+        file.strip_prefix('/')?
+    } else {
+        file.strip_prefix(prefix)?.strip_prefix('/')?
+    };
+    let mut parts = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(seg),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn read_archives(
@@ -224,16 +262,17 @@ fn read_archives(
             continue;
         }
         let fields = source.hash(lrr_id.as_bytes())?;
+        // 扫描到读取之间键被删或非 hash 键（已跳过 WRONGTYPE）直接略过，不污染 unmatched。
+        if fields.is_empty() {
+            continue;
+        }
         let file = text(&fields, "file");
-        let Some(path) = file
-            .strip_prefix(prefix)
-            .and_then(|path| path.strip_prefix('/'))
-        else {
+        let Some(path) = normalize_path(prefix, &file) else {
             report.unmatched.push(file);
             continue;
         };
         records.push(Record {
-            path: path.to_owned(),
+            path,
             progress: progress(&lrr_id, &fields)?,
             archive: archive(&lrr_id, &fields)?,
         });
@@ -243,14 +282,21 @@ fn read_archives(
 
 fn read_categories(source: &mut impl Source) -> Result<Vec<Group<LrrCategory>>> {
     let mut categories = Vec::new();
-    for key in source.scan("SET_??????????")? {
+    for key in source.scan("SET_*")? {
         let lrr_id = String::from_utf8_lossy(&key).into_owned();
         let fields = source.hash(&key)?;
+        if fields.is_empty() {
+            continue;
+        }
         let search = text(&fields, "search");
-        // 动态分类没有成员，LRR 读取时也忽略它的 archives 字段。
+        // 动态分类没有成员；静态分类缺少或为空 archives 视作空列表，避免删键/空字段中止迁移。
         let members: Vec<String> = if search.is_empty() {
             let raw = text(&fields, "archives");
-            serde_json::from_str(&raw).map_err(|_| invalid(&lrr_id, "archives", raw))?
+            if raw.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&raw).map_err(|_| invalid(&lrr_id, "archives", raw))?
+            }
         } else {
             Vec::new()
         };
@@ -270,7 +316,11 @@ fn read_categories(source: &mut impl Source) -> Result<Vec<Group<LrrCategory>>> 
 
 fn read_tankoubons(source: &mut impl Source) -> Result<Vec<Group<LrrTankoubon>>> {
     let mut tankoubons = Vec::new();
-    for key in source.scan("TANK_??????????")? {
+    for key in source.scan("TANK_*")? {
+        let items = source.sorted_set(&key)?;
+        if items.is_empty() {
+            continue;
+        }
         let lrr_id = String::from_utf8_lossy(&key).into_owned();
         let mut tankoubon = LrrTankoubon {
             lrr_id,
@@ -282,7 +332,7 @@ fn read_tankoubons(source: &mut impl Source) -> Result<Vec<Group<LrrTankoubon>>>
         // 分值 0、-1、-2 是名字、摘要和标签，-3 是整套的阅读进度（Shuku 不保存）；
         // 分值从 1 开始的成员是归档 ID，分值就是顺序。
         let mut members = Vec::new();
-        for (member, score) in source.sorted_set(&key)? {
+        for (member, score) in items {
             let member = decode(&member);
             if score >= 1.0 {
                 members.push((score, member));
@@ -291,7 +341,10 @@ fn read_tankoubons(source: &mut impl Source) -> Result<Vec<Group<LrrTankoubon>>>
             } else if let Some(summary) = member.strip_prefix("summary_") {
                 tankoubon.summary = summary.into();
             } else if let Some(tags) = member.strip_prefix("tags_") {
-                tankoubon.tags = split_tags(tags).map(parse_tag).collect();
+                tankoubon.tags = split_tags(tags)
+                    .filter_map(parse_tag)
+                    .filter(within_tag_limit)
+                    .collect();
             }
         }
         members.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -302,6 +355,7 @@ fn read_tankoubons(source: &mut impl Source) -> Result<Vec<Group<LrrTankoubon>>>
     }
     Ok(tankoubons)
 }
+
 fn archive(lrr_id: &str, fields: &HashMap<String, Vec<u8>>) -> Result<LrrArchive> {
     let mut archive = LrrArchive {
         lrr_id: lrr_id.into(),
@@ -313,8 +367,8 @@ fn archive(lrr_id: &str, fields: &HashMap<String, Vec<u8>>) -> Result<LrrArchive
         tags: Vec::new(),
     };
     // LRR 把加入时间和来源存成标签。Shuku 把它们放进归档表的列，
-    // 重复出现的 source 标签保留为普通标签，不丢数据。
-    for tag in split_tags(&text(fields, "tags")).map(parse_tag) {
+    // 空值与空白被 parse_tag 过滤；重复出现的 source 标签保留为普通标签，不丢数据。
+    for tag in split_tags(&text(fields, "tags")).filter_map(parse_tag) {
         if tag.namespace.eq_ignore_ascii_case("date_added") && archive.date_added.is_none() {
             let seconds = tag
                 .value
@@ -322,8 +376,10 @@ fn archive(lrr_id: &str, fields: &HashMap<String, Vec<u8>>) -> Result<LrrArchive
                 .map_err(|_| invalid(lrr_id, "tags", tag.value))?;
             archive.date_added = Some(seconds);
         } else if tag.namespace.eq_ignore_ascii_case("source") && archive.source_url.is_none() {
-            archive.source_url = Some(tag.value);
-        } else {
+            if !tag.value.chars().any(char::is_whitespace) && tag.value.chars().count() <= 2000 {
+                archive.source_url = Some(tag.value);
+            }
+        } else if within_tag_limit(&tag) {
             archive.tags.push(tag);
         }
     }
@@ -336,10 +392,15 @@ fn progress(lrr_id: &str, fields: &HashMap<String, Vec<u8>>) -> Result<Option<(u
     if page == 0 {
         return Ok(None);
     }
-    let page =
-        u32::try_from(page - 1).map_err(|_| invalid(lrr_id, "progress", page.to_string()))?;
+    let page = page
+        .checked_sub(1)
+        .and_then(|zero_based| u32::try_from(zero_based).ok())
+        .ok_or_else(|| invalid(lrr_id, "progress", page.to_string()))?;
     let seconds = number(lrr_id, fields, "lastreadtime")?;
-    Ok(Some((page, seconds * 1000)))
+    let millis = seconds
+        .checked_mul(1000)
+        .ok_or_else(|| invalid(lrr_id, "lastreadtime", seconds.to_string()))?;
+    Ok(Some((page, millis)))
 }
 
 /// 缺失或为空的数值字段按 0 处理，与 LRR 自己读取时一致。
@@ -355,17 +416,22 @@ fn split_tags(tags: &str) -> impl Iterator<Item = &str> {
     tags.split(',').map(str::trim).filter(|tag| !tag.is_empty())
 }
 
-fn parse_tag(tag: &str) -> Tag {
-    match tag.split_once(':') {
-        Some((namespace, value)) => Tag {
-            namespace: namespace.into(),
-            value: value.into(),
-        },
-        None => Tag {
-            namespace: String::new(),
-            value: tag.into(),
-        },
-    }
+fn parse_tag(tag: &str) -> Option<Tag> {
+    let (ns, val) = tag.split_once(':').unwrap_or(("", tag));
+    let (ns, val) = (ns.trim(), val.trim());
+    let valid =
+        !val.is_empty() && !ns.chars().any(char::is_control) && !val.chars().any(char::is_control);
+    valid.then(|| Tag {
+        namespace: ns.into(),
+        value: val.into(),
+    })
+}
+
+fn within_tag_limit(tag: &Tag) -> bool {
+    tag.namespace.chars().count()
+        + tag.value.chars().count()
+        + usize::from(!tag.namespace.is_empty())
+        <= 500
 }
 
 fn text(fields: &HashMap<String, Vec<u8>>, field: &str) -> String {
@@ -399,16 +465,121 @@ fn decode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::decode;
+    use super::*;
+
+    fn next(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (*s ^ (*s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
 
     #[test]
-    fn decodes_like_lrr() {
-        assert_eq!(decode(b"plain"), "plain");
-        assert_eq!(decode("漫画".as_bytes()), "漫画");
-        let twice: String = "漫画".bytes().map(char::from).collect();
-        assert_eq!(decode(twice.as_bytes()), "漫画");
-        // 单独的 é 再解码一次不是合法 UTF-8，保留一次解码的结果。
-        assert_eq!(decode("é".as_bytes()), "é");
-        assert_eq!(decode(b"\xff"), "\u{ff}");
+    fn unit_properties_decode_progress_tags_paths() {
+        let dbl = |s: &str| s.bytes().map(char::from).collect::<String>().into_bytes();
+        assert_eq!(
+            (decode(b"plain"), decode("漫画".as_bytes())),
+            ("plain".into(), "漫画".into())
+        );
+        assert_eq!(
+            (
+                decode(&dbl("漫画")),
+                decode("é".as_bytes()),
+                decode(b"\xff")
+            ),
+            ("漫画".into(), "é".into(), "\u{ff}".into())
+        );
+
+        let mut s = 0x5eed_1234_u64;
+        let alpha = ["a", "漫画", "é", "🦊", "\u{ff}", " ", "/", ":"];
+        let edges = [
+            i64::MIN,
+            -1,
+            0,
+            1,
+            1 << 32,
+            (1 << 32) + 1,
+            i64::MAX / 1000,
+            i64::MAX / 1000 + 1,
+            i64::MAX,
+        ];
+        let pieces = [
+            "date_added: 1700000000",
+            "source:",
+            "source:  ",
+            "source:https://a.org/1 https://b.org/2",
+            "source: https://x.org/1 ",
+            "artist:",
+            "artist:Foo\nBar",
+            "artist : Foo ",
+            " 独立 ",
+            " ",
+        ];
+        for _ in 0..200 {
+            let raw: Vec<u8> = (0..16).map(|_| next(&mut s) as u8).collect();
+            let utf8: String = (0..8)
+                .map(|_| alpha[(next(&mut s) as usize) % alpha.len()])
+                .collect();
+            let _ = decode(&raw);
+            assert_eq!(decode(&dbl(&utf8)), utf8);
+
+            let p = if next(&mut s) & 1 == 0 {
+                edges[(next(&mut s) as usize) % edges.len()]
+            } else {
+                next(&mut s) as i64
+            };
+            let t = if next(&mut s) & 1 == 0 {
+                edges[(next(&mut s) as usize) % edges.len()]
+            } else {
+                next(&mut s) as i64
+            };
+            let f = HashMap::from([
+                ("progress".into(), p.to_string().into_bytes()),
+                ("lastreadtime".into(), t.to_string().into_bytes()),
+            ]);
+            match progress("k", &f) {
+                Ok(v) if p == 0 => assert_eq!(v, None),
+                Ok(v) => assert_eq!(v, Some(((p - 1) as u32, t * 1000))),
+                Err(_) => assert!(!(0..=(1 << 32)).contains(&p) || t.checked_mul(1000).is_none()),
+            }
+
+            let raw_tags: String = (0..4)
+                .map(|_| pieces[(next(&mut s) as usize) % pieces.len()])
+                .collect::<Vec<_>>()
+                .join(",");
+            let parsed = archive(
+                "k",
+                &HashMap::from([("tags".into(), raw_tags.into_bytes())]),
+            )
+            .unwrap();
+            assert!(
+                parsed
+                    .source_url
+                    .as_deref()
+                    .is_none_or(|u| !u.is_empty() && !u.chars().any(char::is_whitespace))
+            );
+            assert!(parsed.tags.iter().all(|g| !g.value.is_empty()
+                && !g.namespace.chars().any(char::is_control)
+                && !g.value.chars().any(char::is_control)
+                && g.namespace == g.namespace.trim()
+                && g.value == g.value.trim()));
+        }
+        assert_eq!(
+            normalize_path("/c", "/c//sub/./a.zip").as_deref(),
+            Some("sub/a.zip")
+        );
+        assert_eq!(
+            normalize_path("/c", "/c/sub/../a.zip").as_deref(),
+            Some("a.zip")
+        );
+        for bad in [
+            "/c/../../etc/passwd",
+            "/c/sub/../../x",
+            "/c/",
+            "/c/.",
+            "/c2/a.zip",
+        ] {
+            assert_eq!(normalize_path("/c", bad), None, "{bad}");
+        }
     }
 }
