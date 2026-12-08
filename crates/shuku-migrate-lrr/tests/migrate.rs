@@ -658,3 +658,88 @@ fn property_random_lrr_libraries_are_idempotent_and_preserve_newer_progress() {
         }
     }
 }
+
+#[test]
+fn duplicate_path_records_are_equivalent_across_scan_and_migrate_orders() {
+    let setup = || {
+        let mut src = MemorySource::default();
+        let path = format!("{PREFIX}/dup.cbz");
+        let r1 = "1111111111111111111111111111111111111111";
+        let r2 = "2222222222222222222222222222222222222222";
+        src.hash(
+            r1,
+            &[
+                ("file", path.as_bytes()),
+                ("title", b"Old"),
+                ("progress", b"5"),
+                ("lastreadtime", b"2000"),
+            ],
+        );
+        src.hash(
+            r2,
+            &[
+                ("file", path.as_bytes()),
+                ("title", b"New"),
+                ("progress", b"2"),
+                ("lastreadtime", b"1000"),
+            ],
+        );
+        src.hash(
+            "SET_1",
+            &[
+                ("name", b"C1"),
+                ("search", b""),
+                ("archives", format!("[\"{r1}\"]").as_bytes()),
+            ],
+        );
+        src.hash(
+            "SET_2",
+            &[
+                ("name", b"C2"),
+                ("search", b""),
+                ("archives", format!("[\"{r2}\"]").as_bytes()),
+            ],
+        );
+        src.sorted_sets.insert(
+            "TANK_1".into(),
+            vec![("name_T".into(), 0.0), (r2.into(), 1.0), (r1.into(), 3.0)],
+        );
+        src
+    };
+    let dump = |db: &std::path::Path| {
+        let c = open_connection(db).unwrap();
+        [
+            "SELECT title, summary, lrr_id FROM archive ORDER BY id",
+            "SELECT c.lrr_id, ca.archive_id FROM category_archive ca JOIN category c ON c.id=ca.category_id ORDER BY 1, 2",
+            "SELECT t.lrr_id, ta.archive_id, ta.position FROM tankoubon_archive ta JOIN tankoubon t ON t.id=ta.tankoubon_id ORDER BY 1, 2",
+            "SELECT archive_id, page, client_time, finished FROM progress ORDER BY 1",
+        ]
+        .map(|sql| rows(&c, sql))
+    };
+
+    // 路径 1：先扫后迁
+    let dir1 = tempfile::tempdir().unwrap();
+    let db1 = dir1.path().join("shuku.sqlite");
+    let mut s1 = Store::open(&db1).unwrap();
+    add_archive(&mut s1, "dup.cbz", 8);
+    migrate(&mut setup(), &mut s1, PREFIX).unwrap();
+
+    // 路径 2：先迁后扫
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("shuku.sqlite");
+    let mut s2 = Store::open(&db2).unwrap();
+    migrate(&mut setup(), &mut s2, PREFIX).unwrap();
+    let id2 = add_archive(&mut s2, "dup.cbz", 8);
+    assert!(apply(&mut s2, id2, "dup.cbz"));
+
+    assert_eq!(dump(&db1), dump(&db2));
+    assert_eq!(
+        rows(
+            &open_connection(&db1).unwrap(),
+            "SELECT position FROM tankoubon_archive"
+        ),
+        ["1"]
+    );
+    let p = get(&s1, 1).progress.unwrap();
+    assert_eq!((p.page, p.client_time), (4, 2_000_000));
+}

@@ -1,16 +1,14 @@
-//! Sort keys that put titles in natural order.
+//! 按自然序排列标题用的排序键。
 
-/// Fixed width for common numbers (`<= 20` significant digits, covering every `u64`).
-/// Every encoded digit run begins with `'0'` so numbers always compare as `'0'`
-/// against non-digit characters.
+/// 常见整数（有效位数 `<= 20`，覆盖全部 `u64`）的固定补齐宽度。
+/// 每段编码后的数字串都以 `'0'` 开头，使数字与非数字字符比较时统一按 `'0'` 处理。
 const DIGIT_WIDTH: usize = 20;
 
-/// Appends the natural sort key of `title` into `out` without intermediate allocations.
+/// 将 `title` 的自然序排序键直接追加到 `out`，避免额外中间分配。
 ///
-/// The title is lowercased and each run of ASCII digits is stripped of leading zeros
-/// and encoded so byte order matches numerical value order for arbitrary-length integers:
-/// - `<= 20` significant digits: `'0'` + left-padded to 20 digits (bytes 1..21 in `'0'..='9'`).
-/// - `> 20` significant digits: `'0'` + `':'` (`> '9'`) + 20-digit zero-padded length + digits.
+/// 标题统一转小写；每段连续 ASCII 数字先剥离前导零，再按字节序与数值序一致的方式编码：
+/// - `<= 20` 位有效数字：`'0'` + 左侧补零至 20 位（第 1..21 字节落在 `'0'..='9'`）。
+/// - `> 20` 位有效数字：`'0'` + `':'`（大于 `'9'`）+ 20 位补零长度 + 有效数字本身。
 pub(crate) fn push_natural_key(out: &mut Vec<u8>, title: &str) {
     out.reserve(title.len() + DIGIT_WIDTH + 1);
     if title.is_ascii() {
@@ -52,7 +50,7 @@ fn push_digits(out: &mut Vec<u8>, raw: &[u8]) {
         out.extend(std::iter::repeat_n(b'0', DIGIT_WIDTH - sig.len()));
         out.extend_from_slice(sig);
     } else {
-        // `:` (0x3A) > `'9'` (0x39), so >= 10^20 always sorts after < 10^20.
+        // `:` (0x3A) > `'9'` (0x39)，确保 >= 10^20 的数字恒排在 < 10^20 之后。
         out.push(b':');
         let mut len_buf = [b'0'; DIGIT_WIDTH];
         let mut n = sig.len();

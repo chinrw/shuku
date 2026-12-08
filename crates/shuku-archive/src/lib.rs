@@ -447,4 +447,46 @@ mod tests {
             assert!(matches!(r, Err(Error::CorruptEntry { .. })));
         }
     }
+
+    #[test]
+    fn hash_page_distinguishes_deflate_corruption_from_underlying_io_errors() {
+        struct FailRead(io::ErrorKind);
+        impl Read for FailRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "disk error"))
+            }
+        }
+        struct EintrThenCorrupt(bool);
+        impl Read for EintrThenCorrupt {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                dst[0] = 7;
+                Ok(1)
+            }
+        }
+        let pg = Page {
+            entry_name: "1.bmp".into(),
+            data_offset: 0,
+            compressed_size: 16,
+            size: 64,
+            method: CompressionMethod::Deflate,
+            width: 0,
+            height: 0,
+        };
+        let mut buf = vec![0_u8; 4096];
+        for kind in [
+            io::ErrorKind::Other,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let r = fingerprint::hash_page(FailRead(kind), &pg, 0, &mut buf);
+            assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == kind));
+        }
+        let r = fingerprint::hash_page(EintrThenCorrupt(false), &pg, 0, &mut buf);
+        assert!(matches!(r, Err(Error::CorruptEntry { .. })));
+        assert!(r.unwrap_err().is_format_error());
+    }
 }
