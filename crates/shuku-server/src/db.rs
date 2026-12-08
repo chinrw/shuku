@@ -1,7 +1,7 @@
 //! 唯一的写连接、只读连接池，以及把进度上报和指纹补算合并提交的写队列。
 
 use crate::{Error, Result};
-use shuku_store::{PooledReader, Progress, ReaderPool, ScanEntry, Store, Writer};
+use shuku_store::{PooledReader, Progress, Reader, ReaderPool, ScanEntry, Store, Writer};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -19,17 +19,12 @@ const CHECKPOINT_IDLE: Duration = Duration::from_secs(2);
 const CHECKPOINT_MAX_DELAY: Duration = Duration::from_secs(30);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
-/// 数据库版本戳：同时覆盖进程内写代数、主库/WAL 文件元信息与 SQLite 变更头（`change_counter` / `-shm` `WalIndexHdr`），
-/// 即使外部 `Store` 在同一文件系统时间片内复用 WAL 帧提交也能精确感知，无写入时仅开销微秒级。
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// 数据库版本戳：结合进程内写代数与固定只读连接的 `PRAGMA data_version`。
+/// 严禁对主库或 `-shm` 裸 `File::open/close`（Unix 关闭同 inode 任一 fd 会释放本进程 POSIX 文件锁）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DbStamp {
-    pub(crate) write_gen: u64,
-    pub(crate) db_bytes: u64,
-    pub(crate) wal_bytes: u64,
-    db_stamp: Option<i64>,
-    wal_stamp: Option<i64>,
-    db_change: Option<[u8; 4]>,
-    shm_hdr: Option<[u8; 96]>,
+    write_gen: u64,
+    data_version: i64,
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -38,28 +33,20 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn file_meta(path: &Path) -> Result<(u64, Option<i64>)> {
+/// 仅调用 `stat(2)` 读取字节大小，绝不打开文件描述符。
+fn file_len(path: &Path) -> Result<u64> {
     match std::fs::metadata(path) {
-        Ok(m) => Ok((m.len(), Some(crate::copies::file_stamp(&m)?))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, None)),
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e.into()),
     }
-}
-
-fn read_slice<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).ok()?;
-    }
-    let mut buf = [0u8; N];
-    file.read_exact(&mut buf).ok()?;
-    Some(buf)
 }
 
 pub(crate) struct Database {
     path: PathBuf,
     store: Mutex<Store>,
+    /// 长期持有的只读观测连接，仅用于查询 `PRAGMA data_version` 感知其他连接提交。
+    observer: Mutex<Reader>,
     readers: ReaderPool,
     wal: Mutex<Wal>,
     write_gen: AtomicU64,
@@ -75,10 +62,12 @@ impl Database {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let store = Store::open(path)?;
         store.disable_auto_checkpoint()?;
+        let observer = Reader::open(path)?;
         let now = Instant::now();
         Ok(Self {
             path: path.to_path_buf(),
             store: Mutex::new(store),
+            observer: Mutex::new(observer),
             readers: ReaderPool::new(path),
             wal: Mutex::new(Wal {
                 dirty: false,
@@ -91,17 +80,22 @@ impl Database {
 
     pub(crate) fn stamp(&self) -> Result<DbStamp> {
         let write_gen = self.write_gen.load(Ordering::Acquire);
-        let (db_bytes, db_stamp) = file_meta(&self.path)?;
-        let (wal_bytes, wal_stamp) = file_meta(&sidecar(&self.path, "-wal"))?;
+        let data_version = self
+            .observer
+            .lock()
+            .map_err(|_| Error::Lock)?
+            .data_version()?;
         Ok(DbStamp {
             write_gen,
-            db_bytes,
-            wal_bytes,
-            db_stamp,
-            wal_stamp,
-            db_change: read_slice(&self.path, 24),
-            shm_hdr: read_slice(&sidecar(&self.path, "-shm"), 0),
+            data_version,
         })
+    }
+
+    pub(crate) fn storage_bytes(&self) -> Result<(u64, u64)> {
+        Ok((
+            file_len(&self.path)?,
+            file_len(&sidecar(&self.path, "-wal"))?,
+        ))
     }
 
     pub(crate) fn reader(&self) -> Result<PooledReader<'_>> {
@@ -302,4 +296,33 @@ fn write_progress(writer: &mut Writer<'_>, request: &ProgressRequest) -> Result<
     }
     let progress = writer.archive(id)?.ok_or_else(Error::not_found)?.progress;
     Ok(ProgressReply { accepted, progress })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Database;
+
+    #[test]
+    fn db_stamp_tracks_internal_and_external_commits_via_data_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shuku.sqlite");
+        let db = Database::open(&path).unwrap();
+        let s1 = db.stamp().unwrap();
+        assert_eq!(s1, db.stamp().unwrap());
+
+        db.write(|w| Ok(w.set_setting("k", &"v1")?)).unwrap();
+        let s2 = db.stamp().unwrap();
+        assert_ne!(s1, s2);
+        assert_eq!(s2, db.stamp().unwrap());
+
+        let mut ext = shuku_store::Store::open(&path).unwrap();
+        ext.write(|w| w.set_setting("k", &"v2")).unwrap();
+        let s3 = db.stamp().unwrap();
+        assert_ne!(s2, s3);
+        assert_eq!(s3, db.stamp().unwrap());
+
+        ext.write(|w| w.set_setting("k", &"v3")).unwrap();
+        let s4 = db.stamp().unwrap();
+        assert_ne!(s3, s4);
+    }
 }

@@ -136,6 +136,36 @@ async fn status_issues_logs_namespaces_and_cache() {
     e.gh("/api/admin/status", &[("sec-fetch-site", "cross-site")])
         .await
         .is(S::OK);
+
+    // 外部 Store::open 直接提交写事务时，DbStamp 仍通过 data_version 失效 StatsCache 并驱动 scan 重建快照
+    let s0 = e.j("/api/admin/status").await;
+    let (base_prog, base_tags) = (
+        s0["library"]["with_progress"].as_u64().unwrap(),
+        s0["library"]["tags"].as_u64().unwrap(),
+    );
+    assert!(e.ids("q=artist:ext$").await.is_empty());
+    e.store().write_progress(gone, 0, 2).unwrap();
+    e.store()
+        .write(|w| {
+            w.add_tags(
+                a,
+                &[shuku_store::Tag {
+                    namespace: "artist".into(),
+                    value: "ext".into(),
+                }],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        e.j("/api/admin/status").await["library"]["with_progress"],
+        base_prog + 1
+    );
+    e.scan().await;
+    assert_eq!(e.ids("q=artist:ext$").await, [a]);
+    assert_eq!(
+        e.j("/api/admin/status").await["library"]["tags"],
+        base_tags + 1
+    );
 }
 
 #[tokio::test]

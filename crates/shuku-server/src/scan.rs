@@ -70,8 +70,12 @@ impl App {
             self.content_mounted()?;
         }
         let plugins = self.scan_plugins()?;
-        let (mut files, mut folders, mut unreadable) =
-            (Vec::new(), std::collections::BTreeSet::new(), Vec::new());
+        let (mut files, mut folders, mut unreadable, mut unreadable_folders) = (
+            Vec::new(),
+            std::collections::BTreeSet::new(),
+            Vec::new(),
+            HashSet::new(),
+        );
         let mut report = ScanReport::default();
         let settings = self.settings().scan;
         let walk = walkdir::WalkDir::new(content)
@@ -80,13 +84,29 @@ impl App {
         for entry in walk {
             match entry {
                 Ok(entry) if entry.file_type().is_file() => match classify(&entry) {
-                    Kind::Archive => files.push(entry.into_path()),
-                    Kind::Image if entry.depth() > 1 => {
+                    Ok(Kind::Archive) => files.push(entry.into_path()),
+                    Ok(Kind::Image) if entry.depth() > 1 => {
                         if let Some(parent) = entry.path().parent() {
                             folders.insert(parent.to_path_buf());
                         }
                     }
-                    Kind::Image | Kind::Other => report.skipped += 1,
+                    Ok(Kind::Image | Kind::Other) => report.skipped += 1,
+                    Err(error) => {
+                        tracing::warn!(path = %entry.path().display(), %error, "无法读取内容目录中的文件");
+                        self.tasks(|t| {
+                            t.scan
+                                .issues
+                                .unreadable
+                                .push(issue(content, entry.path(), &error))
+                        });
+                        unreadable_folders.insert(entry.path().to_path_buf());
+                        if let Some(parent) = entry.path().parent()
+                            && parent != content
+                        {
+                            unreadable_folders.insert(parent.to_path_buf());
+                        }
+                        report.failed += 1;
+                    }
                 },
                 Ok(_) => {}
                 Err(error) => match error.path() {
@@ -110,6 +130,7 @@ impl App {
                 let path = content.join(&entry.path);
                 if unknown_copies.contains(&entry.id)
                     || unreadable.iter().any(|dir| path.starts_with(dir))
+                    || unreadable_folders.contains(&path)
                     || record_excluded(&settings, &entry.path, || {
                         if let Ok(meta) = path.symlink_metadata() {
                             Ok(meta.is_file())
@@ -410,25 +431,30 @@ enum Kind {
     Other,
 }
 
-fn classify(entry: &walkdir::DirEntry) -> Kind {
+fn classify(entry: &walkdir::DirEntry) -> shuku_archive::Result<Kind> {
     let Some(name) = entry.file_name().to_str() else {
-        return Kind::Other;
+        return Ok(Kind::Other);
     };
     if name
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("cbz"))
     {
-        return Kind::Archive;
+        return Ok(Kind::Archive);
     }
     if !shuku_archive::is_image(name) {
-        return Kind::Other;
+        return Ok(Kind::Other);
     }
-    if shuku_archive::has_zip_magic(entry.path()).unwrap_or(true) {
-        Kind::Archive
-    } else if name.starts_with('.') {
-        Kind::Other
-    } else {
-        Kind::Image
+    match shuku_archive::has_zip_magic(entry.path()) {
+        Ok(true) => Ok(Kind::Archive),
+        Ok(false) => Ok(if name.starts_with('.') {
+            Kind::Other
+        } else {
+            Kind::Image
+        }),
+        Err(shuku_archive::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Kind::Other)
+        }
+        Err(e) => Err(e),
     }
 }
 
