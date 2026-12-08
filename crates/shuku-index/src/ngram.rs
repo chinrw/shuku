@@ -266,9 +266,81 @@ fn reduce_sharded_grams(
     merged
 }
 
-/// 合并多个线程局部压缩位图映射：优先以最大映射为底表并逐表消费释放，最后压缩容器。
-fn merge_bitmap_maps<K: Eq + Hash>(
-    maps: impl IntoIterator<Item = FastHashMap<K, RoaringBitmap>>,
+const INLINE_POSTING_MAX: usize = 16;
+
+/// 分片线程局部倒排桶：稀疏 gram（<=16 条）内联/小向量存储避免 `RoaringBitmap` 堆分配放大，稠密自动升级位图。
+enum ChunkPosting {
+    One(u32),
+    Small(Vec<u32>),
+    Bitmap(RoaringBitmap),
+}
+
+impl ChunkPosting {
+    #[inline]
+    fn push(&mut self, doc: u32) {
+        match self {
+            Self::One(first) => {
+                if *first != doc {
+                    *self = Self::Small(vec![*first, doc]);
+                }
+            }
+            Self::Small(docs) => {
+                if docs.last() != Some(&doc) {
+                    if docs.len() < INLINE_POSTING_MAX {
+                        docs.push(doc);
+                    } else {
+                        let mut bm = RoaringBitmap::from_sorted_iter(docs.iter().copied()).unwrap();
+                        let _ = bm.try_push(doc);
+                        *self = Self::Bitmap(bm);
+                    }
+                }
+            }
+            Self::Bitmap(bm) => {
+                let _ = bm.try_push(doc);
+            }
+        }
+    }
+
+    fn into_bitmap(self) -> RoaringBitmap {
+        match self {
+            Self::One(doc) => {
+                let mut bm = RoaringBitmap::new();
+                let _ = bm.try_push(doc);
+                bm
+            }
+            Self::Small(docs) => RoaringBitmap::from_sorted_iter(docs).unwrap(),
+            Self::Bitmap(bm) => bm,
+        }
+    }
+
+    fn merge_into(self, dst: &mut RoaringBitmap) {
+        match self {
+            Self::One(doc) => {
+                dst.insert(doc);
+            }
+            Self::Small(docs) => {
+                dst.extend(docs);
+            }
+            Self::Bitmap(bm) => {
+                *dst |= bm;
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_chunk_posting<K: Eq + Hash>(map: &mut FastHashMap<K, ChunkPosting>, key: K, doc: u32) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(doc),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(ChunkPosting::One(doc));
+        }
+    }
+}
+
+/// 合并多个线程局部倒排映射：优先以最大映射为底表并逐表消费释放，最后压缩容器。
+fn merge_chunk_postings<K: Eq + Hash>(
+    maps: Vec<FastHashMap<K, ChunkPosting>>,
 ) -> FastHashMap<K, RoaringBitmap> {
     let mut non_empty: Vec<_> = maps.into_iter().filter(|m| !m.is_empty()).collect();
     if non_empty.is_empty() {
@@ -279,13 +351,19 @@ fn merge_bitmap_maps<K: Eq + Hash>(
         .enumerate()
         .max_by_key(|(_, m)| m.len())
         .map_or(0, |(i, _)| i);
-    let mut acc = non_empty.swap_remove(best);
+    let seed = non_empty.swap_remove(best);
+    let mut acc = FastHashMap::with_capacity_and_hasher(seed.len(), FastBuildHasher);
+    for (key, posting) in seed {
+        acc.insert(key, posting.into_bitmap());
+    }
     for m in non_empty {
-        for (key, bm) in m {
+        for (key, posting) in m {
             match acc.entry(key) {
-                std::collections::hash_map::Entry::Occupied(mut e) => *e.get_mut() |= bm,
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    posting.merge_into(e.get_mut());
+                }
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(bm);
+                    e.insert(posting.into_bitmap());
                 }
             }
         }
@@ -296,19 +374,19 @@ fn merge_bitmap_maps<K: Eq + Hash>(
     acc
 }
 
-fn merge_sharded_bitmaps(
-    mut per_shard: Vec<Vec<FastHashMap<u64, RoaringBitmap>>>,
+fn merge_sharded_postings(
+    mut per_shard: Vec<Vec<FastHashMap<u64, ChunkPosting>>>,
 ) -> FastHashMap<u64, RoaringBitmap> {
     if per_shard.is_empty() {
         return FastHashMap::default();
     }
     if per_shard.len() == 1 {
-        return merge_bitmap_maps(per_shard.pop().unwrap());
+        return merge_chunk_postings(per_shard.pop().unwrap());
     }
     let maps: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = per_shard
             .into_iter()
-            .map(|shard_maps| s.spawn(move || merge_bitmap_maps(shard_maps)))
+            .map(|shard_maps| s.spawn(move || merge_chunk_postings(shard_maps)))
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -701,9 +779,9 @@ pub(crate) struct TitleChunk {
     keys: Vec<u8>,
     key_lens: Vec<u32>,
     key_prefixes: Vec<u64>,
-    gram_shards: Vec<FastHashMap<u64, RoaringBitmap>>,
-    dup_non_ascii: FastHashMap<char, RoaringBitmap>,
-    dup_ascii2: FastHashMap<u16, RoaringBitmap>,
+    gram_shards: Vec<FastHashMap<u64, ChunkPosting>>,
+    dup_non_ascii: FastHashMap<char, ChunkPosting>,
+    dup_ascii2: FastHashMap<u16, ChunkPosting>,
 }
 
 pub(crate) fn process_title_chunk(
@@ -719,10 +797,10 @@ pub(crate) fn process_title_chunk(
     let mut keys = Vec::with_capacity(est + n * 16);
     let mut key_lens = Vec::with_capacity(n);
     let mut key_prefixes = Vec::with_capacity(n);
-    let mut gram_shards: Vec<FastHashMap<u64, RoaringBitmap>> =
+    let mut gram_shards: Vec<FastHashMap<u64, ChunkPosting>> =
         (0..shard_count).map(|_| FastHashMap::default()).collect();
-    let mut dup_non_ascii: FastHashMap<char, RoaringBitmap> = FastHashMap::default();
-    let mut dup_ascii2: FastHashMap<u16, RoaringBitmap> = FastHashMap::default();
+    let mut dup_non_ascii: FastHashMap<char, ChunkPosting> = FastHashMap::default();
+    let mut dup_ascii2: FastHashMap<u16, ChunkPosting> = FastHashMap::default();
     let (mut doc_grams, mut seen_c, mut seen_a2) = (
         Vec::with_capacity(128),
         Vec::with_capacity(32),
@@ -756,7 +834,7 @@ pub(crate) fn process_title_chunk(
         titles.push(b'\n');
         title_lens.push((t_end - t_start + 1) as u32);
 
-        // 先在线程局部小缓冲去重单标题 gram，再直接按递增 doc 写入压缩 RoaringBitmap，避免缓存海量原始元组。
+        // 先在线程局部小缓冲去重单标题 gram，再按递增 doc 写入内联/压缩分片桶。
         let slice = &titles[t_start..t_end];
         doc_grams.clear();
         seen_a2.clear();
@@ -767,7 +845,7 @@ pub(crate) fn process_title_chunk(
                 if !c.is_ascii() {
                     doc_grams.push(gram_char1(c));
                     if seen_c.contains(&c) {
-                        let _ = dup_non_ascii.entry(c).or_default().try_push(doc);
+                        push_chunk_posting(&mut dup_non_ascii, c, doc);
                     } else {
                         seen_c.push(c);
                     }
@@ -784,7 +862,7 @@ pub(crate) fn process_title_chunk(
             if w[0].is_ascii() && w[1].is_ascii() {
                 let pair = ((w[0] as u16) << 8) | (w[1] as u16);
                 if seen_a2.contains(&pair) {
-                    let _ = dup_ascii2.entry(pair).or_default().try_push(doc);
+                    push_chunk_posting(&mut dup_ascii2, pair, doc);
                 } else {
                     seen_a2.push(pair);
                 }
@@ -798,10 +876,7 @@ pub(crate) fn process_title_chunk(
         doc_grams.sort_unstable();
         doc_grams.dedup();
         for &g in &doc_grams {
-            let _ = gram_shards[shard_of(g, shard_count)]
-                .entry(g)
-                .or_default()
-                .try_push(doc);
+            push_chunk_posting(&mut gram_shards[shard_of(g, shard_count)], g, doc);
         }
     }
 
@@ -866,7 +941,7 @@ impl TitleIndex {
         let shard_count = shards.max(1);
         let mut titles = Vec::with_capacity(chunks.iter().map(|c| c.titles.len()).sum());
         let mut title_start = Vec::with_capacity(doc_count + 1);
-        let mut per_shard: Vec<Vec<FastHashMap<u64, RoaringBitmap>>> = (0..shard_count)
+        let mut per_shard: Vec<Vec<FastHashMap<u64, ChunkPosting>>> = (0..shard_count)
             .map(|_| Vec::with_capacity(chunks.len()))
             .collect();
         let (mut all_c, mut all_a) = (
@@ -890,15 +965,15 @@ impl TitleIndex {
 
         let (grams, dup_non_ascii, dup_ascii2) = if shard_count <= 1 {
             (
-                merge_sharded_bitmaps(per_shard),
-                merge_bitmap_maps(all_c),
-                merge_bitmap_maps(all_a),
+                merge_sharded_postings(per_shard),
+                merge_chunk_postings(all_c),
+                merge_chunk_postings(all_a),
             )
         } else {
             std::thread::scope(|s| {
-                let hc = s.spawn(move || merge_bitmap_maps(all_c));
-                let ha = s.spawn(move || merge_bitmap_maps(all_a));
-                let grams = merge_sharded_bitmaps(per_shard);
+                let hc = s.spawn(move || merge_chunk_postings(all_c));
+                let ha = s.spawn(move || merge_chunk_postings(all_a));
+                let grams = merge_sharded_postings(per_shard);
                 (grams, hc.join().unwrap(), ha.join().unwrap())
             })
         };
