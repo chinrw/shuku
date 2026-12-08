@@ -549,11 +549,9 @@ impl Writer<'_> {
         let Some(data): Option<Vec<u8>> = self.opt(sql, [path], |r| r.get(0))? else {
             return Ok(false);
         };
-        let pending: LrrPending = postcard::from_bytes(&data)?;
+        let pending = decode_lrr_pending(&data)?;
         self.import_lrr_archive(id, &pending.archive)?;
-        if let Some((page, client_time)) = pending.progress {
-            self.write_progress(id, page, client_time)?;
-        }
+        self.write_lrr_progress(id, pending.progress, pending.max_page)?;
         self.add_lrr_memberships(id, &pending.categories, &pending.tankoubons)?;
         Ok(true)
     }
@@ -621,12 +619,46 @@ impl Writer<'_> {
 
     /// 仅接受翻页时间严格更新的上报；空归档返回 `Ok(false)`，越界页码钳制至末页（INV-S6）。
     pub fn write_progress(&mut self, id: i64, page: u32, client_time: i64) -> Result<bool> {
+        self.write_progress_inner(id, page, client_time, false)
+    }
+
+    /// 写入 LRR 同路径归并后的进度，并在历史最高页 `max_page` 达到末页时同步保留已读完标记。
+    pub fn write_lrr_progress(
+        &mut self,
+        id: i64,
+        progress: Option<(u32, i64)>,
+        max_page: Option<u32>,
+    ) -> Result<bool> {
+        let page_count = archive_page_count(self.connection, id)?;
+        if page_count == 0 {
+            return Ok(false);
+        }
+        let reached_end = max_page.is_some_and(|m| m.saturating_add(1) >= page_count);
+        match progress {
+            Some((page, client_time)) => {
+                self.write_progress_inner(id, page, client_time, reached_end)
+            }
+            None if reached_end => {
+                self.set_finished(id, true)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn write_progress_inner(
+        &mut self,
+        id: i64,
+        page: u32,
+        client_time: i64,
+        force_finished: bool,
+    ) -> Result<bool> {
         let page_count = archive_page_count(self.connection, id)?;
         if page_count == 0 {
             return Ok(false);
         }
         let page = page.min(page_count - 1);
-        let finished = page + 1 >= page_count;
+        let finished = force_finished || page + 1 >= page_count;
         let sql = "INSERT INTO progress (archive_id, page, client_time, updated_at, finished)
                    VALUES (?1, ?2, ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER), ?4)
                    ON CONFLICT(archive_id) DO UPDATE SET page = excluded.page,
@@ -701,6 +733,35 @@ impl Writer<'_> {
 }
 
 /// 迁移 003 的 Rust 步骤：把每页一行的 page 表按归档打包成 BLOB，再删掉旧表。
+#[derive(serde::Deserialize)]
+struct LrrPendingV1 {
+    archive: LrrArchive,
+    progress: Option<(u32, i64)>,
+    categories: Vec<String>,
+    tankoubons: Vec<(String, u32)>,
+}
+
+/// 兼容旧库未含 `max_page` 的 4 字段 postcard 编码与新 5 字段编码。
+fn decode_lrr_pending(data: &[u8]) -> Result<LrrPending> {
+    let (v1, rest) = postcard::take_from_bytes::<LrrPendingV1>(data)?;
+    let max_page = if rest.is_empty() {
+        None
+    } else {
+        let (max_page, trailing) = postcard::take_from_bytes::<Option<u32>>(rest)?;
+        if !trailing.is_empty() {
+            return Err(Error::PageList(postcard::Error::DeserializeBadEncoding));
+        }
+        max_page
+    };
+    Ok(LrrPending {
+        archive: v1.archive,
+        progress: v1.progress,
+        categories: v1.categories,
+        tankoubons: v1.tankoubons,
+        max_page,
+    })
+}
+
 pub(crate) fn pack_page_lists(conn: &Connection) -> Result<()> {
     let mut rows = conn.prepare(
         "SELECT archive_id, entry_name, data_offset, compressed_size, size, method, width, height
@@ -847,5 +908,91 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(store.find_by_path("before.cbz").unwrap(), None);
         assert_eq!(store.find_by_path("after.cbz").unwrap(), None);
+    }
+
+    #[test]
+    fn lrr_pending_preserves_max_page_finished_and_decodes_legacy_v1_blobs() {
+        let mut store = Store::open(":memory:").unwrap();
+        let pages: Vec<Page> = (0..8)
+            .map(|i| Page {
+                entry_name: format!("{i}.jpg"),
+                data_offset: 0,
+                compressed_size: 1,
+                size: 1,
+                method: crate::CompressionMethod::Stored,
+                width: 10,
+                height: 10,
+            })
+            .collect();
+        let id = store.save_archive(None, &meta("book.cbz"), &pages).unwrap();
+        let pending = LrrPending {
+            archive: LrrArchive {
+                lrr_id: "lrr1".into(),
+                title: "书".into(),
+                summary: String::new(),
+                date_added: Some(100),
+                source_url: None,
+                is_new: false,
+                tags: vec![],
+            },
+            progress: Some((1, 2000)),
+            categories: vec![],
+            tankoubons: vec![],
+            max_page: Some(7),
+        };
+        store
+            .write(|w| {
+                w.stage_lrr_pending("book.cbz", &pending)?;
+                assert!(w.apply_lrr_pending(id, "book.cbz")?);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let prog = store.archive(id).unwrap().unwrap().progress.unwrap();
+        assert_eq!(
+            (prog.page, prog.client_time, prog.finished),
+            (1, 2000, true)
+        );
+
+        // 兼容旧版 4 字段（无 max_page）的 postcard 二进制记录。
+        #[derive(serde::Serialize)]
+        struct LegacyPending {
+            archive: LrrArchive,
+            progress: Option<(u32, i64)>,
+            categories: Vec<String>,
+            tankoubons: Vec<(String, u32)>,
+        }
+        let legacy_bytes = postcard::to_stdvec(&LegacyPending {
+            archive: LrrArchive {
+                lrr_id: "lrr2".into(),
+                title: "旧书".into(),
+                summary: String::new(),
+                date_added: Some(100),
+                source_url: None,
+                is_new: false,
+                tags: vec![],
+            },
+            progress: Some((2, 3000)),
+            categories: vec![],
+            tankoubons: vec![],
+        })
+        .unwrap();
+        let id2 = store
+            .save_archive(None, &meta("legacy.cbz"), &pages)
+            .unwrap();
+        store
+            .write(|w| {
+                w.exec(
+                    "INSERT INTO lrr_pending (path, data) VALUES (?1, ?2)",
+                    params!["legacy.cbz", legacy_bytes],
+                )?;
+                assert!(w.apply_lrr_pending(id2, "legacy.cbz")?);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let prog2 = store.archive(id2).unwrap().unwrap().progress.unwrap();
+        assert_eq!(
+            (prog2.page, prog2.client_time, prog2.finished),
+            (2, 3000, false)
+        );
     }
 }

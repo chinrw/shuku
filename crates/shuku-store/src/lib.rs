@@ -92,6 +92,17 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// 判断是否为 SQLite 写锁竞争导致的 `SQLITE_BUSY`。
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+}
+
 /// 进程里打开和关闭数据库连接一个一个来。bundled 的 SQLite 3.51 在 unix VFS 里有一处锁顺序
 /// 颠倒：关闭 WAL 连接时 `unixLock` 先拿文件的 `pLockMutex` 再拿全局的 `unixBigLock`
 /// （经 `unixIsSharingShmNode`），而打开同一个文件时 `findReusableFd` 先拿全局锁再拿
