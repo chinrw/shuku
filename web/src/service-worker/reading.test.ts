@@ -304,6 +304,82 @@ it('P1#7: fresh GET initiated after local PUT /finished reflects remote unmark a
 	expect((await (await request(detail))!.json()).progress).toEqual(remoteCleared);
 });
 
+it('P1#3: slow PUT /finished response body never overwrites a fresher GET that already landed', async () => {
+	const { dispatch, request, network, detail } = await setup();
+	const marked = { page: 5, client_time: 1000, finished: true };
+	const remoteCleared = { page: 5, client_time: 1000, finished: false };
+
+	network.mockResolvedValueOnce(basic({ id: 7, progress: { page: 5, client_time: 1000, finished: false } }));
+	await request(detail);
+
+	// 构造仅延迟响应体流（headers 立即返回，clone().json() 挂起）的 PUT /finished 响应。
+	const bodyGate = Promise.withResolvers<void>();
+	const delayedBodyRes = basic({ progress: marked });
+	const origClone = delayedBodyRes.clone.bind(delayedBodyRes);
+	delayedBodyRes.clone = () => {
+		const cloned = origClone();
+		const origJson = cloned.json.bind(cloned);
+		cloned.json = async () => {
+			await bodyGate.promise;
+			return origJson();
+		};
+		return cloned;
+	};
+	network.mockResolvedValueOnce(delayedBodyRes);
+	const slowManual = dispatch(detail + '/finished', 'PUT')!;
+	// 等 fetch 返回响应头并登记 completedSeq，但响应体仍阻塞在 bodyGate。
+	await Promise.resolve();
+	await Promise.resolve();
+
+	// 此时发起的新鲜 GET 从服务端拿到他端取消读完的结果并先落盘。
+	network.mockResolvedValueOnce(basic({ id: 7, progress: remoteCleared }));
+	await request(detail);
+	expect((await (await request(detail))!.json()).progress).toEqual(remoteCleared);
+
+	// 放行迟到的 PUT /finished 响应体：不得将已落盘的新鲜详情回滚为 finished: true。
+	bodyGate.resolve();
+	await slowManual.settled;
+	expect((await (await request(detail))!.json()).progress).toEqual(remoteCleared);
+});
+
+it('P1#2: cache purge errors never swallow 204/401 responses, block stale hits, and retry cleanup later', async () => {
+	const { dispatch, request, network, detail, stores, hooks } = await setup();
+	const pageUrl = worker.location.origin + '/api/archives/7/pages/0?v=abc';
+	const pageBytes = () => {
+		const res = new Response(new Uint8Array(16), { headers: { 'content-length': '16' } });
+		Object.defineProperty(res, 'type', { value: 'basic' });
+		return res;
+	};
+	network.mockResolvedValueOnce(basic({ id: 7, progress: { page: 1, client_time: 10, finished: false } }));
+	await request(detail);
+	network.mockResolvedValueOnce(pageBytes());
+	await request(pageUrl);
+	expect(stores.get('api-v1')?.has(detail)).toBe(true);
+	expect(stores.get('pages-v1')?.has(pageUrl)).toBe(true);
+
+	// 模拟 Cache Storage 删除持续抛错：logout 仍必须把服务端 204 正常返给页面。
+	hooks.onDelete = async () => { throw new Error('disk-io-error'); };
+	network.mockResolvedValueOnce(new Response(null, { status: 204 }));
+	const logoutRes = await dispatch(worker.location.origin + '/api/auth/session', 'DELETE')!.response;
+	expect(logoutRes.status).toBe(204);
+
+	// 清理失败期间即使旧缓存仍在盘上，离线回退和 cacheFirst 也绝不命中旧会话数据。
+	await expect(request(detail)).rejects.toThrow('offline');
+	await expect(request(pageUrl)).rejects.toThrow('offline');
+
+	// 同理，收到 401 且清理抛错时，仍必须把 401 返回页面并继续屏蔽旧缓存。
+	network.mockResolvedValueOnce(new Response(null, { status: 401 }));
+	const deniedRes = await dispatch(detail)!.response;
+	expect(deniedRes.status).toBe(401);
+	await expect(request(detail)).rejects.toThrow('offline');
+
+	// 存储恢复正常后，下次请求自动重试清盘并彻底删除旧缓存。
+	hooks.onDelete = undefined;
+	await expect(request(detail)).rejects.toThrow('offline');
+	expect(stores.get('api-v1')?.size ?? 0).toBe(0);
+	expect(stores.get('pages-v1')?.size ?? 0).toBe(0);
+});
+
 it('property: truly concurrent out-of-order interleavings preserve SW-2 purge, SW-3/P1#7 monotonicity, and SW-5 no-resurrection', async () => {
 	await forAllAsync(
 		'sw-interleaving',

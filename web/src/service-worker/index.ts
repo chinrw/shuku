@@ -81,6 +81,7 @@ self.addEventListener('fetch', (event) => {
 // 退出登录或令牌失效（401）后，这台设备不该再能离线翻看书库，所以清掉缓存的接口结果和图片。
 // 网页端自己的文件不含书库数据，留着。请求开始时记下代次，清掉之后才返回的旧请求不再写入。
 let generation = 0;
+let cleanedGeneration = 0;
 let opSeq = 0;
 // 只在 GET 尚未返回时记住交错的写入和删除，不让慢请求挡住其它读写。
 type ProgressSnapshot = { client_time: number; [key: string]: unknown };
@@ -91,17 +92,51 @@ const manualWrites = new Map<string, Promise<Response>>();
 /** 记录每本归档最近一次本地 `PUT /finished` 完成与最近一次写入缓存的 GET 发起序号。 */
 const manualDone = new Map<string, number>();
 const latestReadSeq = new Map<string, number>();
-/** 最近一次缓存清理的完成信号，确保同代并发 401 都等到清理完成才返回页面。 */
+/** 最近一次缓存清理的完成信号与在途清理任务；清理失败时保持 `cleanedGeneration < generation` 脏状态。 */
+let activePurge: Promise<void> | null = null;
 let forgetting: Promise<void> = Promise.resolve();
+
+function runPurge(target: number): Promise<void> {
+	const work = Promise.all([pages, thumbnails, api].map((cache) => cache.clear())).then(() => {
+		if (target > cleanedGeneration) cleanedGeneration = target;
+	});
+	const tracked = work.finally(() => {
+		if (activePurge === tracked) activePurge = null;
+	});
+	activePurge = tracked;
+	forgetting = tracked.catch(() => {});
+	return tracked;
+}
+
 function forget(): Promise<void> {
-	generation++;
+	const target = ++generation;
 	reads.clear();
 	manualWrites.clear();
 	manualDone.clear();
 	latestReadSeq.clear();
-	const work = Promise.all([pages, thumbnails, api].map((cache) => cache.clear())).then(() => {});
-	forgetting = work.catch(() => {});
-	return work;
+	return runPurge(target);
+}
+
+/** 供 logout / 401 使用：等待清理但不让本地 Cache Storage 异常吞掉服务端已返回的 204/401。 */
+async function safeForget(): Promise<void> {
+	try {
+		await forget();
+	} catch (error) {
+		console.warn('清理离线缓存失败，将在后续请求重试', error);
+	}
+}
+
+/** 若上次清理失败留有脏状态（`cleanedGeneration < generation`），屏蔽旧缓存并重试清理。 */
+async function ensureClean(): Promise<boolean> {
+	if (cleanedGeneration >= generation) return true;
+	try {
+		if (activePurge) await activePurge;
+		if (cleanedGeneration < generation) await runPurge(generation);
+		return cleanedGeneration >= generation;
+	} catch (error) {
+		console.warn('重试清理离线缓存失败', error);
+		return false;
+	}
 }
 
 /**
@@ -130,14 +165,14 @@ self.addEventListener('message', (event) => {
 
 async function forgetOnDenied(response: Response, started: number) {
 	if (response.status !== 401) return;
-	if (started === generation) await forget();
+	if (started === generation) await safeForget();
 	else await forgetting;
 }
 
 async function logout(event: FetchEvent): Promise<Response> {
 	const response = await fetch(event.request);
-	// 等缓存清理完毕再向页面返回，避免返回后紧接着的请求命中旧会话缓存。
-	if (response.ok) await forget();
+	// 等缓存清理完毕再向页面返回；即使本地清理抛错也必须保留并返回服务端原始 204。
+	if (response.ok) await safeForget();
 	return response;
 }
 
@@ -172,10 +207,14 @@ async function sendProgress(event: FetchEvent, detail: string, manual: boolean, 
 		if (manual) manualDone.set(detail, completedSeq);
 		// 仅对在本次写入完成之前就已发起（在途并发）的 GET 附加覆盖，完成后新发起的 GET 视为更新的服务端状态。
 		const pending = [...reads].filter((read) => read.url === detail && read.startedSeq < completedSeq);
-		const updated = response.clone().json().then(({ progress }) => {
-			if (!progress) return;
-			const incoming: RecordedProgress = { progress, manual, seq: completedSeq };
-			return api.update(detail, () => generation === started, async (cached) => {
+		const updated = response.clone().json().then(async ({ progress }) => {
+			if (!progress || !(await ensureClean())) return;
+			return api.update(detail, () => generation === started && cleanedGeneration >= generation, async (cached) => {
+				// 在写队列内解析完响应体后再核对 latestReadSeq：若本条 PUT 发出后已有更新的鲜活 GET 落盘，
+				// 慢到的旧手动标记响应体不再享有同戳 manual 覆写权，避免把更新的服务端详情回滚。
+				const lastRead = latestReadSeq.get(detail) ?? 0;
+				const effectiveManual = manual && lastRead <= completedSeq;
+				const incoming: RecordedProgress = { progress, manual: effectiveManual, seq: completedSeq };
 				const archive = cached && await cached.json();
 				const cachedState: RecordedProgress | undefined = archive?.progress
 					? { progress: archive.progress, manual: false, seq: 0 }
@@ -215,8 +254,12 @@ function store(event: FetchEvent, cache: BoundedCache, started: number, response
 	if (!storable(response)) return;
 	const url = event.request.url;
 	event.waitUntil(
-		cache
-			.put(url, response.clone(), () => generation === started)
+		ensureClean()
+			.then((clean) =>
+				clean
+					? cache.put(url, response.clone(), () => generation === started && cleanedGeneration >= generation)
+					: undefined
+			)
 			.catch((error) => console.warn('没能存进离线缓存', url, error))
 	);
 }
@@ -224,8 +267,10 @@ function store(event: FetchEvent, cache: BoundedCache, started: number, response
 /** 图片地址带内容指纹，有缓存就直接用。 */
 async function cacheFirst(event: FetchEvent, cache: BoundedCache): Promise<Response> {
 	const started = generation;
-	const cached = await cache.match(event.request.url);
-	if (cached && started === generation) return cached;
+	if (await ensureClean()) {
+		const cached = await cache.match(event.request.url);
+		if (cached && started === generation && cleanedGeneration >= generation) return cached;
+	}
 	// 阅读器翻走时会取消预取，`event.request` 带着它的 signal，取消会一直传到这里的请求。
 	const response = await fetch(event.request);
 	await forgetOnDenied(response, started);
@@ -234,13 +279,13 @@ async function cacheFirst(event: FetchEvent, cache: BoundedCache): Promise<Respo
 }
 
 async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Response, started: number) {
-	if (started !== generation) return;
-	const current = () => generation === started && !read.gone;
+	if (started !== generation || !(await ensureClean())) return;
+	const current = () => generation === started && cleanedGeneration >= generation && !read.gone;
 	if (response.status === 404 || response.status === 410) {
 		for (const other of reads) if (other.url === read.url) other.gone = true;
 		manualDone.delete(read.url);
 		latestReadSeq.delete(read.url);
-		return cache.remove(read.url, () => generation === started);
+		return cache.remove(read.url, () => generation === started && cleanedGeneration >= generation);
 	}
 	if (!storable(response) || read.gone) return;
 	if (!DETAIL.test(new URL(read.url).pathname)) return cache.put(read.url, response.clone(), current);
@@ -285,9 +330,9 @@ async function networkFirst(event: FetchEvent, cache: BoundedCache): Promise<Res
 		return response;
 	} catch (error) {
 		reads.delete(read);
-		if (started !== generation) throw error;
+		if (started !== generation || !(await ensureClean())) throw error;
 		const cached = await cache.matchAfterWrites(read.url);
-		if (cached && started === generation) {
+		if (cached && started === generation && cleanedGeneration >= generation) {
 			const headers = new Headers(cached.headers);
 			headers.set(OFFLINE_HEADER, '1');
 			return new Response(cached.body, {
