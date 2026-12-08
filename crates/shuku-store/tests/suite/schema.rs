@@ -1,0 +1,315 @@
+use super::prop::{metadata, pages};
+use rusqlite::{Connection, params};
+use shuku_store::{Error, Store, open_connection};
+
+const MIGRATIONS: [&str; 16] = [
+    include_str!("../../src/migrations/001_initial.sql"),
+    include_str!("../../src/migrations/002_lrr_ids.sql"),
+    concat!(
+        include_str!("../../src/migrations/003_page_list.sql"),
+        "DROP TABLE page;"
+    ),
+    include_str!("../../src/migrations/004_lrr_pending.sql"),
+    include_str!("../../src/migrations/005_category_ids.sql"),
+    include_str!("../../src/migrations/006_broken_pages.sql"),
+    include_str!("../../src/migrations/007_settings.sql"),
+    include_str!("../../src/migrations/008_metadata_queue.sql"),
+    include_str!("../../src/migrations/009_series.sql"),
+    include_str!("../../src/migrations/010_metadata_sources.sql"),
+    include_str!("../../src/migrations/011_device_tokens.sql"),
+    include_str!("../../src/migrations/012_progress_finished.sql"),
+    include_str!("../../src/migrations/013_missing.sql"),
+    include_str!("../../src/migrations/014_archive_copies.sql"),
+    include_str!("../../src/migrations/015_page_fingerprint.sql"),
+    include_str!("../../src/migrations/016_rescan_required.sql"),
+];
+
+fn apply_up_to(conn: &Connection, version: usize) {
+    for sql in &MIGRATIONS[..version] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", version as i64)
+        .unwrap();
+}
+
+fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn pragma_i64(conn: &Connection, name: &str) -> i64 {
+    conn.pragma_query_value(None, name, |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn rejects_newer_versions_and_rolls_back_failed_migrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shuku.sqlite");
+    for version in [18i64, 19] {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        let err = open_connection(&path);
+        assert!(matches!(err, Err(Error::UnsupportedVersion { found, .. }) if found == version));
+        assert_eq!(pragma_i64(&conn, "user_version"), version);
+    }
+
+    let bad = dir.path().join("bad.sqlite");
+    let conn = Connection::open(&bad).unwrap();
+    let sql = "CREATE TABLE tag (sentinel TEXT); INSERT INTO tag VALUES ('保留');";
+    conn.execute_batch(sql).unwrap();
+    assert!(open_connection(&bad).is_err());
+    assert_eq!(pragma_i64(&conn, "user_version"), 0);
+    let q = "SELECT count(*) FROM sqlite_schema WHERE name='archive'";
+    assert_eq!(scalar::<i64>(&conn, q), 0);
+    assert_eq!(scalar::<String>(&conn, "SELECT sentinel FROM tag"), "保留");
+}
+
+#[test]
+fn opens_configured_database_and_preserves_data_when_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shuku.sqlite");
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(pragma_i64(&conn, "user_version"), 17);
+    assert_eq!(pragma_i64(&conn, "synchronous"), 1);
+    assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+    assert_eq!(pragma_i64(&conn, "mmap_size"), 0x7fff_0000);
+    assert_eq!(pragma_i64(&conn, "cache_size"), -65536);
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+
+    let sql = "SELECT name FROM sqlite_schema WHERE type='table' AND name!='sqlite_sequence' ORDER BY name";
+    let mut stmt = conn.prepare(sql).unwrap();
+    let tables: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let expected = [
+        "archive",
+        "archive_copy",
+        "archive_redirect",
+        "archive_tag",
+        "category",
+        "category_archive",
+        "device_token",
+        "lrr_pending",
+        "metadata_candidate",
+        "metadata_queue",
+        "page_list",
+        "progress",
+        "series",
+        "setting",
+        "tag",
+        "tankoubon",
+        "tankoubon_archive",
+        "tankoubon_tag",
+    ];
+    assert_eq!(tables, expected);
+    let wr_sql = "SELECT wr FROM pragma_table_list WHERE name='archive_tag'";
+    assert_eq!(scalar::<i64>(&conn, wr_sql), 1);
+    let idx_sql = "SELECT count(*) FROM pragma_index_list('archive_tag') AS idx
+                   WHERE (SELECT group_concat(name,',') FROM pragma_index_info(idx.name))='archive_id,tag_id'";
+    assert_eq!(scalar::<i64>(&conn, idx_sql), 1);
+
+    conn.execute_batch(
+        "INSERT INTO category (name, search, pinned) VALUES ('收藏', '', 1);
+         INSERT INTO tankoubon (name, summary) VALUES ('系列', '简介');
+         INSERT INTO tag (namespace, value, full) VALUES ('Artist', 'Alpha', 'artist:alpha');
+         INSERT INTO tankoubon_tag (tankoubon_id, tag_id) VALUES (1, 1);",
+    )
+    .unwrap();
+    assert!(
+        conn.execute("INSERT INTO archive_tag VALUES (1, 999)", [])
+            .is_err()
+    );
+    drop(stmt);
+    drop(conn);
+
+    let reopened = open_connection(&path).unwrap();
+    assert_eq!(
+        scalar::<String>(&reopened, "SELECT name FROM category"),
+        "收藏"
+    );
+    let dup = "INSERT INTO tag (namespace, value, full) VALUES ('artist', 'alpha', 'artist:alpha')";
+    assert!(reopened.execute(dup, []).is_err());
+}
+
+#[test]
+fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let p2 = dir.path().join("v2.sqlite");
+    let conn = Connection::open(&p2).unwrap();
+    apply_up_to(&conn, 2);
+    let mut ids = Vec::new();
+    for (p, count) in [("with-pages.cbz", 2), ("empty.cbz", 0)] {
+        let a = metadata(p);
+        let sql = "INSERT INTO archive (path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+                   VALUES (?1,?2,'',?3,?4,?5,?6,?7,1)";
+        let args = params![
+            a.path,
+            a.title,
+            a.file_size,
+            a.mtime,
+            a.quick_hash,
+            count,
+            a.date_added
+        ];
+        conn.execute(sql, args).unwrap();
+        ids.push(conn.last_insert_rowid());
+    }
+    for (no, p) in pages().iter().enumerate().rev() {
+        let sql = "INSERT INTO page VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)";
+        let args = params![
+            ids[0],
+            no as i64,
+            p.entry_name,
+            p.data_offset,
+            p.compressed_size,
+            p.size,
+            p.method,
+            p.width,
+            p.height
+        ];
+        conn.execute(sql, args).unwrap();
+    }
+    drop(conn);
+    let store = Store::open(&p2).unwrap();
+    assert_eq!(store.pages(ids[0]).unwrap(), pages());
+    assert!(store.pages(ids[1]).unwrap().is_empty());
+    let conn = open_connection(&p2).unwrap();
+    assert_eq!(scalar::<i64>(&conn, "SELECT count(*) FROM page_list"), 2);
+    let q = "SELECT count(*) FROM sqlite_schema WHERE name='page'";
+    assert_eq!(scalar::<i64>(&conn, q), 0);
+
+    let p4 = dir.path().join("v4.sqlite");
+    let conn = Connection::open(&p4).unwrap();
+    apply_up_to(&conn, 4);
+    conn.execute_batch(
+        "INSERT INTO archive (path,title,summary,page_count,file_size,mtime,quick_hash,content_hash,is_new,date_added,source_url)
+             VALUES ('a.cbz','A','',1,1,0,'h',NULL,0,0,NULL);
+         INSERT INTO category (id,name,search,pinned,lrr_id)
+             VALUES (1,'收藏','',1,'SET_1'),(2,'动态','artist:a',0,NULL);
+         INSERT INTO category_archive VALUES (1,1);",
+    ).unwrap();
+    drop(conn);
+    let mut store = Store::open(&p4).unwrap();
+    let cats = store.categories().unwrap();
+    let got: Vec<_> = cats
+        .iter()
+        .map(|c| (c.id, c.name.as_str(), c.archives.clone()))
+        .collect();
+    assert_eq!(got, [(1, "收藏", vec![1]), (2, "动态", vec![])]);
+    store.write(|w| w.delete_category(2)).unwrap();
+    assert_eq!(
+        store
+            .write(|w| w.create_category("新的", "", false))
+            .unwrap(),
+        3
+    );
+    drop(store);
+    let conn = open_connection(&p4).unwrap();
+    conn.execute("DELETE FROM archive WHERE id = 1", [])
+        .unwrap();
+    assert_eq!(
+        scalar::<i64>(&conn, "SELECT count(*) FROM category_archive"),
+        0
+    );
+
+    let p11 = dir.path().join("v11.sqlite");
+    let conn = Connection::open(&p11).unwrap();
+    apply_up_to(&conn, 11);
+    conn.execute_batch(
+        "INSERT INTO archive (id,path,title,summary,page_count,file_size,mtime,quick_hash,content_hash,is_new,date_added,source_url)
+             VALUES (1,'a.cbz','A','',3,1,0,'h',NULL,0,0,NULL),(2,'b.cbz','B','',3,1,0,'h',NULL,0,0,NULL);
+         INSERT INTO progress (archive_id,page,client_time,updated_at) VALUES (1,2,1,1),(2,1,1,1);",
+    ).unwrap();
+    drop(conn);
+    let mut store = Store::open(&p11).unwrap();
+    let fin = |s: &Store, id| s.archive(id).unwrap().unwrap().progress.unwrap().finished;
+    assert_eq!((fin(&store, 1), fin(&store, 2)), (true, false));
+    assert!(store.write_progress(1, 0, 2).unwrap() && fin(&store, 1));
+    assert!(store.write_progress(2, 2, 2).unwrap() && fin(&store, 2));
+    assert!(!store.write_progress(2, 0, 1).unwrap() && fin(&store, 2));
+
+    let p16 = dir.path().join("v16.sqlite");
+    let conn = Connection::open(&p16).unwrap();
+    apply_up_to(&conn, 16);
+    drop(conn);
+    let upgraded = open_connection(&p16).unwrap();
+    assert_eq!(pragma_i64(&upgraded, "user_version"), 17);
+    let cases = [
+        (
+            "SELECT id FROM archive WHERE content_hash IS NULL AND id>0 ORDER BY id LIMIT 10",
+            "archive_missing_content_hash",
+        ),
+        (
+            "SELECT id,path,title FROM archive WHERE broken_pages>0 ORDER BY path LIMIT 10",
+            "archive_broken",
+        ),
+        (
+            "SELECT min(a.id),b.id FROM archive b JOIN archive a ON a.content_hash=b.content_hash AND a.id<b.id WHERE b.auto_copy=1 AND b.lrr_id IS NULL AND b.content_hash IS NOT NULL GROUP BY b.id ORDER BY b.id",
+            "archive_auto_copy",
+        ),
+        (
+            "SELECT id FROM archive WHERE missing=0 AND page_fingerprint IS NULL AND content_hash IS NOT NULL AND id>0 ORDER BY id LIMIT 10",
+            "archive_by_pages",
+        ),
+        (
+            "SELECT category_id FROM category_archive WHERE archive_id=1 ORDER BY category_id",
+            "category_archive_by_archive",
+        ),
+        (
+            "SELECT 1 FROM tankoubon_tag WHERE tag_id=1",
+            "tankoubon_tag_by_tag",
+        ),
+    ];
+    for (sql, index) in cases {
+        let mut stmt = upgraded
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plans.iter().any(|p| p.contains(index)),
+            "未命中索引 {index}：{plans:?}"
+        );
+    }
+}
+
+#[test]
+fn device_tokens_are_found_by_hash_touched_and_revoked() {
+    let mut store = Store::open(":memory:").unwrap();
+    let (first, second) = store
+        .write(|w| {
+            let a = w.create_device_token("手机", "aa", 1)?;
+            let b = w.create_device_token("agent", "bb", 2)?;
+            Ok::<_, Error>((a, b))
+        })
+        .unwrap();
+    assert!(
+        store
+            .write(|w| w.create_device_token("重复", "aa", 3))
+            .is_err()
+    );
+    store.write(|w| w.touch_device_token(first, 10)).unwrap();
+    let found = store.device_token_by_hash("aa").unwrap().unwrap();
+    assert_eq!(
+        (found.id, found.name.as_str(), found.last_used_at),
+        (first, "手机", Some(10))
+    );
+    assert!(store.write(|w| w.delete_device_token(first)).unwrap());
+    assert!(!store.write(|w| w.delete_device_token(first)).unwrap());
+    assert_eq!(store.device_token_by_hash("aa").unwrap(), None);
+    let ids: Vec<i64> = store
+        .device_tokens()
+        .unwrap()
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, [second]);
+}
