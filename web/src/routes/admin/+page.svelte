@@ -104,7 +104,7 @@
 					<span class="adm-note">
 						{clock(scan.finished_at)} 结束{#if scan.started_at}，用时 {duration(scan.finished_at - scan.started_at)}{/if}
 					</span>
-					<a href="/admin/issues" class="link">查看问题</a>
+					<a href="/admin/issues" class="adm-link">查看问题</a>
 				</div>
 				{#if scan.error}<p class="error">扫描出错：{scan.error}</p>{/if}
 				<div class="counts">
@@ -121,12 +121,6 @@
 {/if}
 
 <style>
-	.link {
-		color: var(--link);
-		font-size: 0.85rem;
-		text-decoration: none;
-	}
-
 	.counts {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr));

@@ -11,19 +11,19 @@
 </script>
 
 {#if pages > 1}
-	<nav class="pager" aria-label="翻页">
+	<nav class="pager tabular" aria-label="翻页">
 		{#if page > 1}
-			<a href={href(page - 1)} aria-label="上一页"><Icon name="chevron-left" size={16} /></a>
+			<a class="chip-pill" href={href(page - 1)} aria-label="上一页"><Icon name="chevron-left" size={16} /></a>
 		{/if}
 		{#each pageNumbers(page, pages) as number, index (index)}
 			{#if number === null}
 				<span class="gap">…</span>
 			{:else}
-				<a href={href(number)} aria-current={number === page ? 'page' : undefined}>{number}</a>
+				<a class="chip-pill" href={href(number)} aria-current={number === page ? 'page' : undefined}>{number}</a>
 			{/if}
 		{/each}
 		{#if page < pages}
-			<a href={href(page + 1)} aria-label="下一页"><Icon name="chevron-right" size={16} /></a>
+			<a class="chip-pill" href={href(page + 1)} aria-label="下一页"><Icon name="chevron-right" size={16} /></a>
 		{/if}
 	</nav>
 {/if}
@@ -47,13 +47,6 @@
 		padding: 0 0.4rem;
 		border-radius: 6px;
 		font-size: 0.85rem;
-		font-variant-numeric: tabular-nums;
-		text-decoration: none;
-	}
-
-	a {
-		border: 1px solid var(--chip-border);
-		background: var(--chip);
 	}
 
 	a:hover {

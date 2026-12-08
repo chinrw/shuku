@@ -24,11 +24,11 @@
 			{#each row.values as value, index (index)}
 				<span class="item">
 					{#if value.href === null}
-						<span class="chip plain">{value.text}</span>
+						<span class="chip chip-pill trunc plain">{value.text}</span>
 					{:else if value.external}
-						<a class="chip" href={value.href} target="_blank" rel="noreferrer">{value.text}</a>
+						<a class="chip chip-pill trunc" href={value.href} target="_blank" rel="noreferrer">{value.text}</a>
 					{:else}
-						<a class="chip" href={value.href}>{value.text}</a>
+						<a class="chip chip-pill trunc" href={value.href}>{value.text}</a>
 					{/if}
 					{#if saveable && value.tag}
 						{@const on = saved.has(value.tag)}
@@ -85,16 +85,9 @@
 	.chip {
 		min-width: 0;
 		max-width: 100%;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 		padding: 0.1rem 0.45rem;
-		border: 1px solid var(--chip-border);
-		border-radius: 5px;
-		background: var(--chip);
 		color: var(--fg);
 		font-size: 0.85rem;
-		text-decoration: none;
 	}
 
 	a.chip:hover {

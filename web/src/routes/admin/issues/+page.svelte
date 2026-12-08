@@ -195,6 +195,10 @@
 	{/if}
 
 	{#if data}
+		{#snippet footer(listed: { total: number; items: unknown[] }, empty = '没有。')}
+			{#if listed.items.length === 0}<p class="adm-empty">{empty}</p>{/if}
+			{#if shown(listed)}<p class="adm-empty">{shown(listed)}</p>{/if}
+		{/snippet}
 		<div class="adm-scroll" role="tabpanel">
 			{#if tab === 'failed' || tab === 'unreadable'}
 				{@const listed = data[tab]}
@@ -206,8 +210,7 @@
 						{/each}
 					</tbody>
 				</table>
-				{#if listed.items.length === 0}<p class="adm-empty">没有。</p>{/if}
-				{#if shown(listed)}<p class="adm-empty">{shown(listed)}</p>{/if}
+				{@render footer(listed)}
 			{:else if tab === 'broken'}
 				<table class="adm-table">
 					<thead><tr><th>书</th><th>坏页</th></tr></thead>
@@ -220,8 +223,7 @@
 						{/each}
 					</tbody>
 				</table>
-				{#if data.broken.items.length === 0}<p class="adm-empty">没有。</p>{/if}
-				{#if shown(data.broken)}<p class="adm-empty">{shown(data.broken)}</p>{/if}
+				{@render footer(data.broken)}
 			{:else if tab === 'missing'}
 				<table class="adm-table">
 					<thead><tr><th>标题</th><th>原路径</th><th></th></tr></thead>
@@ -232,7 +234,7 @@
 								<td class="adm-mono">{item.path}</td>
 								<td class="num">
 									<button
-										class="adm-button danger small"
+										class="adm-button danger sm"
 										disabled={deleting || data.scanning}
 										onclick={() => remove([item.id])}>删除</button
 									>
@@ -241,8 +243,7 @@
 						{/each}
 					</tbody>
 				</table>
-				{#if data.missing.items.length === 0}<p class="adm-empty">没有丢失的文件。</p>{/if}
-				{#if shown(data.missing)}<p class="adm-empty">{shown(data.missing)}</p>{/if}
+				{@render footer(data.missing, '没有丢失的文件。')}
 
 			{:else if groups}
 				<table class="adm-table">
@@ -290,7 +291,7 @@
 					{#if lrrDuplicates.items.length === 0}<p class="adm-empty">分类是空的。</p>{/if}
 					{#if lrrDuplicates.next !== null}
 						<button
-							class="adm-button small more"
+							class="adm-button sm more"
 							disabled={lrrLoading}
 							onclick={() => loadLrrDuplicates(true)}
 						>
@@ -313,11 +314,6 @@
 
 	.more {
 		margin-top: 0.75rem;
-	}
-
-	.small {
-		min-height: 1.9rem;
-		padding: 0 0.7rem;
 	}
 
 	.bulk {

@@ -96,7 +96,7 @@
 	<title>{book.title} · Shuku</title>
 </svelte:head>
 
-<nav>
+<nav class="back-nav">
 	<a class="icon-button" href="/" onclick={back} aria-label="返回书库"><Icon name="back" /></a>
 </nav>
 
@@ -110,7 +110,7 @@
 	{/if}
 
 	<section class="head">
-		<h1>{book.title}</h1>
+		<h1 class="wrap-any">{book.title}</h1>
 		<p class="meta">
 			{book.page_count} 页 · {formatSize(book.file_size)}
 			{#if book.series}<br />系列：<a href="/s/{book.series.id}">{book.series.name}</a>{/if}
@@ -122,7 +122,7 @@
 			{/if}
 		</p>
 		{#if book.files && book.files.length > 1}
-			<details class="locations">
+			<details class="locations wrap-any">
 				<summary>文件位置（{book.files.length}）</summary>
 				<ul>{#each book.files as file (file.path)}<li>{file.path}{file.missing ? '（路径已缺失）' : ''}</li>{/each}</ul>
 			</details>
@@ -130,19 +130,19 @@
 		<div class="actions">
 			{#if !book.missing}
 				{#if book.progress}
-					<a class="primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">继续阅读</a>
-					<a href="/a/{book.id}/read?page=0">从头</a>
+					<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">继续阅读</a>
+					<a class="btn" href="/a/{book.id}/read?page=0">从头</a>
 				{:else}
-					<a class="primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">开始阅读</a>
+					<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">开始阅读</a>
 				{/if}
 				{#if book.series?.next != null}
-					<a data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">下一卷</a>
+					<a class="btn" data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">下一卷</a>
 				{/if}
-				<a href={downloadUrl(book.id)} download>下载</a>
-				{#if offline}<a href={offline}>保存到离线书架</a>{/if}
+				<a class="btn" href={downloadUrl(book.id)} download>下载</a>
+				{#if offline}<a class="btn" href={offline}>保存到离线书架</a>{/if}
 			{/if}
 			{#if editing?.id !== book.id}
-				<button onclick={() => (editing = { id: book.id })}>编辑</button>
+				<button class="btn" onclick={() => (editing = { id: book.id })}>编辑</button>
 			{/if}
 			<!-- 换书时重建，上一本的确认框和勾选不会带到这一本。 -->
 			{#if !book.missing}
@@ -158,7 +158,7 @@
 		<section class="missing" role="status">
 			<p>文件已经不在内容目录里了：<span class="path">{book.path}</span></p>
 			<p>文件改名或移动后，下次扫描会认出它并保留这条记录。确实删掉了的话，可以删除记录。</p>
-			<button disabled={deleting} onclick={remove}>删除这条记录</button>
+			<button class="btn danger" disabled={deleting} onclick={remove}>删除这条记录</button>
 			{#if deleteError}<p class="error" role="alert">没有删除：{deleteError}</p>{/if}
 		</section>
 	{/if}
@@ -175,12 +175,12 @@
 			<ArchiveEditor {book} onsaved={() => saved(session)} oncancel={() => (editing = null)} />
 		</section>
 	{:else}
-		<section class="tags table">
+		<section class="tags surface-box">
 			<TagTable rows={tagRows(book)} />
 		</section>
 
 		{#if book.summary}
-			<section class="summary"><p>{book.summary}</p></section>
+			<section class="summary wrap-any"><p>{book.summary}</p></section>
 		{/if}
 	{/if}
 
@@ -199,11 +199,6 @@
 </main>
 
 <style>
-	nav {
-		padding: 0.6rem 1rem 0;
-		padding-top: max(0.6rem, env(safe-area-inset-top));
-	}
-
 	/* 手机上封面和标题并排，标签和摘要占满宽度；宽屏上封面固定在左列。 */
 	main {
 		display: grid;
@@ -258,7 +253,6 @@
 		margin: 0 0 0.5rem;
 		font-size: 1.15rem;
 		line-height: 1.4;
-		overflow-wrap: anywhere;
 	}
 
 	@media (min-width: 720px) {
@@ -276,7 +270,6 @@
 
 	.locations {
 		margin-bottom: 0.6rem;
-		overflow-wrap: anywhere;
 	}
 
 	.actions {
@@ -284,19 +277,6 @@
 		flex-wrap: wrap;
 		gap: 0.5rem;
 		margin-top: 0.9rem;
-	}
-
-	.actions a,
-	.actions button,
-	.missing button {
-		padding: 0.5rem 0.9rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--surface);
-		color: inherit;
-		font: inherit;
-		text-decoration: none;
-		cursor: pointer;
 	}
 
 	.missing {
@@ -320,22 +300,6 @@
 		overflow-wrap: anywhere;
 	}
 
-	.missing button {
-		border-color: var(--danger);
-		color: var(--danger);
-	}
-
-	.missing button:disabled {
-		opacity: 0.6;
-		cursor: default;
-	}
-
-	.actions a.primary {
-		border-color: var(--accent);
-		background: var(--accent);
-		color: var(--on-accent);
-	}
-
 	.categories {
 		grid-area: categories;
 		min-width: 0;
@@ -346,16 +310,9 @@
 		min-width: 0;
 	}
 
-	.tags.table {
-		padding: 0.75rem;
-		border-radius: 9px;
-		background: var(--surface);
-	}
-
 	.summary {
 		grid-area: summary;
 		line-height: 1.7;
-		overflow-wrap: anywhere;
 	}
 
 	.pages {

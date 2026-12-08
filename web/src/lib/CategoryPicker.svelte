@@ -109,7 +109,7 @@
 </script>
 
 <div class="picker">
-	<button class="toggle" aria-expanded={open} onclick={() => (open = !open)}>
+	<button class="btn toggle" aria-expanded={open} onclick={() => (open = !open)}>
 		加入分类{#if current.length}（{current.length}）{/if}
 	</button>
 	{#if open}
@@ -122,17 +122,17 @@
 						disabled={pending.has(pendingKey(archive, category.id))}
 						onchange={() => toggle(category)}
 					/>
-					<span class="name">{category.name}</span>
-					<span class="count">{category.count}</span>
+					<span class="name wrap-any">{category.name}</span>
+					<span class="muted-sm">{category.count}</span>
 				</label>
 			{:else}
-				<p class="empty">还没有分类，在下面新建一个。</p>
+				<p class="empty muted-sm">还没有分类，在下面新建一个。</p>
 			{/each}
 			<form onsubmit={create}>
-				<input bind:value={name} placeholder="新分类名" maxlength="100" aria-label="新分类名" />
-				<button disabled={!name.trim() || creating}>新建并加入</button>
+				<input class="input-box" bind:value={name} placeholder="新分类名" maxlength="100" aria-label="新分类名" />
+				<button class="btn primary" disabled={!name.trim() || creating}>新建并加入</button>
 			</form>
-			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			{#if error}<p class="error note" role="alert">{error}</p>{/if}
 		</div>
 	{/if}
 </div>
@@ -145,13 +145,6 @@
 
 	.toggle {
 		justify-self: start;
-		padding: 0.5rem 0.9rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--surface);
-		color: inherit;
-		font: inherit;
-		cursor: pointer;
 	}
 
 	.toggle[aria-expanded='true'] {
@@ -184,17 +177,12 @@
 
 	.name {
 		flex: 1;
-		overflow-wrap: anywhere;
 	}
 
-	.count,
-	.empty {
-		color: var(--muted);
-		font-size: 0.85rem;
-	}
-
-	.empty {
+	.empty,
+	.note {
 		margin: 0.25rem 0.4rem;
+		font-size: 0.85rem;
 	}
 
 	form {
@@ -203,35 +191,14 @@
 		margin-top: 0.4rem;
 	}
 
-	form input {
+	form .input-box {
 		flex: 1;
-		min-width: 0;
-		padding: 0.45rem 0.6rem;
-		border: 1px solid var(--border);
 		border-radius: 5px;
 		background: var(--bg);
-		color: inherit;
-		font: inherit;
 	}
 
-	form button {
+	form .btn {
 		padding: 0.45rem 0.7rem;
-		border: 1px solid var(--accent);
 		border-radius: 5px;
-		background: var(--accent);
-		color: var(--on-accent);
-		font: inherit;
-		cursor: pointer;
-	}
-
-	form button:disabled {
-		opacity: 0.5;
-		cursor: default;
-	}
-
-	.error {
-		margin: 0.25rem 0.4rem;
-		color: var(--danger);
-		font-size: 0.85rem;
 	}
 </style>

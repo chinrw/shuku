@@ -31,6 +31,7 @@
 
 <div class="picker">
 	<select
+		class="input-box"
 		value={prefs.theme}
 		onchange={(event) => choose('theme', event.currentTarget.value)}
 		aria-label="配色"
@@ -42,7 +43,7 @@
 		{#each schemes as [scheme, key, label] (scheme)}
 			<label>
 				<span>{label}</span>
-				<select value={prefs[key]} onchange={(event) => choose(key, event.currentTarget.value)}>
+				<select class="input-box" value={prefs[key]} onchange={(event) => choose(key, event.currentTarget.value)}>
 					{@render options(scheme)}
 				</select>
 			</label>
@@ -73,11 +74,9 @@
 	}
 
 	select {
-		min-width: 0;
+		width: auto;
 		max-width: 100%;
 		padding: 0.3rem 0.5rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
 		background: var(--surface);
 		color: var(--fg);
 		font-size: 0.85rem;

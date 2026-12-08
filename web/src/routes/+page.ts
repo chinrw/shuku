@@ -21,6 +21,24 @@ import { savedTagStore } from '#lib/savedTags.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import type { PageLoad } from './$types';
 
+type ShellCache = {
+	categories: Category[];
+	newCount: number | null;
+	pinnedTags: string[] | null;
+	libraryName: string;
+};
+
+let shellCache: ShellCache | null = null;
+let lastHref: string | null = null;
+
+export function clearLibraryCache() {
+	shellCache = null;
+}
+
+export function updateCachedCategories(list: Category[]) {
+	if (shellCache) shellCache.categories = list;
+}
+
 export const load: PageLoad = async ({ fetch, url }) => {
 	// 列表从这一刻的搜索快照取，页面换上它时按这个时刻清理 finished.svelte.ts 里记的标记。
 	// 悬停预加载也会跑 load，所以不在这里清。
@@ -43,49 +61,63 @@ export const load: PageLoad = async ({ fetch, url }) => {
 		...(prefs.hideFinished ? (['unfinished'] as const) : [])
 	];
 	const group: 'series' | null = prefs.groupSeries && !prefs.ungroupForBatch ? 'series' : null;
-	// 分类按钮加载失败不影响列表，只是不显示这一排。
-	const shelves: Promise<Category[]> = categories(fetch).catch((error) => {
-		console.warn('加载分类失败', error);
-		return [];
-	});
-	// 收藏的标签加载失败不影响列表，只是筛选行上不显示它们。
+	// 停留在书库内翻页/筛选/搜索且前次全部壳层请求均成功时才复用缓存；跨路由进入或降级结果不缓存。
+	const onLibrary = typeof location === 'undefined' || location.pathname === '/';
+	const reuse = onLibrary && shellCache !== null && url.href !== lastHref;
+	lastHref = url.href;
+	if (!onLibrary) shellCache = null;
 	const pinnedMark = savedTagStore().mark();
-	const pinned: Promise<string[] | null> = savedTags(fetch).catch((error) => {
-		console.warn('加载收藏的标签失败', error);
-		return null;
-	});
-	// “新书”按钮上的本数是全库的，和当前搜索无关。取不到时按钮照样能点，只是不显示本数。
-	const newBooks: Promise<number | null> = search(fetch, {
-		q: '',
-		sort: 'title',
-		filters: ['new'],
-		limit: 1
-	}).then(
-		(result) => result.total,
-		(error) => {
-			console.warn('统计新书失败', error);
-			return null;
-		}
-	);
-	// 左上角的书库名，取不到时显示默认的“书库”。
-	const libraryName: Promise<string> = serverInfo(fetch).then(
-		(info) => info.name,
-		(error) => {
-			console.warn('读取服务器信息失败', error);
-			return '书库';
-		}
-	);
+	let shellOk = true;
+	const shellPromise: Promise<ShellCache> = reuse
+		? Promise.resolve(shellCache!)
+		: Promise.all([
+				// 分类按钮加载失败不影响列表，只是不显示这一排。
+				categories(fetch).catch((error) => {
+					shellOk = false;
+					console.warn('加载分类失败', error);
+					return [];
+				}),
+				// “新书”按钮上的本数是全库的，和当前搜索无关。取不到时按钮照样能点，只是不显示本数。
+				search(fetch, { q: '', sort: 'title', filters: ['new'], limit: 1 }).then(
+					(result) => result.total,
+					(error) => {
+						shellOk = false;
+						console.warn('统计新书失败', error);
+						return null;
+					}
+				),
+				// 收藏的标签加载失败不影响列表，只是筛选行上不显示它们。
+				savedTags(fetch).catch((error) => {
+					shellOk = false;
+					console.warn('加载收藏的标签失败', error);
+					return null;
+				}),
+				// 左上角的书库名，取不到时显示默认的“书库”。
+				serverInfo(fetch).then(
+					(info) => info.name,
+					(error) => {
+						shellOk = false;
+						console.warn('读取服务器信息失败', error);
+						return '书库';
+					}
+				)
+			]).then(([categoryList, newCount, pinnedTags, libraryName]) => {
+				const next = { categories: categoryList, newCount, pinnedTags, libraryName };
+				if (shellOk) shellCache = next;
+				return next;
+			});
 	// 最近阅读只在书库首页显示。它加载失败不影响列表，只是不显示这一栏。
 	const reading: Promise<ArchiveItem[]> =
 		q || tags.length > 0 || category !== null || filter !== null || page > 1
-		? Promise.resolve([])
-		: recent(fetch).catch((error) => {
-				console.warn('加载最近阅读失败', error);
-				return [];
-			});
+			? Promise.resolve([])
+			: recent(fetch).catch((error) => {
+					console.warn('加载最近阅读失败', error);
+					return [];
+				});
+	const base = { q, sort, order, category, filter, filters, tags, page, pageSize, group, fetchedAt };
 	try {
 		// 几个请求互不依赖，并行发出；语句写错或分类不存在时搜索返回 400。
-		const [result, categoryList, recentItems, newCount, pinnedTags, name] = await Promise.all([
+		const [result, shell, recentItems] = await Promise.all([
 			search(fetch, {
 				q,
 				sort,
@@ -97,55 +129,34 @@ export const load: PageLoad = async ({ fetch, url }) => {
 				offset: (page - 1) * pageSize,
 				limit: pageSize
 			}),
-			shelves,
-			reading,
-			newBooks,
-			pinned,
-			libraryName
+			shellPromise,
+			reading
 		]);
-		if (pinnedTags) savedTagStore().set(pinnedTags, pinnedMark);
+		if (!reuse && shell.pinnedTags) savedTagStore().set(shell.pinnedTags, pinnedMark);
 		return {
-			q,
-			sort,
-			order,
-			category,
-			filter,
-			filters,
-			tags,
-			page,
-			pageSize,
-			group,
+			...base,
 			result,
-			categories: categoryList,
-			newCount,
+			categories: shell.categories,
+			newCount: shell.newCount,
 			recent: recentItems,
-			libraryName: name,
-			queryError: null,
-			fetchedAt
+			libraryName: shell.libraryName,
+			queryError: null
 		};
 	} catch (error) {
-		// 搜索语句写错时留在列表页显示原因，方便直接改；其他错误交给错误页。
+		// 搜索语句写错时留在列表页显示原因，方便直接改；其他错误（含 401）清缓存并交给错误页。
 		if (error instanceof ApiError && error.status === 400) {
+			const shell = await shellPromise;
 			return {
-				q,
-				sort,
-				order,
-				category,
-				filter,
-				filters,
-				tags,
-				page,
-				pageSize,
-				group,
+				...base,
 				result: null,
-				categories: await shelves,
-				newCount: await newBooks,
+				categories: shell.categories,
+				newCount: shell.newCount,
 				recent: [],
-				libraryName: await libraryName,
-				queryError: error.message,
-				fetchedAt
+				libraryName: shell.libraryName,
+				queryError: error.message
 			};
 		}
+		shellCache = null;
 		throw error;
 	}
 };
