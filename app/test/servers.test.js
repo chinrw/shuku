@@ -215,3 +215,34 @@ test('属性 c91becd：fetchInfo 对 HTTP 错误不重试，对网络错误至�
 		}
 	});
 });
+
+test('属性 P1-6：显式绑定已删除或改址的服务器时，findServerByOrigin 与 rememberPage 拒绝回退到同源兄弟服务器', async () => {
+	await forall('P1-6-strict-binding', (rng) => ({
+		origin: `http://${rng.string(ALNUM, 3, 7)}:3002`,
+		otherOrigin: `http://other-${rng.string(ALNUM, 3, 6)}:3002`,
+		archiveId: rng.int(1, 50),
+		repinned: rng.bool()
+	}), ({ origin, otherOrigin, archiveId, repinned }) => {
+		const sibling = server({ id: 's2', name: '兄弟书库', url: origin, token: 'tok-sibling', lastUrl: `${origin}/a/2` });
+		const list = repinned
+			? [server({ id: 's1', name: '已改址书库', url: otherOrigin, token: 'tok-old', lastUrl: `${otherOrigin}/a/1` }), sibling]
+			: [sibling];
+		// 无显式绑定时仍可按软性 preferredId 回退到同源服务器。
+		assert.equal(findServerByOrigin(list, origin, 's1')?.id, 's2');
+		assert.equal(findServerByOrigin(list, origin, 's1', true), null);
+
+		const boundFrom = bindServerContext(`${origin}/a/${archiveId}`, 's1');
+		const explicitHashRes = rememberPage(list, boundFrom);
+		assert.equal(explicitHashRes.current, null);
+		assert.deepEqual(explicitHashRes.servers, list);
+
+		const strictRes = rememberPage(list, `${origin}/a/${archiveId}`, 's1', true);
+		assert.equal(strictRes.current, null);
+		assert.deepEqual(strictRes.servers, list);
+
+		// 即使回跳 URL 带着兄弟服务器 ID 在软参里，只要页面片段显式绑定 s1，仍必须拒绝归属 s2。
+		const conflictRes = rememberPage(list, boundFrom, 's2');
+		assert.equal(conflictRes.current, null);
+		assert.deepEqual(conflictRes.servers, list);
+	});
+});

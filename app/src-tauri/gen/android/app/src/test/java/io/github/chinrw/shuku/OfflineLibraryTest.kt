@@ -99,7 +99,8 @@ class OfflineLibraryTest {
                 assertEquals(4, server.requests.size)
                 val sameOrigin = server.origin.replaceFirst("http:", "HTTP:") + "/"
                 assertEquals(book, library.download("same-profile", "书库$i", sameOrigin, 1, fixture.token) { _, _ -> })
-                assertEquals(4, server.requests.size)
+                assertEquals(5, server.requests.size)
+                assertEquals(1, server.requests.count { it == "/api/archives/1/pages" })
             }
         }
         val offline = OfflineLibrary(files.root)
@@ -238,6 +239,39 @@ class OfflineLibraryTest {
                 }
                 assertTrue(other.requests.isEmpty())
             }
+        }
+    }
+
+    @Test fun preExistingAliasDirectoryIsCleanedUpOnCanonicalRedirect() {
+        val pxOld = bmp(3)
+        val pxCanonical = bmp(9)
+        var redirect = false
+        val library = OfflineLibrary(files.root)
+        Server { path, _ -> when (path) {
+            "/api/archives/5" -> if (redirect) {
+                Reply(307, "text/plain", byteArrayOf(), "/api/archives/99")
+            } else {
+                Reply(200, "application/json", """{"id":5,"title":"合并前","page_count":1}""".toByteArray())
+            }
+            "/api/archives/5/pages" -> Reply(200, "application/json", JSONObject().put("pages", JSONArray().put(
+                JSONObject().put("url", "/api/archives/5/pages/0?v=old").put("size", pxOld.size)
+            )).toString().toByteArray())
+            "/api/archives/5/pages/0?v=old" -> Reply(200, "image/bmp", pxOld)
+            "/api/archives/99" -> Reply(200, "application/json", """{"id":99,"title":"合并后","page_count":1}""".toByteArray())
+            "/api/archives/99/pages" -> Reply(200, "application/json", JSONObject().put("pages", JSONArray().put(
+                JSONObject().put("url", "/api/archives/99/pages/0?v=new").put("size", pxCanonical.size)
+            )).toString().toByteArray())
+            "/api/archives/99/pages/0?v=new" -> Reply(200, "image/bmp", pxCanonical)
+            else -> Reply(404, "text/plain", byteArrayOf())
+        } }.use { server ->
+            val oldBook = library.download("p", "测试", server.origin, 5, null) { _, _ -> }
+            assertEquals(5L, oldBook.archiveId)
+            redirect = true
+            val canonicalBook = library.download("p", "测试", server.origin, 5, null) { _, _ -> }
+            assertEquals(99L, canonicalBook.archiveId)
+            assertEquals("合并后", canonicalBook.title)
+            assertEquals(listOf(canonicalBook), library.books())
+            assertArrayEquals(pxCanonical, library.page(canonicalBook, 0).readBytes())
         }
     }
 }
