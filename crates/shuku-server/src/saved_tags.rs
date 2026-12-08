@@ -5,6 +5,7 @@ use crate::{App, Error, Result, ValidJson};
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 const KEY: &str = "saved_tags";
 /// 筛选行放不下太多，也免得设置表里的这一项无限增长。
@@ -49,24 +50,39 @@ async fn change(app: App, body: TagBody, saved: bool) -> Result<Json<Value>> {
     let tag = valid_tag(&body.tag)?;
     app.blocking(move |app| {
         let tags = app.write(|writer| {
-            let mut tags: Vec<String> = writer.setting(KEY)?.unwrap_or_default();
-            let present = tags.contains(&tag);
-            if saved && !present {
-                if tags.len() >= LIMIT {
-                    return Err(Error::bad_request(format!("最多收藏 {LIMIT} 个标签")));
-                }
-                tags.push(tag);
-            } else if !saved && present {
-                tags.retain(|other| *other != tag);
-            } else {
-                return Ok(tags);
+            let stored: Vec<String> = writer.setting(KEY)?.unwrap_or_default();
+            let (tags, changed) = apply_change(stored, tag, saved)?;
+            if changed {
+                writer.set_setting(KEY, &tags)?;
             }
-            writer.set_setting(KEY, &tags)?;
             Ok(tags)
         })?;
         Ok(Json(json!({ "tags": tags })))
     })
     .await
+}
+
+/// 按规范化键匹配增删与去重，写回时保留原收藏顺序，兼容旧格式收藏标签（如 `"artist : foo"`）。
+fn apply_change(stored: Vec<String>, tag: String, saved: bool) -> Result<(Vec<String>, bool)> {
+    let mut normalized = Vec::with_capacity(stored.len() + usize::from(saved));
+    let mut seen = HashSet::with_capacity(stored.len() + 1);
+    for raw in &stored {
+        let key = normalize_tag(raw);
+        if !key.is_empty() && seen.insert(key.clone()) {
+            normalized.push(key);
+        }
+    }
+    let present = seen.contains(&tag);
+    if saved && !present {
+        if normalized.len() >= LIMIT {
+            return Err(Error::bad_request(format!("最多收藏 {LIMIT} 个标签")));
+        }
+        normalized.push(tag);
+    } else if !saved && present {
+        normalized.retain(|other| *other != tag);
+    }
+    let changed = normalized != stored;
+    Ok((normalized, changed))
 }
 
 fn split_tag(raw: &str) -> (&str, &str) {
@@ -106,7 +122,7 @@ fn valid_tag(raw: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_tag;
+    use super::{LIMIT, apply_change, valid_tag};
 
     #[test]
     fn valid_tag_allows_trailing_colon_in_value_and_rejects_empty_value() {
@@ -116,5 +132,27 @@ mod tests {
         for bad in ["", "   ", ":", "artist:", "artist:   "] {
             assert!(valid_tag(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn legacy_saved_tags_dedup_and_delete_by_normalized_key() {
+        let stored = vec![
+            "genre:Action".into(),
+            " artist : Foo ".into(),
+            "artist:foo".into(),
+            "series:One".into(),
+        ];
+        let (after_remove, changed) =
+            apply_change(stored.clone(), valid_tag("artist:foo").unwrap(), false).unwrap();
+        assert!(changed);
+        assert_eq!(after_remove, vec!["genre:action", "series:one"]);
+
+        let (after_add, changed) =
+            apply_change(stored, valid_tag("artist:foo").unwrap(), true).unwrap();
+        assert!(changed);
+        assert_eq!(after_add, vec!["genre:action", "artist:foo", "series:one"]);
+
+        let full: Vec<String> = (0..LIMIT).map(|i| format!("t:{i}")).collect();
+        assert!(apply_change(full, "t:extra".into(), true).is_err());
     }
 }

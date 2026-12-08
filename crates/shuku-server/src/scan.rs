@@ -114,6 +114,12 @@ impl App {
                         tracing::warn!(%error, "无法读取内容目录中的条目");
                         self.tasks(|t| t.scan.issues.unreadable.push(issue(content, path, &error)));
                         unreadable.push(path.to_path_buf());
+                        // 子项读取失败（如不可搜索目录/DT_UNKNOWN）时同样保护其父散图书目录不被误标 missing。
+                        if let Some(parent) = path.parent()
+                            && parent != content
+                        {
+                            unreadable_folders.insert(parent.to_path_buf());
+                        }
                         report.failed += 1;
                     }
                     _ => return Err(error.into()),
@@ -711,5 +717,50 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(scanning.await.unwrap().unwrap().added, 65);
         assert_eq!(app.index().search(&Query::default()).unwrap().total, 65);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsearchable_folder_book_is_not_marked_missing_on_walkdir_child_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        let book_dir = config.content_dir.join("folder_book");
+        std::fs::create_dir_all(book_dir.join("sub")).unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 6))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(book_dir.join("1.png"), png.get_ref()).unwrap();
+
+        let app = App::open(config).await.unwrap();
+        assert_eq!(app.scan().await.unwrap().added, 1);
+        let id = app
+            .reader()
+            .unwrap()
+            .find_by_path("folder_book")
+            .unwrap()
+            .unwrap();
+
+        // 设为仅可读不可搜索（0o400）：WalkDir 能 readdir 但读子项元数据/类型报 EACCES。
+        std::fs::set_permissions(&book_dir, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let report = app.scan().await.unwrap();
+        std::fs::set_permissions(&book_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(report.failed > 0, "应记录子项不可读失败");
+        assert_eq!(
+            app.reader().unwrap().stats().unwrap().missing,
+            0,
+            "不可读散图书目录不得被标记为失踪"
+        );
+        assert!(!app.reader().unwrap().archive(id).unwrap().unwrap().missing);
     }
 }
