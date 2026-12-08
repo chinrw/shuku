@@ -69,21 +69,21 @@ async fn change(app: App, body: TagBody, saved: bool) -> Result<Json<Value>> {
     .await
 }
 
-fn split_tag(raw: &str) -> (String, String) {
+fn split_tag(raw: &str) -> (&str, &str) {
     let trimmed = raw.trim();
     match trimmed.split_once(':') {
-        Some((ns, val)) => (ns.trim().to_lowercase(), val.trim().to_lowercase()),
-        None => (String::new(), trimmed.to_lowercase()),
+        Some((ns, val)) => (ns.trim(), val.trim()),
+        None => ("", trimmed),
     }
 }
 
-/// 和 `edit::parse_tag` 一致地规范化标签：去首尾空白、去冒号两侧空白并转小写。
+/// 和 `edit::parse_tag` / `Tag::full_name` 一致地规范化标签：去冒号两侧空白后整串转小写。
 pub(crate) fn normalize_tag(raw: &str) -> String {
     let (ns, val) = split_tag(raw);
     if ns.is_empty() {
-        val
+        val.to_lowercase()
     } else {
-        format!("{ns}:{val}")
+        format!("{ns}:{val}").to_lowercase()
     }
 }
 
@@ -94,9 +94,9 @@ fn valid_tag(raw: &str) -> Result<String> {
         return Err(Error::bad_request("标签不能为空"));
     }
     let tag = if ns.is_empty() {
-        val
+        val.to_lowercase()
     } else {
-        format!("{ns}:{val}")
+        format!("{ns}:{val}").to_lowercase()
     };
     if tag.chars().count() > TAG_LIMIT {
         return Err(Error::bad_request(format!("标签最多 {TAG_LIMIT} 个字")));

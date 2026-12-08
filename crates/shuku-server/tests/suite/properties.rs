@@ -563,6 +563,15 @@ async fn check_tag_norm(rng: &mut prop::Rng) {
     for _ in 0..4 {
         picked.push(*rng.pick(&pool));
     }
+    let mut exp = std::collections::BTreeSet::new();
+    for raw in &picked {
+        let (ns, val) = raw.split_once(':').unwrap_or(("", raw));
+        exp.insert(format!(
+            "{}:{}",
+            ns.trim().to_lowercase(),
+            val.trim().to_lowercase()
+        ));
+    }
     let d = e
         .patch(
             &format!("/api/archives/{}", ids[0]),
@@ -572,14 +581,15 @@ async fn check_tag_norm(rng: &mut prop::Rng) {
     let mut keys = Vec::new();
     for g in d["tags"].as_array().unwrap() {
         let ns = g["namespace"].as_str().unwrap();
+        assert_eq!(ns, ns.trim());
         for v in g["values"].as_array().unwrap() {
             let s = v.as_str().unwrap();
             assert_eq!(s, s.trim());
-            keys.push(format!("{ns}:{}", s.to_lowercase()));
+            keys.push(format!("{}:{}", ns.to_lowercase(), s.to_lowercase()));
         }
     }
-    let uniq: std::collections::BTreeSet<_> = keys.iter().collect();
-    assert_eq!(uniq.len(), keys.len());
+    let uniq: std::collections::BTreeSet<_> = keys.iter().cloned().collect();
+    assert_eq!((keys.len(), uniq), (exp.len(), exp));
 }
 
 async fn check_concurrent_saved_tags() {

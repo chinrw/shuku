@@ -293,17 +293,18 @@ impl App {
 
     fn library_stats(&self) -> Result<(LibraryStats, u64, u64)> {
         let stamp = self.0.database.stamp()?;
+        let (db_bytes, wal_bytes) = self.0.database.storage_bytes()?;
         if let Some(c) = lock(&self.0.stats_cache).as_ref()
             && c.stamp == stamp
         {
-            return Ok((c.stats.clone(), stamp.db_bytes, stamp.wal_bytes));
+            return Ok((c.stats.clone(), db_bytes, wal_bytes));
         }
         let stats = self.reader()?.stats()?;
         *lock(&self.0.stats_cache) = Some(StatsCache {
             stamp,
             stats: stats.clone(),
         });
-        Ok((stats, stamp.db_bytes, stamp.wal_bytes))
+        Ok((stats, db_bytes, wal_bytes))
     }
 
     pub fn start_background_scan(&self) -> bool {

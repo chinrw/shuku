@@ -462,6 +462,31 @@ fn categories_and_metadata_queue_and_candidates() {
     assert_eq!(s.write(|w| w.clear_metadata_queue(None)).unwrap(), 1);
     assert!(s.metadata_queue_counts().unwrap().is_empty());
 
+    // 清空再入队分配更大的单调版本号，旧版本号条件出队不得误删新入队记录。
+    s.write(|w| w.queue_metadata(one, "ehentai")).unwrap();
+    let (qid, v1) = s.next_queued_metadata_entry("ehentai").unwrap().unwrap();
+    assert_eq!(qid, one);
+    s.write(|w| {
+        w.clear_metadata_queue(Some("ehentai"))?;
+        w.queue_metadata(one, "ehentai")
+    })
+    .unwrap();
+    let (_, v2) = s.next_queued_metadata_entry("ehentai").unwrap().unwrap();
+    assert!(v2 > v1);
+    assert!(
+        !s.write(|w| w.dequeue_metadata_version(one, "ehentai", v1))
+            .unwrap()
+    );
+    assert_eq!(
+        s.next_queued_metadata_entry("ehentai").unwrap(),
+        Some((one, v2))
+    );
+    assert!(
+        s.write(|w| w.dequeue_metadata_version(one, "ehentai", v2))
+            .unwrap()
+    );
+    assert!(s.metadata_queue_counts().unwrap().is_empty());
+
     s.write(|w| {
         w.save_metadata_candidate(one, "bangumi", r#"{"tags":[]}"#, 10)?;
         w.save_metadata_candidate(two, "anilist", "{}", 20)?;

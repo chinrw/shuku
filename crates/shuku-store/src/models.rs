@@ -277,14 +277,30 @@ pub struct Tag {
 }
 
 impl Tag {
-    /// 把去重键写入 `buf`，ASCII 路径零额外分配，非 ASCII 与 `str::to_lowercase` 完全一致。
+    /// 把去重键写入 `buf`：ASCII 路径零额外分配；非 ASCII 对完整 `"ns:val"` 一次性 `to_lowercase()`，
+    /// 保持希腊词尾 `Σ`（如 `ΑΣ:A` → `ασ:a`）等上下文大小写折叠与旧库及搜索一致。
     pub(crate) fn write_full_name(&self, buf: &mut String) {
         buf.clear();
+        if self.namespace.is_ascii() && self.value.is_ascii() {
+            buf.reserve(self.namespace.len() + self.value.len() + 1);
+            if !self.namespace.is_empty() {
+                for b in self.namespace.bytes() {
+                    buf.push(b.to_ascii_lowercase() as char);
+                }
+                buf.push(':');
+            }
+            for b in self.value.bytes() {
+                buf.push(b.to_ascii_lowercase() as char);
+            }
+            return;
+        }
         if !self.namespace.is_empty() {
-            push_lower(buf, &self.namespace);
+            buf.push_str(&self.namespace);
             buf.push(':');
         }
-        push_lower(buf, &self.value);
+        buf.push_str(&self.value);
+        let lower = buf.to_lowercase();
+        *buf = lower;
     }
 
     /// 标签表的去重键，包括命名空间，统一转为小写。
@@ -295,14 +311,23 @@ impl Tag {
     }
 }
 
-fn push_lower(buf: &mut String, s: &str) {
-    if s.is_ascii() {
-        buf.reserve(s.len());
-        for b in s.bytes() {
-            buf.push(b.to_ascii_lowercase() as char);
-        }
-    } else {
-        buf.push_str(&s.to_lowercase());
+#[cfg(test)]
+mod tests {
+    use super::Tag;
+
+    #[test]
+    fn full_name_matches_whole_string_unicode_lowercase() {
+        let tag = Tag {
+            namespace: "ΑΣ".into(),
+            value: "A".into(),
+        };
+        assert_eq!(tag.full_name(), "ΑΣ:A".to_lowercase());
+        assert_eq!(tag.full_name(), "ασ:a");
+        let bare = Tag {
+            namespace: String::new(),
+            value: "ΧΑΟΣ".into(),
+        };
+        assert_eq!(bare.full_name(), "χαος");
     }
 }
 

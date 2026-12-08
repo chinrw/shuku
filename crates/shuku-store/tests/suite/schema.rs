@@ -96,6 +96,7 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
         "lrr_pending",
         "metadata_candidate",
         "metadata_queue",
+        "metadata_queue_seq",
         "page_list",
         "progress",
         "series",
@@ -236,9 +237,30 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
     let p16 = dir.path().join("v16.sqlite");
     let conn = Connection::open(&p16).unwrap();
     apply_up_to(&conn, 16);
+    // 在 v16 旧库里插入 0 页归档的非法进度与超页数进度，验证迁移 017 自动清理/钳制。
+    conn.execute(
+        "INSERT INTO archive (id,path,title,summary,page_count,file_size,mtime,quick_hash,date_added,is_new)
+         VALUES (1,'empty.cbz','空','',0,10,1,'q1',1,0),(2,'short.cbz','短','',3,10,1,'q2',1,0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO progress (archive_id,page,client_time,updated_at,finished)
+         VALUES (1,0,10,10,1),(2,9,20,20,0)",
+        [],
+    )
+    .unwrap();
     drop(conn);
     let upgraded = open_connection(&p16).unwrap();
     assert_eq!(pragma_i64(&upgraded, "user_version"), 17);
+    let repaired: Vec<(i64, u32, i64)> = upgraded
+        .prepare("SELECT archive_id, page, finished FROM progress ORDER BY archive_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(repaired, [(2, 2, 1)]);
     let cases = [
         (
             "SELECT id FROM archive WHERE content_hash IS NULL AND id>0 ORDER BY id LIMIT 10",
@@ -258,7 +280,7 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
         ),
         (
             "SELECT category_id FROM category_archive WHERE archive_id=1 ORDER BY category_id",
-            "category_archive_by_archive",
+            "category_archive_archive",
         ),
         (
             "SELECT 1 FROM tankoubon_tag WHERE tag_id=1",

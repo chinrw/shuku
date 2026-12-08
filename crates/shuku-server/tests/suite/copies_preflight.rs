@@ -312,9 +312,10 @@ async fn preflight_multiset_coverage_and_validation() {
     )
     .unwrap();
     assert!(e2.app.scan().await.is_err());
-    assert_eq!(
-        check_dup(&e2, &[A]).await["coverage"]["reason"],
-        "scan_failed"
+    chk!(
+        check_dup(&e2, &[A]).await;
+        "status" => "unknown",
+        "coverage.reason" => "scan_failed"
     );
 
     // 坏页不建指纹索引 & 消失命中报告 changed
