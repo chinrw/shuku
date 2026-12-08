@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use shuku_index::{ArchiveRecord, Index, Query, Sort, Term};
+use shuku_index::{ArchiveRecord, Comparison, DenseArchive, Index, Query, Sort, Term};
 
 const SEED: u64 = 0x5348_554b_5501;
 const ARCHIVES: usize = 300_000;
@@ -248,14 +248,15 @@ fn main() {
         ms(medians[medians.len() - 1]),
     );
 
-    // 补全要逐个比较全部标签名，耗时只和标签数有关，取能匹配上万个标签的前缀 a 和几乎不匹配的 zz，后者要比较全部标签名。
+    // 补全对比热门前缀 "a" 与无命中前缀 "zz"。
     for prefix in ["a", "zz"] {
         let (median, max) = time(|| {
             black_box(index.suggest_tags(prefix, 10));
         });
         println!(
-            "标签补全 {prefix:?} 前 10 个：中位数 {} ms，最慢 {} ms",
+            "标签补全 {prefix:?} 前 10 个：中位数 {} ms ({:.2} µs)，最慢 {} ms",
             ms(median),
+            median.as_secs_f64() * 1e6,
             ms(max),
         );
     }
@@ -271,47 +272,153 @@ fn main() {
         ms(median),
         ms(max),
     );
+
+    // 补充观测：Term::Pages 二分、冷命名空间排序、零拷贝 build_from_dense。
+    for (label, cmp) in [
+        ("页数精确 pages:=100", Comparison::Equal(100)),
+        ("页数尾部 pages:>350", Comparison::Greater(350)),
+    ] {
+        let q = Query {
+            include: vec![Term::Pages(cmp)],
+            limit: PAGE,
+            ..Query::default()
+        };
+        let total = index.search(&q).unwrap().total;
+        let (median, max) = time(|| {
+            black_box(index.search(&q).unwrap());
+        });
+        println!(
+            "{label} ({total} 本)：中位数 {} ms，最慢 {} ms",
+            ms(median),
+            ms(max)
+        );
+    }
+
+    let ns_query = Query {
+        sort: Sort::Namespace("artist".into()),
+        limit: PAGE,
+        ..Query::default()
+    };
+    let ns_cold = Instant::now();
+    black_box(index.search(&ns_query).unwrap());
+    let ns_cold = ns_cold.elapsed();
+    let (ns_warm, _) = time(|| {
+        black_box(index.search(&ns_query).unwrap());
+    });
+    println!(
+        "命名空间排序 sort=ns:artist：冷构建 {} ms，热查询 {} ms",
+        ms(ns_cold),
+        ms(ns_warm)
+    );
+
+    drop(index);
+    let dataset = generate_dense();
+    let dense_views: Vec<DenseArchive<'_>> = (0..ARCHIVES)
+        .map(|i| DenseArchive {
+            id: i as i64 + 1,
+            title: &dataset.titles[i],
+            date_added: dataset.meta[i].0,
+            tags: &dataset.tags[i],
+            page_count: dataset.meta[i].1,
+            is_new: dataset.meta[i].2,
+            series: None,
+        })
+        .collect();
+    let dense_started = Instant::now();
+    let dense_index = Index::build_from_dense(&dataset.vocab, &dense_views).unwrap();
+    let dense_build = dense_started.elapsed();
+    black_box(&dense_index);
+    println!(
+        "零拷贝 build_from_dense 构建索引：{:.3} s",
+        dense_build.as_secs_f64()
+    );
 }
 
 /// 返回生成的归档，以及其中实际出现的不同标签数。
 fn generate() -> (Vec<ArchiveRecord>, usize) {
-    let mut rng = StdRng::seed_from_u64(SEED);
-    let zipf = Zipf::new(ZIPF_TAGS, ZIPF_EXPONENT);
-    let names: Vec<String> = (0..ZIPF_TAGS).map(tag_name).collect();
-    let mut used = vec![false; ZIPF_TAGS];
-    let mut used_languages = [false; LANGUAGES.len()];
-
+    let dataset = generate_dense();
+    let mut used = vec![false; dataset.vocab.len()];
     let records = (0..ARCHIVES)
         .map(|i| {
-            let language = pick_language(&mut rng);
-            used_languages[language] = true;
-            let mut ranks = Vec::with_capacity(ZIPF_TAGS_PER_ARCHIVE);
-            while ranks.len() < ZIPF_TAGS_PER_ARCHIVE {
-                let rank = zipf.sample(&mut rng);
-                if !ranks.contains(&rank) {
-                    ranks.push(rank);
-                }
-            }
-            let mut tags = vec![LANGUAGES[language].0.to_string()];
-            for &rank in &ranks {
-                used[rank] = true;
-                tags.push(names[rank].clone());
-            }
+            let tags = dataset.tags[i]
+                .iter()
+                .map(|&tid| {
+                    used[tid as usize] = true;
+                    dataset.vocab[tid as usize].clone()
+                })
+                .collect();
             ArchiveRecord {
                 id: i as i64 + 1,
-                title: title(&mut rng, language),
-                // 约 6 年内随机的加入时间，大致对应真实书库的跨度。
-                date_added: 1_600_000_000 + rng.random_range(0..200_000_000),
+                title: dataset.titles[i].clone(),
+                date_added: dataset.meta[i].0,
                 tags,
-                page_count: rng.random_range(8..400),
-                is_new: rng.random_bool(0.3),
+                page_count: dataset.meta[i].1,
+                is_new: dataset.meta[i].2,
                 series: None,
             }
         })
         .collect();
-    let distinct =
-        used.iter().filter(|&&u| u).count() + used_languages.iter().filter(|&&u| u).count();
-    (records, distinct)
+    (records, used.into_iter().filter(|&u| u).count())
+}
+
+struct DenseDataset {
+    vocab: Vec<String>,
+    titles: Vec<String>,
+    tags: Vec<Vec<u32>>,
+    meta: Vec<(i64, u32, bool)>,
+}
+
+/// 生成与 `generate` 相同分布的共享词表视图，模拟 `shuku-store::Library` 的有序标签词表。
+fn generate_dense() -> DenseDataset {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let zipf = Zipf::new(ZIPF_TAGS, ZIPF_EXPONENT);
+    let mut vocab: Vec<String> = LANGUAGES
+        .iter()
+        .map(|(l, _)| (*l).to_string())
+        .chain((0..ZIPF_TAGS).map(tag_name))
+        .collect();
+    // 模拟 `Library::tags`：已按小写字典序排好，并记录原位置到排序后位置的映射。
+    let mut order: Vec<usize> = (0..vocab.len()).collect();
+    order.sort_unstable_by(|&a, &b| vocab[a].cmp(&vocab[b]));
+    let mut remap = vec![0u32; vocab.len()];
+    let mut sorted_vocab = Vec::with_capacity(vocab.len());
+    for (new_id, old_id) in order.into_iter().enumerate() {
+        remap[old_id] = new_id as u32;
+        sorted_vocab.push(std::mem::take(&mut vocab[old_id]));
+    }
+
+    let mut titles = Vec::with_capacity(ARCHIVES);
+    let mut tags = Vec::with_capacity(ARCHIVES);
+    let mut meta = Vec::with_capacity(ARCHIVES);
+    for _ in 0..ARCHIVES {
+        let language = pick_language(&mut rng);
+        let mut ranks = Vec::with_capacity(ZIPF_TAGS_PER_ARCHIVE);
+        while ranks.len() < ZIPF_TAGS_PER_ARCHIVE {
+            let rank = zipf.sample(&mut rng);
+            if !ranks.contains(&rank) {
+                ranks.push(rank);
+            }
+        }
+        let mut ids = Vec::with_capacity(1 + ZIPF_TAGS_PER_ARCHIVE);
+        ids.push(remap[language]);
+        for rank in ranks {
+            ids.push(remap[LANGUAGES.len() + rank]);
+        }
+        ids.sort_unstable();
+        titles.push(title(&mut rng, language));
+        tags.push(ids);
+        meta.push((
+            1_600_000_000 + rng.random_range(0..200_000_000),
+            rng.random_range(8..400),
+            rng.random_bool(0.3),
+        ));
+    }
+    DenseDataset {
+        vocab: sorted_vocab,
+        titles,
+        tags,
+        meta,
+    }
 }
 
 fn pick_language(rng: &mut StdRng) -> usize {

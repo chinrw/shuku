@@ -67,7 +67,9 @@ impl Piece {
 /// 通配符规则优先于精确标记：单个末尾 `*`/`%` 转为前缀；其他位置的
 /// 通配符把词条切成几段，每段按子串匹配，并标记为已降级。
 /// `pages:`、`read:` 后面跟 `>`、`<`、`>=`、`<=`、`=` 或不带运算符的非负整数是数值条件；
-/// `!=`、带正负号的数和其他命名空间的比较运算不支持。
+/// `!=`、带正负号的数和未加引号的其他命名空间整数比较不支持。
+/// 值或命名空间内使用反斜杠转义（如 `other:\<3`、`pages:\>20`）或用引号包裹非 `pages`/`read`
+/// 标签（如 `"other:<3"`、`"artist:=LOVE"`）时按普通标签匹配。
 pub fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
     let mut parsed = ParsedQuery {
         query: Query::default(),
@@ -127,26 +129,55 @@ fn text(pieces: &[Piece]) -> String {
     pieces.iter().map(|piece| piece.ch).collect()
 }
 
-/// `pages:>20`、`read:0` 这类数值条件按原文判断，转义不影响它。
-fn numeric_condition(text: &str) -> Numeric {
-    let Some((namespace, value)) = text.split_once(':') else {
+fn eq_ignore_ascii_case(pieces: &[Piece], expected: &str) -> bool {
+    pieces.len() == expected.len()
+        && pieces
+            .iter()
+            .zip(expected.bytes())
+            .all(|(p, b)| p.ch.is_ascii() && (p.ch as u8).eq_ignore_ascii_case(&b))
+}
+
+fn starts_with_ascii(pieces: &[Piece], prefix: &str) -> bool {
+    pieces.len() >= prefix.len()
+        && pieces
+            .iter()
+            .zip(prefix.bytes())
+            .all(|(p, b)| p.ch == b as char)
+}
+
+/// 判断词条是否为 `pages:`/`read:` 数值条件或不支持的数值条件。
+/// 命名空间或值内含反斜杠转义时按字面标签处理，保证任意合法标签均可精确检索（INV-I6）。
+fn numeric_condition(pieces: &[Piece], quoted: bool) -> Numeric {
+    let Some(colon) = pieces.iter().position(|piece| piece.ch == ':') else {
         return Numeric::No;
     };
-    let value = value.trim_start();
+    let namespace = &pieces[..colon];
+    let raw_value = &pieces[colon + 1..];
+    let start = raw_value
+        .iter()
+        .position(|piece| !(!piece.escaped && piece.ch.is_whitespace()))
+        .unwrap_or(raw_value.len());
+    let value = &raw_value[start..];
+    if namespace.iter().any(|p| p.escaped) || value.iter().any(|p| p.escaped) {
+        return Numeric::No;
+    }
+
+    let pages = eq_ignore_ascii_case(namespace, "pages");
+    let read = !pages && eq_ignore_ascii_case(namespace, "read");
     let operator = ["!=", ">=", "<=", ">", "<", "="]
         .into_iter()
-        .find(|operator| value.starts_with(operator));
-    let digits = &value[operator.map_or(0, str::len)..];
-    let pages = namespace.eq_ignore_ascii_case("pages");
-    if !pages && !namespace.eq_ignore_ascii_case("read") {
-        return if operator.is_some() {
+        .find(|operator| starts_with_ascii(value, operator));
+    let digits = text(&value[operator.map_or(0, str::len)..]);
+    let unsigned = digits.trim_start_matches(['+', '-']);
+    let integer = !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit());
+
+    if !pages && !read {
+        return if !quoted && operator.is_some() && integer {
             Numeric::Unsupported
         } else {
             Numeric::No
         };
     }
-    let unsigned = digits.trim_start_matches(['+', '-']);
-    let integer = !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit());
     if !integer {
         // `pages:color` 这类值是普通标签；带了运算符却不是整数的写错了。
         return if operator.is_some() {
@@ -199,14 +230,15 @@ fn parse_term(raw: &str, parsed: &mut ParsedQuery) -> Result<(), ParseError> {
         }
         _ => false,
     };
-    if pieces.len() >= 2 && pieces[0].is('"') && pieces[pieces.len() - 1].is('"') {
+    let quoted = pieces.len() >= 2 && pieces[0].is('"') && pieces[pieces.len() - 1].is('"');
+    if quoted {
         exact = true;
         pieces = trim(&pieces[1..pieces.len() - 1]);
     }
     if pieces.is_empty() || pieces.iter().any(|piece| piece.is('"')) {
         return Err(ParseError::InvalidTerm(raw.into()));
     }
-    match numeric_condition(&text(pieces)) {
+    match numeric_condition(pieces, quoted) {
         Numeric::No => {}
         Numeric::Unsupported => {
             return Err(ParseError::UnsupportedNumericCondition(raw.into()));
