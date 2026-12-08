@@ -81,7 +81,6 @@
 		try {
 			const { id } = await createCategory(trimmed);
 			await setCategoryMember(id, target, true);
-			setMember(target, id, true);
 			if (stale(target)) return;
 			// 先放进本地列表，取列表失败时新分类也在，再输入同名不会重复新建。
 			// 等待期间别的勾选触发的刷新可能已经取到了它，按 ID 去重。

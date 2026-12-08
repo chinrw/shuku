@@ -10,6 +10,12 @@ import {
 	type Filter
 } from '#lib/api.ts';
 import {
+	clearLibraryCache,
+	currentLibraryShellGeneration,
+	getLibraryShell,
+	setLibraryShell
+} from '#lib/libraryCache.ts';
+import {
 	parseCategory,
 	parseFilter,
 	parseOrder,
@@ -21,23 +27,14 @@ import { savedTagStore } from '#lib/savedTags.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import type { PageLoad } from './$types';
 
-type ShellCache = {
+type ShellView = {
 	categories: Category[];
 	newCount: number | null;
 	pinnedTags: string[] | null;
 	libraryName: string;
 };
 
-let shellCache: ShellCache | null = null;
 let lastHref: string | null = null;
-
-export function clearLibraryCache() {
-	shellCache = null;
-}
-
-export function updateCachedCategories(list: Category[]) {
-	if (shellCache) shellCache.categories = list;
-}
 
 export const load: PageLoad = async ({ fetch, url }) => {
 	// 列表从这一刻的搜索快照取，页面换上它时按这个时刻清理 finished.svelte.ts 里记的标记。
@@ -61,15 +58,16 @@ export const load: PageLoad = async ({ fetch, url }) => {
 		...(prefs.hideFinished ? (['unfinished'] as const) : [])
 	];
 	const group: 'series' | null = prefs.groupSeries && !prefs.ungroupForBatch ? 'series' : null;
-	// 停留在书库内翻页/筛选/搜索且前次全部壳层请求均成功时才复用缓存；跨路由进入或降级结果不缓存。
-	const onLibrary = typeof location === 'undefined' || location.pathname === '/';
-	const reuse = onLibrary && shellCache !== null && url.href !== lastHref;
+	// 停留在书库内翻页/筛选/搜索且前次全部壳层请求与主搜索均成功时才复用/写入缓存；跨路由进入或降级结果不缓存。
+	const fromPathname = typeof location === 'undefined' ? '/' : location.pathname;
+	const cached = getLibraryShell(fromPathname);
+	const gen = currentLibraryShellGeneration();
+	const reuse = cached !== null && url.href !== lastHref;
 	lastHref = url.href;
-	if (!onLibrary) shellCache = null;
 	const pinnedMark = savedTagStore().mark();
 	let shellOk = true;
-	const shellPromise: Promise<ShellCache> = reuse
-		? Promise.resolve(shellCache!)
+	const shellPromise: Promise<ShellView> = reuse
+		? Promise.resolve(cached)
 		: Promise.all([
 				// 分类按钮加载失败不影响列表，只是不显示这一排。
 				categories(fetch).catch((error) => {
@@ -101,11 +99,12 @@ export const load: PageLoad = async ({ fetch, url }) => {
 						return '书库';
 					}
 				)
-			]).then(([categoryList, newCount, pinnedTags, libraryName]) => {
-				const next = { categories: categoryList, newCount, pinnedTags, libraryName };
-				if (shellOk) shellCache = next;
-				return next;
-			});
+			]).then(([categoryList, newCount, pinnedTags, libraryName]) => ({
+				categories: categoryList,
+				newCount,
+				pinnedTags,
+				libraryName
+			}));
 	// 最近阅读只在书库首页显示。它加载失败不影响列表，只是不显示这一栏。
 	const reading: Promise<ArchiveItem[]> =
 		q || tags.length > 0 || category !== null || filter !== null || page > 1
@@ -132,7 +131,17 @@ export const load: PageLoad = async ({ fetch, url }) => {
 			shellPromise,
 			reading
 		]);
-		if (!reuse && shell.pinnedTags) savedTagStore().set(shell.pinnedTags, pinnedMark);
+		if (!reuse) {
+			if (shellOk && shell.newCount !== null && shell.pinnedTags !== null) {
+				setLibraryShell(gen, {
+					categories: shell.categories,
+					newCount: shell.newCount,
+					pinnedTags: shell.pinnedTags,
+					libraryName: shell.libraryName
+				});
+			}
+			if (shell.pinnedTags) savedTagStore().set(shell.pinnedTags, pinnedMark);
+		}
 		return {
 			...base,
 			result,
@@ -156,7 +165,7 @@ export const load: PageLoad = async ({ fetch, url }) => {
 				queryError: error.message
 			};
 		}
-		shellCache = null;
+		clearLibraryCache();
 		throw error;
 	}
 };
