@@ -28,7 +28,7 @@ export class ProgressReporter {
 	) {}
 
 	turn(page: number, now = Date.now()) {
-		const time = Math.max(now, this.#lastTime);
+		const time = Math.max(now, this.#lastTime + 1);
 		this.#lastTime = time;
 		this.#pending = { page, client_time: time };
 		if (page === this.lastPage) this.#lastPageTime = time;
@@ -44,9 +44,9 @@ export class ProgressReporter {
 		this.#pending = null;
 		const visit = this.#lastPageTime;
 		if (visit !== undefined && progress.page !== this.lastPage) progress.last_page_time = visit;
-		const sending = this.send(this.id, progress, { keepalive }).then(() => {
-			// 旧回复不能清掉另一批翻页刚记下的末页；失败时下次翻页仍带上它。
-			if (this.#lastPageTime === visit) this.#lastPageTime = undefined;
+		const sending = this.send(this.id, progress, { keepalive }).then((result) => {
+			// 只有服务端明确接受（accepted）本次上报才清除待补报末页；旧回复不能清掉新记下的末页。
+			if (result?.accepted && this.#lastPageTime === visit) this.#lastPageTime = undefined;
 		});
 		this.#sending.add(sending);
 		try {

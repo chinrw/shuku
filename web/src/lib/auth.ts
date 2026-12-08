@@ -1,6 +1,7 @@
 // 设备令牌和登录，接口见 docs/api.md 的“认证”一节。
 import { OFFLINE_CACHES } from '../service-worker/routes';
 import { ApiError } from './api';
+import { clearLibraryCache } from './libraryCache';
 
 export interface Device {
 	id: number;
@@ -20,51 +21,58 @@ export interface DeviceToken extends Device {
 	last_used_at: number | null;
 }
 
-/** 通知指定 Service Worker 执行 `'forget'` 并通过 MessageChannel 等待其清理完成。 */
-async function notifyWorker(worker: Pick<ServiceWorker, 'postMessage'>): Promise<void> {
+type ForgetAck = 'ok' | 'failed' | 'timeout';
+
+/** 通知指定 Service Worker 执行 `'forget'` 并通过 MessageChannel 区分成功/失败/超时。 */
+async function notifyWorker(worker: Pick<ServiceWorker, 'postMessage'>): Promise<ForgetAck> {
 	if (typeof MessageChannel === 'undefined') {
-		worker.postMessage('forget');
-		return;
+		try {
+			worker.postMessage('forget');
+		} catch {
+			return 'failed';
+		}
+		return 'timeout';
 	}
-	await new Promise<void>((resolve) => {
+	return new Promise<ForgetAck>((resolve) => {
 		const channel = new MessageChannel();
 		const timer = setTimeout(() => {
 			channel.port1.close();
-			resolve();
+			resolve('timeout');
 		}, 200);
-		channel.port1.onmessage = () => {
+		channel.port1.onmessage = (event: MessageEvent) => {
 			clearTimeout(timer);
 			channel.port1.close();
-			resolve();
+			resolve(event.data?.ok === true ? 'ok' : 'failed');
 		};
 		try {
 			worker.postMessage('forget', [channel.port2]);
 		} catch {
 			clearTimeout(timer);
 			channel.port1.close();
-			worker.postMessage('forget');
-			resolve();
+			resolve('failed');
 		}
 	});
 }
 
 /**
- * 清理这台设备上离线缓存的书库数据：
- * - 受 Service Worker 接管时通过消息通知其递增代次并清空缓存（等待其回执）；
- * - 未受接管时（例如 Shift-Reload 绕过 SW）先等待已激活 SW 处理 `'forget'`，避免其他标签页
- *   在途写入抢先重建缓存，再直接删除 `pages-v1`/`thumbnails-v1`/`api-v1` 兜底。
+ * 清理这台设备上离线缓存的书库数据与内存壳层缓存：
+ * - 有活跃 Service Worker（含 controller 或 Shift-Reload 下的 `reg.active`）且回执 `{ ok: true }` 时，
+ *   由 Worker 统一完成清理并维护其 `#sizes` 索引，避免页面侧越权 `caches.delete` 破坏其他标签页新写入的索引；
+ * - 仅在无活跃 Worker，或 Worker 清理失败/超时时，由页面侧直接删除 `pages-v1`/`thumbnails-v1`/`api-v1` 兜底。
  */
 export async function forgetOfflineData(): Promise<void> {
+	clearLibraryCache();
 	const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
-	if (sw?.controller) {
-		await notifyWorker(sw.controller);
-		return;
-	}
-	if (sw?.getRegistration) {
-		await sw
+	let worker: Pick<ServiceWorker, 'postMessage'> | null | undefined = sw?.controller;
+	if (!worker && sw?.getRegistration) {
+		worker = await sw
 			.getRegistration()
-			.then((reg) => (reg?.active ? notifyWorker(reg.active) : undefined))
-			.catch(() => {});
+			.then((reg) => reg?.active ?? null)
+			.catch(() => null);
+	}
+	if (worker) {
+		const ack = await notifyWorker(worker);
+		if (ack === 'ok') return;
 	}
 	if (typeof caches !== 'undefined') {
 		await Promise.all(OFFLINE_CACHES.map((name) => caches.delete(name).catch(() => {})));
@@ -102,7 +110,8 @@ export const login = (token: string) =>
 	call<{ device: Device }>('/api/auth/session', json('POST', { token }));
 export async function logout(): Promise<void> {
 	await call<void>('/api/auth/session', { method: 'DELETE' });
-	// 受 SW 接管时 DELETE 已在 SW 内等待 forget() 完成；绕过 SW 时需由页面直接清理缓存。
+	clearLibraryCache();
+	// 受 SW 接管时 DELETE 已在 SW 内等待 forget() 完成；绕过 SW 时需由页面通知活跃 SW 或直接清理缓存。
 	if (typeof navigator === 'undefined' || !navigator.serviceWorker?.controller) {
 		await forgetOfflineData();
 	}

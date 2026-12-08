@@ -1,8 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { OFFLINE_CACHES } from '../service-worker/routes';
+import { OFFLINE_CACHES, OFFLINE_HEADER } from '../service-worker/routes';
 import type { LogEntry } from './admin';
-import { archive } from './api';
+import { archive, setCategoryMember } from './api';
 import { forgetOfflineData, logout } from './auth';
+import {
+	clearLibraryCache,
+	currentLibraryShellGeneration,
+	getLibraryShell,
+	setLibraryShell,
+	updateCachedCategories,
+	type LibraryShell
+} from './libraryCache';
 import { libraryHref, parseCategory, parseFilter, parseOrder, parsePage, parseSort } from './libraryUrl';
 import { parseId } from './load';
 import { appendLogs, LOG_LIMIT } from './logBuffer';
@@ -22,28 +30,59 @@ import { WheelTurner } from './wheelTurn';
 import { MAX_ZOOM, NO_ZOOM, panBy, zoomAt } from './zoom';
 
 afterEach(() => {
+	clearLibraryCache();
 	forgetMembers();
 	pending.clear();
+	vi.useRealTimers();
 	vi.unstubAllGlobals();
 });
 
-describe('SW-2b: auth cache purge when controller is null (Shift-Reload)', () => {
-	it('waits for active SW forget ack via MessageChannel before deleting offline caches on logout without controller', async () => {
-		const order: string[] = [];
+describe('P0#1 & P1#8: libraryCache generation guard and auth logout clearing', () => {
+	const shell: LibraryShell = {
+		categories: [],
+		newCount: 3,
+		pinnedTags: ['artist:a'],
+		libraryName: '书库'
+	};
+
+	it('reuses shell only on / navigation, rejects stale writes after clearLibraryCache, and clears on logout', async () => {
+		const gen = currentLibraryShellGeneration();
+		setLibraryShell(gen, shell);
+		expect(getLibraryShell('/')).toEqual(shell);
+
+		const updatedCat = [{ id: 1, name: '收藏', pinned: true, dynamic: false, count: 2, bookmark: true, duplicates: false }];
+		updateCachedCategories(updatedCat);
+		expect(getLibraryShell('/')?.categories).toEqual(updatedCat);
+
+		// 跨路由进入清空缓存但不推进代次，确保紧接着的同代 load 仍可写入新缓存。
+		const nextGen = currentLibraryShellGeneration();
+		expect(getLibraryShell('/a/1')).toBeNull();
+		setLibraryShell(nextGen, shell);
+		expect(getLibraryShell('/')).toEqual(shell);
+
+		// clearLibraryCache 推进代次后，旧代次的晚到响应绝不回填。
+		const staleGen = currentLibraryShellGeneration();
+		clearLibraryCache();
+		setLibraryShell(staleGen, shell);
+		expect(getLibraryShell('/')).toBeNull();
+
+		// 登出即使在有 SW controller 接管时也必须清空 libraryCache。
+		setLibraryShell(currentLibraryShellGeneration(), shell);
+		vi.stubGlobal('navigator', { serviceWorker: { controller: { postMessage: vi.fn() } } });
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
+		await logout();
+		expect(getLibraryShell('/')).toBeNull();
+	});
+});
+
+describe('SW-2b & P1#2: auth cache purge protocol (ok / failed / timeout / no-worker)', () => {
+	it('avoids direct caches.delete when active SW acknowledges { ok: true } under Shift-Reload', async () => {
 		const swGate = Promise.withResolvers<void>();
 		const activePost = vi.fn((msg: unknown, ports?: MessagePort[]) => {
-			order.push(`sw:${String(msg)}`);
-			void swGate.promise.then(() => {
-				order.push('sw:done');
-				ports?.[0]?.postMessage('done');
-			});
+			if (msg === 'forget') void swGate.promise.then(() => ports?.[0]?.postMessage({ ok: true }));
 		});
-		vi.stubGlobal('caches', {
-			delete: vi.fn(async (name: string) => {
-				order.push(`delete:${name}`);
-				return true;
-			})
-		});
+		const cacheDelete = vi.fn();
+		vi.stubGlobal('caches', { delete: cacheDelete });
 		vi.stubGlobal('navigator', {
 			serviceWorker: {
 				controller: null,
@@ -53,9 +92,7 @@ describe('SW-2b: auth cache purge when controller is null (Shift-Reload)', () =>
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
 
 		let done = false;
-		const loggingOut = logout().then(() => {
-			done = true;
-		});
+		const loggingOut = logout().then(() => { done = true; });
 		await new Promise((r) => setTimeout(r, 10));
 		expect(activePost).toHaveBeenCalledOnce();
 		expect(done).toBe(false);
@@ -63,16 +100,60 @@ describe('SW-2b: auth cache purge when controller is null (Shift-Reload)', () =>
 		swGate.resolve();
 		await loggingOut;
 		expect(done).toBe(true);
-		expect(order).toEqual([
-			'sw:forget',
-			'sw:done',
-			...OFFLINE_CACHES.map((name) => `delete:${name}`)
-		]);
+		// Worker 已确认清理成功，页面侧不得再直接 caches.delete 破坏其他标签页新写入的 #sizes。
+		expect(cacheDelete).not.toHaveBeenCalled();
 	});
 
-	it('sends forget over MessageChannel when SW controller is active and resolves on ack', async () => {
+	it('falls back to direct caches.delete when active SW fails, times out, or is absent', async () => {
+		const deleted: string[] = [];
+		vi.stubGlobal('caches', {
+			delete: vi.fn(async (name: string) => {
+				deleted.push(name);
+				return true;
+			})
+		});
+
+		// 1) Worker 回 { ok: false } -> 回退直接删缓存。
+		vi.stubGlobal('navigator', {
+			serviceWorker: {
+				controller: null,
+				getRegistration: async () => ({
+					active: {
+						postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage({ ok: false })
+					}
+				})
+			}
+		});
+		await forgetOfflineData();
+		expect(deleted).toEqual([...OFFLINE_CACHES]);
+
+		// 2) Worker 无响应超时 -> 回退直接删缓存。
+		deleted.length = 0;
+		vi.useFakeTimers();
+		vi.stubGlobal('navigator', {
+			serviceWorker: {
+				controller: null,
+				getRegistration: async () => ({ active: { postMessage: () => {} } })
+			}
+		});
+		const timedOut = forgetOfflineData();
+		await vi.advanceTimersByTimeAsync(250);
+		await timedOut;
+		expect(deleted).toEqual([...OFFLINE_CACHES]);
+		vi.useRealTimers();
+
+		// 3) 无活跃 Worker -> 直接删缓存。
+		deleted.length = 0;
+		vi.stubGlobal('navigator', {
+			serviceWorker: { controller: null, getRegistration: async () => ({ active: null }) }
+		});
+		await forgetOfflineData();
+		expect(deleted).toEqual([...OFFLINE_CACHES]);
+	});
+
+	it('sends forget over MessageChannel when SW controller is active and skips caches.delete on { ok: true }', async () => {
 		const postMessage = vi.fn((msg: unknown, ports?: MessagePort[]) => {
-			if (msg === 'forget' && ports?.[0]) ports[0].postMessage('done');
+			if (msg === 'forget' && ports?.[0]) ports[0].postMessage({ ok: true });
 		});
 		const cacheDelete = vi.fn();
 		vi.stubGlobal('caches', { delete: cacheDelete });
@@ -84,26 +165,55 @@ describe('SW-2b: auth cache purge when controller is null (Shift-Reload)', () =>
 	});
 });
 
-describe('WEB-6b & Phase D perf: membership reconciliation and per-archive bucketing', () => {
-	it('reconciles stale local membership overrides on fresh archive detail load while keeping in-flight edits', async () => {
+describe('WEB-6b, P1#5 & Phase D perf: membership reconciliation and per-archive bucketing', () => {
+	const detailBody = (categories: number[]) => ({
+		id: 42, title: '书', page_count: 10, is_new: false, progress: null, cover_url: '',
+		date_added: 0, source_url: null, tags: [], categories, series: null,
+		summary: '', file_size: 0, path: '1.cbz', missing: false, deletable: false
+	});
+
+	it('reconciles fresh online detail, ignores offline SW fallback, and protects confirmed PUT against pre-write stale GET', async () => {
 		setMember(42, 2, true);
 		expect(membersOf(42, [])).toEqual([2]);
 
-		// 设备 B 从服务端移出了分类 2，设备 A 重新拉取详情拿到 categories: []。
+		// 离线缓存回退（带 OFFLINE_HEADER）不得清理已提交的本地覆盖。
 		vi.stubGlobal(
 			'fetch',
 			vi.fn().mockResolvedValue(
-				Response.json({
-					id: 42, title: '书', page_count: 10, is_new: false, progress: null, cover_url: '',
-					date_added: 0, source_url: null, tags: [], categories: [], series: null,
-					summary: '', file_size: 0, path: '1.cbz', missing: false, deletable: false
+				new Response(JSON.stringify(detailBody([])), {
+					status: 200,
+					headers: { 'content-type': 'application/json', [OFFLINE_HEADER]: '1' }
 				})
 			)
 		);
 		await archive(fetch, 42);
+		expect(membersOf(42, [])).toEqual([2]);
+
+		// 来自服务端的新鲜详情（无 OFFLINE_HEADER）清理冲突的旧覆盖。
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(detailBody([]))));
+		await archive(fetch, 42);
 		expect(membersOf(42, [])).toEqual([]);
 
-		// 拉取详情期间发生的本地修改（pending 或 mark 之后）不得被旧详情抹掉。
+		// P1#5 竞态：PUT 在途期间发起的旧 GET 晚于 PUT 确认返回，不得撤销刚确认的分类标记。
+		const staleGetRes = Promise.withResolvers<Response>();
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (init?.method === 'PUT') return Promise.resolve(new Response(null, { status: 204 }));
+				if (url === '/api/archives/42') return staleGetRes.promise;
+				return Promise.resolve(Response.json(detailBody([])));
+			})
+		);
+		setMember(42, 5, true);
+		pending.add(pendingKey(42, 5));
+		const staleGet = archive(fetch, 42); // 在 PUT 确认前取 mark。
+		await setCategoryMember(5, 42, true); // 确认后推进 rev。
+		pending.delete(pendingKey(42, 5));
+		staleGetRes.resolve(Response.json(detailBody([]))); // 旧 GET 返回空分类。
+		await staleGet;
+		expect(membersOf(42, [])).toEqual([5]);
+
+		// 拉取详情期间发生的本地修改（pending 或 mark 之后）不得被旧详情抹掉，而早于 mark 的 5 被新鲜空详情清理。
 		const mark = memberMark();
 		setMember(42, 3, true);
 		pending.add(pendingKey(42, 4));
@@ -112,7 +222,18 @@ describe('WEB-6b & Phase D perf: membership reconciliation and per-archive bucke
 		expect(membersOf(42, []).sort((a, b) => a - b)).toEqual([3, 4]);
 	});
 
-	it('property: random membership edits and reconciliations keep per-archive isolation and fresh detail truth', () => {
+	it('property: random membership edits and reconciliations match reference model on every archive at every step', () => {
+		const applyRef = (ref: Map<number, Map<number, boolean>>, archiveId: number, loaded: number[]) => {
+			const result = new Set(loaded);
+			const m = ref.get(archiveId);
+			if (m) {
+				for (const [cat, on] of m) {
+					if (on) result.add(cat);
+					else result.delete(cat);
+				}
+			}
+			return result;
+		};
 		forAll(
 			'membership-state',
 			(rng) =>
@@ -126,6 +247,7 @@ describe('WEB-6b & Phase D perf: membership reconciliation and per-archive bucke
 			(ops) => {
 				forgetMembers();
 				const local = new Map<number, Map<number, boolean>>();
+				const baseLoaded = [1, 3];
 				for (const op of ops) {
 					if (op.kind === 'forget') {
 						forgetMembers();
@@ -149,11 +271,13 @@ describe('WEB-6b & Phase D perf: membership reconciliation and per-archive bucke
 								if (val !== present.has(cat)) m.delete(cat);
 							}
 						}
-						// 对刚拉取到的新鲜详情，membersOf 必须与服务端分类集合完全一致。
-						const actual = new Set(membersOf(op.archive, serverUnique));
-						expect(actual).toEqual(new Set(serverUnique));
+						expect(new Set(membersOf(op.archive, serverUnique))).toEqual(new Set(serverUnique));
 					}
-					// 任意时刻未修改过的归档返回原数组引用（零拷贝）。
+					// 每步对全部归档与参考模型做严格集合相等比对（杜绝空转）。
+					for (let id = 1; id <= 5; id++) {
+						expect(new Set(membersOf(id, baseLoaded))).toEqual(applyRef(local, id, baseLoaded));
+					}
+					// 未修改过的归档返回原数组引用（零拷贝）。
 					const untouched = [99];
 					expect(membersOf(999, untouched)).toBe(untouched);
 				}

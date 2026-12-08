@@ -1649,6 +1649,7 @@
 		top: 0;
 		right: 0;
 		bottom: 0;
+		z-index: 20;
 		width: min(26rem, 100%);
 		overflow-y: auto;
 		padding: 1rem;

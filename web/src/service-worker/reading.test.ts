@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { forAllAsync } from '../lib/prop.test-util';
+import { OFFLINE_HEADER } from './routes';
 
 const worker = vi.hoisted(() => ({
 	location: { origin: 'https://shuku.test' },
@@ -62,7 +63,8 @@ async function setup() {
 	const handle = worker.addEventListener.mock.calls.find(([name]) => name === 'fetch')![1];
 	const onMessage = worker.addEventListener.mock.calls.find(([name]) => name === 'message')![1];
 	const detail = worker.location.origin + '/api/archives/7';
-	function request(url: string, method = 'GET', mode = 'cors') {
+	/** 分离暴露 respondWith 与 waitUntil，避免 waitUntil 掩盖 respondWith 提前返回的竞态。 */
+	function dispatch(url: string, method = 'GET', mode = 'cors') {
 		let result: Promise<Response> | undefined;
 		const pending: Promise<void>[] = [];
 		handle({
@@ -70,10 +72,16 @@ async function setup() {
 			respondWith: (response: Promise<Response>) => { result = response; },
 			waitUntil: (work: Promise<void>) => pending.push(work)
 		});
-		return result?.then(async (response) => {
+		if (!result) return undefined;
+		const response = result;
+		const settled = response.then(async (res) => {
 			await Promise.all(pending);
-			return response;
+			return res;
 		});
+		return { response, settled };
+	}
+	function request(url: string, method = 'GET', mode = 'cors') {
+		return dispatch(url, method, mode)?.settled;
 	}
 	function sendForget(port?: { postMessage: (msg: unknown) => void }) {
 		const pending: Promise<void>[] = [];
@@ -84,7 +92,7 @@ async function setup() {
 		});
 		return Promise.all(pending);
 	}
-	return { request, network, detail, stores, hooks, sendForget };
+	return { dispatch, request, network, detail, stores, hooks, sendForget };
 }
 
 it('reopens at the confirmed position offline and never resurrects a deleted detail or substitutes HTML for a download', async () => {
@@ -185,8 +193,8 @@ it('SW-3: older PUT /progress at equal client_time never overwrites newer PUT /f
 	expect((await (await request(detail2))!.json()).progress).toEqual(m1);
 });
 
-it('SW-2a: logout and 401 wait for cache purge before returning, and message port acknowledges completion', async () => {
-	const { request, network, detail, stores, hooks, sendForget } = await setup();
+it('SW-2a & P1#2: logout and concurrent 401 block respondWith until purge completes, and message acks ok/failed', async () => {
+	const { dispatch, request, network, detail, stores, hooks, sendForget } = await setup();
 	const pageUrl = worker.location.origin + '/api/archives/7/pages/0?v=abc';
 	const pageBytes = () => {
 		const res = new Response(new Uint8Array(16), { headers: { 'content-length': '16' } });
@@ -197,8 +205,7 @@ it('SW-2a: logout and 401 wait for cache purge before returning, and message por
 	await request(pageUrl);
 	expect(stores.get('pages-v1')?.has(pageUrl)).toBe(true);
 
-	// 另一张大图写入阻塞在队列里时触发 logout：logout 必须等缓存清完才返回 204，
-	// 返回后紧接着的 cacheFirst 绝不能命中旧缓存。
+	// 另一张大图写入阻塞在队列里时触发 logout：直接观察 respondWith，必须等清完才返回 204。
 	const putStarted = Promise.withResolvers<void>();
 	const putGate = Promise.withResolvers<void>();
 	hooks.onPut = async (name, url) => {
@@ -213,35 +220,43 @@ it('SW-2a: logout and 401 wait for cache purge before returning, and message por
 	await putStarted.promise;
 
 	network.mockResolvedValueOnce(new Response(null, { status: 204 }));
-	const loggingOut = request(worker.location.origin + '/api/auth/session', 'DELETE');
-	// 在 putGate 未放行前，logout 不得提前返回 204。
-	let logoutResolved = false;
-	void loggingOut!.then(() => { logoutResolved = true; });
+	const loggingOut = dispatch(worker.location.origin + '/api/auth/session', 'DELETE')!;
+	let logoutResponded = false;
+	void loggingOut.response.then(() => { logoutResponded = true; });
 	await new Promise((r) => setTimeout(r, 10));
-	expect(logoutResolved).toBe(false);
+	expect(logoutResponded).toBe(false);
 
 	putGate.resolve();
-	await Promise.all([inflightPage, loggingOut]);
-	expect(logoutResolved).toBe(true);
+	await Promise.all([inflightPage, loggingOut.settled]);
+	expect(logoutResponded).toBe(true);
 	expect(stores.get('pages-v1')?.size ?? 0).toBe(0);
 
 	// 登出后再请求旧图片必须穿透到网络（返回 offline），绝不命中旧缓存。
 	await expect(request(pageUrl)).rejects.toThrow('offline');
 
-	// 401 也必须等清完缓存才返回，且 message 通道回执 done。
+	// 离线回退响应必须带 OFFLINE_HEADER，且 401 respondWith 须等清完缓存才返回。
 	hooks.onPut = undefined;
 	network.mockResolvedValueOnce(basic({ id: 7, progress: { page: 1, client_time: 5, finished: false } }));
 	await request(detail);
-	expect(stores.get('api-v1')?.has(detail)).toBe(true);
+	const offlineFallback = await request(detail);
+	expect(offlineFallback?.headers.get(OFFLINE_HEADER)).toBe('1');
+
 	network.mockResolvedValueOnce(new Response(null, { status: 401 }));
-	expect((await request(detail))!.status).toBe(401);
+	expect((await dispatch(detail)!.response).status).toBe(401);
 	expect(stores.get('api-v1')?.size ?? 0).toBe(0);
 
-	const ack = vi.fn();
-	await sendForget({ postMessage: ack });
-	expect(ack).toHaveBeenCalledWith('done');
+	// message('forget') 成功回 { ok: true }，失败回 { ok: false }。
+	const ackOk = vi.fn();
+	await sendForget({ postMessage: ackOk });
+	expect(ackOk).toHaveBeenCalledWith({ ok: true });
 
-	// 同代并发两个 401（R1 与 R2）：R1 触发 forget() 正在清盘时，R2 也必须等到清盘完成才返回 401。
+	hooks.onDelete = async () => { throw new Error('disk-error'); };
+	const ackFail = vi.fn();
+	await sendForget({ postMessage: ackFail });
+	expect(ackFail).toHaveBeenCalledWith({ ok: false });
+
+	// 同代并发两个 401（R1 与 R2）：直接观察 R2 的 respondWith，在清盘完成前绝不返回 401。
+	hooks.onDelete = undefined;
 	network.mockResolvedValueOnce(basic({ id: 7, progress: { page: 1, client_time: 6, finished: false } }));
 	await request(detail);
 	const deleteGate = Promise.withResolvers<void>();
@@ -251,31 +266,56 @@ it('SW-2a: logout and 401 wait for cache purge before returning, and message por
 	const r1Net = Promise.withResolvers<Response>();
 	const r2Net = Promise.withResolvers<Response>();
 	network.mockReturnValueOnce(r1Net.promise).mockReturnValueOnce(r2Net.promise);
-	const r1 = request(detail);
-	const r2 = request(worker.location.origin + '/api/recent');
+	const r1 = dispatch(detail)!;
+	const r2 = dispatch(worker.location.origin + '/api/recent')!;
 	r1Net.resolve(new Response(null, { status: 401 }));
 	r2Net.resolve(new Response(null, { status: 401 }));
-	let r2Done = false;
-	void r2!.then(() => { r2Done = true; });
+	let r2Responded = false;
+	void r2.response.then(() => { r2Responded = true; });
 	await new Promise((r) => setTimeout(r, 10));
-	expect(r2Done).toBe(false);
+	expect(r2Responded).toBe(false);
 	deleteGate.resolve();
-	await Promise.all([r1, r2]);
-	expect(r2Done).toBe(true);
+	await Promise.all([r1.settled, r2.settled]);
+	expect(r2Responded).toBe(true);
 	expect(stores.get('api-v1')?.size ?? 0).toBe(0);
 });
 
-it('property: randomized async interleavings preserve SW-2 purge, SW-3 monotonicity, and SW-5 no-resurrection', async () => {
+it('P1#7: fresh GET initiated after local PUT /finished reflects remote unmark and is not reverted by older in-flight GET', async () => {
+	const { request, network, detail } = await setup();
+	const marked = { page: 5, client_time: 1000, finished: true };
+	const remoteCleared = { page: 5, client_time: 1000, finished: false };
+
+	// 旧 GET 在本地 PUT /finished 完成前发起并挂起。
+	const oldGetRes = Promise.withResolvers<Response>();
+	network.mockReturnValueOnce(oldGetRes.promise);
+	const oldGet = request(detail);
+
+	network.mockResolvedValueOnce(basic({ progress: marked }));
+	await request(detail + '/finished', 'PUT');
+
+	// 另一设备随后在同 client_time 取消读完；本机在 PUT /finished 完成后发起新鲜 GET。
+	network.mockResolvedValueOnce(basic({ id: 7, progress: remoteCleared }));
+	await request(detail);
+	expect((await (await request(detail))!.json()).progress).toEqual(remoteCleared);
+
+	// 此前挂起的旧 GET（携带了本地 manual 标记）晚到后，绝不能把已更新的远端取消读完回滚为 true。
+	oldGetRes.resolve(basic({ id: 7, progress: marked }));
+	await oldGet;
+	expect((await (await request(detail))!.json()).progress).toEqual(remoteCleared);
+});
+
+it('property: truly concurrent out-of-order interleavings preserve SW-2 purge, SW-3/P1#7 monotonicity, and SW-5 no-resurrection', async () => {
 	await forAllAsync(
 		'sw-interleaving',
 		(rng) => ({
 			preCached: rng.bool(0.5),
-			steps: rng.array(2, 8, (r) =>
+			raceOrder: rng.shuffle([0, 1, 2] as const),
+			getHasRemoteState: rng.bool(0.5),
+			tailSteps: rng.array(1, 5, (r) =>
 				r.pick(['get', 'progress', 'finished', 'gone', 'logout'] as const)
-			),
-			order: rng.int(0, 1000)
+			)
 		}),
-		async ({ preCached, steps }) => {
+		async ({ preCached, raceOrder, getHasRemoteState, tailSteps }) => {
 			const { request, network, detail, stores } = await setup();
 			const baseTime = 1000;
 			if (preCached) {
@@ -284,22 +324,54 @@ it('property: randomized async interleavings preserve SW-2 purge, SW-3 monotonic
 				);
 				await request(detail);
 			}
-			// 针对单次无登出/无404的并发交错，检查同时间戳下旧 progress 永不覆盖 finished。
-			const hasReset = steps.includes('gone') || steps.includes('logout');
-			let latestManual: { page: number; client_time: number; finished: boolean } | null = null;
-			let maxTime = preCached ? baseTime : 0;
-			let purged = false;
-			let deleted = false;
-			for (let i = 0; i < steps.length; i++) {
-				const step = steps[i];
+
+			// 并发乱序阶段：同时发出 GET、PUT /progress(t=1000, false)、PUT /finished(t=1000, true)，
+			// 按 raceOrder 随机乱序返回网络响应。
+			const p1 = { page: 4, client_time: baseTime, finished: false };
+			const m1 = { page: 4, client_time: baseTime, finished: true };
+			const resolvers = [
+				Promise.withResolvers<Response>(),
+				Promise.withResolvers<Response>(),
+				Promise.withResolvers<Response>()
+			];
+			network
+				.mockReturnValueOnce(resolvers[0].promise)
+				.mockReturnValueOnce(resolvers[1].promise)
+				.mockReturnValueOnce(resolvers[2].promise);
+			const reqs = [
+				request(detail),
+				request(detail + '/progress', 'PUT'),
+				request(detail + '/finished', 'PUT')
+			];
+			const responses = [
+				basic({ id: 7, progress: getHasRemoteState ? m1 : p1 }),
+				basic({ accepted: true, progress: p1 }),
+				basic({ progress: m1 })
+			];
+			for (const idx of raceOrder) {
+				resolvers[idx].resolve(responses[idx]);
+				await Promise.resolve();
+			}
+			await Promise.all(reqs);
+
+			// 无论响应以何种乱序抵达，缓存必存在且 finished 必保持为 true（P1 绝不覆写 M1）。
+			expect(stores.get('api-v1')?.has(detail)).toBe(true);
+			const afterRace = await (await request(detail))!.json();
+			expect(afterRace.progress).toEqual(m1);
+
+			// 后续随机序列：严格跟踪缓存存活状态，非空转断言。
+			let maxTime = baseTime;
+			let latestManual: { page: number; client_time: number; finished: boolean } | null = m1;
+			let shouldBeCached = true;
+			for (let i = 0; i < tailSteps.length; i++) {
+				const step = tailSteps[i];
 				if (step === 'logout') {
 					network.mockResolvedValueOnce(new Response(null, { status: 204 }));
 					await request(worker.location.origin + '/api/auth/session', 'DELETE');
 					expect(stores.get('api-v1')?.size ?? 0).toBe(0);
-					purged = true;
+					shouldBeCached = false;
 					latestManual = null;
 					maxTime = 0;
-					deleted = false;
 				} else if (step === 'gone') {
 					const staleGet = Promise.withResolvers<Response>();
 					network.mockReturnValueOnce(staleGet.promise);
@@ -308,9 +380,9 @@ it('property: randomized async interleavings preserve SW-2 purge, SW-3 monotonic
 					await request(detail);
 					staleGet.resolve(basic({ id: 7, progress: { page: 1, client_time: baseTime + 50, finished: true } }));
 					await slow;
-					// 404 后早先在途 200 绝不能复活缓存条目。
 					await expect(request(detail)).rejects.toThrow('offline');
-					deleted = true;
+					expect(stores.get('api-v1')?.has(detail) ?? false).toBe(false);
+					shouldBeCached = false;
 					latestManual = null;
 				} else if (step === 'finished') {
 					const t = Math.max(maxTime, baseTime);
@@ -330,19 +402,21 @@ it('property: randomized async interleavings preserve SW-2 purge, SW-3 monotonic
 					}
 				} else {
 					const t = Math.max(maxTime, baseTime);
-					const body = { id: 7, progress: latestManual ?? { page: 1, client_time: t, finished: false } };
-					network.mockResolvedValueOnce(basic(body));
+					const fresh = { page: 1, client_time: t, finished: i % 2 === 1 };
+					network.mockResolvedValueOnce(basic({ id: 7, progress: fresh }));
 					await request(detail);
-					deleted = false;
-					purged = false;
+					shouldBeCached = true;
+					latestManual = fresh;
+					maxTime = t;
 				}
 			}
-			if (!deleted && !purged && !hasReset && stores.get('api-v1')?.has(detail)) {
+			expect(stores.get('api-v1')?.has(detail) ?? false).toBe(shouldBeCached);
+			if (shouldBeCached) {
 				const cached = await (await request(detail))!.json();
+				expect(cached.progress.client_time).toBeGreaterThanOrEqual(maxTime);
 				if (latestManual && cached.progress.client_time === latestManual.client_time) {
 					expect(cached.progress.finished).toBe(latestManual.finished);
 				}
-				expect(cached.progress.client_time).toBeGreaterThanOrEqual(maxTime);
 			}
 		},
 		{ runs: 40 }

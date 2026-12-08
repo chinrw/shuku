@@ -13,7 +13,7 @@
 		type TagCount
 	} from '#lib/api.ts';
 	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState, snapshot } from '$app/navigation';
-	import { clearLibraryCache, updateCachedCategories } from './+page';
+	import { clearLibraryCache, updateCachedCategories } from '#lib/libraryCache.ts';
 	import { page as route } from '$app/state';
 	import { serverListHref } from '#lib/nativeApp.ts';
 	import BatchBar from '#lib/BatchBar.svelte';

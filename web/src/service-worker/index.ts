@@ -4,7 +4,7 @@ import { self } from '$app/service-worker';
 import { immutable, assets } from '$app/manifest';
 import { version } from '$app/env';
 import { BoundedCache } from './bounded.ts';
-import { DETAIL, OFFLINE_CACHES, route } from './routes.ts';
+import { DETAIL, OFFLINE_CACHES, OFFLINE_HEADER, route } from './routes.ts';
 
 const SHELL = `shell-${version}`;
 const SHELL_FILES = ['/index.html', ...[...immutable, ...assets].map(({ path }) => `/${path}`)];
@@ -81,18 +81,24 @@ self.addEventListener('fetch', (event) => {
 // 退出登录或令牌失效（401）后，这台设备不该再能离线翻看书库，所以清掉缓存的接口结果和图片。
 // 网页端自己的文件不含书库数据，留着。请求开始时记下代次，清掉之后才返回的旧请求不再写入。
 let generation = 0;
+let opSeq = 0;
 // 只在 GET 尚未返回时记住交错的写入和删除，不让慢请求挡住其它读写。
 type ProgressSnapshot = { client_time: number; [key: string]: unknown };
-type RecordedProgress = { progress: ProgressSnapshot; manual: boolean };
-type PendingRead = { url: string; gone?: boolean; progress?: RecordedProgress };
+type RecordedProgress = { progress: ProgressSnapshot; manual: boolean; seq: number };
+type PendingRead = { url: string; startedSeq: number; gone?: boolean; progress?: RecordedProgress };
 const reads = new Set<PendingRead>();
 const manualWrites = new Map<string, Promise<Response>>();
+/** 记录每本归档最近一次本地 `PUT /finished` 完成与最近一次写入缓存的 GET 发起序号。 */
+const manualDone = new Map<string, number>();
+const latestReadSeq = new Map<string, number>();
 /** 最近一次缓存清理的完成信号，确保同代并发 401 都等到清理完成才返回页面。 */
 let forgetting: Promise<void> = Promise.resolve();
 function forget(): Promise<void> {
 	generation++;
 	reads.clear();
 	manualWrites.clear();
+	manualDone.clear();
+	latestReadSeq.clear();
 	const work = Promise.all([pages, thumbnails, api].map((cache) => cache.clear())).then(() => {});
 	forgetting = work.catch(() => {});
 	return work;
@@ -114,7 +120,12 @@ function supersedes(candidate: RecordedProgress, current?: RecordedProgress): bo
 self.addEventListener('message', (event) => {
 	if (event.data !== 'forget') return;
 	const port = event.ports?.[0];
-	event.waitUntil(forget().finally(() => port?.postMessage('done')));
+	event.waitUntil(
+		forget().then(
+			() => port?.postMessage({ ok: true }),
+			() => port?.postMessage({ ok: false })
+		)
+	);
 });
 
 async function forgetOnDenied(response: Response, started: number) {
@@ -157,14 +168,17 @@ async function sendProgress(event: FetchEvent, detail: string, manual: boolean, 
 	const response = await fetch(event.request);
 	await forgetOnDenied(response, started);
 	if (started === generation && storable(response)) {
-		const pending = [...reads].filter((read) => read.url === detail);
+		const completedSeq = ++opSeq;
+		if (manual) manualDone.set(detail, completedSeq);
+		// 仅对在本次写入完成之前就已发起（在途并发）的 GET 附加覆盖，完成后新发起的 GET 视为更新的服务端状态。
+		const pending = [...reads].filter((read) => read.url === detail && read.startedSeq < completedSeq);
 		const updated = response.clone().json().then(({ progress }) => {
 			if (!progress) return;
-			const incoming: RecordedProgress = { progress, manual };
+			const incoming: RecordedProgress = { progress, manual, seq: completedSeq };
 			return api.update(detail, () => generation === started, async (cached) => {
 				const archive = cached && await cached.json();
 				const cachedState: RecordedProgress | undefined = archive?.progress
-					? { progress: archive.progress, manual: false }
+					? { progress: archive.progress, manual: false, seq: 0 }
 					: undefined;
 				const useIncoming = supersedes(incoming, cachedState);
 				const confirmed = useIncoming ? incoming : cachedState!;
@@ -224,6 +238,8 @@ async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Res
 	const current = () => generation === started && !read.gone;
 	if (response.status === 404 || response.status === 410) {
 		for (const other of reads) if (other.url === read.url) other.gone = true;
+		manualDone.delete(read.url);
+		latestReadSeq.delete(read.url);
 		return cache.remove(read.url, () => generation === started);
 	}
 	if (!storable(response) || read.gone) return;
@@ -231,13 +247,26 @@ async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Res
 	// 先读完网络响应，再进本地写队列；一份详情下载得慢不妨碍其它书。
 	const archive = await response.clone().json();
 	await cache.update(read.url, current, async (cached) => {
+		// 若已有晚于本请求发起的鲜活 GET 写入了最新详情，本条旧 GET 不可将其回滚。
+		const lastRead = latestReadSeq.get(read.url) ?? 0;
+		if (read.startedSeq < lastRead) return;
+		latestReadSeq.set(read.url, read.startedSeq);
+		const lastManual = manualDone.get(read.url);
+		if (lastManual !== undefined && read.startedSeq > lastManual) manualDone.delete(read.url);
+
 		const previous = cached && (await cached.json()).progress;
 		if (previous && (!archive.progress || previous.client_time > archive.progress.client_time))
 			archive.progress = previous;
 		const base: RecordedProgress | undefined = archive.progress
-			? { progress: archive.progress, manual: false }
+			? { progress: archive.progress, manual: false, seq: 0 }
 			: undefined;
-		if (read.progress && supersedes(read.progress, base)) archive.progress = read.progress.progress;
+		if (
+			read.progress &&
+			(!read.progress.manual || read.startedSeq < read.progress.seq) &&
+			supersedes(read.progress, base)
+		) {
+			archive.progress = read.progress.progress;
+		}
 		return Response.json(archive);
 	});
 }
@@ -245,7 +274,7 @@ async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Res
 /** JSON 先走网络，只在连不上时用上次的结果；服务端返回错误时照常返回错误。 */
 async function networkFirst(event: FetchEvent, cache: BoundedCache): Promise<Response> {
 	const started = generation;
-	const read: PendingRead = { url: event.request.url };
+	const read: PendingRead = { url: event.request.url, startedSeq: ++opSeq };
 	reads.add(read);
 	try {
 		const response = await fetch(event.request);
@@ -258,7 +287,15 @@ async function networkFirst(event: FetchEvent, cache: BoundedCache): Promise<Res
 		reads.delete(read);
 		if (started !== generation) throw error;
 		const cached = await cache.matchAfterWrites(read.url);
-		if (cached && started === generation) return cached;
+		if (cached && started === generation) {
+			const headers = new Headers(cached.headers);
+			headers.set(OFFLINE_HEADER, '1');
+			return new Response(cached.body, {
+				status: cached.status,
+				statusText: cached.statusText,
+				headers
+			});
+		}
 		throw error;
 	}
 }
