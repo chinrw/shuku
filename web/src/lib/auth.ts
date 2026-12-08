@@ -113,10 +113,13 @@ export const setRequireToken = (require_token: boolean) =>
 export const login = (token: string) =>
 	call<{ device: Device }>('/api/auth/session', json('POST', { token }));
 export async function logout(): Promise<void> {
+	// 必须在发出 DELETE 之前记录是否受 SW 接管：若发出时未受控（即便在途被 clients.claim() 接管），
+	// SW 未拦截本次 DELETE，返回后必须显式调用 forgetOfflineData() 通知当前活跃 SW 或直删缓存。
+	const hadController =
+		typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller);
 	await call<void>('/api/auth/session', { method: 'DELETE' });
 	clearLibraryCache();
-	// 受 SW 接管时 DELETE 已在 SW 内等待 forget() 完成；绕过 SW 时需由页面通知活跃 SW 或直接清理缓存。
-	if (typeof navigator === 'undefined' || !navigator.serviceWorker?.controller) {
+	if (!hadController) {
 		await forgetOfflineData();
 	}
 }
