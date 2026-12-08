@@ -135,30 +135,66 @@ pub struct Category {
 }
 
 impl Library {
+    /// 为系列内各卷分配保平局的稠密序号：卷号相等时名次相同，让索引层按标题自然序破平局（INV-I5）。
+    fn series_ranks(&self) -> HashMap<i64, u32> {
+        let mut ranks = HashMap::new();
+        for series in &self.series {
+            let (mut rank, mut prev) = (0u32, None::<f64>);
+            for &id in &series.volumes {
+                let vol = self
+                    .archives
+                    .binary_search_by_key(&id, |a| a.id)
+                    .ok()
+                    .and_then(|i| self.archives[i].series)
+                    .map(|(_, v)| v);
+                if let (Some(p), Some(v)) = (prev, vol)
+                    && v.total_cmp(&p).is_ne()
+                {
+                    rank += 1;
+                }
+                prev = vol;
+                ranks.insert(id, rank);
+            }
+        }
+        ranks
+    }
+
     /// 构建 [`shuku_index::Index`] 用的记录，标签用小写完整名。
     pub fn index_records(&self) -> impl Iterator<Item = ArchiveRecord> + '_ {
-        // 索引只用卷号给系列内排序，交给它系列里的名次，不用比较小数。
-        let ranks: HashMap<i64, u32> = self
-            .series
-            .iter()
-            .flat_map(|series| series.volumes.iter().zip(0..))
-            .map(|(&id, rank)| (id, rank))
-            .collect();
-        self.archives.iter().map(move |archive| ArchiveRecord {
-            id: archive.id,
-            title: archive.title.clone(),
-            date_added: archive.date_added,
-            tags: archive
+        let ranks = self.series_ranks();
+        self.archives.iter().map(move |a| ArchiveRecord {
+            id: a.id,
+            title: a.title.clone(),
+            date_added: a.date_added,
+            tags: a
                 .tags
                 .iter()
-                .map(|&position| self.tags[position as usize].full.clone())
+                .map(|&p| self.tags[p as usize].full.clone())
                 .collect(),
-            page_count: archive.page_count,
-            is_new: archive.is_new,
-            series: archive
-                .series
-                .and_then(|(series, _)| Some((series, *ranks.get(&archive.id)?))),
+            page_count: a.page_count,
+            is_new: a.is_new,
+            series: a.series.and_then(|(s, _)| Some((s, *ranks.get(&a.id)?))),
         })
+    }
+
+    /// 直接从词表与紧凑下标构建 [`shuku_index::Index`]，省去按本复制标签字符串。
+    pub fn build_index(&self) -> std::result::Result<shuku_index::Index, shuku_index::BuildError> {
+        let ranks = self.series_ranks();
+        let tags: Vec<&str> = self.tags.iter().map(|e| e.full.as_str()).collect();
+        let dense: Vec<_> = self
+            .archives
+            .iter()
+            .map(|a| shuku_index::DenseArchive {
+                id: a.id,
+                title: &a.title,
+                date_added: a.date_added,
+                tags: &a.tags,
+                page_count: a.page_count,
+                is_new: a.is_new,
+                series: a.series.and_then(|(s, _)| Some((s, *ranks.get(&a.id)?))),
+            })
+            .collect();
+        shuku_index::Index::build_from_dense(&tags, &dense)
     }
 }
 
@@ -241,13 +277,32 @@ pub struct Tag {
 }
 
 impl Tag {
+    /// 把去重键写入 `buf`，ASCII 路径零额外分配，非 ASCII 与 `str::to_lowercase` 完全一致。
+    pub(crate) fn write_full_name(&self, buf: &mut String) {
+        buf.clear();
+        if !self.namespace.is_empty() {
+            push_lower(buf, &self.namespace);
+            buf.push(':');
+        }
+        push_lower(buf, &self.value);
+    }
+
     /// 标签表的去重键，包括命名空间，统一转为小写。
     pub fn full_name(&self) -> String {
-        if self.namespace.is_empty() {
-            self.value.to_lowercase()
-        } else {
-            format!("{}:{}", self.namespace, self.value).to_lowercase()
+        let mut buf = String::with_capacity(self.namespace.len() + self.value.len() + 1);
+        self.write_full_name(&mut buf);
+        buf
+    }
+}
+
+fn push_lower(buf: &mut String, s: &str) {
+    if s.is_ascii() {
+        buf.reserve(s.len());
+        for b in s.bytes() {
+            buf.push(b.to_ascii_lowercase() as char);
         }
+    } else {
+        buf.push_str(&s.to_lowercase());
     }
 }
 

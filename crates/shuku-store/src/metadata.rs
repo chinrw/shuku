@@ -1,9 +1,9 @@
 //! 在线元数据的后台队列和待确认的候选结果。来源用服务端定的名字（`ehentai`、`bangumi`、
 //! `anilist`），存储层不解释它们。
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
-use crate::{MetadataCandidate, Reader, Result, Writer};
+use crate::{MetadataCandidate, Reader, Result, Writer, exec, query_opt, query_vec};
 
 /// 列表接口一次最多给这么多条。
 const PAGE_LIMIT: usize = 1000;
@@ -11,15 +11,12 @@ const PAGE_LIMIT: usize = 1000;
 impl Reader {
     /// 某个来源队列里的下一本，按 ID 从小到大。
     pub fn next_queued_metadata(&self, provider: &str) -> Result<Option<i64>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT archive_id FROM metadata_queue WHERE provider = ?1
-                 ORDER BY archive_id LIMIT 1",
-                [provider],
-                |row| row.get(0),
-            )
-            .optional()?)
+        query_opt(
+            &self.connection,
+            "SELECT archive_id FROM metadata_queue WHERE provider = ?1 ORDER BY archive_id LIMIT 1",
+            [provider],
+            |r| r.get(0),
+        )
     }
 
     /// 每个来源排着的本数，按来源名排序。
@@ -35,16 +32,14 @@ impl Reader {
         limit: usize,
     ) -> Result<Vec<(i64, String)>> {
         let (after_id, after_provider) = after.unwrap_or((i64::MIN, ""));
-        let mut statement = self.connection.prepare_cached(
+        query_vec(
+            &self.connection,
             "SELECT archive_id, provider FROM metadata_queue
              WHERE (?1 IS NULL OR provider = ?1) AND (archive_id, provider) > (?2, ?3)
              ORDER BY archive_id, provider LIMIT ?4",
-        )?;
-        let rows = statement.query_map(
             params![provider, after_id, after_provider, limit.min(PAGE_LIMIT)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     pub fn metadata_candidate(
@@ -52,15 +47,13 @@ impl Reader {
         archive_id: i64,
         provider: &str,
     ) -> Result<Option<MetadataCandidate>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT archive_id, provider, found, fetched_at FROM metadata_candidate
-                 WHERE archive_id = ?1 AND provider = ?2",
-                params![archive_id, provider],
-                candidate,
-            )
-            .optional()?)
+        query_opt(
+            &self.connection,
+            "SELECT archive_id, provider, found, fetched_at FROM metadata_candidate
+             WHERE archive_id = ?1 AND provider = ?2",
+            params![archive_id, provider],
+            candidate,
+        )
     }
 
     /// 排在 `after` 之后的最多 `limit` 条候选，按归档 ID、来源排序。
@@ -71,16 +64,14 @@ impl Reader {
         limit: usize,
     ) -> Result<Vec<MetadataCandidate>> {
         let (after_id, after_provider) = after.unwrap_or((i64::MIN, ""));
-        let mut statement = self.connection.prepare_cached(
+        query_vec(
+            &self.connection,
             "SELECT archive_id, provider, found, fetched_at FROM metadata_candidate
              WHERE (?1 IS NULL OR provider = ?1) AND (archive_id, provider) > (?2, ?3)
              ORDER BY archive_id, provider LIMIT ?4",
-        )?;
-        let rows = statement.query_map(
             params![provider, after_id, after_provider, limit.min(PAGE_LIMIT)],
             candidate,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        )
     }
 
     /// 每个来源待确认的候选数，按来源名排序。
@@ -92,9 +83,9 @@ impl Reader {
 impl Writer<'_> {
     /// 把归档放进某个来源的队列，已经在里面的不变。归档不存在时返回外键错误。
     pub fn queue_metadata(&mut self, archive_id: i64, provider: &str) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO metadata_queue (archive_id, provider) VALUES (?1, ?2)
-             ON CONFLICT DO NOTHING",
+        exec(
+            self.connection,
+            "INSERT INTO metadata_queue (archive_id, provider) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
             params![archive_id, provider],
         )?;
         Ok(())
@@ -102,7 +93,8 @@ impl Writer<'_> {
 
     /// 从队列里去掉一条，返回它是否在队列里。
     pub fn dequeue_metadata(&mut self, archive_id: i64, provider: &str) -> Result<bool> {
-        Ok(self.connection.execute(
+        Ok(exec(
+            self.connection,
             "DELETE FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2",
             params![archive_id, provider],
         )? > 0)
@@ -110,7 +102,8 @@ impl Writer<'_> {
 
     /// 清空一个来源的队列，`None` 清空全部，返回去掉了几条。
     pub fn clear_metadata_queue(&mut self, provider: Option<&str>) -> Result<u64> {
-        Ok(self.connection.execute(
+        Ok(exec(
+            self.connection,
             "DELETE FROM metadata_queue WHERE ?1 IS NULL OR provider = ?1",
             [provider],
         )? as u64)
@@ -124,11 +117,11 @@ impl Writer<'_> {
         found: &str,
         fetched_at: i64,
     ) -> Result<()> {
-        self.connection.execute(
+        exec(
+            self.connection,
             "INSERT INTO metadata_candidate (archive_id, provider, found, fetched_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(archive_id, provider) DO UPDATE SET found = excluded.found,
-                fetched_at = excluded.fetched_at",
+             ON CONFLICT(archive_id, provider) DO UPDATE SET found = excluded.found, fetched_at = excluded.fetched_at",
             params![archive_id, provider, found, fetched_at],
         )?;
         Ok(())
@@ -141,7 +134,8 @@ impl Writer<'_> {
         provider: &str,
         found: &str,
     ) -> Result<bool> {
-        Ok(self.connection.execute(
+        Ok(exec(
+            self.connection,
             "UPDATE metadata_candidate SET found = ?3 WHERE archive_id = ?1 AND provider = ?2",
             params![archive_id, provider, found],
         )? > 0)
@@ -153,15 +147,13 @@ impl Writer<'_> {
         archive_id: i64,
         provider: &str,
     ) -> Result<Option<MetadataCandidate>> {
-        Ok(self
-            .connection
-            .query_row(
-                "DELETE FROM metadata_candidate WHERE archive_id = ?1 AND provider = ?2
-                 RETURNING archive_id, provider, found, fetched_at",
-                params![archive_id, provider],
-                candidate,
-            )
-            .optional()?)
+        query_opt(
+            self.connection,
+            "DELETE FROM metadata_candidate WHERE archive_id = ?1 AND provider = ?2
+             RETURNING archive_id, provider, found, fetched_at",
+            params![archive_id, provider],
+            candidate,
+        )
     }
 }
 
@@ -174,11 +166,11 @@ fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetadataCandidate> {
     })
 }
 
-/// `table` 只会是本模块里的两个表名。
 fn counts(connection: &Connection, table: &str) -> Result<Vec<(String, u64)>> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT provider, count(*) FROM {table} GROUP BY provider ORDER BY provider"
-    ))?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    query_vec(
+        connection,
+        &format!("SELECT provider, count(*) FROM {table} GROUP BY provider ORDER BY provider"),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }

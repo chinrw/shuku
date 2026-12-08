@@ -2,16 +2,15 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, Row, params};
 
 use crate::{
     Archive, ArchiveMetadata, BrokenArchive, Category, DeviceToken, DuplicateFile, Error, Library,
-    LibraryArchive, LibraryStats, LibraryTag, MIGRATIONS, Page, Progress, Result, ScanEntry,
-    Series, Tag, configure,
+    LibraryArchive, LibraryStats, LibraryTag, MIGRATIONS, MissingArchive, Page, Progress, Result,
+    ScanEntry, Series, Tag, configure, exec, query_one, query_opt, query_vec,
 };
 
-/// 只读连接。WAL 模式下读不挡写，写也不挡读；每个读取方法看到的是调用开始时已提交的数据。
-/// [`crate::Store`] 的写连接也包在这里面。
+/// 只读连接。WAL 模式下读不挡写，写也不挡读；[`crate::Store`] 的写连接也包在这里面。
 pub struct Reader {
     /// 关闭要和打开串行，见 [`crate::lifecycle`]，所以由 `Drop` 自己关。
     pub(crate) connection: ManuallyDrop<Connection>,
@@ -25,6 +24,48 @@ impl Drop for Reader {
     }
 }
 
+/// 预编译 `BEGIN`/`COMMIT`/`ROLLBACK` 的只读快照守卫，保证多语句方法共享单一 WAL 快照（INV-S4）。
+pub(crate) struct ReadTx<'a>(&'a Connection, bool);
+
+impl<'a> ReadTx<'a> {
+    pub(crate) fn run<T>(
+        conn: &'a Connection,
+        work: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        exec(conn, "BEGIN", [])?;
+        let mut guard = Self(conn, false);
+        let value = work(conn)?;
+        guard.1 = true;
+        exec(conn, "COMMIT", [])?;
+        Ok(value)
+    }
+}
+
+impl Drop for ReadTx<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = exec(self.0, "ROLLBACK", []);
+        }
+    }
+}
+
+enum TagPositions {
+    Dense(Vec<u32>),
+    Sparse(HashMap<i64, u32>),
+}
+
+impl TagPositions {
+    fn get(&self, id: i64) -> Option<u32> {
+        match self {
+            Self::Dense(t) => usize::try_from(id)
+                .ok()
+                .and_then(|i| t.get(i).copied())
+                .filter(|&p| p != u32::MAX),
+            Self::Sparse(m) => m.get(&id).copied(),
+        }
+    }
+}
+
 impl Reader {
     pub(crate) fn wrap(connection: Connection) -> Self {
         Self {
@@ -35,450 +76,413 @@ impl Reader {
     /// 打开只读连接。数据库必须已经由 [`crate::Store::open`] 迁移到当前版本。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let _lifecycle = crate::lifecycle();
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        configure(&connection)?;
-        let found: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(path, flags)?;
+        configure(&conn)?;
+        let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let supported = MIGRATIONS.len() as i64;
         if found != supported {
             return Err(Error::VersionMismatch { found, supported });
         }
-        Ok(Self::wrap(connection))
+        Ok(Self::wrap(conn))
     }
 
     pub fn has_archives(&self) -> Result<bool> {
-        Ok(self
-            .connection
-            .query_row("SELECT EXISTS(SELECT 1 FROM archive)", [], |r| r.get(0))?)
+        query_one(
+            &self.connection,
+            "SELECT EXISTS(SELECT 1 FROM archive)",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// 尚未计算完整指纹的归档数，走部分索引 `archive_missing_content_hash`。
+    pub fn unhashed_count(&self) -> Result<u64> {
+        let sql = "SELECT count(*) FROM archive WHERE content_hash IS NULL";
+        query_one(&self.connection, sql, [], |r| r.get(0))
     }
 
     pub fn scan_entries(&self) -> Result<Vec<ScanEntry>> {
-        Ok(self
-            .connection
-            .prepare(
-                "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,copy_stamp,series_id,rescan_required FROM archive ORDER BY id",
-            )?
-            .query_map([], |row| {
-                Ok(ScanEntry {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    file_size: row.get(2)?,
-                    mtime: row.get(3)?,
-                    quick_hash: row.get(4)?,
-                    missing: row.get(5)?,
-                    content_hash: row.get(6)?,
-                    copy_stamp:row.get(7)?,
-                    series_id:row.get(8)?,
-                    rescan_required:row.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,
+                          copy_stamp, series_id, rescan_required
+                   FROM archive ORDER BY id";
+        query_vec(&self.connection, sql, [], scan_entry)
     }
 
-    /// 还没有完整指纹、ID 大于 `after` 的归档，按 ID 从小到大最多 `limit` 本。
-    /// 调用方用上一批最后一本的 ID 翻页，算不出指纹的归档不会被反复取到。
     pub fn missing_content_hashes(&self, after: i64, limit: usize) -> Result<Vec<ScanEntry>> {
-        Ok(self
-            .connection
-            .prepare(
-                "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,copy_stamp,series_id,rescan_required FROM archive
-                 WHERE content_hash IS NULL AND id > ?1 ORDER BY id LIMIT ?2",
-            )?
-            .query_map(params![after, limit as i64], |row| {
-                Ok(ScanEntry {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    file_size: row.get(2)?,
-                    mtime: row.get(3)?,
-                    quick_hash: row.get(4)?,
-                    missing: row.get(5)?,
-                    content_hash: row.get(6)?,
-                    copy_stamp:row.get(7)?,
-                    series_id:row.get(8)?,
-                    rescan_required:row.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT id, path, file_size, mtime, quick_hash, missing, content_hash,
+                          copy_stamp, series_id, rescan_required
+                   FROM archive WHERE content_hash IS NULL AND id > ?1 ORDER BY id LIMIT ?2";
+        query_vec(
+            &self.connection,
+            sql,
+            params![after, limit as i64],
+            scan_entry,
+        )
     }
 
-    /// 元数据、标签和进度从同一个 SQLite 读取快照中取得。
     pub fn archive(&self, id: i64) -> Result<Option<Archive>> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let archive = read_archive(&transaction, id)?;
-        transaction.commit()?;
-        Ok(archive)
+        ReadTx::run(&self.connection, |tx| read_archive(tx, id))
     }
 
-    /// 返回按 page_no 升序排列的清单；不存在的归档返回空清单。
     pub fn pages(&self, id: i64) -> Result<Vec<Page>> {
         read_pages(&self.connection, id)
     }
 
-    /// 归档和它的页面清单来自同一个读取快照。页面 URL 里的快速指纹取自归档，
-    /// 分两次读的话，扫描在中间提交时会把旧指纹配上新清单。
     pub fn archive_with_pages(&self, id: i64) -> Result<Option<(Archive, Vec<Page>)>> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let archive = match read_archive(&transaction, id)? {
-            Some(archive) => Some((archive, read_pages(&transaction, id)?)),
-            None => None,
-        };
-        transaction.commit()?;
-        Ok(archive)
+        ReadTx::run(&self.connection, |tx| match read_archive(tx, id)? {
+            Some(archive) => Ok(Some((archive, read_pages(tx, id)?))),
+            None => Ok(None),
+        })
     }
 
     pub fn find_by_path(&self, path: &str) -> Result<Option<i64>> {
         find_by_path(&self.connection, path)
     }
 
-    /// 全部设备令牌，按 ID 升序。
     pub fn device_tokens(&self) -> Result<Vec<DeviceToken>> {
-        Ok(self
-            .connection
-            .prepare("SELECT id, name, created_at, last_used_at FROM device_token ORDER BY id")?
-            .query_map([], device_token)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let sql = "SELECT id, name, created_at, last_used_at FROM device_token ORDER BY id";
+        query_vec(&self.connection, sql, [], device_token)
     }
 
-    /// 摘要对应的令牌，已经吊销或者从来没有时返回 `None`。
     pub fn device_token_by_hash(&self, hash: &str) -> Result<Option<DeviceToken>> {
-        Ok(self
-            .connection
-            .prepare_cached(
-                "SELECT id, name, created_at, last_used_at FROM device_token WHERE hash = ?1",
-            )?
-            .query_row([hash], device_token)
-            .optional()?)
+        let sql = "SELECT id, name, created_at, last_used_at FROM device_token WHERE hash = ?1";
+        query_opt(&self.connection, sql, [hash], device_token)
     }
 
-    /// 一组设置。每个功能一个键（例如 `scan`），值是那组设置的 JSON；没存过时返回 `None`。
     pub fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         read_setting(&self.connection, key)
     }
 
-    /// 暂存着、等扫描到时套用的 LRR 记录数。
     pub fn lrr_pending_count(&self) -> Result<u64> {
-        Ok(self
-            .connection
-            .query_row("SELECT count(*) FROM lrr_pending", [], |row| row.get(0))?)
+        query_one(
+            &self.connection,
+            "SELECT count(*) FROM lrr_pending",
+            [],
+            |r| r.get(0),
+        )
     }
 
-    /// 一次读出搜索快照需要的全部数据：标签字典、每本的列表元数据和全部进度，
-    /// 都来自同一个读取快照。
+    /// 一次读出搜索快照需要的全部数据，全部来自同一个只读快照。
     pub fn library(&self) -> Result<Library> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let mut positions = HashMap::new();
-        let tags = transaction
-            .prepare("SELECT id, namespace, value, full FROM tag ORDER BY full")?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    LibraryTag {
-                        tag: Tag {
-                            namespace: row.get(1)?,
-                            value: row.get(2)?,
+        ReadTx::run(&self.connection, |tx| {
+            let mut tag_ids = Vec::new();
+            let mut max_tag_id = -1i64;
+            let mut stmt =
+                tx.prepare_cached("SELECT id, namespace, value, full FROM tag ORDER BY full")?;
+            let tags = stmt
+                .query_map([], |r| {
+                    let tag = Tag {
+                        namespace: r.get(1)?,
+                        value: r.get(2)?,
+                    };
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        LibraryTag {
+                            tag,
+                            full: r.get(3)?,
                         },
-                        full: row.get(3)?,
-                    },
-                ))
-            })?
-            .enumerate()
-            .map(|(position, row)| {
-                let (id, tag) = row?;
-                positions.insert(id, position as u32);
-                Ok(tag)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let names = read_series_names(&transaction)?;
-        let mut archives = transaction
-            .prepare(
-                "SELECT id, title, page_count, quick_hash, is_new, date_added, source_url,
-                    series_id, volume
-                 FROM archive WHERE missing = 0 ORDER BY id",
-            )?
-            .query_map([], |row| {
-                let series = row.get::<_, Option<i64>>(7)?;
-                let volume = row.get::<_, Option<f64>>(8)?.unwrap_or(0.0);
+                    ))
+                })?
+                .map(|row| {
+                    let (id, tag) = row?;
+                    max_tag_id = max_tag_id.max(id);
+                    tag_ids.push(id);
+                    Ok(tag)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(stmt);
+            let positions = build_tag_positions(&tag_ids, max_tag_id);
+            let names = read_series_names(tx)?;
+            let sql = "SELECT id, title, page_count, quick_hash, is_new, date_added, source_url,
+                              series_id, volume FROM archive WHERE missing = 0 ORDER BY id";
+            let mut archives = query_vec(tx, sql, [], |r| {
+                let series = r.get::<_, Option<i64>>(7)?;
+                let volume = r.get::<_, Option<f64>>(8)?.unwrap_or(0.0);
                 Ok(LibraryArchive {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    page_count: row.get(2)?,
-                    quick_hash: row.get(3)?,
-                    is_new: row.get(4)?,
-                    date_added: row.get(5)?,
-                    source_url: row.get(6)?,
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    page_count: r.get(2)?,
+                    quick_hash: r.get(3)?,
+                    is_new: r.get(4)?,
+                    date_added: r.get(5)?,
+                    source_url: r.get(6)?,
                     tags: Vec::new(),
                     series: series
                         .filter(|id| names.contains_key(id))
                         .map(|id| (id, volume)),
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let series = group_series(names, &archives);
-        // 两边都按归档 ID 升序，归并时不必为每本查一次。
-        let mut associations = transaction
-            .prepare("SELECT archive_id, tag_id FROM archive_tag ORDER BY archive_id")?;
-        let mut rows = associations.query([])?;
-        let mut current = archives.iter_mut().peekable();
-        while let Some(row) = rows.next()? {
-            let archive_id: i64 = row.get(0)?;
-            while current
-                .peek()
-                .is_some_and(|archive| archive.id < archive_id)
-            {
-                current.next();
+            })?;
+            let series = group_series(names, &archives);
+            let mut stmt = tx
+                .prepare_cached("SELECT archive_id, tag_id FROM archive_tag ORDER BY archive_id")?;
+            let mut rows = stmt.query([])?;
+            let (mut idx, mut buf) = (0usize, Vec::<u32>::with_capacity(64));
+            while let Some(r) = rows.next()? {
+                let aid: i64 = r.get(0)?;
+                if idx < archives.len() && archives[idx].id < aid {
+                    if !buf.is_empty() {
+                        buf.sort_unstable();
+                        archives[idx].tags = buf.as_slice().to_vec();
+                        buf.clear();
+                    }
+                    idx += 1;
+                    while idx < archives.len() && archives[idx].id < aid {
+                        idx += 1;
+                    }
+                }
+                if idx < archives.len()
+                    && archives[idx].id == aid
+                    && let Some(pos) = positions.get(r.get::<_, i64>(1)?)
+                {
+                    buf.push(pos);
+                }
             }
-            if let Some(archive) = current
-                .peek_mut()
-                .filter(|archive| archive.id == archive_id)
-                && let Some(position) = positions.get(&row.get::<_, i64>(1)?)
-            {
-                archive.tags.push(*position);
+            if idx < archives.len() && !buf.is_empty() {
+                buf.sort_unstable();
+                archives[idx].tags = buf.as_slice().to_vec();
             }
-        }
-        drop(rows);
-        drop(associations);
-        for archive in &mut archives {
-            archive.tags.sort_unstable();
-            // 逐个压入时容量会翻倍到 16，30 万本要多占几 MiB。
-            archive.tags.shrink_to_fit();
-        }
-        let progress = read_all_progress(&transaction)?;
-        let categories = read_categories(&transaction)?;
-        transaction.commit()?;
-        Ok(Library {
-            tags,
-            archives,
-            progress,
-            categories,
-            series,
+            drop(rows);
+            drop(stmt);
+            let progress = read_all_progress(tx)?;
+            let categories = read_categories(tx)?;
+            Ok(Library {
+                tags,
+                archives,
+                progress,
+                categories,
+                series,
+            })
         })
     }
 
-    /// 还不属于任何系列的归档的 ID 和路径，按 ID 升序。
     pub fn archives_without_series(&self) -> Result<Vec<(i64, String)>> {
-        Ok(self
-            .connection
-            .prepare("SELECT id, path FROM archive WHERE series_id IS NULL ORDER BY id")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT id, path FROM archive WHERE series_id IS NULL ORDER BY id";
+        query_vec(&self.connection, sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
-    /// 一本归档所属的系列，只有一卷的系列不算。
     pub fn archive_series(&self, id: i64) -> Result<Option<Series>> {
-        let series = self
-            .connection
-            .prepare_cached("SELECT series_id FROM archive WHERE id = ?1 AND missing = 0")?
-            .query_row([id], |row| row.get::<_, Option<i64>>(0))
-            .optional()?
-            .flatten();
-        let Some(series) = series else {
-            return Ok(None);
-        };
-        let name: String = self.connection.query_row(
-            "SELECT name FROM series WHERE id = ?1",
-            [series],
-            |row| row.get(0),
-        )?;
-        let volumes = self
-            .connection
-            .prepare_cached(
-                "SELECT id FROM archive WHERE series_id = ?1 AND missing = 0 ORDER BY volume, id",
-            )?
-            .query_map([series], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        Ok((volumes.len() >= 2).then_some(Series {
-            id: series,
-            name,
-            volumes,
-        }))
+        ReadTx::run(&self.connection, |tx| {
+            let sql = "SELECT series_id FROM archive WHERE id = ?1 AND missing = 0";
+            let Some(series) = query_opt(tx, sql, [id], |r| r.get::<_, Option<i64>>(0))?.flatten()
+            else {
+                return Ok(None);
+            };
+            let name = query_one(tx, "SELECT name FROM series WHERE id = ?1", [series], |r| {
+                r.get(0)
+            })?;
+            let vsql =
+                "SELECT id FROM archive WHERE series_id = ?1 AND missing = 0 ORDER BY volume, id";
+            let volumes = query_vec(tx, vsql, [series], |r| r.get(0))?;
+            Ok((volumes.len() >= 2).then_some(Series {
+                id: series,
+                name,
+                volumes,
+            }))
+        })
     }
 
-    /// 全部分类和静态分类的成员，置顶在前，再按名字。
     pub fn categories(&self) -> Result<Vec<Category>> {
-        read_categories(&self.connection)
+        ReadTx::run(&self.connection, read_categories)
     }
 
-    /// 一本归档所在的静态分类，按分类 ID 升序。
     pub fn archive_categories(&self, id: i64) -> Result<Vec<i64>> {
-        Ok(self
-            .connection
-            .prepare_cached(
-                "SELECT category_id FROM category_archive WHERE archive_id = ?1
-                 ORDER BY category_id",
-            )?
-            .query_map([id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let sql =
+            "SELECT category_id FROM category_archive WHERE archive_id = ?1 ORDER BY category_id";
+        query_vec(&self.connection, sql, [id], |r| r.get(0))
     }
 
-    /// 全部归档的阅读进度。
     pub fn progress(&self) -> Result<HashMap<i64, Progress>> {
         read_all_progress(&self.connection)
     }
 
-    /// 控制台概览用的计数，都来自同一个读取快照。每项是一次全表聚合，
-    /// 30 万本时合计在几十毫秒内，只在控制台打开时请求。
+    /// 控制台概览用的计数，单次扫描 `archive` 聚合全部列。
     pub fn stats(&self) -> Result<LibraryStats> {
-        Ok(self.connection.query_row(
-            "SELECT (SELECT count(*) FROM archive),
-                    (SELECT coalesce(sum(page_count), 0) FROM archive),
-                    (SELECT coalesce(sum(file_size), 0) FROM archive),
-                    (SELECT count(*) FROM archive WHERE content_hash IS NOT NULL),
-                    (SELECT count(*) FROM archive WHERE lrr_id IS NOT NULL),
-                    (SELECT count(*) FROM progress),
-                    (SELECT count(*) FROM lrr_pending),
-                    (SELECT count(*) FROM category),
-                    (SELECT count(*) FROM tankoubon),
-                    (SELECT count(*) FROM archive WHERE broken_pages > 0),
-                    (SELECT count(*) FROM archive WHERE missing = 1)",
-            [],
-            |row| {
-                Ok(LibraryStats {
-                    archives: row.get(0)?,
-                    pages: row.get(1)?,
-                    bytes: row.get(2)?,
-                    hashed: row.get(3)?,
-                    lrr_imported: row.get(4)?,
-                    with_progress: row.get(5)?,
-                    lrr_pending: row.get(6)?,
-                    categories: row.get(7)?,
-                    tankoubons: row.get(8)?,
-                    with_broken_pages: row.get(9)?,
-                    missing: row.get(10)?,
-                })
-            },
-        )?)
+        let sql = "SELECT count(*), coalesce(sum(page_count), 0), coalesce(sum(file_size), 0),
+                          count(content_hash), count(lrr_id),
+                          (SELECT count(*) FROM progress), (SELECT count(*) FROM lrr_pending),
+                          (SELECT count(*) FROM category), (SELECT count(*) FROM tankoubon),
+                          coalesce(sum(broken_pages > 0), 0), coalesce(sum(missing = 1), 0)
+                   FROM archive";
+        query_one(&self.connection, sql, [], |r| {
+            Ok(LibraryStats {
+                archives: r.get(0)?,
+                pages: r.get(1)?,
+                bytes: r.get(2)?,
+                hashed: r.get(3)?,
+                lrr_imported: r.get(4)?,
+                with_progress: r.get(5)?,
+                lrr_pending: r.get(6)?,
+                categories: r.get(7)?,
+                tankoubons: r.get(8)?,
+                with_broken_pages: r.get(9)?,
+                missing: r.get(10)?,
+            })
+        })
     }
 
-    pub fn missing_archives(&self, limit: usize) -> Result<(u64, Vec<crate::MissingArchive>)> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let total = transaction.query_row(
-            "SELECT count(*) FROM archive WHERE missing = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        let items = transaction
-            .prepare("SELECT id, path, title FROM archive WHERE missing = 1 ORDER BY id LIMIT ?1")?
-            .query_map([limit as i64], |row| {
-                Ok(crate::MissingArchive {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    title: row.get(2)?,
+    pub fn missing_archives(&self, limit: usize) -> Result<(u64, Vec<MissingArchive>)> {
+        ReadTx::run(&self.connection, |tx| {
+            let total = query_one(
+                tx,
+                "SELECT count(*) FROM archive WHERE missing = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let sql = "SELECT id, path, title FROM archive WHERE missing = 1 ORDER BY id LIMIT ?1";
+            let items = query_vec(tx, sql, [limit as i64], |r| {
+                Ok(MissingArchive {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    title: r.get(2)?,
                 })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        transaction.commit()?;
-        Ok((total, items))
+            })?;
+            Ok((total, items))
+        })
     }
 
-    /// 有坏页的归档，按路径排序。返回总数和前 `limit` 本，每本带坏页的条目名。
     pub fn broken_archives(&self, limit: usize) -> Result<(u64, Vec<BrokenArchive>)> {
-        let total: u64 = self.connection.query_row(
-            "SELECT count(*) FROM archive WHERE broken_pages > 0",
-            [],
-            |row| row.get(0),
-        )?;
-        let rows = self
-            .connection
-            .prepare(
-                "SELECT id, path, title FROM archive WHERE broken_pages > 0 ORDER BY path LIMIT ?1",
-            )?
-            .query_map([limit as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?;
-        let mut archives = Vec::with_capacity(rows.len());
-        for (id, path, title) in rows {
-            let pages = read_pages(&self.connection, id)?
-                .into_iter()
-                .filter(|page| page.width == 0)
-                .map(|page| page.entry_name)
-                .collect();
-            archives.push(BrokenArchive {
-                id,
-                path,
-                title,
-                pages,
-            });
-        }
-        Ok((total, archives))
+        ReadTx::run(&self.connection, |tx| {
+            let total = query_one(
+                tx,
+                "SELECT count(*) FROM archive WHERE broken_pages > 0",
+                [],
+                |r| r.get(0),
+            )?;
+            let sql =
+                "SELECT id, path, title FROM archive WHERE broken_pages > 0 ORDER BY path LIMIT ?1";
+            let rows = query_vec(tx, sql, [limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut archives = Vec::with_capacity(rows.len());
+            for (id, path, title) in rows {
+                let pages = read_pages(tx, id)?
+                    .into_iter()
+                    .filter(|p| p.width == 0)
+                    .map(|p| p.entry_name)
+                    .collect();
+                archives.push(BrokenArchive {
+                    id,
+                    path,
+                    title,
+                    pages,
+                });
+            }
+            Ok((total, archives))
+        })
     }
 
-    /// 控制台优先列出仍有多个归档 ID 的组。已经合并的组也可以查看它的全部路径。
+    /// 控制台优先列出仍有多个归档 ID 的组；排除 `content_hash IS NULL`（INV-S5）。
     pub fn duplicates(&self, limit: usize) -> Result<(u64, Vec<Vec<DuplicateFile>>)> {
-        const FILES: &str = "WITH files AS (
-            SELECT content_hash, id, path, title, file_size FROM archive WHERE content_hash IS NOT NULL
+        const CTE: &str = "WITH hashes AS (
+            SELECT content_hash, id FROM archive WHERE content_hash IS NOT NULL
             UNION ALL
-            SELECT a.content_hash, a.id, c.path, a.title, a.file_size
+            SELECT a.content_hash, a.id
             FROM archive_copy c JOIN archive a ON a.id = c.archive_id
+            WHERE a.content_hash IS NOT NULL
         ), groups AS (
             SELECT content_hash, min(id) != max(id) AS pending
-            FROM files GROUP BY content_hash HAVING count(*) > 1
+            FROM hashes GROUP BY content_hash HAVING count(*) > 1
         )";
-        let total = self.connection.query_row(
-            &format!("{FILES} SELECT count(*) FROM groups"),
-            [],
-            |row| row.get(0),
-        )?;
-        let mut statement = self.connection.prepare(&format!(
-            "{FILES} SELECT content_hash, id, path, title, file_size FROM files
-             WHERE content_hash IN (SELECT content_hash FROM groups ORDER BY pending DESC, content_hash LIMIT ?1)
-             ORDER BY content_hash, path"
-        ))?;
-        let mut rows = statement.query([limit as i64])?;
-        let mut groups: Vec<Vec<DuplicateFile>> = Vec::new();
-        let mut current: Option<String> = None;
-        while let Some(row) = rows.next()? {
-            let hash: String = row.get(0)?;
-            let file = DuplicateFile {
-                content_hash: hash.clone(),
-                id: row.get(1)?,
-                path: row.get(2)?,
-                title: row.get(3)?,
-                file_size: row.get(4)?,
-            };
-            match groups.last_mut() {
-                Some(group) if current.as_deref() == Some(hash.as_str()) => group.push(file),
-                _ => {
-                    groups.push(vec![file]);
-                    current = Some(hash);
+        ReadTx::run(&self.connection, |tx| {
+            let total: u64 =
+                query_one(tx, &format!("{CTE} SELECT count(*) FROM groups"), [], |r| {
+                    r.get(0)
+                })?;
+            if total == 0 || limit == 0 {
+                return Ok((total, Vec::new()));
+            }
+            let sql = format!(
+                "{CTE}, top AS (SELECT content_hash FROM groups ORDER BY pending DESC, content_hash LIMIT ?1)
+                 SELECT content_hash, id, path, title, file_size FROM archive
+                 WHERE content_hash IN (SELECT content_hash FROM top)
+                 UNION ALL
+                 SELECT a.content_hash, a.id, c.path, a.title, a.file_size
+                 FROM archive a JOIN archive_copy c ON c.archive_id = a.id
+                 WHERE a.content_hash IN (SELECT content_hash FROM top)
+                 ORDER BY 1, 3"
+            );
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut rows = stmt.query([limit as i64])?;
+            let mut groups: Vec<Vec<DuplicateFile>> = Vec::new();
+            while let Some(r) = rows.next()? {
+                let hash: String = r.get(0)?;
+                let file = DuplicateFile {
+                    content_hash: hash.clone(),
+                    id: r.get(1)?,
+                    path: r.get(2)?,
+                    title: r.get(3)?,
+                    file_size: r.get(4)?,
+                };
+                match groups.last_mut() {
+                    Some(g) if g[0].content_hash == hash => g.push(file),
+                    _ => groups.push(vec![file]),
                 }
             }
-        }
-        Ok((total, groups))
+            Ok((total, groups))
+        })
     }
 }
 
-/// 至少有两卷的系列的名字。
-fn read_series_names(connection: &Connection) -> Result<HashMap<i64, String>> {
-    Ok(connection
-        .prepare(
-            "SELECT series.id, series.name FROM series
-             JOIN archive ON archive.series_id = series.id AND archive.missing = 0
-             GROUP BY series.id HAVING count(*) >= 2",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+fn build_tag_positions(tag_ids: &[i64], max_id: i64) -> TagPositions {
+    if max_id >= 0 && (max_id as usize) < tag_ids.len().saturating_mul(4).saturating_add(1024) {
+        let mut table = vec![u32::MAX; max_id as usize + 1];
+        for (pos, &id) in tag_ids.iter().enumerate() {
+            if let Ok(index) = usize::try_from(id) {
+                table[index] = pos as u32;
+            }
+        }
+        TagPositions::Dense(table)
+    } else {
+        let map = tag_ids
+            .iter()
+            .enumerate()
+            .map(|(p, &id)| (id, p as u32))
+            .collect();
+        TagPositions::Sparse(map)
+    }
 }
 
-/// 按 [`LibraryArchive::series`] 列出各系列的卷，按卷号、再按 ID 排列，系列按 ID 升序。
+fn scan_entry(r: &Row<'_>) -> rusqlite::Result<ScanEntry> {
+    Ok(ScanEntry {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        file_size: r.get(2)?,
+        mtime: r.get(3)?,
+        quick_hash: r.get(4)?,
+        missing: r.get(5)?,
+        content_hash: r.get(6)?,
+        copy_stamp: r.get(7)?,
+        series_id: r.get(8)?,
+        rescan_required: r.get(9)?,
+    })
+}
+
+fn read_series_names(conn: &Connection) -> Result<HashMap<i64, String>> {
+    let sql = "SELECT series.id, series.name FROM series
+               JOIN archive ON archive.series_id = series.id AND archive.missing = 0
+               GROUP BY series.id HAVING count(*) >= 2";
+    Ok(query_vec(conn, sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .into_iter()
+        .collect())
+}
+
 fn group_series(names: HashMap<i64, String>, archives: &[LibraryArchive]) -> Vec<Series> {
-    let mut members: Vec<(i64, f64, i64)> = archives
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut members: Vec<_> = archives
         .iter()
-        .filter_map(|archive| {
-            let (series, volume) = archive.series?;
-            Some((series, volume, archive.id))
-        })
+        .filter_map(|a| a.series.map(|(s, v)| (s, v, a.id)))
         .collect();
-    members.sort_unstable_by(|a, b| {
-        (a.0.cmp(&b.0))
-            .then(a.1.total_cmp(&b.1))
-            .then(a.2.cmp(&b.2))
-    });
-    let mut series: Vec<Series> = names
+    members.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut series: Vec<_> = names
         .into_iter()
         .map(|(id, name)| Series {
             id,
@@ -486,156 +490,148 @@ fn group_series(names: HashMap<i64, String>, archives: &[LibraryArchive]) -> Vec
             volumes: Vec::new(),
         })
         .collect();
-    series.sort_unstable_by_key(|series| series.id);
+    series.sort_unstable_by_key(|s| s.id);
     for (id, _, archive) in members {
-        if let Ok(position) = series.binary_search_by_key(&id, |series| series.id) {
-            series[position].volumes.push(archive);
+        if let Ok(pos) = series.binary_search_by_key(&id, |s| s.id) {
+            series[pos].volumes.push(archive);
         }
     }
     series
 }
 
-fn read_pages(connection: &Connection, id: i64) -> Result<Vec<Page>> {
-    let pages = connection
-        .prepare_cached("SELECT pages FROM page_list WHERE archive_id = ?1")?
-        .query_row([id], |row| row.get::<_, Vec<u8>>(0))
-        .optional()?;
-    Ok(match pages {
-        Some(bytes) => postcard::from_bytes(&bytes)?,
-        None => Vec::new(),
-    })
+fn read_pages(conn: &Connection, id: i64) -> Result<Vec<Page>> {
+    let sql = "SELECT pages FROM page_list WHERE archive_id = ?1";
+    match query_opt(conn, sql, [id], |r| r.get::<_, Vec<u8>>(0))? {
+        Some(bytes) => Ok(postcard::from_bytes(&bytes)?),
+        None => Ok(Vec::new()),
+    }
 }
 
-fn read_all_progress(connection: &Connection) -> Result<HashMap<i64, Progress>> {
-    Ok(connection
-        .prepare("SELECT archive_id, page, client_time, updated_at, finished FROM progress")?
-        .query_map([], |row| Ok((row.get(0)?, read_progress(row)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+fn read_all_progress(conn: &Connection) -> Result<HashMap<i64, Progress>> {
+    let sql = "SELECT archive_id, page, client_time, updated_at, finished FROM progress";
+    let rows = query_vec(conn, sql, [], |r| {
+        let p = Progress {
+            page: r.get(1)?,
+            client_time: r.get(2)?,
+            updated_at: r.get(3)?,
+            finished: r.get(4)?,
+        };
+        Ok((r.get(0)?, p))
+    })?;
+    Ok(rows.into_iter().collect())
 }
 
-fn read_progress(row: &rusqlite::Row<'_>) -> rusqlite::Result<Progress> {
-    Ok(Progress {
-        page: row.get("page")?,
-        client_time: row.get("client_time")?,
-        updated_at: row.get("updated_at")?,
-        finished: row.get("finished")?,
-    })
-}
-
-/// 不自己开事务，调用方要在一个事务里调用，元数据、标签和进度才来自同一个快照。
-pub(crate) fn read_archive(connection: &Connection, id: i64) -> Result<Option<Archive>> {
-    let archive = connection
-        .query_row("SELECT * FROM archive WHERE id = ?1", [id], |row| {
-            Ok(Archive {
-                copies: Vec::new(),
-                copy_stamp: row.get("copy_stamp")?,
-                id: row.get("id")?,
-                missing: row.get("missing")?,
-                metadata: ArchiveMetadata {
-                    path: row.get("path")?,
-                    title: row.get("title")?,
-                    summary: row.get("summary")?,
-                    file_size: row.get("file_size")?,
-                    mtime: row.get("mtime")?,
-                    quick_hash: row.get("quick_hash")?,
-                    content_hash: row.get("content_hash")?,
-                    date_added: row.get("date_added")?,
-                    source_url: row.get("source_url")?,
-                    is_new: row.get("is_new")?,
-                    lrr_id: row.get("lrr_id")?,
-                },
-                page_count: row.get("page_count")?,
-                tags: Vec::new(),
-                progress: None,
-            })
-        })
-        .optional()?;
-    let Some(mut archive) = archive else {
+/// 不自己开事务，调用方须在事务内调用以保证同一快照。
+pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>> {
+    let sql = "SELECT a.id, a.path, a.title, a.summary, a.file_size, a.mtime, a.quick_hash,
+                      a.content_hash, a.page_count, a.date_added, a.source_url, a.is_new,
+                      a.lrr_id, a.missing, a.copy_stamp,
+                      p.page, p.client_time, p.updated_at, p.finished,
+                      EXISTS(SELECT 1 FROM archive_copy WHERE archive_id = a.id)
+               FROM archive a LEFT JOIN progress p ON p.archive_id = a.id WHERE a.id = ?1";
+    let found = query_opt(conn, sql, [id], |r| {
+        let progress = match r.get::<_, Option<u32>>(15)? {
+            Some(page) => Some(Progress {
+                page,
+                client_time: r.get(16)?,
+                updated_at: r.get(17)?,
+                finished: r.get(18)?,
+            }),
+            None => None,
+        };
+        let metadata = ArchiveMetadata {
+            path: r.get(1)?,
+            title: r.get(2)?,
+            summary: r.get(3)?,
+            file_size: r.get(4)?,
+            mtime: r.get(5)?,
+            quick_hash: r.get(6)?,
+            content_hash: r.get(7)?,
+            date_added: r.get(9)?,
+            source_url: r.get(10)?,
+            is_new: r.get(11)?,
+            lrr_id: r.get(12)?,
+        };
+        let archive = Archive {
+            copies: Vec::new(),
+            copy_stamp: r.get(14)?,
+            id: r.get(0)?,
+            missing: r.get(13)?,
+            metadata,
+            page_count: r.get(8)?,
+            tags: Vec::new(),
+            progress,
+        };
+        Ok((archive, r.get::<_, bool>(19)?))
+    })?;
+    let Some((mut archive, has_copies)) = found else {
         return Ok(None);
     };
-    archive.copies = connection
-        .prepare_cached(
-            "SELECT path, mtime, stamp FROM archive_copy WHERE archive_id = ?1 ORDER BY path",
-        )?
-        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    archive.tags = connection.prepare_cached(
+    if has_copies {
+        let csql =
+            "SELECT path, mtime, stamp FROM archive_copy WHERE archive_id = ?1 ORDER BY path";
+        archive.copies = query_vec(conn, csql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    }
+    let tsql =
         "SELECT tag.namespace, tag.value FROM tag JOIN archive_tag ON tag.id = archive_tag.tag_id
-         WHERE archive_tag.archive_id = ?1 ORDER BY tag.full"
-    )?.query_map([id], |row| Ok(Tag { namespace: row.get(0)?, value: row.get(1)? }))?
-        .collect::<rusqlite::Result<_>>()?;
-    archive.progress = connection
-        .query_row(
-            "SELECT page, client_time, updated_at, finished FROM progress WHERE archive_id = ?1",
-            [id],
-            read_progress,
-        )
-        .optional()?;
+                WHERE archive_tag.archive_id = ?1 ORDER BY tag.full";
+    archive.tags = query_vec(conn, tsql, [id], |r| {
+        Ok(Tag {
+            namespace: r.get(0)?,
+            value: r.get(1)?,
+        })
+    })?;
     Ok(Some(archive))
 }
 
-pub(crate) fn find_by_path(connection: &Connection, path: &str) -> Result<Option<i64>> {
-    Ok(connection
-        .query_row("SELECT id FROM archive WHERE path = ?1 UNION ALL SELECT archive_id FROM archive_copy WHERE path = ?1", [path], |row| {
-            row.get(0)
-        })
-        .optional()?)
+pub(crate) fn find_by_path(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    let sql = "SELECT id FROM archive WHERE path = ?1 UNION ALL SELECT archive_id FROM archive_copy WHERE path = ?1";
+    query_opt(conn, sql, [path], |r| r.get(0))
 }
 
-fn read_categories(connection: &Connection) -> Result<Vec<Category>> {
-    let mut categories = connection
-        .prepare("SELECT id, name, search, pinned FROM category ORDER BY pinned DESC, name, id")?
-        .query_map([], |row| {
-            Ok(Category {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                search: row.get(2)?,
-                pinned: row.get(3)?,
-                archives: Vec::new(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let positions: HashMap<i64, usize> = categories
-        .iter()
-        .enumerate()
-        .map(|(position, category)| (category.id, position))
-        .collect();
-    let mut members = connection
-        .prepare("SELECT category_id, archive_id FROM category_archive ORDER BY archive_id")?;
-    let mut rows = members.query([])?;
-    while let Some(row) = rows.next()? {
-        if let Some(&position) = positions.get(&row.get::<_, i64>(0)?) {
-            categories[position].archives.push(row.get(1)?);
+fn read_categories(conn: &Connection) -> Result<Vec<Category>> {
+    let sql = "SELECT id, name, search, pinned FROM category ORDER BY pinned DESC, name, id";
+    let mut cats = query_vec(conn, sql, [], |r| {
+        Ok(Category {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            search: r.get(2)?,
+            pinned: r.get(3)?,
+            archives: Vec::new(),
+        })
+    })?;
+    let pos: HashMap<i64, usize> = cats.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    let msql = "SELECT category_id, archive_id FROM category_archive ORDER BY archive_id";
+    let mut stmt = conn.prepare_cached(msql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Some(&i) = pos.get(&r.get::<_, i64>(0)?) {
+            cats[i].archives.push(r.get(1)?);
         }
     }
-    Ok(categories)
+    Ok(cats)
 }
 
-fn device_token(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceToken> {
+fn device_token(r: &Row<'_>) -> rusqlite::Result<DeviceToken> {
     Ok(DeviceToken {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        created_at: row.get(2)?,
-        last_used_at: row.get(3)?,
+        id: r.get(0)?,
+        name: r.get(1)?,
+        created_at: r.get(2)?,
+        last_used_at: r.get(3)?,
     })
 }
 
-/// 读一组设置，只读连接和写事务共用。
 pub(crate) fn read_setting<T: serde::de::DeserializeOwned>(
-    connection: &rusqlite::Connection,
+    conn: &Connection,
     key: &str,
 ) -> Result<Option<T>> {
-    let value: Option<String> = connection
-        .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| {
-            row.get(0)
+    let sql = "SELECT value FROM setting WHERE key = ?1";
+    let val = query_opt(conn, sql, [key], |r| r.get::<_, String>(0))?;
+    val.map(|v| {
+        serde_json::from_str(&v).map_err(|source| Error::Setting {
+            key: key.into(),
+            source,
         })
-        .optional()?;
-    value
-        .map(|value| {
-            serde_json::from_str(&value).map_err(|source| Error::Setting {
-                key: key.into(),
-                source,
-            })
-        })
-        .transpose()
+    })
+    .transpose()
 }

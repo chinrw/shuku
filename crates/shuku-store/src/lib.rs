@@ -57,6 +57,7 @@ const MIGRATIONS: &[Migration] = &[
     (include_str!("migrations/014_archive_copies.sql"), None),
     (include_str!("migrations/015_page_fingerprint.sql"), None),
     (include_str!("migrations/016_rescan_required.sql"), None),
+    (include_str!("migrations/017_perf_indexes.sql"), None),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -137,5 +138,45 @@ fn configure(connection: &Connection) -> Result<()> {
     connection.pragma_update(None, "mmap_size", MMAP_SIZE)?;
     connection.pragma_update(None, "cache_size", -CACHE_SIZE_KIB)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.set_prepared_statement_cache_capacity(64);
     Ok(())
+}
+
+#[inline]
+pub(crate) fn exec(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
+    Ok(conn.prepare_cached(sql)?.execute(p)?)
+}
+
+#[inline]
+pub(crate) fn query_one<T>(
+    conn: &Connection,
+    sql: &str,
+    p: impl rusqlite::Params,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T> {
+    Ok(conn.prepare_cached(sql)?.query_row(p, f)?)
+}
+
+#[inline]
+pub(crate) fn query_opt<T>(
+    conn: &Connection,
+    sql: &str,
+    p: impl rusqlite::Params,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn.prepare_cached(sql)?.query_row(p, f).optional()?)
+}
+
+#[inline]
+pub(crate) fn query_vec<T>(
+    conn: &Connection,
+    sql: &str,
+    p: impl rusqlite::Params,
+    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_map(p, f)?
+        .collect::<rusqlite::Result<_>>()?)
 }
