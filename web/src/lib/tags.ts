@@ -44,7 +44,7 @@ function tagValue(namespace: string, value: string): TagValue {
 }
 
 /** 搜索和收藏用的完整标签名：小写的“命名空间:值”，没有命名空间时只有值。 */
-export function fullTag(namespace: string, value: string): string {
+function fullTag(namespace: string, value: string): string {
 	return (namespace ? `${namespace}:${value}` : value).toLowerCase();
 }
 
@@ -82,7 +82,11 @@ export function tagRows(item: {
 export function tagLine(groups: TagGroup[]): { text: string; namespace: string }[] {
 	return [...groups]
 		.filter((group) => !TIME.test(group.namespace))
-		.sort((a, b) => (groupKey(a.namespace) < groupKey(b.namespace) ? -1 : 1))
+		.sort((a, b) => {
+			const ka = groupKey(a.namespace);
+			const kb = groupKey(b.namespace);
+			return ka < kb ? -1 : ka > kb ? 1 : 0;
+		})
 		.flatMap((group) => group.values.map((text) => ({ text, namespace: group.namespace })));
 }
 

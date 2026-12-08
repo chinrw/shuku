@@ -1,5 +1,6 @@
 // 接口格式见仓库的 docs/api.md。
 import { redirectToLogin } from './auth';
+import { memberMark, reconcileMembers } from './membership.svelte';
 
 export interface Progress {
 	page: number;
@@ -114,12 +115,12 @@ export class ApiError extends Error {
 	}
 }
 
-type Fetch = typeof fetch;
+export type Fetch = typeof fetch;
 
-async function send(fetch: Fetch, path: string, init?: RequestInit): Promise<Response> {
+export async function send(fetch: Fetch, path: string, init?: RequestInit): Promise<Response> {
 	const response = await fetch(path, init);
 	// 打开了“网页端也需要令牌”而这台设备没登录，或者令牌被吊销了。
-	if (response.status === 401) redirectToLogin();
+	if (response.status === 401) await redirectToLogin();
 	if (!response.ok) {
 		// 服务端的错误统一是 {"error": "..."}；代理或网络层的错误可能不是 JSON。
 		const body = await response.json().catch(() => null);
@@ -128,9 +129,16 @@ async function send(fetch: Fetch, path: string, init?: RequestInit): Promise<Res
 	return response;
 }
 
-async function request<T>(fetch: Fetch, path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(fetch: Fetch, path: string, init?: RequestInit): Promise<T> {
 	return (await send(fetch, path, init)).json();
 }
+
+export const jsonInit = (method: string, body: unknown, extra?: RequestInit): RequestInit => ({
+	...extra,
+	method,
+	headers: { 'content-type': 'application/json', ...extra?.headers },
+	body: JSON.stringify(body)
+});
 
 export function search(
 	fetch: Fetch,
@@ -187,11 +195,7 @@ export async function categories(fetch: Fetch): Promise<Category[]> {
 
 /** 新建分类，`search` 为空是静态分类。 */
 export function createCategory(name: string, search = '', pinned?: boolean): Promise<{ id: number }> {
-	return request(fetch, '/api/categories', {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ name, search, pinned })
-	});
+	return request(fetch, '/api/categories', jsonInit('POST', { name, search, pinned }));
 }
 
 /** 删除分类，书本身不动。 */
@@ -206,11 +210,11 @@ export async function savedTags(fetch: Fetch): Promise<string[]> {
 
 /** 收藏或取消收藏一个标签，返回改完的整个列表。 */
 export async function setSavedTag(tag: string, saved: boolean): Promise<string[]> {
-	const body = await request<{ tags: string[] }>(fetch, '/api/saved-tags', {
-		method: saved ? 'PUT' : 'DELETE',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ tag })
-	});
+	const body = await request<{ tags: string[] }>(
+		fetch,
+		'/api/saved-tags',
+		jsonInit(saved ? 'PUT' : 'DELETE', { tag })
+	);
 	return body.tags;
 }
 
@@ -256,11 +260,11 @@ export function fetchMetadata(
 	provider: MetadataProvider,
 	url?: string
 ): Promise<FoundMetadata> {
-	return request(fetch, `/api/archives/${archive}/metadata`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(url ? { provider, url } : { provider })
-	});
+	return request(
+		fetch,
+		`/api/archives/${archive}/metadata`,
+		jsonInit('POST', url ? { provider, url } : { provider })
+	);
 }
 
 /** 批量操作要改的书：一串 ID，或者和搜索相同的条件选出的全部结果。 */
@@ -290,11 +294,11 @@ export async function batch(selection: BatchSelection, change: BatchChange): Pro
 						tags: selection.search.tags
 					}
 				};
-	const result = await request<{ archives: number }>(fetch, '/api/batch', {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ ...target, ...change })
-	});
+	const result = await request<{ archives: number }>(
+		fetch,
+		'/api/batch',
+		jsonInit('POST', { ...target, ...change })
+	);
 	return result.archives;
 }
 
@@ -303,31 +307,23 @@ export async function setFinished(id: number, finished: boolean): Promise<Progre
 	const result = await request<{ progress: Progress | null }>(
 		fetch,
 		`/api/archives/${id}/finished`,
-		{
-			method: 'PUT',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ finished })
-		}
+		jsonInit('PUT', { finished })
 	);
 	return result.progress;
 }
 
+const limitQuery = (limit?: number) =>
+	limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`;
+
 /** 最近读过的归档，按翻页时间从新到旧。 */
 export async function recent(fetch: Fetch, limit?: number): Promise<ArchiveItem[]> {
-	const query = limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`;
-	return (await request<{ items: ArchiveItem[] }>(fetch, `/api/recent${query}`)).items;
+	return (await request<{ items: ArchiveItem[] }>(fetch, `/api/recent${limitQuery(limit)}`)).items;
 }
 
 /** 按标签和这本最相似的书，最相似的在前；不含同一系列的其他卷。 */
 export async function similar(fetch: Fetch, id: number, limit?: number): Promise<ArchiveItem[]> {
-	const query = limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`;
-	return (await request<{ items: ArchiveItem[] }>(fetch, `/api/archives/${id}/similar${query}`))
+	return (await request<{ items: ArchiveItem[] }>(fetch, `/api/archives/${id}/similar${limitQuery(limit)}`))
 		.items;
-}
-
-export async function facets(fetch: Fetch, q: string): Promise<TagCount[]> {
-	const query = new URLSearchParams({ q });
-	return (await request<{ tags: TagCount[] }>(fetch, `/api/facets?${query}`)).tags;
 }
 
 export async function suggestTags(
@@ -340,8 +336,12 @@ export async function suggestTags(
 	return (await request<{ tags: TagCount[] }>(fetch, `/api/tags?${query}`, { signal })).tags;
 }
 
-export function archive(fetch: Fetch, id: number): Promise<ArchiveDetail> {
-	return request(fetch, `/api/archives/${id}`);
+export async function archive(fetch: Fetch, id: number): Promise<ArchiveDetail> {
+	const mark = memberMark();
+	const detail = await request<ArchiveDetail>(fetch, `/api/archives/${id}`);
+	reconcileMembers(detail.id, detail.categories, mark);
+	if (detail.id !== id) reconcileMembers(id, detail.categories, mark);
+	return detail;
 }
 
 export interface PageList {
@@ -364,12 +364,7 @@ export function putProgress(
 	progress: ProgressReport,
 	options: { keepalive?: boolean } = {}
 ): Promise<{ accepted: boolean; progress: Progress }> {
-	return request(fetch, `/api/archives/${id}/progress`, {
-		method: 'PUT',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(progress),
-		keepalive: options.keepalive
-	});
+	return request(fetch, `/api/archives/${id}/progress`, jsonInit('PUT', progress, { keepalive: options.keepalive }));
 }
 
 /** 改标题、简介、来源或标签，省略的字段不变。`source_url` 为空字符串时清除来源。 */
@@ -381,12 +376,11 @@ export interface ArchiveEdit {
 	tags?: string[];
 }
 
-export function editArchive(id: number, edit: ArchiveEdit): Promise<ArchiveDetail> {
-	return request(fetch, `/api/archives/${id}`, {
-		method: 'PATCH',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(edit)
-	});
+export async function editArchive(id: number, edit: ArchiveEdit): Promise<ArchiveDetail> {
+	const mark = memberMark();
+	const detail = await request<ArchiveDetail>(fetch, `/api/archives/${id}`, jsonInit('PATCH', edit));
+	reconcileMembers(detail.id, detail.categories, mark);
+	return detail;
 }
 
 /** 删除文件已经不在的记录，文件还在时服务端返回 409。`file` 为真时连原文件一起删除，

@@ -1,7 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { finishedOf, forgetFinished, noteFinished, settleFinished } from './finished.svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { forAllAsync } from './prop.test-util';
+import { finishedOf, forgetFinished, markFinished, noteFinished, settleFinished } from './finished.svelte';
 
 const done = { page: 9, client_time: 1, finished: true };
+
+afterEach(() => {
+	forgetFinished();
+	vi.unstubAllGlobals();
+});
 
 describe('finished overrides', () => {
 	it('shows a fresh change until the snapshot has caught up', () => {
@@ -18,5 +24,93 @@ describe('finished overrides', () => {
 		noteFinished([2], true);
 		forgetFinished();
 		expect(finishedOf(2, null)).toBe(false);
+	});
+
+	it('WEB-6a: serializes per-archive markFinished calls while running different archives concurrently', async () => {
+		const first = Promise.withResolvers<Response>();
+		const other = Promise.withResolvers<Response>();
+		const calls: { url: string; finished: boolean }[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body));
+				calls.push({ url, finished: body.finished });
+				if (url.endsWith('/42/finished') && body.finished) return first.promise;
+				if (url.endsWith('/99/finished')) return other.promise;
+				return Promise.resolve(
+					Response.json({ progress: { page: 5, client_time: 100, finished: body.finished } })
+				);
+			})
+		);
+
+		const p1 = markFinished(42, true);
+		const p2 = markFinished(42, false);
+		const pOther = markFinished(99, true);
+		// 同一本书的第二次请求必须排队等待第一次结束，另一本书 99 立即发出不被阻塞。
+		await Promise.resolve();
+		expect(calls).toEqual([
+			{ url: '/api/archives/42/finished', finished: true },
+			{ url: '/api/archives/99/finished', finished: true }
+		]);
+
+		other.resolve(Response.json({ progress: { page: 1, client_time: 10, finished: true } }));
+		await pOther;
+		expect(finishedOf(99, null)).toBe(true);
+
+		first.resolve(Response.json({ progress: { page: 5, client_time: 100, finished: true } }));
+		await Promise.all([p1, p2]);
+		expect(calls.at(-1)).toEqual({ url: '/api/archives/42/finished', finished: false });
+		expect(finishedOf(42, done)).toBe(false);
+	});
+
+	it('WEB-6a: ignores stale in-flight response superseded by noteFinished or forgetFinished', async () => {
+		const inflight = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn(() => inflight.promise));
+		const task = markFinished(42, true);
+		await Promise.resolve();
+		noteFinished([42], false);
+		inflight.resolve(Response.json({ progress: { page: 5, client_time: 100, finished: true } }));
+		await task;
+		expect(finishedOf(42, done)).toBe(false);
+	});
+
+	it('property: rapid markFinished sequences per archive always converge to the final intended state', async () => {
+		await forAllAsync(
+			'finished-serialization',
+			(rng) =>
+				rng.array(1, 14, (r) => ({
+					id: r.pick([1, 2, 3]),
+					finished: r.bool(),
+					fail: r.bool(0.2)
+				})),
+			async (ops) => {
+				forgetFinished();
+				let idx = 0;
+				const expected = new Map<number, boolean>();
+				vi.stubGlobal(
+					'fetch',
+					vi.fn(async (_url: string, init?: RequestInit) => {
+						const body = JSON.parse(String(init?.body));
+						const fail = ops[idx++]?.fail ?? false;
+						await Promise.resolve();
+						if (fail) return Response.json({ error: 'boom' }, { status: 500 });
+						return Response.json({ progress: { page: 0, client_time: 1, finished: body.finished } });
+					})
+				);
+				const tasks = ops.map((op) =>
+					markFinished(op.id, op.finished).then(
+						() => {
+							expected.set(op.id, op.finished);
+						},
+						() => {}
+					)
+				);
+				await Promise.all(tasks);
+				for (const [id, want] of expected) {
+					expect(finishedOf(id, null)).toBe(want);
+				}
+			},
+			{ runs: 50 }
+		);
 	});
 });
