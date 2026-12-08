@@ -278,3 +278,50 @@ test('属性 OFF-4：同源多服务器启动页离线下载严格路由到 curr
 		assert.ok(navigations[0].hash.includes(`_shuku_server=${encodeURIComponent(staleGlobal.id)}`));
 	}, { runs: 25 });
 });
+
+test('属性 P1-6-launcher：显式绑定的服务器已删除或换址时，离线下载与返回记忆拒绝回退并绝不泄露兄弟令牌', async (t) => {
+	let run = 0;
+	await forall('P1-6-launcher', (rng) => ({
+		host: `host-${rng.string('abcdefghijklmnopqrstuvwxyz', 3, 6)}`,
+		port: rng.int(3000, 9999),
+		tok2: `secret-${rng.string('abcdefghijklmnopqrstuvwxyz0123456789', 8, 12)}`,
+		archiveId: rng.int(1, 200),
+		deleted: rng.bool(),
+		useQueryParam: rng.bool()
+	}), async ({ host, port, tok2, archiveId, deleted, useQueryParam }) => {
+		const origin = `http://${host}:${port}`;
+		const repinnedOrigin = `http://${host}:${port + 1}`;
+		const sibling = { id: 's2', name: '兄弟书库', url: origin, token: tok2, lastUrl: `${origin}/a/9` };
+		const servers = deleted
+			? [sibling]
+			: [{ id: 's1', name: '改址书库', url: repinnedOrigin, token: 'tok-old', lastUrl: `${repinnedOrigin}/a/1` }, sibling];
+		const fromUrl = useQueryParam
+			? `${origin}/a/${archiveId}`
+			: `${origin}/a/${archiveId}#_shuku_server=s1`;
+		const search = useQueryParam
+			? `?server=s1&from=${encodeURIComponent(fromUrl)}&offline=${archiveId}`
+			: `?from=${encodeURIComponent(fromUrl)}&offline=${archiveId}`;
+		const calls = [];
+		const { document } = launcher(t, {
+			servers,
+			current: 's2',
+			started: false,
+			offline: true,
+			search,
+			fetcher: async () => info(sibling.name),
+			invoke: async (cmd, payload) => {
+				if (cmd === 'client_info') return { channel: 'stable', version: '0.1.5' };
+				if (cmd.startsWith('plugin:offline|')) calls.push([cmd, payload]);
+				return null;
+			}
+		});
+		await import(`../ui/app.js?p16=${run++}`);
+		assert.equal(document.getElementById('offline-status').hidden, false);
+		assert.match(document.getElementById('offline-status').textContent, /请先在客户端保存这台服务器/);
+		document.getElementById('confirm-offline').dispatchEvent(new Event('click'));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.deepEqual(calls, []);
+		const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+		assert.equal(saved.find((item) => item.id === 's2').lastUrl, `${origin}/a/9`);
+	}, { runs: 20 });
+});
