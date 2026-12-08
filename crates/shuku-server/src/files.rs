@@ -153,7 +153,8 @@ pub(crate) fn deletable(file: &Path) -> bool {
     file.parent().is_some_and(writable_dir)
 }
 
-/// 文件已不存在，或散图文件夹里已无可入库图片（与 `scan::classify` 保持一致，排除点文件与伪装 ZIP）时返回 `Ok(true)`。
+/// 文件已不存在，或散图文件夹里已无可入库图片（与 `scan::classify` 保持一致，排除点文件与伪装 ZIP）时返回 `Ok(true)`；
+/// 图片无读权限等 I/O 错误返回 `Err`，绝不误判为失踪。
 pub(crate) fn path_missing(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => {
@@ -164,9 +165,15 @@ pub(crate) fn path_missing(path: &Path) -> std::io::Result<bool> {
                     && let Some(name) = name.to_str()
                     && !name.starts_with('.')
                     && shuku_archive::is_image(name)
-                    && !shuku_archive::has_zip_magic(entry.path()).unwrap_or(true)
                 {
-                    return Ok(false);
+                    match shuku_archive::has_zip_magic(entry.path()) {
+                        Ok(false) => return Ok(false),
+                        Ok(true) => {}
+                        Err(shuku_archive::Error::Io(e))
+                            if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(shuku_archive::Error::Io(e)) => return Err(e),
+                        Err(e) => return Err(std::io::Error::other(e)),
+                    }
                 }
             }
             Ok(true)
@@ -241,5 +248,22 @@ mod tests {
         assert!(path_missing(dir.path()).unwrap());
         std::fs::write(dir.path().join("1.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         assert!(!path_missing(dir.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_missing_does_not_treat_unreadable_image_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid 没有前置条件，总是成功。
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("1.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = path_missing(dir.path());
+        std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(res.is_err(), "无读权限图片不能误判为失踪：{res:?}");
     }
 }

@@ -9,7 +9,6 @@ use fast_image_resize::{PixelType, Resizer, images::Image};
 use serde::Deserialize;
 use shuku_store::{Archive, Page};
 use std::{
-    cell::RefCell,
     collections::HashMap,
     fs,
     io::Write,
@@ -19,10 +18,6 @@ use std::{
 
 const WIDTHS: [u32; 4] = [720, 1080, 1440, 2160];
 pub(crate) const MAX_PIXELS: u64 = 64_000_000;
-
-thread_local! {
-    static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
-}
 
 struct Flight {
     done: Mutex<bool>,
@@ -329,7 +324,7 @@ fn resize(bytes: &[u8], width: u32) -> Result<Vec<u8>> {
         w = (u64::from(sw) * u64::from(h) / u64::from(sh)).max(1) as u32;
     }
     let mut target = Image::new(w, h, PixelType::U8x3);
-    RESIZER.with(|r| r.borrow_mut().resize(&source, &mut target, None))?;
+    Resizer::new().resize(&source, &mut target, None)?;
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode(
         target.buffer(),

@@ -98,6 +98,13 @@ impl Reader {
         )
     }
 
+    /// 返回当前连接的 `PRAGMA data_version`：任一其他连接提交事务后该值必变化，不触发额外文件打开。
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .connection
+            .pragma_query_value(None, "data_version", |r| r.get(0))?)
+    }
+
     /// 尚未计算完整指纹的归档数，走部分索引 `archive_missing_content_hash`。
     pub fn unhashed_count(&self) -> Result<u64> {
         let sql = "SELECT count(*) FROM archive WHERE content_hash IS NULL";

@@ -53,10 +53,10 @@ impl App {
                 continue;
             }
             match self
-                .blocking(move |app| Ok(app.reader()?.next_queued_metadata(name)?))
+                .blocking(move |app| Ok(app.reader()?.next_queued_metadata_entry(name)?))
                 .await
             {
-                Ok(Some(id)) => self.process_queued(provider, id).await,
+                Ok(Some((id, version))) => self.process_queued(provider, id, version).await,
                 Ok(None) => wake.notified().await,
                 Err(error) => {
                     tracing::error!(provider = name, %error, "读元数据队列失败");
@@ -66,7 +66,7 @@ impl App {
         }
     }
 
-    async fn process_queued(&self, provider: Provider, id: i64) {
+    async fn process_queued(&self, provider: Provider, id: i64, version: i64) {
         let generation = self.queue_status(provider, |s| {
             s.current = Some(id);
             s.generation
@@ -74,7 +74,8 @@ impl App {
         let name = provider.as_str();
         let result = match self.run_network(provider, id, None).await {
             Ok(found) => {
-                // 联网结束后重读 review 设置，并在同一写事务里出队并落盘（若已被清空则取消写入）。
+                // 联网结束后重读 review 设置，并按 `(id, provider, version)` 原子条件出队并落盘，
+                // 清空再入队时旧在途任务绝不消费新条目或写入旧结果。
                 self.blocking(move |app| {
                     let review = app.metadata_settings().review(provider);
                     let candidate_json = if review {
@@ -86,23 +87,23 @@ impl App {
                     } else {
                         None
                     };
-                    let applied = app.write(|writer| {
-                        if !writer.dequeue_metadata(id, name)? {
-                            return Ok(false);
+                    let (dequeued, applied) = app.write(|writer| {
+                        if !writer.dequeue_metadata_version(id, name, version)? {
+                            return Ok((false, false));
                         }
                         if let Some(json) = &candidate_json {
                             writer.archive(id)?.ok_or_else(Error::not_found)?;
                             writer.save_metadata_candidate(id, name, json, now_ms())?;
-                            Ok(false)
+                            Ok((true, false))
                         } else {
                             super::apply_in(writer, id, found)?;
-                            Ok(true)
+                            Ok((true, true))
                         }
                     })?;
                     if applied {
                         app.listing_changed();
                     }
-                    Ok(())
+                    Ok(dequeued)
                 })
                 .await
             }
@@ -122,7 +123,8 @@ impl App {
         self.queue_status(provider, |s| {
             s.current = None;
             match &result {
-                Ok(()) => s.done += 1,
+                Ok(true) => s.done += 1,
+                Ok(false) => {}
                 Err(_) if throttled => {}
                 Err(_) if paused => {
                     if s.generation == generation {
@@ -139,7 +141,9 @@ impl App {
             && !paused
             && !throttled
             && let Err(error) = self
-                .blocking(move |app| app.write(|w| Ok(w.dequeue_metadata(id, name)?)))
+                .blocking(move |app| {
+                    app.write(|w| Ok(w.dequeue_metadata_version(id, name, version)?))
+                })
                 .await
         {
             tracing::error!(id, provider = name, %error, "从元数据队列去掉归档失败");

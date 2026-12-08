@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, params};
 
-use crate::{MetadataCandidate, Reader, Result, Writer, exec, query_opt, query_vec};
+use crate::{MetadataCandidate, Reader, Result, Writer, exec, query_one, query_opt, query_vec};
 
 /// 列表接口一次最多给这么多条。
 const PAGE_LIMIT: usize = 1000;
@@ -11,11 +11,16 @@ const PAGE_LIMIT: usize = 1000;
 impl Reader {
     /// 某个来源队列里的下一本，按 ID 从小到大。
     pub fn next_queued_metadata(&self, provider: &str) -> Result<Option<i64>> {
+        Ok(self.next_queued_metadata_entry(provider)?.map(|(id, _)| id))
+    }
+
+    /// 某个来源队列里的下一本及其单调入队版本号，按 ID 从小到大。
+    pub fn next_queued_metadata_entry(&self, provider: &str) -> Result<Option<(i64, i64)>> {
         query_opt(
             &self.connection,
-            "SELECT archive_id FROM metadata_queue WHERE provider = ?1 ORDER BY archive_id LIMIT 1",
+            "SELECT archive_id, version FROM metadata_queue WHERE provider = ?1 ORDER BY archive_id LIMIT 1",
             [provider],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
 
@@ -81,12 +86,28 @@ impl Reader {
 }
 
 impl Writer<'_> {
-    /// 把归档放进某个来源的队列，已经在里面的不变。归档不存在时返回外键错误。
+    /// 把归档放进某个来源的队列，已经在里面的不变；新入队分配严格递增版本号。归档不存在时返回外键错误。
     pub fn queue_metadata(&mut self, archive_id: i64, provider: &str) -> Result<()> {
+        let present = query_opt(
+            self.connection,
+            "SELECT 1 FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2",
+            params![archive_id, provider],
+            |_| Ok(()),
+        )?
+        .is_some();
+        if present {
+            return Ok(());
+        }
+        let version: i64 = query_one(
+            self.connection,
+            "UPDATE metadata_queue_seq SET next = next + 1 WHERE id = 1 RETURNING next",
+            [],
+            |r| r.get(0),
+        )?;
         exec(
             self.connection,
-            "INSERT INTO metadata_queue (archive_id, provider) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-            params![archive_id, provider],
+            "INSERT INTO metadata_queue (archive_id, provider, version) VALUES (?1, ?2, ?3)",
+            params![archive_id, provider, version],
         )?;
         Ok(())
     }
@@ -97,6 +118,20 @@ impl Writer<'_> {
             self.connection,
             "DELETE FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2",
             params![archive_id, provider],
+        )? > 0)
+    }
+
+    /// 按入队版本号条件出队，防止清空再入队后旧在途任务误删或覆写新条目。
+    pub fn dequeue_metadata_version(
+        &mut self,
+        archive_id: i64,
+        provider: &str,
+        version: i64,
+    ) -> Result<bool> {
+        Ok(exec(
+            self.connection,
+            "DELETE FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2 AND version = ?3",
+            params![archive_id, provider, version],
         )? > 0)
     }
 

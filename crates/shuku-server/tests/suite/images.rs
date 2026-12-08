@@ -72,7 +72,7 @@ async fn every_archive_image_format_has_original_and_jpeg_variants() {
 #[tokio::test]
 async fn originals_resizing_singleflight_cache_and_conditional_requests() {
     let f = Fixture::new();
-    let original = f.archive("book.cbz", 800, 1200);
+    let original = f.archive("book.cbz", 1600, 2400);
     let e = f.boot_scan().await;
     let item = &e.search("").await["items"][0];
     let id = item["id"].as_i64().unwrap();
@@ -103,7 +103,7 @@ async fn originals_resizing_singleflight_cache_and_conditional_requests() {
     assert_ne!(small.headers["etag"], original_etag);
     check_inm(&e, &small_url, &small, S::NOT_MODIFIED).await;
 
-    let full = e.g(&format!("{url}&w=1080")).await;
+    let full = e.g(&format!("{url}&w=2160")).await;
     assert_eq!(full.bytes, original);
     assert_eq!(full.headers["content-type"], "image/png");
     assert_eq!(full.headers["etag"], original_etag);
@@ -112,23 +112,37 @@ async fn originals_resizing_singleflight_cache_and_conditional_requests() {
     let cover = check_jpeg(&e, cover_url, (500, 750)).await;
     check_inm(&e, cover_url, &cover, S::NOT_MODIFIED).await;
 
-    let cache: Vec<_> = walkdir::WalkDir::new(&e.config.data_dir)
-        .into_iter()
-        .map(Result::unwrap)
-        .filter(|x| x.path().extension().is_some_and(|ext| ext == "jpg"))
-        .map(|x| x.into_path())
-        .collect();
-    assert_eq!(cache.len(), 2);
-    let mtimes = || {
-        cache
-            .iter()
-            .map(|p| fs::metadata(p).unwrap().modified().unwrap())
+    let cached_jpgs = || {
+        walkdir::WalkDir::new(&e.config.data_dir)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|x| x.path().extension().is_some_and(|ext| ext == "jpg"))
+            .map(|x| x.into_path())
             .collect::<Vec<_>>()
     };
-    let before = mtimes();
-    let (a, b) = tokio::join!(e.g(&small_url), e.g(&small_url));
-    assert_eq!((&a.bytes, &b.bytes), (&small.bytes, &small.bytes));
-    assert_eq!(before, mtimes());
+    let cache = cached_jpgs();
+    assert_eq!(cache.len(), 2);
+    let mtimes: Vec<_> = cache
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
+    let cold_url = format!("{url}&w=1440");
+    let (a, b) = tokio::join!(e.g(&cold_url), e.g(&cold_url));
+    assert_eq!((a.status, b.status), (S::OK, S::OK));
+    assert_eq!(
+        (
+            a.headers["content-type"].to_str().unwrap(),
+            dims(&a.bytes),
+            &a.bytes
+        ),
+        ("image/jpeg", (1440, 2160), &b.bytes)
+    );
+    assert_eq!(cached_jpgs().len(), 3);
+    let after: Vec<_> = cache
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
+    assert_eq!(mtimes, after);
 
     for (uri, st) in [
         (format!("{url}&w=0"), S::BAD_REQUEST),
@@ -280,6 +294,39 @@ async fn download_range_pixel_limit_animated_gif_and_exif() {
         !bad_range.headers.contains_key("content-disposition")
             && bad_range.parse_json()["error"].is_string()
     );
+
+    // 1970 年前 mtime 归档正常下载、Range 与 If-Range 不因 httpdate panic
+    File::options()
+        .write(true)
+        .open(e.p("作品/第1卷.cbz"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH - Duration::from_secs(60))
+        .unwrap();
+    let pre_full = e.gs(&uri, S::OK).await;
+    assert_eq!(pre_full.bytes, original);
+    assert!(!pre_full.headers.contains_key("last-modified"));
+    let pre_part = e
+        .gh(&uri, &[("range", "bytes=0-9")])
+        .await
+        .is(S::PARTIAL_CONTENT);
+    assert_eq!(pre_part.bytes, original[..10]);
+    let pre_if_range = e
+        .gh(
+            &uri,
+            &[
+                ("range", "bytes=0-9"),
+                ("if-range", "Thu, 01 Jan 1970 00:00:01 GMT"),
+            ],
+        )
+        .await
+        .is(S::OK);
+    assert_eq!(pre_if_range.bytes, original);
+    let pre_oob = e
+        .gh(&uri, &[("range", &beyond)])
+        .await
+        .is(S::RANGE_NOT_SATISFIABLE);
+    assert!(!pre_oob.headers.contains_key("content-disposition"));
+
     e.rm("作品/第1卷.cbz");
     assert!(e.gs(&uri, S::NOT_FOUND).await.parse_json()["error"].is_string());
 

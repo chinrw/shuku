@@ -247,6 +247,39 @@ async fn online_queue_and_candidates_lifecycle() {
         1
     );
 
+    // 清空再入队推进版本：旧在途版本无法消费新入队条目，仅新版本能出队
+    e.post(qu, v!({"provider": "bangumi", "ids": [id]})).await;
+    let (_, v1) = e
+        .store()
+        .next_queued_metadata_entry("bangumi")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.ds(&format!("{qu}?provider=bangumi"), S::OK)
+            .await
+            .parse_json()["removed"],
+        1
+    );
+    e.post(qu, v!({"provider": "bangumi", "ids": [id]})).await;
+    let (_, v2) = e
+        .store()
+        .next_queued_metadata_entry("bangumi")
+        .unwrap()
+        .unwrap();
+    assert!(v2 > v1);
+    assert!(
+        !e.store()
+            .write(|w| w.dequeue_metadata_version(id, "bangumi", v1))
+            .unwrap()
+    );
+    chk!(e.j(qu).await; "counts" => {"bangumi": 1});
+    assert!(
+        e.store()
+            .write(|w| w.dequeue_metadata_version(id, "bangumi", v2))
+            .unwrap()
+    );
+    assert_eq!(e.j(qu).await["counts"], v!({}));
+
     e.store().write(|w| {
         let anilist = r#"{"tags": [{"namespace": "series", "value": "Sousou no Frieren"}, {"namespace": "", "value": "Magic"}], "summary": "The adventure is over.", "source_url": "https://anilist.co/manga/118586"}"#;
         w.save_metadata_candidate(id, "anilist", anilist, 1_700_000_000_000)?;

@@ -393,4 +393,29 @@ async fn unix_symlink_and_readonly_delete_guards() {
     assert!(err["error"].as_str().unwrap().contains("只读"), "{err}");
     assert!(sub2.join("a.cbz").exists());
     assert_eq!(e2.j(&base).await["id"], a);
+
+    // 文件夹内图片无读权限时绝不标失踪，且单删与批量 delete_missing 均拒删
+    let f3 = Fixture::new();
+    f3.folder("perm", &[("1.png", &Fixture::png_bytes(10, 10))]);
+    let e3 = f3.boot_scan().await;
+    let pid = e3.id("perm");
+    let img = e3.p("perm/1.png");
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&img).is_ok() {
+        std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+    e3.scan().await;
+    let book_err = e3.book(pid).await;
+    let del_single = e3.ds(&format!("/api/archives/{pid}"), S::CONFLICT).await;
+    let del_batch = e3
+        .post("/api/admin/missing/delete", v!({"ids": [pid]}))
+        .await;
+    let issues = e3.j("/api/admin/issues").await;
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(book_err["missing"], false);
+    assert!(del_single.parse_json()["error"].is_string());
+    chk!(del_batch; "deleted" => [], "present" => [pid]);
+    assert_eq!(issues["missing"]["total"], 0);
+    assert_eq!(e3.book(pid).await["id"], pid);
 }
