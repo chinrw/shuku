@@ -822,7 +822,7 @@
 			{@const series = seriesOf(item)}
 			<div class="card" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
 				{#if series}
-					<a class="title" href="/s/{series.id}" title={series.name}>{series.name}</a>
+					<a class="title clamp-2" href="/s/{series.id}" title={series.name}>{series.name}</a>
 				{:else}
 					<button class="btn-reset title clamp-2" onclick={() => openDrawer(item)} title={item.title}>{item.title}</button>
 				{/if}

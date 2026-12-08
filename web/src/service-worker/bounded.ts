@@ -191,13 +191,14 @@ export class BoundedCache {
 					void backup?.body?.cancel().catch(() => {});
 					throw error;
 				}
-				// 限制单次失败写入可淘汰的总字节与轮数，避免外部存储满盘时把已有离线书全部清空。
+				// 限制单次失败写入可淘汰的总字节与轮数（含每轮首项在内绝不超出 maxEvictBytes），
+				// 避免外部存储满盘时把已有离线书全部清空。
 				const roundTarget = Math.min(maxEvictBytes - evictedBytes, Math.max(size, 1) * (1 << round));
 				let roundFreed = 0;
 				let removed = 0;
 				for (const oldest of [...sizes.keys()]) {
 					const entryBytes = sizes.get(oldest) ?? 0;
-					if (removed > 0 && evictedBytes + entryBytes > maxEvictBytes) break;
+					if (evictedBytes + entryBytes > maxEvictBytes) break;
 					await this.#deleteEntry(cache, sizes, oldest);
 					evictedBytes += entryBytes;
 					roundFreed += entryBytes;

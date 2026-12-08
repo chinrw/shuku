@@ -21,10 +21,13 @@ export interface DeviceToken extends Device {
 	last_used_at: number | null;
 }
 
-type ForgetAck = 'ok' | 'failed' | 'timeout';
+export type ForgetAck = 'ok' | 'failed' | 'timeout';
 
 /** 通知指定 Service Worker 执行 `'forget'` 并通过 MessageChannel 区分成功/失败/超时。 */
-async function notifyWorker(worker: Pick<ServiceWorker, 'postMessage'>): Promise<ForgetAck> {
+async function notifyWorker(
+	worker: Pick<ServiceWorker, 'postMessage'>,
+	timeoutMs: number
+): Promise<ForgetAck> {
 	if (typeof MessageChannel === 'undefined') {
 		try {
 			worker.postMessage('forget');
@@ -38,7 +41,7 @@ async function notifyWorker(worker: Pick<ServiceWorker, 'postMessage'>): Promise
 		const timer = setTimeout(() => {
 			channel.port1.close();
 			resolve('timeout');
-		}, 200);
+		}, timeoutMs);
 		channel.port1.onmessage = (event: MessageEvent) => {
 			clearTimeout(timer);
 			channel.port1.close();
@@ -56,11 +59,12 @@ async function notifyWorker(worker: Pick<ServiceWorker, 'postMessage'>): Promise
 
 /**
  * 清理这台设备上离线缓存的书库数据与内存壳层缓存：
- * - 有活跃 Service Worker（含 controller 或 Shift-Reload 下的 `reg.active`）且回执 `{ ok: true }` 时，
- *   由 Worker 统一完成清理并维护其 `#sizes` 索引，避免页面侧越权 `caches.delete` 破坏其他标签页新写入的索引；
- * - 仅在无活跃 Worker，或 Worker 清理失败/超时时，由页面侧直接删除 `pages-v1`/`thumbnails-v1`/`api-v1` 兜底。
+ * - 存在活跃 Service Worker（`controller` 或 Shift-Reload 下的 `reg.active`）时，活跃 Worker
+ *   是唯一清理者，负责同步维护 `#sizes` 与脏标记重试；无论回执为 `'ok'`、`'failed'` 还是 `'timeout'`，
+ *   页面侧绝不绕过活跃 Worker 直接调用 `caches.delete`，避免破坏其他标签页新写入的 `#sizes`；
+ * - 仅在确认无任何活跃 Service Worker 时，由页面侧直接删除 `pages-v1`/`thumbnails-v1`/`api-v1`。
  */
-export async function forgetOfflineData(): Promise<void> {
+export async function forgetOfflineData(timeoutMs = 1500): Promise<ForgetAck | 'direct'> {
 	clearLibraryCache();
 	const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
 	let worker: Pick<ServiceWorker, 'postMessage'> | null | undefined = sw?.controller;
@@ -71,12 +75,12 @@ export async function forgetOfflineData(): Promise<void> {
 			.catch(() => null);
 	}
 	if (worker) {
-		const ack = await notifyWorker(worker);
-		if (ack === 'ok') return;
+		return notifyWorker(worker, timeoutMs);
 	}
 	if (typeof caches !== 'undefined') {
 		await Promise.all(OFFLINE_CACHES.map((name) => caches.delete(name).catch(() => {})));
 	}
+	return 'direct';
 }
 
 /** 接口返回 401 时清掉离线缓存并转到登录页，登录后回到原来的地址。已经在登录页时不转。 */

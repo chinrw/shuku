@@ -7,6 +7,7 @@ import {
 	clearLibraryCache,
 	currentLibraryShellGeneration,
 	getLibraryShell,
+	LIBRARY_SHELL_TTL_MS,
 	setLibraryShell,
 	updateCachedCategories,
 	type LibraryShell
@@ -37,46 +38,64 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-describe('P0#1 & P1#8: libraryCache generation guard and auth logout clearing', () => {
-	const shell: LibraryShell = {
+describe('P0#1, P1#5, P1#8 & P2#2: libraryCache cross-route isolation, TTL and logout clearing', () => {
+	const shellA: LibraryShell = {
 		categories: [],
 		newCount: 3,
 		pinnedTags: ['artist:a'],
-		libraryName: '书库'
+		libraryName: '书库A'
+	};
+	const shellB: LibraryShell = {
+		categories: [],
+		newCount: 7,
+		pinnedTags: ['artist:b'],
+		libraryName: '书库B'
 	};
 
-	it('reuses shell only on / navigation, rejects stale writes after clearLibraryCache, and clears on logout', async () => {
-		const gen = currentLibraryShellGeneration();
-		setLibraryShell(gen, shell);
-		expect(getLibraryShell('/')).toEqual(shell);
+	it('isolates cross-route stale loads (new arrives first, old arrives second), enforces TTL, and clears on logout', async () => {
+		const t0 = 10_000;
+		const oldGen = currentLibraryShellGeneration();
+		setLibraryShell(oldGen, shellA, t0);
+		expect(getLibraryShell('/', t0 + 1000)).toEqual(shellA);
 
 		const updatedCat = [{ id: 1, name: '收藏', pinned: true, dynamic: false, count: 2, bookmark: true, duplicates: false }];
 		updateCachedCategories(updatedCat);
-		expect(getLibraryShell('/')?.categories).toEqual(updatedCat);
+		expect(getLibraryShell('/', t0 + 2000)?.categories).toEqual(updatedCat);
 
-		// 跨路由进入清空缓存但不推进代次，确保紧接着的同代 load 仍可写入新缓存。
-		const nextGen = currentLibraryShellGeneration();
-		expect(getLibraryShell('/a/1')).toBeNull();
-		setLibraryShell(nextGen, shell);
-		expect(getLibraryShell('/')).toEqual(shell);
+		// 跨路由进入：getLibraryShell('/a/1') 立即递增代次并清空缓存，随后取新代次发起新加载。
+		// 新响应先到写入 shellB，跨路由前在途的旧响应后到（持 oldGen）被严格丢弃。
+		expect(getLibraryShell('/a/1', t0 + 3000)).toBeNull();
+		const newGen = currentLibraryShellGeneration();
+		expect(newGen).toBeGreaterThan(oldGen);
+		setLibraryShell(newGen, shellB, t0 + 3100);
+		setLibraryShell(oldGen, shellA, t0 + 3200);
+		expect(getLibraryShell('/', t0 + 3300)).toEqual(shellB);
+
+		// 短 TTL 内复用，到期后自动失效并推进代次。
+		expect(getLibraryShell('/', t0 + 3100 + LIBRARY_SHELL_TTL_MS - 1)).toEqual(shellB);
+		const preExpireGen = currentLibraryShellGeneration();
+		expect(getLibraryShell('/', t0 + 3100 + LIBRARY_SHELL_TTL_MS)).toBeNull();
+		expect(currentLibraryShellGeneration()).toBeGreaterThan(preExpireGen);
+		setLibraryShell(preExpireGen, shellB, t0 + 3100 + LIBRARY_SHELL_TTL_MS + 1);
+		expect(getLibraryShell('/', t0 + 3100 + LIBRARY_SHELL_TTL_MS + 2)).toBeNull();
 
 		// clearLibraryCache 推进代次后，旧代次的晚到响应绝不回填。
 		const staleGen = currentLibraryShellGeneration();
 		clearLibraryCache();
-		setLibraryShell(staleGen, shell);
-		expect(getLibraryShell('/')).toBeNull();
+		setLibraryShell(staleGen, shellA, t0 + 40_000);
+		expect(getLibraryShell('/', t0 + 40_001)).toBeNull();
 
 		// 登出即使在有 SW controller 接管时也必须清空 libraryCache。
-		setLibraryShell(currentLibraryShellGeneration(), shell);
+		setLibraryShell(currentLibraryShellGeneration(), shellA, t0 + 50_000);
 		vi.stubGlobal('navigator', { serviceWorker: { controller: { postMessage: vi.fn() } } });
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
 		await logout();
-		expect(getLibraryShell('/')).toBeNull();
+		expect(getLibraryShell('/', t0 + 50_001)).toBeNull();
 	});
 });
 
-describe('SW-2b & P1#2: auth cache purge protocol (ok / failed / timeout / no-worker)', () => {
-	it('avoids direct caches.delete when active SW acknowledges { ok: true } under Shift-Reload', async () => {
+describe('SW-2b & P1#1: active SW is sole cache cleaner; direct caches.delete only when no active SW', () => {
+	it('delegates to active SW under Shift-Reload and never calls page-side caches.delete on ok, failed, or timeout', async () => {
 		const swGate = Promise.withResolvers<void>();
 		const activePost = vi.fn((msg: unknown, ports?: MessagePort[]) => {
 			if (msg === 'forget') void swGate.promise.then(() => ports?.[0]?.postMessage({ ok: true }));
@@ -100,20 +119,9 @@ describe('SW-2b & P1#2: auth cache purge protocol (ok / failed / timeout / no-wo
 		swGate.resolve();
 		await loggingOut;
 		expect(done).toBe(true);
-		// Worker 已确认清理成功，页面侧不得再直接 caches.delete 破坏其他标签页新写入的 #sizes。
 		expect(cacheDelete).not.toHaveBeenCalled();
-	});
 
-	it('falls back to direct caches.delete when active SW fails, times out, or is absent', async () => {
-		const deleted: string[] = [];
-		vi.stubGlobal('caches', {
-			delete: vi.fn(async (name: string) => {
-				deleted.push(name);
-				return true;
-			})
-		});
-
-		// 1) Worker 回 { ok: false } -> 回退直接删缓存。
+		// Worker 回 { ok: false } 时仍返回 'failed'，绝不越权在页面侧 caches.delete。
 		vi.stubGlobal('navigator', {
 			serviceWorker: {
 				controller: null,
@@ -124,11 +132,10 @@ describe('SW-2b & P1#2: auth cache purge protocol (ok / failed / timeout / no-wo
 				})
 			}
 		});
-		await forgetOfflineData();
-		expect(deleted).toEqual([...OFFLINE_CACHES]);
+		expect(await forgetOfflineData()).toBe('failed');
+		expect(cacheDelete).not.toHaveBeenCalled();
 
-		// 2) Worker 无响应超时 -> 回退直接删缓存。
-		deleted.length = 0;
+		// Worker 超时时返回 'timeout'，同样绝不越权在页面侧 caches.delete 破坏 #sizes。
 		vi.useFakeTimers();
 		vi.stubGlobal('navigator', {
 			serviceWorker: {
@@ -136,22 +143,29 @@ describe('SW-2b & P1#2: auth cache purge protocol (ok / failed / timeout / no-wo
 				getRegistration: async () => ({ active: { postMessage: () => {} } })
 			}
 		});
-		const timedOut = forgetOfflineData();
-		await vi.advanceTimersByTimeAsync(250);
-		await timedOut;
-		expect(deleted).toEqual([...OFFLINE_CACHES]);
+		const timedOut = forgetOfflineData(1500);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(await timedOut).toBe('timeout');
+		expect(cacheDelete).not.toHaveBeenCalled();
 		vi.useRealTimers();
+	});
 
-		// 3) 无活跃 Worker -> 直接删缓存。
-		deleted.length = 0;
+	it('directly deletes OFFLINE_CACHES only when no active Service Worker exists', async () => {
+		const deleted: string[] = [];
+		vi.stubGlobal('caches', {
+			delete: vi.fn(async (name: string) => {
+				deleted.push(name);
+				return true;
+			})
+		});
 		vi.stubGlobal('navigator', {
 			serviceWorker: { controller: null, getRegistration: async () => ({ active: null }) }
 		});
-		await forgetOfflineData();
+		expect(await forgetOfflineData()).toBe('direct');
 		expect(deleted).toEqual([...OFFLINE_CACHES]);
 	});
 
-	it('sends forget over MessageChannel when SW controller is active and skips caches.delete on { ok: true }', async () => {
+	it('sends forget over MessageChannel when SW controller is active and returns ok without page-side caches.delete', async () => {
 		const postMessage = vi.fn((msg: unknown, ports?: MessagePort[]) => {
 			if (msg === 'forget' && ports?.[0]) ports[0].postMessage({ ok: true });
 		});
@@ -159,7 +173,7 @@ describe('SW-2b & P1#2: auth cache purge protocol (ok / failed / timeout / no-wo
 		vi.stubGlobal('caches', { delete: cacheDelete });
 		vi.stubGlobal('navigator', { serviceWorker: { controller: { postMessage } } });
 
-		await forgetOfflineData();
+		expect(await forgetOfflineData()).toBe('ok');
 		expect(postMessage).toHaveBeenCalledOnce();
 		expect(cacheDelete).not.toHaveBeenCalled();
 	});

@@ -174,6 +174,18 @@ describe('BoundedCache', () => {
 		await expect(cache2.put(url(9), image(20))).rejects.toMatchObject({ name: 'QuotaExceededError' });
 		expect(fake2.entries.size).toBeGreaterThanOrEqual(5);
 		expect(await cache2.match(url(7))).toBeDefined();
+
+		// Codex P1#4 反例：budget=100、已有 [15, 24]，写 2 持续 QuotaExceededError，
+		// 每轮首项也不豁免 maxEvictBytes=25 上限，只淘汰 15 字节并保留 24 字节条目（绝不删光 39）。
+		const { fake: current3, cache: cache3 } = setup(100);
+		const fake3 = current3();
+		await cache3.put(url(0), image(15));
+		await cache3.put(url(1), image(24));
+		fake3.hardCap = 1;
+		await expect(cache3.put(url(2), image(2))).rejects.toMatchObject({ name: 'QuotaExceededError' });
+		expect(fake3.totalBytes()).toBe(24);
+		expect(await cache3.match(url(0))).toBeUndefined();
+		expect(await cache3.match(url(1))).toBeDefined();
 	});
 
 	it('P1#3: cold-start entrySize measures decoded body for pre-existing encoded entries', async () => {
