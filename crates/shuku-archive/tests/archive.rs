@@ -1284,3 +1284,88 @@ fn corrupt_deflate_stream_reports_corrupt_entry_not_io_error() {
     patch(&p, 3, 22, 24, &(img.len() as u32).to_le_bytes());
     assert_corrupt(&p);
 }
+
+fn jxl_container_at(jxlc_offset: usize) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&[0, 0, 0, 12, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A]);
+    b.extend_from_slice(&[
+        0, 0, 0, 20, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0, 0, 0, 0, b'j', b'x', b'l',
+        b' ',
+    ]);
+    let pad = (jxlc_offset - b.len()) as u32;
+    b.extend_from_slice(&pad.to_be_bytes());
+    b.extend_from_slice(b"free");
+    b.resize(jxlc_offset, 0);
+    // jxlc 裸码流：div8=1, height_div8=2 (24), ratio=0, width_div8=1 (16), all_default=1
+    let mut codestream = [0_u8; 16];
+    codestream[0..4].copy_from_slice(&[0xFF, 0x0A, 0x05, 0x42]);
+    b.extend_from_slice(&((8 + codestream.len()) as u32).to_be_bytes());
+    b.extend_from_slice(b"jxlc");
+    b.extend_from_slice(&codestream);
+    b
+}
+
+#[test]
+fn jxl_container_across_4096_boundary_and_large_deflate_jpeg_fallback_succeed() {
+    let jxl_box = jxl_container_at(4095);
+    let jxl_payload = jxl_container_at(4095 - 8);
+    let jxl_prefix = jxl_container_at(16_383 - 8);
+    let jxl_win = jxl_container_at(20_479 - 8);
+    for jxl in [&jxl_box, &jxl_payload, &jxl_prefix, &jxl_win] {
+        let s = imagesize::blob_size(jxl).unwrap();
+        assert_eq!((s.width, s.height), (16, 24));
+    }
+    let (_d, p) = temp_zip(&[
+        ("1.jxl", Deflated, &jxl_box),
+        ("2.jxl", Stored, &jxl_box),
+        ("3.jxl", Deflated, &jxl_payload),
+        ("4.jxl", Stored, &jxl_payload),
+        ("5.jxl", Deflated, &jxl_prefix),
+        ("6.jxl", Deflated, &jxl_win),
+    ]);
+    let (ps, br) = list_pages_with_broken(&p).unwrap();
+    assert!(br.is_empty());
+    assert_eq!(
+        dims(&ps),
+        [
+            ("1.jxl", 16, 24),
+            ("2.jxl", 16, 24),
+            ("3.jxl", 16, 24),
+            ("4.jxl", 16, 24),
+            ("5.jxl", 16, 24),
+            ("6.jxl", 16, 24),
+        ]
+    );
+    let (_df, book) = temp_folder(&[("1.jxl", &jxl_box), ("2.jxl", &jxl_payload)]);
+    let (fps, fbr) = list_folder_pages_with_broken(&book).unwrap();
+    assert!(fbr.is_empty());
+    assert_eq!(dims(&fps), [("1.jxl", 16, 24), ("2.jxl", 16, 24)]);
+
+    // 超过 16 KiB 前缀缓存的 EXIF 后紧跟杂字节 + SOF（触发 Deflate JPEG 重扫回退）与超大坏 JPEG
+    let mut big_stray = vec![0xFF, 0xD8];
+    for _ in 0..2 {
+        big_stray.extend_from_slice(&[0xFF, 0xE1, 0xFF, 0xFF]);
+        big_stray.resize(big_stray.len() + 65_533, 0);
+    }
+    big_stray.extend_from_slice(&[0x0C, 0x37]);
+    seg(
+        &mut big_stray,
+        0xC0,
+        &[8, 0, 40, 0, 30, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0],
+    );
+    assert!(imagesize::blob_size(&big_stray).is_err());
+    let mut big_bad = vec![0_u8; 2 * 1024 * 1024];
+    big_bad[0] = 0xFF;
+    big_bad[1] = 0xD8;
+    write_zip(
+        &p,
+        &[
+            ("1.jpg", Deflated, &big_stray),
+            ("2.jpg", Deflated, &big_bad),
+        ],
+    );
+    let (ps, br) = list_pages_with_broken(&p).unwrap();
+    assert_eq!(dims(&ps), [("1.jpg", 30, 40), ("2.jpg", 0, 0)]);
+    assert_eq!(br.len(), 1);
+    assert_eq!(br[0].entry_name, "2.jpg");
+}

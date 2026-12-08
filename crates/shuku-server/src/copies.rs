@@ -6,10 +6,113 @@ use serde::Deserialize;
 use shuku_store::Archive;
 use std::{
     collections::HashSet,
+    io::{Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
+/// 已通过副本与文件类型校验的打开句柄，供下载接口在同一 FD 上取元数据并流式读取。
+pub(crate) struct OpenedDownload {
+    pub(crate) name: String,
+    pub(crate) file: std::fs::File,
+    pub(crate) metadata: std::fs::Metadata,
+}
+
 impl App {
+    /// 打开并校验可用于下载的单一文件句柄，消除校验与二次按路径打开之间的 TOCTOU。
+    pub(crate) fn open_download_file(&self, book: &Archive) -> Result<OpenedDownload> {
+        if book.copies.is_empty() {
+            let path = self.0.config.content_dir.join(&book.metadata.path);
+            let file = match open_no_follow(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::not_found());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
+                    return Err(dir_download_error());
+                }
+                Err(error) if is_symlink_open_error(&error) => {
+                    return Err(conflict("归档文件已变化或无法确认，请重新扫描"));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let metadata = file.metadata()?;
+            if metadata.is_dir() {
+                return Err(dir_download_error());
+            }
+            if !metadata.is_file() {
+                return Err(conflict("归档文件已变化或无法确认，请重新扫描"));
+            }
+            return Ok(OpenedDownload {
+                name: book.metadata.path.clone(),
+                file,
+                metadata,
+            });
+        }
+        let mut changed = false;
+        let mut recheck = Vec::new();
+        for (name, _, stamp) in book.file_paths() {
+            let path = self.0.config.content_dir.join(name);
+            match open_no_follow(&path) {
+                Ok(file) => {
+                    let meta = file.metadata()?;
+                    let cur_stamp = if meta.is_file() {
+                        Some(file_stamp(&meta)?)
+                    } else {
+                        None
+                    };
+                    if meta.is_file()
+                        && meta.len() == book.metadata.file_size
+                        && cur_stamp.is_some()
+                        && cur_stamp == stamp
+                    {
+                        return Ok(OpenedDownload {
+                            name: name.to_owned(),
+                            file,
+                            metadata: meta,
+                        });
+                    }
+                    changed = true;
+                    if let Some(cur_stamp) = cur_stamp
+                        && meta.len() == book.metadata.file_size
+                    {
+                        recheck.push((name, file, meta, cur_stamp));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, path = %path.display(), "不能读取副本");
+                    changed = true;
+                }
+            }
+        }
+        if let Some(hash) = &book.metadata.content_hash {
+            for (name, mut file, meta, stamp) in recheck {
+                if let Ok(actual) = shuku_archive::content_hash_file(&mut file)
+                    && actual == *hash
+                    && file
+                        .metadata()
+                        .ok()
+                        .and_then(|m| file_stamp(&m).ok())
+                        .is_some_and(|cur| cur == stamp)
+                {
+                    file.seek(SeekFrom::Start(0))?;
+                    return Ok(OpenedDownload {
+                        name: name.to_owned(),
+                        file,
+                        metadata: meta,
+                    });
+                }
+            }
+        }
+        if changed {
+            return Err(conflict("副本文件已变化或无法确认，请重新扫描"));
+        }
+        Err(Error::not_found())
+    }
     pub(crate) fn source_file<'a>(&self, book: &'a Archive) -> Result<(&'a str, i64)> {
         let primary = (book.metadata.path.as_str(), book.metadata.mtime);
         if book.copies.is_empty() {
@@ -299,11 +402,42 @@ pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> Result<i64> {
 
 #[cfg(not(unix))]
 pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> Result<i64> {
-    let modified = metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| Error::File(e.to_string()))?;
-    Ok(modified.as_nanos() as i64)
+    let modified = metadata.modified()?;
+    let nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i64,
+        Err(e) => -(e.duration().as_nanos() as i64),
+    };
+    Ok(nanos)
+}
+
+fn dir_download_error() -> Error {
+    Error::Http {
+        status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        message: "这本书是散放图片的文件夹，没有原文件可以下载".into(),
+    }
+}
+
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn is_symlink_open_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 fn matching_file(

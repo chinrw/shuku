@@ -636,7 +636,17 @@ impl Writer<'_> {
         let reached_end = max_page.is_some_and(|m| m.saturating_add(1) >= page_count);
         match progress {
             Some((page, client_time)) => {
-                self.write_progress_inner(id, page, client_time, reached_end)
+                let wrote = self.write_progress_inner(id, page, client_time, reached_end)?;
+                if reached_end {
+                    // 同时间戳重跑或未改页码时仍补齐历史已读完状态，但不覆写更新的 Shuku 进度。
+                    let repaired = self.exec(
+                        "UPDATE progress SET finished = 1
+                         WHERE archive_id = ?1 AND client_time <= ?2 AND finished = 0",
+                        params![id, client_time],
+                    )? > 0;
+                    return Ok(wrote || repaired);
+                }
+                Ok(wrote)
             }
             None if reached_end => {
                 self.set_finished(id, true)?;
@@ -993,6 +1003,61 @@ mod tests {
         assert_eq!(
             (prog2.page, prog2.client_time, prog2.finished),
             (2, 3000, false)
+        );
+
+        // 已有 (page=1, client_time=2_000_000, finished=false) 时重跑带 max_page=7（8 页书），
+        // 应保留 page=1 与原时间戳并补齐 finished=true；若库里已有更新的 Shuku 进度则不覆写。
+        let id3 = store
+            .save_archive(None, &meta("rerun.cbz"), &pages)
+            .unwrap();
+        store
+            .write(|w| {
+                assert!(w.write_progress(id3, 1, 2_000_000)?);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        assert!(
+            !store
+                .archive(id3)
+                .unwrap()
+                .unwrap()
+                .progress
+                .unwrap()
+                .finished
+        );
+        assert!(
+            store
+                .write(|w| w.write_lrr_progress(id3, Some((1, 2_000_000)), Some(7)))
+                .unwrap()
+        );
+        let prog3 = store.archive(id3).unwrap().unwrap().progress.unwrap();
+        assert_eq!(
+            (prog3.page, prog3.client_time, prog3.finished),
+            (1, 2_000_000, true)
+        );
+        assert!(
+            !store
+                .write(|w| w.write_lrr_progress(id3, Some((1, 2_000_000)), Some(7)))
+                .unwrap(),
+            "已读完时同时间戳重跑不再重复写入"
+        );
+
+        // 更新的 Shuku 阅读进度（手动取消读完后时间更新）不受较旧 LRR max_page 覆写。
+        let id4 = store
+            .save_archive(None, &meta("newer.cbz"), &pages)
+            .unwrap();
+        store
+            .write(|w| w.write_progress(id4, 3, 5_000_000))
+            .unwrap();
+        assert!(
+            !store
+                .write(|w| w.write_lrr_progress(id4, Some((1, 2_000_000)), Some(7)))
+                .unwrap()
+        );
+        let prog4 = store.archive(id4).unwrap().unwrap().progress.unwrap();
+        assert_eq!(
+            (prog4.page, prog4.client_time, prog4.finished),
+            (3, 5_000_000, false)
         );
     }
 }

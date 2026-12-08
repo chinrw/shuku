@@ -14,44 +14,31 @@ use tower_http::services::fs::AsyncReadBody;
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
-/// 下载原始归档文件：单次打开文件句柄并流式传输，统一处理条件请求、Range、If-Range 与 1970 年前 mtime。
+/// 下载原始归档文件：在副本校验阶段即打开并锁定单一 FD，同句柄取元数据、签发强 ETag 并流式传输。
 pub(crate) async fn file(
     State(app): State<App>,
     ValidPath(id): ValidPath<i64>,
     request: Request,
 ) -> Result<Response> {
-    let relative = app
+    let (opened, quick_hash) = app
         .blocking(move |app| {
             let reader = app.reader()?;
             let book = require_archive(&reader, id)?;
-            Ok(app.source_file(&book)?.0.to_owned())
+            let opened = app.open_download_file(&book)?;
+            Ok((opened, book.metadata.quick_hash))
         })
         .await?;
-    let path = app.0.config.content_dir.join(&relative);
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::not_found());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
-            return Err(dir_download_error());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let metadata = file.metadata().await?;
-    // 散放图片的文件夹没有单个原文件。
-    if metadata.is_dir() {
-        return Err(dir_download_error());
-    }
-    let total = metadata.len();
-    let name = std::path::Path::new(&relative)
+    let total = opened.metadata.len();
+    let etag = strong_etag(&quick_hash, &opened.metadata)?;
+    let name = std::path::Path::new(&opened.name)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let (parts, _) = request.into_parts();
 
     // 1970 年前无法表示为 HTTP-date；仅当 mtime >= UNIX_EPOCH 时生成精确到秒的 Last-Modified 并参与条件校验。
-    let modified_http: Option<(SystemTime, HeaderValue)> = metadata
+    let modified_http: Option<(SystemTime, HeaderValue)> = opened
+        .metadata
         .modified()
         .ok()
         .filter(|t| t.duration_since(UNIX_EPOCH).is_ok())
@@ -63,29 +50,26 @@ pub(crate) async fn file(
         });
     let modified_sec = modified_http.as_ref().map(|(t, _)| *t);
 
-    if let Some(m) = modified_sec {
-        if let Some(ius) = parse_http_date_header(&parts.headers, header::IF_UNMODIFIED_SINCE)
-            && m > ius
-        {
-            return Ok(error_response(StatusCode::PRECONDITION_FAILED, None));
-        }
-        if matches!(parts.method, Method::GET | Method::HEAD)
-            && !parts.headers.contains_key(header::IF_NONE_MATCH)
+    if let Some(m) = modified_sec
+        && let Some(ius) = parse_http_date_header(&parts.headers, header::IF_UNMODIFIED_SINCE)
+        && m > ius
+    {
+        return Ok(error_response(StatusCode::PRECONDITION_FAILED, None));
+    }
+    if matches!(parts.method, Method::GET | Method::HEAD) {
+        if let Some(inm) = parts.headers.get(header::IF_NONE_MATCH) {
+            if if_none_match(inm, &etag) {
+                return Ok(not_modified(&etag, modified_http.as_ref().map(|(_, h)| h)));
+            }
+        } else if let Some(m) = modified_sec
             && let Some(ims) = parse_http_date_header(&parts.headers, header::IF_MODIFIED_SINCE)
             && m <= ims
         {
-            let mut response = Response::new(Body::empty());
-            *response.status_mut() = StatusCode::NOT_MODIFIED;
-            if let Some((_, last_mod)) = modified_http {
-                response
-                    .headers_mut()
-                    .insert(header::LAST_MODIFIED, last_mod);
-            }
-            return Ok(response);
+            return Ok(not_modified(&etag, modified_http.as_ref().map(|(_, h)| h)));
         }
     }
 
-    let range_result = evaluate_range(&parts.headers, total, modified_sec);
+    let range_result = evaluate_range(&parts.headers, total, &etag, modified_sec);
     let (status, start, len, content_range) = match range_result {
         RangeDecision::Full => (StatusCode::OK, 0, total, None),
         RangeDecision::Partial(start, end) => (
@@ -104,6 +88,7 @@ pub(crate) async fn file(
     let body = if parts.method == Method::HEAD {
         Body::empty()
     } else {
+        let mut file = tokio::fs::File::from_std(opened.file);
         if start > 0 {
             file.seek(SeekFrom::Start(start)).await?;
         }
@@ -122,6 +107,7 @@ pub(crate) async fn file(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&len.to_string()).map_err(|e| Error::File(e.to_string()))?,
     );
+    response.headers_mut().insert(header::ETAG, etag);
     if let Some((_, last_mod)) = modified_http {
         response
             .headers_mut()
@@ -137,11 +123,45 @@ pub(crate) async fn file(
     Ok(response)
 }
 
-fn dir_download_error() -> Error {
-    Error::Http {
-        status: StatusCode::UNPROCESSABLE_ENTITY,
-        message: "这本书是散放图片的文件夹，没有原文件可以下载".into(),
+/// 基于已打开 FD 的文件身份与归档 quick_hash 生成强 ETag，同秒原地改写或换文件均立即可区分。
+fn strong_etag(quick_hash: &str, metadata: &std::fs::Metadata) -> Result<HeaderValue> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(quick_hash.as_bytes());
+    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&crate::copies::file_stamp(metadata)?.to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(&metadata.dev().to_le_bytes());
+        hasher.update(&metadata.ino().to_le_bytes());
+        hasher.update(&metadata.mtime().to_le_bytes());
+        hasher.update(&metadata.mtime_nsec().to_le_bytes());
     }
+    let hex = hasher.finalize().to_hex();
+    let tag = format!("\"{}\"", &hex[..32]);
+    HeaderValue::from_str(&tag).map_err(|e| Error::File(e.to_string()))
+}
+
+fn not_modified(etag: &HeaderValue, last_modified: Option<&HeaderValue>) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    response.headers_mut().insert(header::ETAG, etag.clone());
+    if let Some(last_mod) = last_modified {
+        response
+            .headers_mut()
+            .insert(header::LAST_MODIFIED, last_mod.clone());
+    }
+    response
+}
+
+fn if_none_match(header_val: &HeaderValue, etag: &HeaderValue) -> bool {
+    let (Ok(raw), Ok(current)) = (header_val.to_str(), etag.to_str()) else {
+        return false;
+    };
+    raw.split(',').any(|token| {
+        let t = token.trim();
+        t == "*" || t.strip_prefix("W/").unwrap_or(t) == current
+    })
 }
 
 fn parse_http_date_header(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
@@ -157,13 +177,18 @@ enum RangeDecision {
     Unsatisfiable,
 }
 
-fn evaluate_range(headers: &HeaderMap, total: u64, modified: Option<SystemTime>) -> RangeDecision {
+fn evaluate_range(
+    headers: &HeaderMap,
+    total: u64,
+    etag: &HeaderValue,
+    modified: Option<SystemTime>,
+) -> RangeDecision {
     let mut range_headers = headers.get_all(header::RANGE).iter();
     let Some(first) = range_headers.next() else {
         return RangeDecision::Full;
     };
     if let Some(condition) = headers.get(header::IF_RANGE)
-        && !same_version(condition, modified)
+        && !same_version(condition, etag, modified)
     {
         return RangeDecision::Full;
     }
@@ -258,12 +283,19 @@ fn attach_download_headers(headers: &mut HeaderMap, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// If-Range 只认精确到秒的 HTTP 日期；ETag 形式和解析不了的日期都当作不成立。
-fn same_version(condition: &HeaderValue, modified: Option<SystemTime>) -> bool {
-    let parsed = condition
-        .to_str()
-        .ok()
-        .and_then(|value| httpdate::parse_http_date(value).ok());
+/// If-Range 支持强 ETag 精确匹配（RFC 9110 §13.1.5 拒绝弱 ETag `W/`），亦兼容精确到秒的 HTTP 日期。
+fn same_version(condition: &HeaderValue, etag: &HeaderValue, modified: Option<SystemTime>) -> bool {
+    let Ok(raw) = condition.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') {
+        return etag.to_str().is_ok_and(|current| trimmed == current);
+    }
+    if trimmed.starts_with("W/") {
+        return false;
+    }
+    let parsed = httpdate::parse_http_date(trimmed).ok();
     matches!((parsed, modified), (Some(a), Some(b)) if a == b)
 }
 
@@ -301,7 +333,6 @@ mod tests {
     use std::{
         io::{Cursor, Write},
         pin::Pin,
-        task::Poll,
         time::{Duration, UNIX_EPOCH},
     };
     use tower::ServiceExt;
@@ -309,12 +340,7 @@ mod tests {
     async fn collect_stream_frames(mut body: Body) -> (usize, Vec<u8>) {
         let mut frames = 0;
         let mut out = Vec::new();
-        while let Some(frame) =
-            std::future::poll_fn(|cx| match Pin::new(&mut body).poll_frame(cx) {
-                Poll::Ready(item) => Poll::Ready(item),
-                Poll::Pending => Poll::Pending,
-            })
-            .await
+        while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
         {
             if let Ok(data) = frame.unwrap().into_data() {
                 frames += 1;
@@ -359,7 +385,8 @@ mod tests {
                     .compression_method(zip::CompressionMethod::Stored),
             )
             .unwrap();
-            zip.write_all(&vec![0x5Au8; 160 * 1024]).unwrap();
+            let pad = vec![0x5Au8; 160 * 1024];
+            zip.write_all(&pad).unwrap();
             zip.finish().unwrap();
         }
         let expected = std::fs::read(&path).unwrap();
@@ -375,17 +402,55 @@ mod tests {
             .unwrap();
         let uri = format!("/api/archives/{id}/file");
 
-        // 正常时间文件：校验多段 Range 统一返回 416 以及 If-Modified-Since 返回 304。
+        // 正常时间文件：校验强 ETag 续传、弱 ETag 回退 200、多段 Range 416 与 If-Modified-Since 304。
         let normal_resp = app
             .router()
             .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(normal_resp.status(), StatusCode::OK);
+        let etag = normal_resp.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
         let last_mod = normal_resp.headers()[header::LAST_MODIFIED]
             .to_str()
             .unwrap()
             .to_owned();
+
+        let etag_resume = app
+            .router()
+            .oneshot(
+                Request::get(&uri)
+                    .header(header::RANGE, "bytes=0-15")
+                    .header(header::IF_RANGE, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(etag_resume.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            to_bytes(etag_resume.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            &expected[..16]
+        );
+
+        let weak_if_range = app
+            .router()
+            .oneshot(
+                Request::get(&uri)
+                    .header(header::RANGE, "bytes=0-15")
+                    .header(header::IF_RANGE, format!("W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(weak_if_range.status(), StatusCode::OK);
+
         let not_mod = app
             .router()
             .oneshot(
@@ -397,6 +462,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        let inm_304 = app
+            .router()
+            .oneshot(
+                Request::get(&uri)
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inm_304.status(), StatusCode::NOT_MODIFIED);
+
         let multi_normal = app
             .router()
             .oneshot(
@@ -409,7 +487,58 @@ mod tests {
             .unwrap();
         assert_eq!(multi_normal.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        // 改为 1970 年前 mtime，验证流式多帧传输、HEAD、单段 Range、多段 Range 416 与 If-Range 回退。
+        // 同秒等长替换为不同内容：原强 ETag 携带 If-Range 必须退回 200 全量新文件，禁止同秒拼接。
+        let same_sec = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(same_sec)
+            .unwrap();
+        let first_etag = app
+            .router()
+            .oneshot(Request::head(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut mutated = expected.clone();
+        let tail = mutated.len() - 1;
+        mutated[tail] ^= 0xFF;
+        let tmp_path = path.with_extension("cbz.new");
+        std::fs::write(&tmp_path, &mutated).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp_path)
+            .unwrap()
+            .set_modified(same_sec)
+            .unwrap();
+        std::fs::rename(&tmp_path, &path).unwrap();
+
+        let replaced = app
+            .router()
+            .oneshot(
+                Request::get(&uri)
+                    .header(header::RANGE, "bytes=0-15")
+                    .header(header::IF_RANGE, &first_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::OK);
+        assert_ne!(replaced.headers()[header::ETAG], first_etag.as_str());
+        assert_eq!(
+            to_bytes(replaced.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            mutated.as_slice()
+        );
+
+        // 改为 1970 年前 mtime，验证流式多帧传输、强 ETag 续传、HEAD、单段 Range、多段 416 与 If-Range 回退。
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -424,9 +553,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(header::LAST_MODIFIED).is_none());
+        let pre_etag = resp.headers()[header::ETAG].to_str().unwrap().to_owned();
         let (frames, body) = collect_stream_frames(resp.into_body()).await;
         assert!(frames >= 2, "应按分块流式输出，实际帧数 {frames}");
-        assert_eq!(body, expected);
+        assert_eq!(body, mutated);
 
         let head = app
             .router()
@@ -436,7 +566,7 @@ mod tests {
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(
             head.headers()[header::CONTENT_LENGTH],
-            expected.len().to_string()
+            mutated.len().to_string()
         );
         assert!(
             to_bytes(head.into_body(), usize::MAX)
@@ -450,6 +580,7 @@ mod tests {
             .oneshot(
                 Request::get(&uri)
                     .header(header::RANGE, "bytes=0-3")
+                    .header(header::IF_RANGE, &pre_etag)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -461,7 +592,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_ref(),
-            &expected[..4]
+            &mutated[..4]
         );
 
         let multi_pre = app
@@ -477,7 +608,7 @@ mod tests {
         assert_eq!(multi_pre.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(
             multi_pre.headers()[header::CONTENT_RANGE],
-            format!("bytes */{}", expected.len())
+            format!("bytes */{}", mutated.len())
         );
 
         let resp = app
@@ -497,7 +628,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_ref(),
-            expected.as_slice()
+            mutated.as_slice()
         );
 
         let resp = app

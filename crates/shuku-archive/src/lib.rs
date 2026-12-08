@@ -17,7 +17,7 @@ pub use folder::{
 use std::{
     cmp::Ordering,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -114,7 +114,7 @@ pub(crate) fn read_up_to(r: &mut impl Read, mut buf: &mut [u8]) -> io::Result<us
 }
 
 /// 保证 `width > 0 && height > 0`（INV-A4）。
-fn valid_size(
+pub(crate) fn valid_size(
     res: imagesize::ImageResult<imagesize::ImageSize>,
 ) -> std::result::Result<(u32, u32), String> {
     let s = res.map_err(|e| e.to_string())?;
@@ -129,9 +129,10 @@ pub(crate) fn probe_head(head: &[u8], full: bool) -> std::result::Result<(u32, u
         .or_else(|e| full.then(|| jpeg::size(head)).flatten().ok_or(e))
 }
 
-pub(crate) fn probe_seekable<R: BufRead + Seek>(
-    mut r: R,
+pub(crate) fn probe_seekable<R: Read + Seek>(
+    r: R,
 ) -> Result<std::result::Result<(u32, u32), String>> {
+    let mut r = header::FullBufReader::new(r);
     match valid_size(imagesize::reader_size(&mut r)) {
         Ok(d) => Ok(Ok(d)),
         Err(e) => {
@@ -254,14 +255,16 @@ pub fn inspect_zip_file(
             drop(entry);
             let full = n as u64 == page.size;
             match probe_head(&head[..n], full) {
-                Err(_) if !full => {
-                    let s = BufReader::with_capacity(HEADER_BUF_LEN, a.by_index_seek(i)?);
-                    probe_seekable(s)?
-                }
+                Err(_) if !full => probe_seekable(a.by_index_seek(i)?)?,
                 res => res,
             }
         } else {
-            header::probe_deflate(entry, page.size)?
+            match header::probe_deflate(entry, page.size)? {
+                header::DeflateProbe::Done(res) => res,
+                header::DeflateProbe::NeedJpegRescan(e) => {
+                    header::probe_deflate_jpeg(a.by_index_raw(i)?, page.size).ok_or(e)
+                }
+            }
         };
         match dims {
             Ok((w, h)) => (page.width, page.height) = (w, h),
