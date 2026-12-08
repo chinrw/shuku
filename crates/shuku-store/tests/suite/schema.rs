@@ -237,16 +237,21 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
     let p16 = dir.path().join("v16.sqlite");
     let conn = Connection::open(&p16).unwrap();
     apply_up_to(&conn, 16);
-    // 在 v16 旧库里插入 0 页归档的非法进度与超页数进度，验证迁移 017 自动清理/钳制。
+    // 在 v16 旧库里插入 0 页归档的非法进度与超页数进度，以及待迁移队列项，验证迁移 017 行为。
     conn.execute(
-        "INSERT INTO archive (id,path,title,summary,page_count,file_size,mtime,quick_hash,date_added,is_new)
-         VALUES (1,'empty.cbz','空','',0,10,1,'q1',1,0),(2,'short.cbz','短','',3,10,1,'q2',1,0)",
+        "INSERT INTO archive (id,path,title,summary,page_count,file_size,mtime,quick_hash,content_hash,date_added,is_new)
+         VALUES (1,'empty.cbz','空','',0,10,1,'q1',NULL,1,0),(2,'short.cbz','短','',3,10,1,'q2','same_hash',1,0)",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO progress (archive_id,page,client_time,updated_at,finished)
          VALUES (1,0,10,10,1),(2,9,20,20,0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO metadata_queue (archive_id, provider) VALUES (2, 'ehentai')",
         [],
     )
     .unwrap();
@@ -261,6 +266,70 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(repaired, [(2, 2, 1)]);
+    drop(upgraded);
+
+    // 验证 v16 升 v17 后 A(id=2) 队列项版本为 0，清空并入队 B 后把 B 合并到 A，
+    // 新转移到 A 的队列项分配递增版本号（>0），旧在途 worker 传 version=0 不得误出队。
+    let mut upgraded_store = Store::open(&p16).unwrap();
+    assert_eq!(
+        upgraded_store
+            .next_queued_metadata_entry("ehentai")
+            .unwrap(),
+        Some((2, 0))
+    );
+    let copy_b = upgraded_store
+        .write(|w| {
+            w.clear_metadata_queue(Some("ehentai"))?;
+            w.queue_metadata(2, "bangumi")?;
+            let mut b_meta = metadata("copy_b.cbz");
+            b_meta.content_hash = Some("same_hash".into());
+            let b = w.save_archive(None, &b_meta, &pages())?;
+            w.queue_metadata(b, "ehentai")?;
+            w.queue_metadata(b, "bangumi")?;
+            Ok::<_, shuku_store::Error>(b)
+        })
+        .unwrap();
+    let (_, bangumi_before) = upgraded_store
+        .next_queued_metadata_entry("bangumi")
+        .unwrap()
+        .unwrap();
+    assert!(
+        upgraded_store
+            .write(|w| w.merge_copy(2, copy_b, "same_hash", Some(1), Some(2), false))
+            .unwrap()
+    );
+    let (aid, merged_v) = upgraded_store
+        .next_queued_metadata_entry("ehentai")
+        .unwrap()
+        .unwrap();
+    assert_eq!(aid, 2);
+    assert!(merged_v > 0, "合并后不得复用默认版本 0");
+    assert!(
+        !upgraded_store
+            .write(|w| w.dequeue_metadata_version(2, "ehentai", 0))
+            .unwrap(),
+        "旧版本 0 不得消费合并后的新队列项"
+    );
+    assert_eq!(
+        upgraded_store
+            .next_queued_metadata_entry("ehentai")
+            .unwrap(),
+        Some((2, merged_v))
+    );
+    assert_eq!(
+        upgraded_store
+            .next_queued_metadata_entry("bangumi")
+            .unwrap(),
+        Some((2, bangumi_before)),
+        "目标已有队列项应保留原版本号"
+    );
+    assert!(
+        upgraded_store
+            .write(|w| w.dequeue_metadata_version(2, "ehentai", merged_v))
+            .unwrap()
+    );
+    drop(upgraded_store);
+    let upgraded = open_connection(&p16).unwrap();
     let cases = [
         (
             "SELECT id FROM archive WHERE content_hash IS NULL AND id>0 ORDER BY id LIMIT 10",

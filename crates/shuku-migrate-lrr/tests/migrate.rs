@@ -743,3 +743,52 @@ fn duplicate_path_records_are_equivalent_across_scan_and_migrate_orders() {
     let p = get(&s1, 1).progress.unwrap();
     assert_eq!((p.page, p.client_time), (4, 2_000_000));
 }
+
+#[test]
+fn duplicate_path_preserves_finished_when_older_record_reached_last_page() {
+    let setup = || {
+        let mut src = MemorySource::default();
+        let path = format!("{PREFIX}/finished-dup.cbz");
+        let old_id = "1111111111111111111111111111111111111111";
+        let new_id = "2222222222222222222222222222222222222222";
+        src.hash(
+            old_id,
+            &[
+                ("file", path.as_bytes()),
+                ("title", b"FinishedOld"),
+                ("progress", b"8"),
+                ("lastreadtime", b"1000"),
+            ],
+        );
+        src.hash(
+            new_id,
+            &[
+                ("file", path.as_bytes()),
+                ("title", b"ReReadNew"),
+                ("progress", b"2"),
+                ("lastreadtime", b"2000"),
+            ],
+        );
+        src
+    };
+
+    // 路径 1：先扫后迁
+    let dir1 = tempfile::tempdir().unwrap();
+    let db1 = dir1.path().join("shuku.sqlite");
+    let mut s1 = Store::open(&db1).unwrap();
+    add_archive(&mut s1, "finished-dup.cbz", 8);
+    migrate(&mut setup(), &mut s1, PREFIX).unwrap();
+
+    // 路径 2：先迁后扫
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("shuku.sqlite");
+    let mut s2 = Store::open(&db2).unwrap();
+    migrate(&mut setup(), &mut s2, PREFIX).unwrap();
+    let id2 = add_archive(&mut s2, "finished-dup.cbz", 8);
+    assert!(apply(&mut s2, id2, "finished-dup.cbz"));
+
+    for store in [&s1, &s2] {
+        let p = get(store, 1).progress.unwrap();
+        assert_eq!((p.page, p.client_time, p.finished), (1, 2_000_000, true));
+    }
+}

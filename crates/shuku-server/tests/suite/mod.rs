@@ -267,6 +267,7 @@ impl Fixture {
         let p = LrrPending {
             archive: arch,
             progress,
+            max_page: None,
             categories: Vec::new(),
             tankoubons: Vec::new(),
         };

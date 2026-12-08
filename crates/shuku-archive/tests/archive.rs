@@ -471,6 +471,16 @@ fn a_named_entry_is_found_case_insensitively_preferring_the_shortest_path() {
     let got = read_named_entry(&p, "ComicInfo.xml", 1024).unwrap();
     assert_eq!(got, Some(b"<ComicInfo/>".to_vec()));
     assert_eq!(read_named_entry(&p, "missing.xml", 1024).unwrap(), None);
+    let (_d2, p2) = temp_zip(&[
+        ("deeper/key.xml", Stored, b"deep"),
+        ("a/\u{212A}ey.xml", Deflated, b"kelvin"),
+    ]);
+    assert_eq!(
+        read_named_entry(&p2, "key.xml", 1024).unwrap(),
+        Some(b"kelvin".to_vec())
+    );
+    let insp = inspect_zip_file(&mut open(&p2), Some(("key.xml", 1024))).unwrap();
+    assert_eq!(insp.named_entry.unwrap().unwrap(), Some(b"kelvin".to_vec()));
 }
 
 #[test]
@@ -1106,10 +1116,13 @@ fn prop_crc32_integrity_enforced_in_serial_and_parallel_page_fingerprints() {
         let vps = verified_page_set(&p, &ch)
             .map_err(|e| e.to_string())?
             .ok_or("vps")?;
+        let vps_s = verified_page_set_serial(&p, &ch)
+            .map_err(|e| e.to_string())?
+            .ok_or("vps_s")?;
         let fp = fingerprint_zip_file(&mut open(&p), Some(&qh))
             .map_err(|e| e.to_string())?
             .ok_or("fp")?;
-        check!(vps == want && fp.quick_hash == qh && fp.content_hash == ch);
+        check!(vps == want && vps_s == want && fp.quick_hash == qh && fp.content_hash == ch);
         check!((fp.page_count, fp.page_signature) == want);
         for (idx, (_, st, bad, d)) in xs.iter().enumerate() {
             if *bad {
@@ -1129,8 +1142,10 @@ fn prop_crc32_integrity_enforced_in_serial_and_parallel_page_fingerprints() {
         }
         let ch2 = content_hash(&p).unwrap();
         let ev = verified_page_set(&p, &ch2);
+        let evs = verified_page_set_serial(&p, &ch2);
         let ef = fingerprint_zip_file(&mut open(&p), None);
         check!(matches!(ev, Err(ref e) if e.is_format_error()) && is_corrupt(ev));
+        check!(matches!(evs, Err(ref e) if e.is_format_error()) && is_corrupt(evs));
         check!(matches!(ef, Err(ref e) if e.is_format_error()) && is_corrupt(ef));
         Ok(())
     };
@@ -1180,9 +1195,11 @@ fn zip_page_fingerprint_handles_empty_mixed_and_large_deflate_entries() {
     ]);
     let (ch, qh) = (content_hash(&p).unwrap(), quick_hash(&p).unwrap());
     let vps = verified_page_set(&p, &ch).unwrap().unwrap();
+    let vps_serial = verified_page_set_serial(&p, &ch).unwrap().unwrap();
     let fp = fingerprint_zip_file(&mut open(&p), Some(&qh))
         .unwrap()
         .unwrap();
+    assert_eq!(vps_serial, vps);
     assert_eq!((fp.page_count, fp.page_signature), vps);
     assert_eq!(fp.page_count, 5);
 }
@@ -1192,12 +1209,26 @@ fn zip_and_folder_fingerprints_return_none_on_mismatched_expectations() {
     let (_d, zp) = temp_zip(&[("1.bmp", Stored, &bmp(3, 3))]);
     assert!(verified_page_set(&zp, &"0".repeat(64)).unwrap().is_none());
     assert!(
+        verified_page_set_serial(&zp, &"0".repeat(64))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
         fingerprint_zip_file(&mut open(&zp), Some("wrong"))
             .unwrap()
             .is_none()
     );
     let (_d2, fp) = temp_folder(&[("1.bmp", &bmp(3, 3))]);
     assert!(verified_page_set(&fp, &"0".repeat(64)).unwrap().is_none());
+    assert!(
+        verified_page_set_serial(&fp, &"0".repeat(64))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        verified_page_set_serial(&fp, &folder_content_hash(&fp).unwrap()).unwrap(),
+        verified_page_set(&fp, &folder_content_hash(&fp).unwrap()).unwrap()
+    );
     assert!(fingerprint_folder(&fp, Some("wrong")).unwrap().is_none());
 }
 
@@ -1224,6 +1255,7 @@ fn corrupt_deflate_stream_reports_corrupt_entry_not_io_error() {
         let ch = content_hash(p).unwrap();
         for res in [
             verified_page_set(p, &ch).map(|_| ()),
+            verified_page_set_serial(p, &ch).map(|_| ()),
             fingerprint_zip_file(&mut open(p), None).map(|_| ()),
         ] {
             let err = res.unwrap_err();

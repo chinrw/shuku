@@ -27,8 +27,10 @@ pub fn series_query(title: &str, tags: &[Tag], detected: Option<&str>) -> Option
 }
 
 /// 按同类型括号匹配并移除所有括号块（含嵌套，如 `[Circle (Artist)]`），书名号只去符号保留内容。
+/// 用分类型栈索引保证不配对括号时仍为严格 $O(N)$ 线性时间。
 fn strip_brackets(text: &str) -> String {
-    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut by_kind: [Vec<usize>; 4] = Default::default();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (idx, ch) in text.char_indices() {
         let kind = match ch {
@@ -43,12 +45,15 @@ fn strip_brackets(text: &str) -> String {
             _ => None,
         };
         if let Some((cls, true)) = kind {
+            by_kind[cls].push(stack.len());
             stack.push((cls, idx));
         } else if let Some((cls, false)) = kind
-            && let Some(pos) = stack.iter().rposition(|&(c, _)| c == cls)
+            && let Some(&pos) = by_kind[cls].last()
         {
             let start = stack[pos].1;
-            stack.truncate(pos);
+            for (c, _) in stack.drain(pos..) {
+                by_kind[c].pop();
+            }
             while spans.last().is_some_and(|&(s, _)| s >= start) {
                 spans.pop();
             }
@@ -115,6 +120,17 @@ mod tests {
         assert_eq!(
             series_query("Delicious in Dungeon 01", &[], Some(" 迷宫饭 ")).as_deref(),
             Some("迷宫饭")
+        );
+        // 大量不配对括号时仍保持 O(N) 线性时间，且同层可配对括号不受影响。
+        let unmatched = format!("{}{}", "[".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(
+            series_query(&unmatched, &[], None).as_deref(),
+            Some(unmatched.as_str())
+        );
+        let mixed = format!("{}(x){}", "[".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(
+            series_query(&mixed, &[], None).as_deref(),
+            Some(format!("{} {}", "[".repeat(50_000), ")".repeat(50_000)).as_str())
         );
     }
 }

@@ -77,6 +77,7 @@ struct Coalesced<'a> {
     cats: Vec<String>,
     tanks: Vec<(String, u32)>,
     progress: Option<(u32, i64)>,
+    max_page: Option<u32>,
 }
 
 struct Group<T> {
@@ -196,12 +197,14 @@ pub fn migrate(
                 push_unique(&mut slot.cats, &own.cats);
                 merge_tanks(&mut slot.tanks, &own.tanks);
             }
-            if let Some((page, ts)) = record.progress
-                && slot
+            if let Some((page, ts)) = record.progress {
+                if slot
                     .progress
                     .is_none_or(|(ep, ets)| ts > ets || (ts == ets && page > ep))
-            {
-                slot.progress = Some((page, ts));
+                {
+                    slot.progress = Some((page, ts));
+                }
+                slot.max_page = Some(slot.max_page.map_or(page, |m| m.max(page)));
             }
         }
 
@@ -211,9 +214,7 @@ pub fn migrate(
             undated += usize::from(archive.date_added.is_none());
             if let Some(id) = path_ids.get(item.path).copied().flatten() {
                 writer.import_lrr_archive_from(id, archive, Some(item.path))?;
-                if let Some((page, client_time)) = item.progress {
-                    writer.write_progress(id, page, client_time)?;
-                }
+                writer.write_lrr_progress(id, item.progress, item.max_page)?;
                 writer.add_lrr_memberships(id, &item.cats, &item.tanks)?;
                 for provider in ONLINE_PROVIDERS {
                     writer.dequeue_metadata(id, provider)?;
@@ -227,6 +228,7 @@ pub fn migrate(
                         progress: item.progress,
                         categories: item.cats.clone(),
                         tankoubons: item.tanks.clone(),
+                        max_page: item.max_page,
                     },
                 )?;
                 pending += 1;

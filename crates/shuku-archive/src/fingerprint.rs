@@ -197,6 +197,7 @@ fn hash_zip_verified(
     file: &mut File,
     before: &Metadata,
     known: Option<String>,
+    parallel: bool,
 ) -> Result<Option<(String, usize, [u8; 32])>> {
     file.rewind()?;
     let size = before.len();
@@ -222,37 +223,43 @@ fn hash_zip_verified(
     let (content, mut digests) = {
         let f: &File = file;
         let total: u64 = pages.iter().map(|(p, _)| p.compressed_size).sum();
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let par = pages.len() >= 4 && total >= 256 * 1024;
+        let par = parallel && pages.len() >= 4 && total >= 256 * 1024;
         let w = if par {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
             cpus.min(8).min(pages.len() / 2)
         } else {
             1
         };
-        std::thread::scope(|s| -> Result<_> {
-            let b3 = known
-                .is_none()
-                .then(|| s.spawn(|| hash_blake3(SliceAt(f, 0, size))));
-            let digests = if w <= 1 {
-                hash_chunk(f, &pages)?
-            } else {
-                let step = pages.len().div_ceil(w);
-                let hs: Vec<_> = pages
-                    .chunks(step)
-                    .map(|c| s.spawn(move || hash_chunk(f, c)))
-                    .collect();
-                let mut out = Vec::with_capacity(pages.len());
-                for h in hs {
-                    out.extend(h.join().unwrap()?);
-                }
-                out
-            };
-            let content = known.map_or_else(|| b3.unwrap().join().unwrap(), Ok)?;
-            Ok((content, digests))
-        })?
+        if !parallel || (w <= 1 && known.is_some()) {
+            let content = known.map_or_else(|| hash_blake3(SliceAt(f, 0, size)), Ok)?;
+            (content, hash_chunk(f, &pages)?)
+        } else {
+            std::thread::scope(|s| -> Result<_> {
+                let b3 = known
+                    .is_none()
+                    .then(|| s.spawn(|| hash_blake3(SliceAt(f, 0, size))));
+                let digests = if w <= 1 {
+                    hash_chunk(f, &pages)?
+                } else {
+                    let step = pages.len().div_ceil(w);
+                    let hs: Vec<_> = pages
+                        .chunks(step)
+                        .map(|c| s.spawn(move || hash_chunk(f, c)))
+                        .collect();
+                    let mut out = Vec::with_capacity(pages.len());
+                    for h in hs {
+                        out.extend(h.join().unwrap()?);
+                    }
+                    out
+                };
+                let content = known.map_or_else(|| b3.unwrap().join().unwrap(), Ok)?;
+                Ok((content, digests))
+            })?
+        }
     };
     #[cfg(not(unix))]
     let (content, mut digests) = {
+        let _ = parallel;
         let content = known.map_or_else(|| content_hash_file(file), Ok)?;
         let (mut buf, mut ds) = (
             vec![0_u8; QUICK_SAMPLE_LEN],
@@ -277,7 +284,11 @@ fn hash_zip_verified(
     Ok(Some((content, digests.len(), sig)))
 }
 
-pub fn verified_page_set(path: &Path, expected: &str) -> Result<Option<(usize, [u8; 32])>> {
+fn verified_page_set_inner(
+    path: &Path,
+    expected: &str,
+    parallel: bool,
+) -> Result<Option<(usize, [u8; 32])>> {
     if path.is_dir() {
         let before = identity(path)?;
         let (c, mut pages) = folder::hash_folder_full(path, true)?;
@@ -290,7 +301,19 @@ pub fn verified_page_set(path: &Path, expected: &str) -> Result<Option<(usize, [
     if ch != expected {
         return Ok(None);
     }
-    Ok(hash_zip_verified(&mut file, &before, Some(ch))?.map(|(_, n, sig)| (n, sig)))
+    Ok(hash_zip_verified(&mut file, &before, Some(ch), parallel)?.map(|(_, n, sig)| (n, sig)))
+}
+
+pub fn verified_page_set(path: &Path, expected: &str) -> Result<Option<(usize, [u8; 32])>> {
+    verified_page_set_inner(path, expected, true)
+}
+
+/// 单线程顺序计算页面指纹，供外层已做书级并发的批量补算避免线程嵌套爆炸。
+pub fn verified_page_set_serial(
+    path: impl AsRef<Path>,
+    expected: &str,
+) -> Result<Option<(usize, [u8; 32])>> {
+    verified_page_set_inner(path.as_ref(), expected, false)
 }
 
 pub fn fingerprint_zip_file(
@@ -302,16 +325,14 @@ pub fn fingerprint_zip_file(
     if expected_quick_hash.is_some_and(|e| e != quick_hash) {
         return Ok(None);
     }
-    Ok(
-        hash_zip_verified(file, &before, None)?.map(
-            |(content_hash, page_count, page_signature)| ArchiveFingerprints {
-                quick_hash,
-                content_hash,
-                page_count,
-                page_signature,
-            },
-        ),
-    )
+    Ok(hash_zip_verified(file, &before, None, true)?.map(
+        |(content_hash, page_count, page_signature)| ArchiveFingerprints {
+            quick_hash,
+            content_hash,
+            page_count,
+            page_signature,
+        },
+    ))
 }
 
 pub fn fingerprint_folder(
