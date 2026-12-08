@@ -1,13 +1,10 @@
 //! 分类的新建、修改、删除和成员增删。分类很少，每次写入提交后立即刷新快照里的分类，
-//! 加进分类后按分类筛选马上就能看到。M1 没有认证，这些写操作和进度上报一样只在局域网里用。
+//! 加进分类后按分类筛选马上就能看到。
 
-use crate::{App, Error, Result};
+use crate::{App, Error, Result, ValidJson, ValidPath};
 use axum::{
     Json, Router,
-    extract::{
-        Path, State,
-        rejection::{JsonRejection, PathRejection},
-    },
+    extract::State,
     http::StatusCode,
     routing::{get, patch, put},
 };
@@ -62,9 +59,8 @@ struct CategoryChange {
 
 async fn create(
     State(app): State<App>,
-    body: std::result::Result<Json<NewCategory>, JsonRejection>,
+    ValidJson(body): ValidJson<NewCategory>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let Json(body) = body.map_err(Error::bad_request)?;
     app.blocking(move |app| {
         let name = valid_name(&body.name)?;
         let search = valid_search(&body.search)?;
@@ -77,11 +73,9 @@ async fn create(
 
 async fn update(
     State(app): State<App>,
-    id: std::result::Result<Path<i64>, PathRejection>,
-    body: std::result::Result<Json<CategoryChange>, JsonRejection>,
+    ValidPath(id): ValidPath<i64>,
+    ValidJson(body): ValidJson<CategoryChange>,
 ) -> Result<StatusCode> {
-    let Path(id) = id.map_err(Error::bad_request)?;
-    let Json(body) = body.map_err(Error::bad_request)?;
     app.blocking(move |app| {
         let name = body.name.as_deref().map(valid_name).transpose()?;
         let search = body.search.as_deref().map(valid_search).transpose()?;
@@ -93,11 +87,7 @@ async fn update(
     .await
 }
 
-async fn delete(
-    State(app): State<App>,
-    id: std::result::Result<Path<i64>, PathRejection>,
-) -> Result<StatusCode> {
-    let Path(id) = id.map_err(Error::bad_request)?;
+async fn delete(State(app): State<App>, ValidPath(id): ValidPath<i64>) -> Result<StatusCode> {
     app.blocking(move |app| {
         app.write_categories(|writer| Ok(writer.delete_category(id)?))?;
         Ok(StatusCode::NO_CONTENT)
@@ -107,24 +97,19 @@ async fn delete(
 
 async fn add_member(
     State(app): State<App>,
-    ids: std::result::Result<Path<(i64, i64)>, PathRejection>,
+    ValidPath(ids): ValidPath<(i64, i64)>,
 ) -> Result<StatusCode> {
     set_member(app, ids, true).await
 }
 
 async fn remove_member(
     State(app): State<App>,
-    ids: std::result::Result<Path<(i64, i64)>, PathRejection>,
+    ValidPath(ids): ValidPath<(i64, i64)>,
 ) -> Result<StatusCode> {
     set_member(app, ids, false).await
 }
 
-async fn set_member(
-    app: App,
-    ids: std::result::Result<Path<(i64, i64)>, PathRejection>,
-    member: bool,
-) -> Result<StatusCode> {
-    let Path((category, archive)) = ids.map_err(Error::bad_request)?;
+async fn set_member(app: App, (category, archive): (i64, i64), member: bool) -> Result<StatusCode> {
     app.blocking(move |app| {
         app.write_categories(|writer| Ok(writer.set_category_member(category, archive, member)?))?;
         Ok(StatusCode::NO_CONTENT)

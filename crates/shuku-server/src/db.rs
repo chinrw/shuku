@@ -3,35 +3,68 @@
 use crate::{Error, Result};
 use shuku_store::{PooledReader, Progress, ReaderPool, ScanEntry, Store, Writer};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, oneshot};
 
-/// 两次写队列提交之间至少隔这么久。空闲后的第一条请求立即提交，之后到达的攒到下一次。
-/// 单本一个事务时，WAL 提交在 btrfs 上的 p99 有 20 到 30 ms，合并后每秒只付一次。
 const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
-/// 写队列满了以后发送方阻塞，补算指纹不会把未提交的请求无限堆在内存里。
 const QUEUE_CAPACITY: usize = 1024;
-/// 没有写入这么久以后才做 checkpoint，免得和写入抢同一把锁。
 const CHECKPOINT_IDLE: Duration = Duration::from_secs(2);
-/// 一直有写入时（例如扫描整个书库），最多隔这么久也做一次，不让 WAL 无限变长。
 const CHECKPOINT_MAX_DELAY: Duration = Duration::from_secs(30);
-/// 写队列线程没有请求时，隔这么久醒来检查一次要不要 checkpoint。
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
+/// 数据库版本戳：同时覆盖进程内写代数、主库/WAL 文件元信息与 SQLite 变更头（`change_counter` / `-shm` `WalIndexHdr`），
+/// 即使外部 `Store` 在同一文件系统时间片内复用 WAL 帧提交也能精确感知，无写入时仅开销微秒级。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DbStamp {
+    pub(crate) write_gen: u64,
+    pub(crate) db_bytes: u64,
+    pub(crate) wal_bytes: u64,
+    db_stamp: Option<i64>,
+    wal_stamp: Option<i64>,
+    db_change: Option<[u8; 4]>,
+    shm_hdr: Option<[u8; 96]>,
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn file_meta(path: &Path) -> Result<(u64, Option<i64>)> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok((m.len(), Some(crate::copies::file_stamp(&m)?))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, None)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_slice<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let mut buf = [0u8; N];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 pub(crate) struct Database {
-    /// 唯一的写连接。读走 `readers`，不和写争这把锁。
+    path: PathBuf,
     store: Mutex<Store>,
     readers: ReaderPool,
     wal: Mutex<Wal>,
+    write_gen: AtomicU64,
 }
 
-/// WAL 里有没有还没写回数据库文件的提交，以及最近一次写入和 checkpoint 的时间。
 struct Wal {
     dirty: bool,
     last_write: Instant,
@@ -44,6 +77,7 @@ impl Database {
         store.disable_auto_checkpoint()?;
         let now = Instant::now();
         Ok(Self {
+            path: path.to_path_buf(),
             store: Mutex::new(store),
             readers: ReaderPool::new(path),
             wal: Mutex::new(Wal {
@@ -51,6 +85,22 @@ impl Database {
                 last_write: now,
                 last_checkpoint: now,
             }),
+            write_gen: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn stamp(&self) -> Result<DbStamp> {
+        let write_gen = self.write_gen.load(Ordering::Acquire);
+        let (db_bytes, db_stamp) = file_meta(&self.path)?;
+        let (wal_bytes, wal_stamp) = file_meta(&sidecar(&self.path, "-wal"))?;
+        Ok(DbStamp {
+            write_gen,
+            db_bytes,
+            wal_bytes,
+            db_stamp,
+            wal_stamp,
+            db_change: read_slice(&self.path, 24),
+            shm_hdr: read_slice(&sidecar(&self.path, "-shm"), 0),
         })
     }
 
@@ -58,28 +108,25 @@ impl Database {
         Ok(self.readers.get()?)
     }
 
-    /// 在写连接上执行一个事务。所有写入都经过这里，checkpoint 才知道什么时候空闲。
     pub(crate) fn write<T>(&self, work: impl FnOnce(&mut Writer<'_>) -> Result<T>) -> Result<T> {
         let mut store = self.store.lock().map_err(|_| Error::Lock)?;
         let value = store.write(work)?;
+        self.write_gen.fetch_add(1, Ordering::Release);
         let mut wal = self.wal.lock().map_err(|_| Error::Lock)?;
         wal.dirty = true;
         wal.last_write = Instant::now();
         Ok(value)
     }
 
-    /// 空闲时或者拖得太久时做一次 PASSIVE checkpoint。
     fn checkpoint_if_due(&self) -> Result<()> {
         if !self.wal.lock().map_err(|_| Error::Lock)?.is_due() {
             return Ok(());
         }
-        // 和 `write` 一样先拿写连接再拿 `wal`，持有写连接时状态不会再变。
         let store = self.store.lock().map_err(|_| Error::Lock)?;
         let mut wal = self.wal.lock().map_err(|_| Error::Lock)?;
         if !wal.is_due() {
             return Ok(());
         }
-        // 还有读者在用旧快照时只能写回一部分，剩下的保持 dirty，下次再试。
         wal.dirty = !store.checkpoint()?;
         wal.last_checkpoint = Instant::now();
         Ok(())
@@ -104,7 +151,6 @@ pub(crate) struct ProgressRequest {
     pub(crate) page: u32,
     pub(crate) client_time: i64,
     pub(crate) last_page_time: Option<i64>,
-    /// 所在的事务提交后才回复，收到回复的上报一定已经写进数据库。
     pub(crate) reply: oneshot::Sender<Result<ProgressReply>>,
 }
 
@@ -116,12 +162,10 @@ pub(crate) struct ProgressReply {
 pub(crate) struct HashRequest {
     pub(crate) entry: ScanEntry,
     pub(crate) hash: String,
-    /// 回复是否写入。补算线程不等回复，继续算下一本。
+    pub(crate) page_fingerprint: Option<(usize, [u8; 32], Option<i64>)>,
     pub(crate) reply: mpsc::Sender<Result<bool>>,
 }
 
-/// 启动写队列线程。所有发送端都丢掉后，线程提交剩下的请求后退出。
-/// 提交了被接受的进度时通知 `changed`，快照随后刷新进度。
 pub(crate) fn spawn_writer(
     database: Arc<Database>,
     changed: Arc<Notify>,
@@ -153,8 +197,17 @@ fn run_writer(database: &Database, receiver: &Receiver<Request>, changed: &Notif
                 return;
             }
         }
-        pending.extend(receiver.try_iter());
-        if !pending.is_empty() && last_commit.is_none_or(|last| last.elapsed() >= COMMIT_INTERVAL) {
+        // 有界攒批：防止 `pending` 在两次提交之间被无界掏空通道撑爆，满批立即提交。
+        while pending.len() < QUEUE_CAPACITY {
+            match receiver.try_recv() {
+                Ok(request) => pending.push(request),
+                Err(_) => break,
+            }
+        }
+        if !pending.is_empty()
+            && (pending.len() >= QUEUE_CAPACITY
+                || last_commit.is_none_or(|last| last.elapsed() >= COMMIT_INTERVAL))
+        {
             commit(database, std::mem::take(&mut pending), changed);
             last_commit = Some(Instant::now());
         }
@@ -164,7 +217,6 @@ fn run_writer(database: &Database, receiver: &Receiver<Request>, changed: &Notif
     }
 }
 
-/// 一批请求在一个事务里提交，每条请求各占一个保存点，单条出错不影响其他请求。
 fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
     if requests.is_empty() {
         return;
@@ -172,54 +224,56 @@ fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
     let (mut progress, mut hashes) = (Vec::new(), Vec::new());
     for request in requests {
         match request {
-            Request::Progress(request) => progress.push(request),
-            Request::ContentHash(request) => hashes.push(request),
+            Request::Progress(r) => progress.push(r),
+            Request::ContentHash(r) => hashes.push(r),
         }
     }
-    // 单条请求的错误留在内层，只回给它自己；外层的 `?` 表示事务已经失效，整批失败。
     let outcomes = database.write(|writer| {
-        let progress = progress
+        let p = progress
             .iter()
-            .map(|request| writer.savepoint(|writer| write_progress(writer, request)))
+            .map(|r| writer.savepoint(|w| write_progress(w, r)))
             .collect::<shuku_store::Result<Vec<_>>>()?;
-        let hashes = hashes
+        let h = hashes
             .iter()
-            .map(|request| {
-                writer
-                    .savepoint(|writer| Ok(writer.set_content_hash(&request.entry, &request.hash)?))
+            .map(|r| {
+                writer.savepoint(|w| {
+                    let written = w.set_content_hash(&r.entry, &r.hash)?;
+                    if written
+                        && let Some((count, sig, stamp)) = r.page_fingerprint
+                        && let Some(book) = w.archive(r.entry.id)?
+                        && count == book.page_count as usize
+                    {
+                        w.record_page_fingerprint(&book, &sig, stamp)?;
+                    }
+                    Ok(written)
+                })
             })
             .collect::<shuku_store::Result<Vec<_>>>()?;
-        Ok((progress, hashes))
+        Ok((p, h))
     });
-    let (progress_outcomes, hash_outcomes) = match outcomes {
+    let (p_out, h_out) = match outcomes {
         Ok(outcomes) => outcomes,
         Err(error) => {
             tracing::error!(%error, "写队列提交失败");
-            let message = error.to_string();
+            let msg = error.to_string();
             (
-                progress
-                    .iter()
-                    .map(|_| Err(Error::Write(message.clone())))
+                (0..progress.len())
+                    .map(|_| Err(Error::Write(msg.clone())))
                     .collect(),
-                hashes
-                    .iter()
-                    .map(|_| Err(Error::Write(message.clone())))
+                (0..hashes.len())
+                    .map(|_| Err(Error::Write(msg.clone())))
                     .collect(),
             )
         }
     };
-    if progress_outcomes
-        .iter()
-        .any(|outcome| outcome.as_ref().is_ok_and(|reply| reply.accepted))
-    {
+    if p_out.iter().any(|o| o.as_ref().is_ok_and(|r| r.accepted)) {
         changed.notify_one();
     }
-    // 请求方已经不等了（例如 HTTP 连接断开）时发送失败，写入照样有效。
-    for (request, outcome) in progress.into_iter().zip(progress_outcomes) {
-        let _ = request.reply.send(outcome);
+    for (req, out) in progress.into_iter().zip(p_out) {
+        let _ = req.reply.send(out);
     }
-    for (request, outcome) in hashes.into_iter().zip(hash_outcomes) {
-        let _ = request.reply.send(outcome);
+    for (req, out) in hashes.into_iter().zip(h_out) {
+        let _ = req.reply.send(out);
     }
 }
 
@@ -236,13 +290,12 @@ fn write_progress(writer: &mut Writer<'_>, request: &ProgressRequest) -> Result<
         return Err(Error::bad_request("到达末页的时刻不能晚于此次翻页"));
     }
     let accepted = writer.write_progress(id, request.page, request.client_time)?;
-    // 合并上报前已经接收过的末页时刻不能再次置位，否则会撤销用户后来的手动取消。
     if accepted
         && request.last_page_time.is_some_and(|time| {
             archive
                 .progress
                 .as_ref()
-                .is_none_or(|previous| previous.client_time < time)
+                .is_none_or(|prev| prev.client_time < time)
         })
     {
         writer.set_finished(id, true)?;

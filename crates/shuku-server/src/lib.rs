@@ -28,19 +28,23 @@ mod watch;
 mod webtoon;
 
 use arc_swap::ArcSwap;
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
+use serde::de::DeserializeOwned;
 use shuku_index::Index;
-use shuku_store::{PooledReader, Writer};
+use shuku_store::{CompressionMethod, Page, PooledReader, Writer};
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
 
+pub use auth::TokenStore;
 pub use hash::HashReport;
 pub use logs::{LogLayer, log_layer};
 pub use scan::ScanReport;
@@ -109,41 +113,108 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) fn now_ms() -> i64 {
+    unix_ms(SystemTime::now())
+}
+
+pub(crate) fn unix_ms(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+/// 取进程内状态锁，忽略中毒状态（锁内仅内存状态，恢复后照常可用）。
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 存储页记录与归档页结构的统一转换，避免多处重复映射。
+pub(crate) fn to_archive_page(page: &Page) -> shuku_archive::Page {
+    shuku_archive::Page {
+        entry_name: page.entry_name.clone(),
+        data_offset: page.data_offset,
+        compressed_size: page.compressed_size,
+        size: page.size,
+        method: match page.method {
+            CompressionMethod::Stored => shuku_archive::CompressionMethod::Stored,
+            CompressionMethod::Deflate => shuku_archive::CompressionMethod::Deflate,
+        },
+        width: page.width,
+        height: page.height,
+    }
+}
+
+pub(crate) fn from_archive_page(page: shuku_archive::Page) -> Page {
+    Page {
+        entry_name: page.entry_name,
+        data_offset: page.data_offset,
+        compressed_size: page.compressed_size,
+        size: page.size,
+        method: match page.method {
+            shuku_archive::CompressionMethod::Stored => CompressionMethod::Stored,
+            shuku_archive::CompressionMethod::Deflate => CompressionMethod::Deflate,
+        },
+        width: page.width,
+        height: page.height,
+    }
+}
+
+/// 统一把 Axum 提取失败转成 JSON 格式的 400 错误。
+pub(crate) struct ValidJson<T>(pub(crate) T);
+pub(crate) struct ValidQuery<T>(pub(crate) T);
+pub(crate) struct ValidPath<T>(pub(crate) T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ValidJson<T> {
+    type Rejection = Error;
+    async fn from_request(req: Request, state: &S) -> Result<Self> {
+        axum::Json::<T>::from_request(req, state)
+            .await
+            .map(|axum::Json(v)| Self(v))
+            .map_err(Error::bad_request)
+    }
+}
+
+macro_rules! valid_parts {
+    ($wrapper:ident, $inner:ident) => {
+        impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for $wrapper<T> {
+            type Rejection = Error;
+            async fn from_request_parts(
+                parts: &mut axum::http::request::Parts,
+                state: &S,
+            ) -> Result<Self> {
+                $inner::<T>::from_request_parts(parts, state)
+                    .await
+                    .map(|$inner(v)| Self(v))
+                    .map_err(Error::bad_request)
+            }
+        }
+    };
+}
+
+valid_parts!(ValidQuery, Query);
+valid_parts!(ValidPath, Path);
+
 struct Inner {
     config: Config,
     database: Arc<db::Database>,
-    /// 进度上报和指纹补算经这里合并提交；扫描直接调用 [`db::Database::write`]。
     writes: SyncSender<db::Request>,
     snapshot: ArcSwap<snapshot::Snapshot>,
-    /// 让快照的刷新一个接一个进行。
     refresh_lock: Mutex<()>,
-    /// 写入了快照里的数据时通知，由后台任务延迟刷新快照。
     changed: Arc<Notify>,
-    /// 置位表示列表元数据或标签变了，下次刷新要重建整个快照；否则只刷新进度。
     listing_changed: AtomicBool,
     scan_lock: Mutex<()>,
-    /// 补算指纹一次只跑一个。启动时的补算和控制台触发的补算撞上时，后一个等前一个结束，
-    /// 那时剩下要算的已经不多。
     hash_lock: Mutex<()>,
-    /// 扫描和补算指纹的进度，控制台读它。
     tasks: Mutex<admin::Tasks>,
-    started_at: std::time::SystemTime,
-    /// 图片缓存的大小要遍历目录才知道，控制台每 5 秒问一次，结果缓存一会儿。
+    started_at: SystemTime,
     cache_usage: Mutex<Option<(std::time::Instant, admin::CacheUsage)>>,
-    /// 控制台里改的设置，启动时从库里读出。
+    stats_cache: Mutex<Option<admin::StatsCache>>,
+    image_cache: images::ImageCache,
     settings: Mutex<settings::Settings>,
-    /// 设置改了时通知定时扫描重新计时。
     settings_changed: Arc<Notify>,
-    /// 单元测试用：扫描每提交一批后调用，让扫描停在中途。
     #[cfg(test)]
     scan_batch_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
-    /// 元数据功能的设置、翻译表和后台 E-Hentai 队列。
     metadata: metadata::MetadataState,
-    /// 设备令牌的设置。
     auth: auth::AuthState,
-    /// 文件监视，按扫描设置里的开关开关。
     watcher: Mutex<Option<watch::ContentWatcher>>,
-    /// 置位后后台的长任务在下一个检查点返回，进程退出时不用等它们跑完。
     stopping: AtomicBool,
 }
 
@@ -167,10 +238,13 @@ impl App {
             }
             std::fs::create_dir_all(&config.data_dir)?;
             let database = Arc::new(db::Database::open(&config.data_dir.join("shuku.sqlite"))?);
-            let snapshot = snapshot::Snapshot::load(&*database.reader()?)?;
-            let settings = settings::Settings::load(&*database.reader()?);
-            let metadata = metadata::MetadataState::load(&*database.reader()?)?;
-            let auth = auth::AuthState::load(database.reader()?.setting(auth::KEY));
+            let db_stamp = database.stamp()?;
+            let reader = database.reader()?;
+            let snapshot = snapshot::Snapshot::load(&reader, db_stamp)?;
+            let settings = settings::Settings::load(&reader);
+            let metadata = metadata::MetadataState::load(&reader)?;
+            let auth = auth::AuthState::load(reader.setting(auth::KEY));
+            drop(reader);
             let changed = Arc::new(Notify::new());
             let writes = db::spawn_writer(database.clone(), changed.clone())?;
             Ok(Self(Arc::new(Inner {
@@ -184,8 +258,10 @@ impl App {
                 scan_lock: Mutex::new(()),
                 hash_lock: Mutex::new(()),
                 tasks: Mutex::new(admin::Tasks::default()),
-                started_at: std::time::SystemTime::now(),
+                started_at: SystemTime::now(),
                 cache_usage: Mutex::new(None),
+                stats_cache: Mutex::new(None),
+                image_cache: images::ImageCache::default(),
                 settings: Mutex::new(settings),
                 settings_changed: Arc::new(Notify::new()),
                 #[cfg(test)]
@@ -201,10 +277,9 @@ impl App {
         Ok(app)
     }
 
-    /// 让后台的长任务尽快停下。tokio 退出时会等 spawn_blocking 的任务结束，
-    /// 不停下的话，按 Ctrl-C 要等补算指纹跑完整个书库。
     pub fn stop(&self) {
         self.0.stopping.store(true, Ordering::Relaxed);
+        self.metadata_queued();
     }
 
     pub fn index(&self) -> Arc<Index> {
@@ -219,7 +294,6 @@ impl App {
         self.0.database.write(work)
     }
 
-    /// 写队列满时阻塞，所以只在阻塞线程里调用。
     fn enqueue(&self, request: db::Request) -> Result<()> {
         self.0.writes.send(request).map_err(|_| db::queue_stopped())
     }
@@ -233,7 +307,7 @@ impl App {
     }
 }
 
-fn destination(path: &std::path::Path) -> Result<PathBuf> {
+pub(crate) fn destination(path: &FsPath) -> Result<PathBuf> {
     match path.canonicalize() {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

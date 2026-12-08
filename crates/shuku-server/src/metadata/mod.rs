@@ -1,16 +1,5 @@
-//! 内置的元数据功能：本地的文件名解析和 ComicInfo.xml，在线的 E-Hentai/ExHentai（可以
-//! 把标签译成中文）、Bangumi 和 AniList。解析和联网在 `shuku-metadata` 里，这里负责设置、
-//! 扫描时自动运行、在线来源的后台队列、待确认的候选和 HTTP 接口。结果都经
-//! [`crate::edit::ArchiveEdit`] 写入：和 LRR 一样只加标签、不删已有的标签，来源地址和简介
-//! 只在书还没有时写入。
-//!
-//! 扫描新增的书（不是从 LRR 迁移来的）先在扫描的事务里跑文件名和 ComicInfo，打开了在线来源
-//! 的自动运行时再放进 `metadata_queue`，由后台逐本查。在线来源打开“先放候选”时，查到的结果
-//! 存进 `metadata_candidate`，等人或 agent 改好、批准后才写入。
-//!
-//! - `network`：在线查找、限速、封面指纹和翻译表。
-//! - `queue`：后台队列。
-//! - `routes`：HTTP 接口。
+//! 内置元数据功能：本地文件名解析、ComicInfo.xml，以及在线 E-Hentai/Bangumi/AniList。
+//! 结果均经 `ArchiveEdit` 写入：只加不删标签，来源和简介仅在缺失时填入。
 
 mod network;
 mod queue;
@@ -18,7 +7,8 @@ mod routes;
 
 use crate::{
     App, Error, Result,
-    edit::{ArchiveEdit, TagEdit},
+    edit::{ArchiveEdit, BATCH_LIMIT, SOURCE_LIMIT, TITLE_LIMIT, TagEdit},
+    lock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,16 +24,13 @@ use std::{
     collections::HashSet,
     io::Read,
     path::Path as FilePath,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 pub(crate) use network::MetadataNetwork;
 
-/// 设置表里的键。
 const SETTING_KEY: &str = "metadata";
-/// ComicInfo.xml 一般只有几 KiB，超过这个大小当作损坏。
-const COMICINFO_LIMIT: u64 = 1024 * 1024;
-/// 在线来源的简介最多写这么多字，编辑接口的上限更宽。
+pub(crate) const COMICINFO_LIMIT: u64 = 1024 * 1024;
 const SUMMARY_LIMIT: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,7 +44,6 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    /// 在线来源，后台队列按这个顺序挑。
     pub(crate) const NETWORK: [Provider; 3] =
         [Provider::Ehentai, Provider::Bangumi, Provider::Anilist];
 
@@ -74,7 +60,7 @@ impl Provider {
     pub(crate) fn network(name: &str) -> Result<Self> {
         Self::NETWORK
             .into_iter()
-            .find(|provider| provider.as_str() == name)
+            .find(|p| p.as_str() == name)
             .ok_or_else(|| {
                 Error::bad_request(format!(
                     "provider 必须是 ehentai、bangumi 或 anilist，收到 {name}"
@@ -87,61 +73,34 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct Settings {
-    /// 用找到的标题替换原标题，对应 LRR 的“允许插件替换标题”。Bangumi 和 AniList
-    /// 查的是系列，不给标题。
-    pub(crate) replace_title: bool,
-    pub(crate) filename: FilenameSettings,
-    pub(crate) comicinfo: ComicInfoSettings,
-    pub(crate) ehentai: EhSettings,
-    pub(crate) translation: TranslationSettings,
-    pub(crate) bangumi: BangumiSettings,
-    pub(crate) anilist: AnilistSettings,
+pub(crate) struct OnlineSettings<O> {
+    pub(crate) auto: bool,
+    pub(crate) review: bool,
+    #[serde(flatten)]
+    pub(crate) options: O,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            replace_title: true,
-            filename: FilenameSettings::default(),
-            comicinfo: ComicInfoSettings::default(),
-            ehentai: EhSettings::default(),
-            translation: TranslationSettings::default(),
-            bangumi: BangumiSettings::default(),
-            anilist: AnilistSettings::default(),
-        }
-    }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct EhSettings {
+    #[serde(flatten)]
+    pub(crate) online: OnlineSettings<EhOptions>,
+    pub(crate) cookies: Cookies,
 }
 
-impl Settings {
-    /// 扫描到新书时是否放进这个在线来源的队列。
-    fn auto(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::Filename => self.filename.auto,
-            Provider::Comicinfo => self.comicinfo.auto,
-            Provider::Ehentai => self.ehentai.auto,
-            Provider::Bangumi => self.bangumi.auto,
-            Provider::Anilist => self.anilist.auto,
-        }
-    }
-
-    /// 这个在线来源查到的结果是否先放进候选、确认后才写入。
-    fn review(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::Ehentai => self.ehentai.review,
-            Provider::Bangumi => self.bangumi.review,
-            Provider::Anilist => self.anilist.review,
-            Provider::Filename | Provider::Comicinfo => false,
-        }
-    }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct BangumiSettings {
+    #[serde(flatten)]
+    pub(crate) online: OnlineSettings<BangumiOptions>,
+    pub(crate) token: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct FilenameSettings {
-    /// 扫描到新书时自动运行。
     pub(crate) auto: bool,
     #[serde(flatten)]
     pub(crate) options: FilenameOptions,
@@ -149,52 +108,63 @@ pub(crate) struct FilenameSettings {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct ComicInfoSettings {
+pub(crate) struct FlagSetting {
     pub(crate) auto: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct EhSettings {
-    /// 扫描到新书时放进后台队列。
-    pub(crate) auto: bool,
-    /// 查到的结果先放进候选，确认后才写入。
-    pub(crate) review: bool,
-    #[serde(flatten)]
-    pub(crate) options: EhOptions,
-    /// 只写不读：设置接口只返回每个 cookie 有没有设置。
-    pub(crate) cookies: Cookies,
-}
-
-/// E-Hentai 的结果译成中文，代替 LRR 的 ETagCN。数据库固定是数据目录里的
-/// `db.text.json`：路径不能从没有认证的设置接口改，否则任何人都能让服务端去读别的文件。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct TranslationSettings {
+pub(crate) struct EnabledSetting {
     pub(crate) enabled: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct BangumiSettings {
-    pub(crate) auto: bool,
-    pub(crate) review: bool,
-    #[serde(flatten)]
-    pub(crate) options: BangumiOptions,
-    /// 只写不读。没有令牌也能查，但搜不到被标成 NSFW 的条目。
-    pub(crate) token: String,
+pub(crate) struct Settings {
+    pub(crate) replace_title: bool,
+    pub(crate) filename: FilenameSettings,
+    pub(crate) comicinfo: FlagSetting,
+    pub(crate) ehentai: EhSettings,
+    pub(crate) translation: EnabledSetting,
+    pub(crate) bangumi: BangumiSettings,
+    pub(crate) anilist: OnlineSettings<AnilistOptions>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct AnilistSettings {
-    pub(crate) auto: bool,
-    pub(crate) review: bool,
-    #[serde(flatten)]
-    pub(crate) options: AnilistOptions,
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            replace_title: true,
+            filename: Default::default(),
+            comicinfo: Default::default(),
+            ehentai: Default::default(),
+            translation: Default::default(),
+            bangumi: Default::default(),
+            anilist: Default::default(),
+        }
+    }
 }
 
-/// 设置、翻译表、限速和后台队列的状态。
+impl Settings {
+    fn auto(&self, provider: Provider) -> bool {
+        match provider {
+            Provider::Filename => self.filename.auto,
+            Provider::Comicinfo => self.comicinfo.auto,
+            Provider::Ehentai => self.ehentai.online.auto,
+            Provider::Bangumi => self.bangumi.online.auto,
+            Provider::Anilist => self.anilist.auto,
+        }
+    }
+
+    fn review(&self, provider: Provider) -> bool {
+        match provider {
+            Provider::Ehentai => self.ehentai.online.review,
+            Provider::Bangumi => self.bangumi.online.review,
+            Provider::Anilist => self.anilist.review,
+            Provider::Filename | Provider::Comicinfo => false,
+        }
+    }
+}
+
 pub(crate) struct MetadataState {
     settings: Mutex<Arc<Settings>>,
     network: MetadataNetwork,
@@ -210,7 +180,6 @@ impl MetadataState {
     }
 }
 
-/// 一次扫描里用的本地功能和要排队的在线来源，开始扫描时按当时的设置准备好。
 pub(crate) struct ScanPlugins {
     filename: Option<FilenameParser>,
     comicinfo: bool,
@@ -219,22 +188,41 @@ pub(crate) struct ScanPlugins {
 }
 
 impl ScanPlugins {
-    /// 读新文件里的 ComicInfo.xml。读不了或解析不了只记日志，不影响入库。
+    pub(crate) fn wants_comicinfo(&self) -> bool {
+        self.comicinfo
+    }
+
+    pub(crate) fn parse_comicinfo(
+        &self,
+        path: &FilePath,
+        raw: shuku_archive::Result<Option<Vec<u8>>>,
+    ) -> Option<Metadata> {
+        let parsed = raw.map_err(Error::from).and_then(|bytes| {
+            bytes
+                .map(|b| comicinfo::parse(&b))
+                .transpose()
+                .map_err(Error::from)
+        });
+        parsed
+            .inspect_err(
+                |e| tracing::warn!(path = %path.display(), error = %e, "ComicInfo.xml 读取失败"),
+            )
+            .ok()
+            .flatten()
+    }
+
     pub(crate) fn comicinfo(&self, path: &FilePath) -> Option<Metadata> {
         if !self.comicinfo {
             return None;
         }
-        match read_comicinfo(path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "ComicInfo.xml 读取失败");
-                None
-            }
-        }
+        read_comicinfo(path)
+            .inspect_err(
+                |e| tracing::warn!(path = %path.display(), error = %e, "ComicInfo.xml 读取失败"),
+            )
+            .ok()
+            .flatten()
     }
 
-    /// 新入库的书要写的元数据。结果通不过校验时只记日志，这本书照常入库。
-    /// `name` 是去掉扩展名的文件名，`relative` 只用来记日志。
     pub(crate) fn edit_for_new(
         &self,
         relative: &str,
@@ -242,61 +230,51 @@ impl ScanPlugins {
         comicinfo: Option<Metadata>,
     ) -> Option<ArchiveEdit> {
         let mut metadata = Metadata::default();
-        if let Some(parser) = &self.filename
-            && let Some(parsed) = parser.parse(name)
+        if let Some(p) = &self.filename
+            && let Some(parsed) = p.parse(name)
         {
             metadata.merge(parsed);
         }
-        if let Some(comicinfo) = comicinfo {
-            metadata.merge(comicinfo);
+        if let Some(c) = comicinfo {
+            metadata.merge(c);
         }
         if metadata.is_empty() {
             return None;
         }
         let edit = edit_from(proposal(metadata, self.replace_title), false, false);
-        match edit.validate() {
-            Ok(()) => Some(edit),
-            Err(error) => {
-                tracing::warn!(path = relative, %error, "文件名或 ComicInfo 的元数据无效，没有写入");
-                None
-            }
-        }
+        edit.validate()
+            .inspect_err(|e| tracing::warn!(path = relative, error = %e, "文件名或 ComicInfo 的元数据无效，没有写入"))
+            .ok()
+            .map(|()| edit)
     }
 
-    /// 新书要放进哪些在线来源的队列。
     pub(crate) fn queued_providers(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.queued.iter().map(|provider| provider.as_str())
+        self.queued.iter().map(|p| p.as_str())
     }
 }
 
 impl App {
     fn metadata_settings(&self) -> Arc<Settings> {
-        self.0
-            .metadata
-            .settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.0.metadata.settings).clone()
     }
 
     pub(crate) fn scan_plugins(&self) -> Result<ScanPlugins> {
-        let settings = self.metadata_settings();
+        let s = self.metadata_settings();
         Ok(ScanPlugins {
-            filename: settings
+            filename: s
                 .filename
                 .auto
-                .then(|| FilenameParser::new(&settings.filename.options))
+                .then(|| FilenameParser::new(&s.filename.options))
                 .transpose()?,
-            comicinfo: settings.comicinfo.auto,
-            replace_title: settings.replace_title,
+            comicinfo: s.comicinfo.auto,
+            replace_title: s.replace_title,
             queued: Provider::NETWORK
                 .into_iter()
-                .filter(|provider| settings.auto(*provider))
+                .filter(|p| s.auto(*p))
                 .collect(),
         })
     }
 
-    /// 在本地跑文件名或 ComicInfo，返回要写的内容，阻塞调用。
     fn run_local(&self, id: i64, provider: Provider) -> Result<Metadata> {
         let settings = self.metadata_settings();
         let archive = crate::api::require_archive(&*self.reader()?, id)?;
@@ -312,79 +290,103 @@ impl App {
             Provider::Comicinfo => {
                 read_comicinfo(&path)?.ok_or_else(|| nothing_found("这本书里没有 ComicInfo.xml"))?
             }
-            Provider::Ehentai | Provider::Bangumi | Provider::Anilist => {
-                return Err(Error::bad_request("在线来源要联网，走 run_network"));
-            }
+            _ => return Err(Error::bad_request("在线来源要联网，走 run_network")),
         };
         Ok(proposal(metadata, settings.replace_title))
     }
 
-    /// 不写入，返回按书现在的状态会写入的内容，和 [`App::apply_found`] 的取舍一样。阻塞调用。
     fn preview_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
         let archive = crate::api::require_archive(&*self.reader()?, id)?;
-        let edit = changes_for(&archive, metadata)?;
-        Ok(applied(&edit))
+        Ok(applied(&changes_for(&archive, metadata)?))
     }
 
-    /// 在一个事务里写入，返回实际写入的内容。来源地址和简介按事务里读到的现状决定：
-    /// 联网期间别的请求可能已经写了，那时不再覆盖。阻塞调用。
     fn apply_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
-        let applied = self.write(|writer| apply_in(writer, id, metadata))?;
+        let applied = self.write(|w| apply_in(w, id, metadata))?;
         self.listing_changed();
         Ok(applied)
     }
 
-    /// 合并设置的补丁、校验后保存，阻塞调用。
     fn save_metadata_settings(&self, patch: &Value) -> Result<Arc<Settings>> {
-        // 读出、合并、提交和换上新设置都在这把锁里，两个同时到的补丁不会互相覆盖，
-        // 内存里的设置也不会和库里的不一样。
-        let mut cached = self
-            .0
-            .metadata
-            .settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current =
-            serde_json::to_value(&**cached).map_err(|error| Error::Write(error.to_string()))?;
+        let mut cached = lock(&self.0.metadata.settings);
+        let current = serde_json::to_value(&**cached).map_err(|e| Error::Write(e.to_string()))?;
         check_keys(patch, &current, "")?;
         let mut merged = current;
         merge(&mut merged, patch);
         let settings: Settings = serde_json::from_value(merged).map_err(Error::bad_request)?;
         FilenameParser::new(&settings.filename.options).map_err(Error::bad_request)?;
-        if settings.anilist.options.min_tag_rank > 100 {
-            return Err(Error::bad_request(
-                "anilist.min_tag_rank 必须在 0 到 100 之间",
-            ));
+        for (name, value) in [
+            (
+                "anilist.min_tag_rank",
+                usize::from(settings.anilist.options.min_tag_rank),
+            ),
+            (
+                "bangumi.tag_limit",
+                settings.bangumi.online.options.tag_limit,
+            ),
+        ] {
+            if value > 100 {
+                return Err(Error::bad_request(format!("{name} 必须在 0 到 100 之间")));
+            }
         }
-        if settings.bangumi.options.tag_limit > 100 {
-            return Err(Error::bad_request("bangumi.tag_limit 必须在 0 到 100 之间"));
+        for (name, value) in [
+            (
+                "ehentai.cookies.ipb_member_id",
+                settings.ehentai.cookies.ipb_member_id.as_str(),
+            ),
+            (
+                "ehentai.cookies.ipb_pass_hash",
+                settings.ehentai.cookies.ipb_pass_hash.as_str(),
+            ),
+            (
+                "ehentai.cookies.star",
+                settings.ehentai.cookies.star.as_str(),
+            ),
+            (
+                "ehentai.cookies.igneous",
+                settings.ehentai.cookies.igneous.as_str(),
+            ),
+            ("bangumi.token", settings.bangumi.token.as_str()),
+        ] {
+            if value.chars().any(char::is_control) {
+                return Err(Error::bad_request(format!("{name} 不能包含换行或控制字符")));
+            }
         }
         let settings = Arc::new(settings);
-        self.write(|writer| Ok(writer.set_setting(SETTING_KEY, &*settings)?))?;
+        self.write(|w| Ok(w.set_setting(SETTING_KEY, &*settings)?))?;
         *cached = settings.clone();
         drop(cached);
-        // 改了设置（例如换了 cookie）就从暂停的地方接着查。
         self.resume_metadata(None);
         Ok(settings)
     }
 }
 
-/// 在调用方的事务里写入，返回实际写入的内容。
-fn apply_in(writer: &mut shuku_store::Writer<'_>, id: i64, metadata: Metadata) -> Result<Metadata> {
+fn apply_in(
+    writer: &mut shuku_store::Writer<'_>,
+    id: i64,
+    mut metadata: Metadata,
+) -> Result<Metadata> {
     let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
+    // 在写事务内直接读 setting 表确认 `replace_title`，避免持有写锁时再拿 `metadata.settings`（INV-V1/M3）。
+    if !writer
+        .setting::<Settings>(SETTING_KEY)?
+        .is_none_or(|s| s.replace_title)
+    {
+        metadata.title = None;
+    }
     let edit = changes_for(&archive, metadata)?;
     edit.apply(writer, id)?;
     Ok(applied(&edit))
 }
 
-/// 预览和批准都按书眼下的资料取差集；标签按存储使用的小写完整名去重。
+/// 按书眼下的资料取差集：空串/空白来源视为缺失；先对标签去重再做数量和格式校验。
 fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<ArchiveEdit> {
-    let mut edit = edit_from(
-        metadata,
-        archive.metadata.source_url.is_some(),
-        !archive.metadata.summary.trim().is_empty(),
-    );
-    edit.validate()?;
+    let has_source = archive
+        .metadata
+        .source_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let has_summary = !archive.metadata.summary.trim().is_empty();
+    let mut edit = edit_from(metadata, has_source, has_summary);
     if let TagEdit::Merge { add, .. } = &mut edit.tags {
         let mut seen: HashSet<_> = archive
             .tags
@@ -393,6 +395,7 @@ fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<Arc
             .collect();
         add.retain(|tag| seen.insert(tag.full_name()));
     }
+    edit.validate()?;
     Ok(edit)
 }
 
@@ -403,68 +406,86 @@ fn nothing_found(message: &str) -> Error {
     }
 }
 
-/// 归档里的 ComicInfo.xml；散图文件夹读文件夹里直接放着的那个。
 fn read_comicinfo(path: &FilePath) -> Result<Option<Metadata>> {
     let bytes = if path.is_dir() {
-        read_folder_comicinfo(path)?
+        let wanted = comicinfo::FILE_NAME.to_lowercase();
+        let mut found = None;
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().to_lowercase() == wanted
+                && entry.file_type()?.is_file()
+            {
+                let mut bytes = Vec::new();
+                std::fs::File::open(entry.path())?
+                    .take(COMICINFO_LIMIT + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > COMICINFO_LIMIT {
+                    return Err(Error::File(format!("{} 太大", entry.path().display())));
+                }
+                found = Some(bytes);
+                break;
+            }
+        }
+        found
     } else {
         shuku_archive::read_named_entry(path, comicinfo::FILE_NAME, COMICINFO_LIMIT)?
     };
-    match bytes {
-        Some(bytes) => Ok(Some(comicinfo::parse(&bytes)?)),
-        None => Ok(None),
-    }
+    bytes.map(|b| Ok(comicinfo::parse(&b)?)).transpose()
 }
 
-fn read_folder_comicinfo(folder: &FilePath) -> Result<Option<Vec<u8>>> {
-    let wanted = comicinfo::FILE_NAME.to_lowercase();
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().to_lowercase() != wanted
-            || !entry.file_type()?.is_file()
-        {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(entry.path())?
-            .take(COMICINFO_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > COMICINFO_LIMIT {
-            return Err(Error::File(format!("{} 太大", entry.path().display())));
-        }
-        return Ok(Some(bytes));
-    }
-    Ok(None)
-}
-
-/// 文件名解析用的名字：去掉扩展名的文件名；文件夹名里的点不是扩展名，用整个文件夹名。
 fn book_name(path: &FilePath) -> String {
     let name = if path.is_dir() {
         path.file_name()
     } else {
         path.file_stem()
     };
-    name.map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    name.map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
-/// 查到的结果按设置去掉不该改的部分，剩下的是要写的内容，也是候选里存的内容。
-/// 写不进的标签（带逗号、换行这类）这里就丢掉，免得一个坏标签让整本写入失败。
+/// 清洗外部元数据确保通过 `ArchiveEdit::validate`：裁剪长度、去重并限制标签数。
 fn proposal(mut metadata: Metadata, replace_title: bool) -> Metadata {
-    if !replace_title {
-        metadata.title = None;
-    }
-    metadata
-        .tags
-        .retain(|tag| crate::edit::valid_tags(std::slice::from_ref(tag)).is_ok());
-    if let Some(summary) = &mut metadata.summary
-        && summary.chars().count() > SUMMARY_LIMIT
+    metadata.title = replace_title
+        .then_some(metadata.title)
+        .flatten()
+        .and_then(|raw| {
+            let t = raw.trim();
+            if t.is_empty() || t.chars().any(char::is_control) {
+                return None;
+            }
+            let capped = t.chars().take(TITLE_LIMIT).collect::<String>();
+            let capped = capped.trim().to_owned();
+            (!capped.is_empty()).then_some(capped)
+        });
+    metadata.source_url = metadata.source_url.and_then(|raw| {
+        let t = raw.trim();
+        (!t.is_empty()
+            && !t.contains(char::is_whitespace)
+            && !t.chars().any(char::is_control)
+            && t.chars().count() <= SOURCE_LIMIT)
+            .then(|| t.to_owned())
+    });
+    if let Some(s) = &mut metadata.summary
+        && s.chars().count() > SUMMARY_LIMIT
     {
-        *summary = summary.chars().take(SUMMARY_LIMIT).collect();
+        *s = s.chars().take(SUMMARY_LIMIT).collect();
     }
+    let (mut seen, mut clean) = (HashSet::new(), Vec::new());
+    for mut tag in metadata.tags {
+        tag.namespace = tag.namespace.trim().to_owned();
+        tag.value = tag.value.trim().to_owned();
+        if crate::edit::valid_tags(std::slice::from_ref(&tag)).is_ok()
+            && seen.insert(tag.full_name())
+        {
+            clean.push(tag);
+            if clean.len() >= BATCH_LIMIT {
+                break;
+            }
+        }
+    }
+    metadata.tags = clean;
     metadata
 }
 
-/// 要写的内容变成编辑：标签只加不删，已有来源地址和简介时不改它们。
 fn edit_from(metadata: Metadata, has_source: bool, has_summary: bool) -> ArchiveEdit {
     ArchiveEdit {
         title: metadata.title,
@@ -477,21 +498,19 @@ fn edit_from(metadata: Metadata, has_source: bool, has_summary: bool) -> Archive
     }
 }
 
-/// 实际写入的内容，回给调用方显示。
 fn applied(edit: &ArchiveEdit) -> Metadata {
     Metadata {
         title: edit.title.clone(),
         summary: edit.summary.clone(),
         tags: match &edit.tags {
             TagEdit::Merge { add, .. } => add.clone(),
-            TagEdit::Keep | TagEdit::Replace(_) => Vec::new(),
+            _ => Vec::new(),
         },
         source_url: edit.source_url.clone().flatten(),
         volume: None,
     }
 }
 
-/// 补丁里的每个键都要是设置里已有的，拼错的键不会被悄悄忽略。
 fn check_keys(patch: &Value, current: &Value, prefix: &str) -> Result<()> {
     let Some(patch) = patch.as_object() else {
         return if prefix.is_empty() {
@@ -519,38 +538,30 @@ fn check_keys(patch: &Value, current: &Value, prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// 把补丁里的对象逐层合并进去，其他值直接替换。
 fn merge(target: &mut Value, patch: &Value) {
     match (target, patch) {
-        (Value::Object(target), Value::Object(patch)) => {
-            for (key, value) in patch {
-                merge(target.entry(key.clone()).or_insert(Value::Null), value);
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                merge(t.entry(k.clone()).or_insert(Value::Null), v);
             }
         }
-        (target, patch) => *target = patch.clone(),
+        (t, p) => *t = p.clone(),
     }
 }
 
-/// 返回给控制台的设置：cookie 和令牌只说有没有设置。
 fn settings_json(settings: &Settings) -> Result<Value> {
-    let mut value =
-        serde_json::to_value(settings).map_err(|error| Error::Write(error.to_string()))?;
-    let cookies = &settings.ehentai.cookies;
-    if let Some(ehentai) = value.get_mut("ehentai").and_then(Value::as_object_mut) {
-        ehentai.remove("cookies");
-        ehentai.insert(
-            "cookies_set".into(),
-            json!({
-                "ipb_member_id": !cookies.ipb_member_id.is_empty(),
-                "ipb_pass_hash": !cookies.ipb_pass_hash.is_empty(),
-                "star": !cookies.star.is_empty(),
-                "igneous": !cookies.igneous.is_empty(),
-            }),
-        );
+    let mut value = serde_json::to_value(settings).map_err(|e| Error::Write(e.to_string()))?;
+    let c = &settings.ehentai.cookies;
+    if let Some(eh) = value.get_mut("ehentai").and_then(Value::as_object_mut) {
+        eh.remove("cookies");
+        eh.insert("cookies_set".into(), json!({
+            "ipb_member_id": !c.ipb_member_id.is_empty(), "ipb_pass_hash": !c.ipb_pass_hash.is_empty(),
+            "star": !c.star.is_empty(), "igneous": !c.igneous.is_empty(),
+        }));
     }
-    if let Some(bangumi) = value.get_mut("bangumi").and_then(Value::as_object_mut) {
-        bangumi.remove("token");
-        bangumi.insert(
+    if let Some(bgm) = value.get_mut("bangumi").and_then(Value::as_object_mut) {
+        bgm.remove("token");
+        bgm.insert(
             "token_set".into(),
             json!(!settings.bangumi.token.trim().is_empty()),
         );
@@ -558,16 +569,14 @@ fn settings_json(settings: &Settings) -> Result<Value> {
     Ok(value)
 }
 
-fn metadata_json(metadata: &Metadata) -> Value {
-    let tags: Vec<_> = metadata
-        .tags
-        .iter()
-        .map(|tag| json!({"namespace": tag.namespace, "value": tag.value}))
-        .collect();
-    json!({
-        "title": metadata.title, "summary": metadata.summary, "tags": tags,
-        "source_url": metadata.source_url,
-    })
+fn tags_json(tags: &[shuku_store::Tag]) -> Vec<Value> {
+    tags.iter()
+        .map(|t| json!({"namespace": t.namespace, "value": t.value}))
+        .collect()
+}
+
+fn metadata_json(m: &Metadata) -> Value {
+    json!({"title": m.title, "summary": m.summary, "tags": tags_json(&m.tags), "source_url": m.source_url})
 }
 
 #[cfg(test)]
@@ -579,27 +588,30 @@ mod tests {
         let current = serde_json::to_value(Settings::default()).unwrap();
         assert!(check_keys(&json!({"filename": {"auto": true}}), &current, "").is_ok());
         assert!(check_keys(&json!({"bangumi": {"tag_limit": 3}}), &current, "").is_ok());
-        assert!(check_keys(&json!({"filename": {"atuo": true}}), &current, "").is_err());
-        assert!(check_keys(&json!({"filename": true}), &current, "").is_err());
-        assert!(check_keys(&json!([]), &current, "").is_err());
-
+        for bad in [
+            json!({"filename": {"atuo": true}}),
+            json!({"filename": true}),
+            json!([]),
+        ] {
+            assert!(check_keys(&bad, &current, "").is_err());
+        }
         let mut merged = current;
         merge(
             &mut merged,
-            &json!({"ehentai": {"exhentai": true, "cookies": {"igneous": "x"}},
-                    "anilist": {"title": "romaji"}}),
+            &json!({"ehentai": {"exhentai": true, "cookies": {"igneous": "x"}}, "anilist": {"title": "romaji"}}),
         );
         let settings: Settings = serde_json::from_value(merged).unwrap();
-        assert!(settings.ehentai.options.exhentai);
+        assert!(settings.ehentai.online.options.exhentai);
         assert_eq!(settings.ehentai.cookies.igneous, "x");
         assert_eq!(
             settings.anilist.options.title,
             shuku_metadata::anilist::TitleLanguage::Romaji
         );
-        // 没提到的字段不变。
-        assert!(settings.ehentai.options.use_thumbnail);
-        assert!(settings.replace_title);
-        assert!(settings.bangumi.options.prefer_chinese);
+        assert!(
+            settings.ehentai.online.options.use_thumbnail
+                && settings.replace_title
+                && settings.bangumi.online.options.prefer_chinese
+        );
     }
 
     #[test]
@@ -615,32 +627,22 @@ mod tests {
     }
 
     #[test]
-    fn found_metadata_only_adds_and_keeps_what_the_book_already_has() {
+    fn found_metadata_only_adds_and_sanitizes_invalid_fields() {
+        let tag = |ns: &str, v: &str| shuku_store::Tag {
+            namespace: ns.into(),
+            value: v.into(),
+        };
         let metadata = Metadata {
-            title: Some("New".into()),
+            title: Some("  New  ".into()),
             summary: Some("Summary".into()),
-            tags: vec![
-                shuku_store::Tag {
-                    namespace: "artist".into(),
-                    value: "a".into(),
-                },
-                shuku_store::Tag {
-                    namespace: String::new(),
-                    value: "bad, tag".into(),
-                },
-            ],
-            source_url: Some("https://e-hentai.org/g/1/a/".into()),
+            tags: vec![tag("artist", "a"), tag("ARTIST", "a"), tag("", "bad, tag")],
+            source_url: Some(" https://e-hentai.org/g/1/a/ ".into()),
             volume: None,
         };
         let kept = proposal(metadata.clone(), false);
-        assert_eq!(kept.title, None);
-        assert_eq!(kept.tags.len(), 1, "带逗号的标签丢掉");
+        assert_eq!((kept.title.as_deref(), kept.tags.len()), (None, 1));
         let edit = edit_from(kept, true, true);
-        assert_eq!(edit.summary, None);
-        assert_eq!(edit.source_url, None);
-        assert!(
-            matches!(&edit.tags, TagEdit::Merge { add, remove } if add.len() == 1 && remove.is_empty())
-        );
+        assert_eq!((edit.summary, edit.source_url), (None, None));
         let edit = edit_from(proposal(metadata, true), false, false);
         assert_eq!(edit.title.as_deref(), Some("New"));
         assert_eq!(edit.summary.as_deref(), Some("Summary"));
@@ -648,5 +650,6 @@ mod tests {
             edit.source_url,
             Some(Some("https://e-hentai.org/g/1/a/".into()))
         );
+        assert!(edit.validate().is_ok());
     }
 }

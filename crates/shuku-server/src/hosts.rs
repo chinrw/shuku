@@ -11,7 +11,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 pub(crate) async fn check_host(State(app): State<App>, request: Request, next: Next) -> Response {
     // 浏览器总会带 Host；没有 Host 的只能是直接发请求的工具，不存在 rebinding。
@@ -32,8 +32,15 @@ pub(crate) async fn check_host(State(app): State<App>, request: Request, next: N
 }
 
 pub(crate) fn host_allowed(host: &str, extra: &[String]) -> bool {
-    let name = strip_port(host).trim_end_matches('.');
-    if name.is_empty() {
+    let Some(raw) = strip_port(host) else {
+        return false;
+    };
+    let name = raw.trim_end_matches('.');
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '[' | ']' | '/' | '\\'))
+    {
         return false;
     }
     if name.parse::<IpAddr>().is_ok() {
@@ -48,14 +55,25 @@ pub(crate) fn host_allowed(host: &str, extra: &[String]) -> bool {
             .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(&name))
 }
 
-/// 去掉端口；IPv6 地址写在方括号里。
-fn strip_port(host: &str) -> &str {
+/// 去掉端口；方括号形式仅允许合法 IPv6 字面量，防止 `[notdot].evil.com` 绕过点号检查。
+fn strip_port(host: &str) -> Option<&str> {
     if let Some(rest) = host.strip_prefix('[') {
-        return rest.split_once(']').map_or(rest, |(address, _)| address);
+        let (address, tail) = rest.split_once(']')?;
+        let valid_tail = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        return (valid_tail && address.parse::<Ipv6Addr>().is_ok()).then_some(address);
+    }
+    if host.contains(['[', ']']) {
+        return None;
     }
     match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
-        _ => host,
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(name)
+        }
+        Some(_) => None,
+        None => Some(host),
     }
 }
 
@@ -83,13 +101,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_domain_names() {
+    fn rejects_other_domain_names_and_malformed_brackets() {
         let extra = vec!["books.example.ts.net".to_string()];
         for host in [
             "evil.example",
             "evil.example:3002",
             "books.example.ts.net.evil.example",
             "media-lxc.local",
+            "[notdot].evil.com",
+            "[::1]evil.com",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1",
+            "localhost:",
             "",
             ":3002",
         ] {
