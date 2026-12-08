@@ -59,11 +59,11 @@
 				<a class="all" href="/?q={encodeURIComponent(term)}&sort=date">全部 {total}</a>
 			{/if}
 		</h2>
-		<div class="strip">
+		<div class="strip-row strip">
 			{#each items as item (item.id)}
-				<a class="book" data-sveltekit-preload-data="off" href="/a/{item.id}/read">
+				<a class="book cover-box" data-sveltekit-preload-data="off" href="/a/{item.id}/read">
 					<img src={item.cover_url} alt="" loading="lazy" />
-					<span>{item.title}</span>
+					<span class="clamp-2">{item.title}</span>
 				</a>
 			{/each}
 		</div>
@@ -91,39 +91,21 @@
 		text-decoration: none;
 	}
 
-	.strip {
-		display: grid;
-		grid-auto-flow: column;
-		grid-auto-columns: 7.5rem;
-		gap: 0.6rem;
-		overflow-x: auto;
-		padding-bottom: 0.4rem;
-		scroll-snap-type: x proximity;
-	}
-
 	.book {
 		scroll-snap-align: start;
+		background: transparent;
+		border-radius: 0;
 		text-decoration: none;
 		font-size: 0.78rem;
 		line-height: 1.3;
 	}
 
 	.book img {
-		display: block;
-		width: 100%;
-		aspect-ratio: 5 / 7;
-		object-fit: cover;
-		object-position: center top;
 		border-radius: 6px;
 		background: var(--chip);
 	}
 
 	.book span {
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
 		margin-top: 0.3rem;
 	}
 

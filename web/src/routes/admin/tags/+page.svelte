@@ -103,8 +103,8 @@
 		<span class="adm-note">写成 命名空间:值。新名字已经有了时两个标签合并；只改大小写也可以。</span>
 	</div>
 	<div class="fields">
-		<input bind:value={from} placeholder="原标签，如 artist:alfa" aria-label="原标签" spellcheck="false" />
-		<input bind:value={to} placeholder="新标签，如 artist:alpha" aria-label="新标签" spellcheck="false" />
+		<input class="adm-input lg" bind:value={from} placeholder="原标签，如 artist:alfa" aria-label="原标签" spellcheck="false" />
+		<input class="adm-input lg" bind:value={to} placeholder="新标签，如 artist:alpha" aria-label="新标签" spellcheck="false" />
 		<button class="adm-button primary" disabled={renaming || !from.trim() || !to.trim()}>改名</button>
 	</div>
 	{#if renameNote}<p class="adm-note" role="status">{renameNote}</p>{/if}
@@ -147,7 +147,7 @@
 				</div>
 				{#each top as tag (tag.tag)}
 					<a class="bar" href={href(tag.tag)}>
-						<span class="name">{value(tag.tag)}</span>
+						<span class="trunc">{value(tag.tag)}</span>
 						<span class="adm-meter"><span style:width="{percent(tag.count, top[0].count)}%"></span></span>
 						<span class="adm-label">{count(tag.count)}</span>
 					</a>
@@ -168,16 +168,6 @@
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
 		gap: 0.5rem;
-	}
-
-	.fields input {
-		min-height: 2.5rem;
-		padding: 0 0.7rem;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: var(--sunken);
-		color: inherit;
-		font: inherit;
 	}
 
 	.layout {
@@ -213,14 +203,8 @@
 		font-size: 0.85rem;
 	}
 
-	.bar:hover .name {
+	.bar:hover .trunc {
 		color: var(--link);
-	}
-
-	.name {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 
 	.bar .adm-label {

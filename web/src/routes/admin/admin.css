@@ -55,10 +55,16 @@
 	font-size: 0.75rem;
 }
 
+.adm-figure,
+.adm-row,
+.adm-kv,
+.adm-table {
+	font-variant-numeric: tabular-nums;
+}
+
 .adm-figure {
 	font-size: 1.6rem;
 	font-weight: 700;
-	font-variant-numeric: tabular-nums;
 	line-height: 1.2;
 }
 
@@ -75,7 +81,6 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: 0.4rem 0.8rem;
-	font-variant-numeric: tabular-nums;
 }
 
 .adm-meter {
@@ -106,7 +111,6 @@
 	gap: 0.35rem 0.9rem;
 	margin: 0;
 	font-size: 0.85rem;
-	font-variant-numeric: tabular-nums;
 }
 
 .adm-kv dt {
@@ -214,7 +218,8 @@
 }
 
 .adm-tab[aria-selected='true'],
-.adm-tab[aria-pressed='true'] {
+.adm-tab[aria-pressed='true'],
+.adm-tab[aria-current='page'] {
 	background: var(--fg);
 	border-color: var(--fg);
 	color: var(--bg);
@@ -229,7 +234,6 @@
 	width: 100%;
 	border-collapse: collapse;
 	font-size: 0.85rem;
-	font-variant-numeric: tabular-nums;
 }
 
 .adm-table th {
@@ -358,6 +362,28 @@
 	font-size: 0.85rem;
 }
 
+.adm-input.lg {
+	min-height: 2.5rem;
+	padding: 0 0.7rem;
+	border-radius: 8px;
+	font-size: inherit;
+}
+
+.adm-input.bg {
+	background: var(--bg);
+}
+
+.adm-button.sm {
+	min-height: 1.9rem;
+	padding: 0 0.7rem;
+}
+
+.adm-link {
+	color: var(--link);
+	font-size: 0.85rem;
+	text-decoration: none;
+}
+
 /* 少用的设置收在“高级”里，元数据的每个来源也是一张折叠起来的卡片。 */
 .adm-advanced,
 .adm-source {
@@ -428,12 +454,6 @@ a.adm-tab {
 	align-items: center;
 	color: inherit;
 	text-decoration: none;
-}
-
-.adm-tab[aria-current='page'] {
-	background: var(--fg);
-	border-color: var(--fg);
-	color: var(--bg);
 }
 
 /* 手机上两栏会把按钮和输入框挤到半屏宽，改成名字在上、控件在下。 */

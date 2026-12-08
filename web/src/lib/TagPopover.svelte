@@ -45,10 +45,10 @@
 <!-- 窄屏上是底部滑入滑出的面板和遮罩；宽屏上 motion.ts 对 from: null 使用 0ms，浮层立即出现和消失。 -->
 {#if sheet}
 	<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-	<div class="scrim" onclick={onclose} in:fade out:fade></div>
+	<div class="scrim-layer" onclick={onclose} in:fade out:fade></div>
 {/if}
 <div
-	class="popover"
+	class="popover popover-box"
 	class:sheet
 	style={sheet ? undefined : position}
 	in:slide={{ from: sheet ? 'bottom' : null }}
@@ -62,11 +62,11 @@
 	{#if sheet}
 		<div class="head">
 			{#if series}
-				<a class="title" href="/s/{series.id}">{series.name}</a>
+				<a class="title wrap-any" href="/s/{series.id}">{series.name}</a>
 			{:else if ondetail}
-				<button class="title" onclick={ondetail}>{item.title}</button>
+				<button class="btn-reset title wrap-any" onclick={ondetail}>{item.title}</button>
 			{:else}
-				<a class="title" href="/a/{item.id}">{item.title}</a>
+				<a class="title wrap-any" href="/a/{item.id}">{item.title}</a>
 			{/if}
 			<button class="close" onclick={onclose} aria-label="关闭标签">
 				<Icon name="close" size={18} />
@@ -83,9 +83,7 @@
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		padding: 0.75rem;
-		border: 1px solid var(--border);
 		border-radius: 10px;
-		background: var(--raised);
 		box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
 	}
 
@@ -98,13 +96,6 @@
 		padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom));
 	}
 
-	.scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 19;
-		background: rgb(0 0 0 / 0.45);
-	}
-
 	.head {
 		display: flex;
 		align-items: flex-start;
@@ -115,17 +106,10 @@
 
 	.title {
 		min-width: 0;
-		padding: 0;
-		border: none;
-		background: none;
-		color: inherit;
-		font: inherit;
 		font-weight: 600;
 		line-height: 1.4;
 		text-align: left;
 		text-decoration: none;
-		overflow-wrap: anywhere;
-		cursor: pointer;
 	}
 
 	.title:hover {

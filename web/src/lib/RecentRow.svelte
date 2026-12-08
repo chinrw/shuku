@@ -43,18 +43,18 @@
 	<button class="nav prev" onclick={() => page(-1)} disabled={atStart} aria-label="往前">
 		<Icon name="chevron-left" />
 	</button>
-	<div class="strip" bind:this={strip} onscroll={measure}>
+	<div class="strip-row strip" bind:this={strip} onscroll={measure}>
 		{#each items as item (item.id)}
 			{@const page = item.progress?.page ?? 0}
 			<div class="book">
-				<a class="cover" data-sveltekit-preload-data="off" href="/a/{item.id}/read" aria-label="接着读 {item.title}">
+				<a class="cover-box" data-sveltekit-preload-data="off" href="/a/{item.id}/read" aria-label="接着读 {item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
 					{#if finishedOf(item.id, item.progress)}<FinishedBadge />{/if}
 					{#if item.page_count > 0}
-						<span class="progress" style:width="{((page + 1) / item.page_count) * 100}%"></span>
+						<span class="cover-progress" style:width="{((page + 1) / item.page_count) * 100}%"></span>
 					{/if}
 				</a>
-				<button class="title" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
+				<button class="btn-reset title clamp-2" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
 				<span class="meta">
 					{page + 1}/{item.page_count}
 					{#if item.progress}· {ago(item.progress.client_time, now)}{/if}
@@ -119,13 +119,8 @@
 	}
 
 	.strip {
-		display: grid;
-		grid-auto-flow: column;
-		grid-auto-columns: 7.5rem;
 		gap: 0.75rem;
-		overflow-x: auto;
 		padding-bottom: 0.5rem;
-		scroll-snap-type: x proximity;
 	}
 
 	.book {
@@ -138,43 +133,8 @@
 		line-height: 1.3;
 	}
 
-	.cover {
-		position: relative;
-		display: block;
-		overflow: hidden;
-		border-radius: 6px;
-		background: var(--chip);
-	}
-
-	.cover img {
-		display: block;
-		width: 100%;
-		aspect-ratio: 5 / 7;
-		object-fit: cover;
-		object-position: center top;
-	}
-
-	.progress {
-		position: absolute;
-		left: 0;
-		bottom: 0;
-		height: 4px;
-		background: var(--accent);
-	}
-
 	.title {
-		padding: 0;
-		border: none;
-		background: none;
-		color: inherit;
-		font: inherit;
 		text-align: left;
-		cursor: pointer;
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
 	}
 
 	.meta {

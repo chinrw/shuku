@@ -173,7 +173,7 @@
 	{/if}
 
 	<form class="new" onsubmit={create}>
-		<input bind:value={name} placeholder="设备名，例如 客厅 iPad、Claude" aria-label="新令牌的设备名" maxlength="100" />
+		<input class="adm-input lg bg" bind:value={name} placeholder="设备名，例如 客厅 iPad、Claude" aria-label="新令牌的设备名" maxlength="100" />
 		<button class="adm-button primary" disabled={busy || !name.trim()}>新建令牌</button>
 	</form>
 </section>
@@ -208,17 +208,5 @@
 
 	.new input {
 		flex: 1 1 14rem;
-		min-width: 0;
-		height: 2.5rem;
-		padding: 0 0.75rem;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: var(--bg);
-		color: inherit;
-		font: inherit;
-	}
-
-	.error {
-		color: var(--danger);
 	}
 </style>

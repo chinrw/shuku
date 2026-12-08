@@ -7,18 +7,13 @@
 	let tags = $derived(tagLine(groups));
 </script>
 
-<span class="tagline">
+<span class="tagline clamp-2">
 	{#each tags as tag, index (index)}<span class={namespaceClass(tag.namespace)}>{tag.text}</span
 		>{#if index < tags.length - 1}<span class="comma">{', '}</span>{/if}{/each}
 </span>
 
 <style>
 	.tagline {
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
 		font-size: 0.78rem;
 		line-height: 1.35;
 		color: var(--muted);

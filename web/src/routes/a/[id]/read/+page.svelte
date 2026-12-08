@@ -30,6 +30,7 @@
 	const prefs = settings();
 	const book = untrack(() => data.archive);
 	const pages = untrack(() => data.pages);
+	const bookTagRows = tagRows(book);
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
 
@@ -128,7 +129,9 @@
 	let rotated = $state(false);
 
 	// 双页只在横屏时生效，竖屏手机上一屏放两页太小。页面转了 90 度时横竖对调。
+	let readerWidth = $state(window.innerWidth);
 	let landscape = $derived(rotated ? innerHeight > innerWidth : innerWidth > innerHeight);
+	let phoneReader = $derived(readerWidth <= 599);
 	// 滚动视图那一栏的最大宽度。条漫在电脑和 iPad 横屏上用设置里的宽度，两侧留黑；
 	// 竖屏（手机、iPad 竖放）占满宽度。
 	let columnWidth = $derived(
@@ -145,12 +148,22 @@
 		if (size.width && size.height && width * size.height === height * size.width) return;
 		measured.set(index, { width, height });
 	}
+	function indexSpreads(screens: number[][]) {
+		const map = new Int32Array(pages.length);
+		for (let s = 0; s < screens.length; s++) {
+			for (const p of screens[s]) map[p] = s;
+		}
+		return map;
+	}
+
 	const singlePages = pages.map((_, index) => [index]);
 	let paired = $derived(prefs.spread && landscape);
 	let spreads = $derived(paired ? buildSpreads(pages.map((_, i) => pageSize(i))) : singlePages);
+	let pageToSpread = $derived(indexSpreads(spreads));
 	// 选下载档位只看清单，不让原图与缩小图的方向差异触发来回换图。
 	let fileSpreads = $derived(paired ? buildSpreads(pages) : singlePages);
-	let spreadIndex = $derived(Math.max(spreads.findIndex((spread) => spread.includes(current)), 0));
+	let filePageToSpread = $derived(paired ? indexSpreads(fileSpreads) : pageToSpread);
+	let spreadIndex = $derived(pageToSpread[current] ?? 0);
 	let visible = $derived(spreads[spreadIndex] ?? []);
 	let rtlPaged = $derived(mode === 'paged' && prefs.direction === 'rtl');
 	// 原始页码仍用于跳页和上报进度；同一张横图只在竖屏翻页时分成两屏。
@@ -294,11 +307,11 @@
 	const keepVariant = new Set<number>();
 
 	/** 这一页在当前布局下显示的宽度（CSS 像素）。 */
-	function displayWidth(index: number, size: PageDimensions, screens: number[][]): number {
+	function displayWidth(index: number, size: PageDimensions, screens: number[][], map: Int32Array): number {
 		if (mode === 'scroll') return Math.min(stageWidth, columnWidth);
 		const across = pageHalf(size, splitPortrait, rtlPaged, false)
 			? stageWidth * 2
-			: stageWidth / (screens.find((spread) => spread.includes(index))?.length ?? 1);
+			: stageWidth / (screens[map[index]]?.length ?? 1);
 		if (fitWidth) return across;
 		return Math.min(across, (stageHeight * size.width) / size.height);
 	}
@@ -310,7 +323,7 @@
 	function fittedWidth(index: number): string | null {
 		const size = pageSize(index);
 		if (fitWidth || !size.width || !size.height) return null;
-		return `${Math.floor(displayWidth(index, size, spreads) / (splitPage(index) ? 2 : 1))}px`;
+		return `${Math.floor(displayWidth(index, size, spreads, pageToSpread) / (splitPage(index) ? 2 : 1))}px`;
 	}
 
 	/** 按屏幕该取的缩小的图；不该缩（电脑、设成原图、图本来就不大、坏页）时是 null。 */
@@ -318,7 +331,7 @@
 		const page = pages[index];
 		if (!variants || page.width === 0) return null;
 		if (page.width * page.height > MAX_VARIANT_PIXELS) return null;
-		const needed = displayWidth(index, page, fileSpreads) * window.devicePixelRatio;
+		const needed = displayWidth(index, page, fileSpreads, filePageToSpread) * window.devicePixelRatio;
 		const width = VARIANT_WIDTHS.find((tier) => tier >= needed);
 		return width && width < page.width ? `${page.url}&w=${width}` : null;
 	}
@@ -762,9 +775,14 @@
 		if (image.complete && image.naturalWidth > 0) reveal(image);
 	}
 
-	// 页面中线所在的那一页算当前页。
+	const SCROLL_BUFFER = 4;
+	const scrollWindow = new SvelteSet<number>();
+	const scrollVisible = (index: number) =>
+		Math.abs(index - current) <= SCROLL_BUFFER || scrollWindow.has(index);
+
+	// 页面中线所在的那一页算当前页；同时只挂载可视缓冲区内的 <img>，长条漫不堆满整本解码位图。
 	function trackScroll(node: HTMLElement) {
-		const observer = new IntersectionObserver(
+		const middleObserver = new IntersectionObserver(
 			(entries) => {
 				for (const entry of entries) {
 					const index = Number((entry.target as HTMLElement).dataset.index);
@@ -776,10 +794,27 @@
 			},
 			{ root: node, rootMargin: '-50% 0px -50% 0px' }
 		);
-		for (const child of node.children) observer.observe(child);
+		const windowObserver = new IntersectionObserver(
+			(entries) => {
+				for (const entry of entries) {
+					const index = Number((entry.target as HTMLElement).dataset.index);
+					if (entry.isIntersecting) scrollWindow.add(index);
+					else scrollWindow.delete(index);
+				}
+			},
+			{ root: node, rootMargin: '150% 0px 150% 0px' }
+		);
+		for (const child of node.children) {
+			middleObserver.observe(child);
+			windowObserver.observe(child);
+		}
 		// 每页都按宽高比占好位置，图片还没加载也能直接滚到目标页。
 		node.children[untrack(() => current)]?.scrollIntoView();
-		return () => observer.disconnect();
+		return () => {
+			middleObserver.disconnect();
+			windowObserver.disconnect();
+			scrollWindow.clear();
+		};
 	}
 
 	/**
@@ -817,7 +852,7 @@
 	// 滚动模式下明确选了某页就直接记下：整本放得进一屏时滚不动，观察器不会再报。
 	function jump(page: number) {
 		if (mode !== 'scroll') {
-			go(spreads.find((spread) => spread.includes(page))?.[0] ?? page);
+			go(spreads[pageToSpread[page]]?.[0] ?? page);
 			return;
 		}
 		scroller?.children[page]?.scrollIntoView();
@@ -837,7 +872,64 @@
 			prefs.webtoon = value === undefined ? others : { ...others, [book.id]: value };
 		});
 	}
+
+	const yesNo: readonly [boolean, string][] = [
+		[true, '开'],
+		[false, '关']
+	];
+	let pagedSettings = $derived([
+		{
+			label: '方向',
+			options: [['rtl', '右→左'], ['ltr', '左→右']] as const,
+			current: prefs.direction,
+			pick: (v: 'rtl' | 'ltr') => (prefs.direction = v)
+		},
+		{
+			label: '缩放',
+			options: [['screen', '整页'], ['width', '适应宽度']] as const,
+			current: prefs.fit,
+			pick: (v: 'screen' | 'width') => (prefs.fit = v)
+		},
+		{ label: '滚轮翻页', options: yesNo, current: prefs.wheelTurn, pick: (v: boolean) => (prefs.wheelTurn = v) },
+		{
+			label: '竖屏拆跨页',
+			options: [[true, '自动'], [false, '关']] as const,
+			current: prefs.splitWide,
+			pick: (v: boolean) => (prefs.splitWide = v)
+		},
+		{ label: '横屏双页', options: yesNo, current: prefs.spread, pick: (v: boolean) => (prefs.spread = v) }
+	]);
 </script>
+
+{#snippet segmented<T>(
+	label: string,
+	options: readonly (readonly [T, string, string?])[],
+	value: T,
+	pick: (next: T) => void
+)}
+	<span>{label}</span>
+	<div class="segmented">
+		{#each options as [item, text, hint] (item)}
+			<button class:on={value === item} title={hint} onclick={() => pick(item)}>{text}</button>
+		{/each}
+	</div>
+{/snippet}
+
+{#snippet edgeJump(toEnd: boolean, cls: string, homeLabel: string, withPanel = false, withText = false)}
+	{@const isLast = toEnd !== rtlPaged}
+	{@const label = isLast ? '最后一页' : homeLabel}
+	{@const target = isLast ? pages.length - 1 : 0}
+	<button
+		class={cls}
+		onclick={() => (withPanel ? closePanel(() => jump(target)) : jump(target))}
+		aria-label={label}
+		title={withText ? undefined : label}
+	>
+		{#if !toEnd}<Icon name="chevrons-left" size={withPanel ? 18 : undefined} />{/if}
+		{#if withText}<span>{label}</span>{/if}
+		{#if toEnd}<Icon name="chevrons-right" size={withPanel ? 18 : undefined} />{/if}
+	</button>
+{/snippet}
 
 <svelte:head>
 	<title>{book.title} · Shuku</title>
@@ -845,23 +937,16 @@
 
 <svelte:window bind:innerWidth bind:innerHeight onkeydown={key} />
 
-<div class="reader" class:immersive class:rotated>
+<div class="reader" class:immersive class:rotated bind:clientWidth={readerWidth}>
 	{#if !immersive}
 		<header class="top">
 			<a class="bar-button" href="/" onclick={back} aria-label="返回书库"><Icon name="back" /></a>
 			<div class="title">
-				<h1 title={book.title}>{book.title}</h1>
-				{#if pageInfo}<span class="page-info">{pageInfo}</span>{/if}
+				<h1 class="trunc" title={book.title}>{book.title}</h1>
+				{#if pageInfo}<span class="page-info trunc">{pageInfo}</span>{/if}
 			</div>
 			{#if pages.length > 0}
-				<button
-					class="bar-button ends"
-					onclick={() => jump(rtlPaged ? pages.length - 1 : 0)}
-					aria-label={rtlPaged ? '最后一页' : '第一页'}
-					title={rtlPaged ? '最后一页' : '第一页'}
-				>
-					<Icon name="chevrons-left" />
-				</button>
+				{@render edgeJump(false, 'bar-button ends', '第一页')}
 				<button
 					class="bar-button step"
 					onclick={stepLeft}
@@ -881,14 +966,7 @@
 				>
 					<Icon name="chevron-right" />
 				</button>
-				<button
-					class="bar-button ends"
-					onclick={() => jump(rtlPaged ? 0 : pages.length - 1)}
-					aria-label={rtlPaged ? '第一页' : '最后一页'}
-					title={rtlPaged ? '第一页' : '最后一页'}
-				>
-					<Icon name="chevrons-right" />
-				</button>
+				{@render edgeJump(true, 'bar-button ends', '第一页')}
 			{/if}
 			{#if touchDevice && (mode === 'paged' || rotated) && pages.length > 0}
 				<button
@@ -981,7 +1059,7 @@
 				{/key}
 			</div>
 			{#if zoomed}
-				<button class="zoom-badge" onclick={() => (zoom = NO_ZOOM)} aria-label="还原大小">
+				<button class="zoom-badge tabular" onclick={() => (zoom = NO_ZOOM)} aria-label="还原大小">
 					{Math.round(zoom.scale * 100)}%<Icon name="close" />
 				</button>
 			{/if}
@@ -997,16 +1075,26 @@
 				{@attach trackScroll}
 			>
 				{#each pages as page, index (index)}
-					<img
+					{@const size = pageSize(index)}
+					<div
+						class="scroll-page"
 						data-index={index}
-						src={src(index)}
-						onerror={(event) => fallback(event, index)}
-						decoding="async"
-						width={page.width}
-						height={page.height}
-						loading={Math.abs(index - current) <= 1 ? 'eager' : 'lazy'}
-						alt="第 {index + 1} 页"
-					/>
+						style:aspect-ratio={size.width && size.height ? `${size.width} / ${size.height}` : null}
+						style:min-height={!size.width || !size.height ? '4rem' : null}
+					>
+						{#if scrollVisible(index)}
+							<img
+								data-index={index}
+								src={src(index)}
+								onload={(event) => measurePage(index, event.currentTarget as HTMLImageElement)}
+								onerror={(event) => fallback(event, index)}
+								decoding="async"
+								width={page.width}
+								height={page.height}
+								alt="第 {index + 1} 页"
+							/>
+						{/if}
+					</div>
 				{/each}
 			</div>
 		{/if}
@@ -1014,7 +1102,7 @@
 
 	<!-- 全屏时不显示任何控件；点屏幕中间出现一条底栏，可以拖动跳页或退出全屏。 -->
 	{#if immersive && overlay}
-		<footer class="bar">
+		<footer class="bar frost">
 			<button class="bar-button" onclick={exitFullscreen} aria-label="退出全屏">
 				<Icon name="minimize" />
 			</button>
@@ -1027,7 +1115,7 @@
 				onchange={(event) => jump(Number(event.currentTarget.value))}
 				aria-label="跳到页"
 			/>
-			<span class="counter">{pageLabel} / {pages.length}</span>
+			<span class="counter tabular">{pageLabel} / {pages.length}</span>
 			<button class="bar-button" onclick={() => openPanel('detail')} aria-label="详情">
 				<Icon name="overview" />
 			</button>
@@ -1036,7 +1124,7 @@
 
 	{#if panel}
 		<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-		<div class="scrim" onclick={() => closePanel()} in:fade out:fade></div>
+		<div class="scrim-layer scrim" onclick={() => closePanel()} in:fade out:fade></div>
 		<aside
 			class="panel"
 			in:slide={{ from: panelEdge() }}
@@ -1046,7 +1134,7 @@
 			aria-label={panel === 'detail' ? '详情' : '阅读设置'}
 		>
 			<div class="panel-head">
-				<h2>{panel === 'detail' ? book.title : '阅读设置'}</h2>
+				<h2 class="wrap-any">{panel === 'detail' ? book.title : '阅读设置'}</h2>
 				<button class="bar-button" onclick={() => closePanel()} aria-label="关闭">
 					<Icon name="close" />
 				</button>
@@ -1056,14 +1144,12 @@
 					<section class="settings-group" aria-label="这本书的阅读设置">
 						<h3>这本书</h3>
 						<div class="settings-fields">
-							<span>条漫</span>
-							<div class="segmented">
-								<button class:on={prefs.webtoon[book.id] === undefined} onclick={() => setWebtoon(undefined)}
-									>自动（{detectedWebtoon ? '是' : '否'}）</button
-								>
-								<button class:on={prefs.webtoon[book.id] === true} onclick={() => setWebtoon(true)}>开</button>
-								<button class:on={prefs.webtoon[book.id] === false} onclick={() => setWebtoon(false)}>关</button>
-							</div>
+							{@render segmented(
+								'条漫',
+								[[undefined, `自动（${detectedWebtoon ? '是' : '否'}）`], ...yesNo],
+								prefs.webtoon[book.id],
+								setWebtoon
+							)}
 						</div>
 					</section>
 					<section class="settings-group" aria-label="这台设备的阅读设置">
@@ -1085,83 +1171,33 @@
 									<span>{prefs.webtoonWidth}px</span>
 								</label>
 							{:else}
-								<span>阅读方式</span>
-								<div class="segmented">
-									<button class:on={prefs.mode === 'paged'} onclick={() => update(() => (prefs.mode = 'paged'))}
-										>翻页</button
-									>
-									<button class:on={prefs.mode === 'scroll'} onclick={() => update(() => (prefs.mode = 'scroll'))}
-										>滚动</button
-									>
-								</div>
+								{@render segmented(
+									'阅读方式',
+									[['paged', '翻页'], ['scroll', '滚动']] as const,
+									prefs.mode,
+									(v) => update(() => (prefs.mode = v))
+								)}
 							{/if}
 							{#if mode === 'paged'}
-								<span>方向</span>
-								<div class="segmented">
-									<button
-										class:on={prefs.direction === 'rtl'}
-										onclick={() => update(() => (prefs.direction = 'rtl'))}>右→左</button
-									>
-									<button
-										class:on={prefs.direction === 'ltr'}
-										onclick={() => update(() => (prefs.direction = 'ltr'))}>左→右</button
-									>
-								</div>
-								<span>缩放</span>
-								<div class="segmented">
-									<button class:on={prefs.fit === 'screen'} onclick={() => update(() => (prefs.fit = 'screen'))}
-										>整页</button
-									>
-									<button class:on={prefs.fit === 'width'} onclick={() => update(() => (prefs.fit = 'width'))}
-										>适应宽度</button
-									>
-								</div>
-								<span>滚轮翻页</span>
-								<div class="segmented">
-									<button class:on={prefs.wheelTurn} onclick={() => update(() => (prefs.wheelTurn = true))}
-										>开</button
-									>
-									<button class:on={!prefs.wheelTurn} onclick={() => update(() => (prefs.wheelTurn = false))}
-										>关</button
-									>
-								</div>
-								<span>竖屏拆跨页</span>
-								<div class="segmented">
-									<button class:on={prefs.splitWide} onclick={() => update(() => (prefs.splitWide = true))}>自动</button>
-									<button class:on={!prefs.splitWide} onclick={() => update(() => (prefs.splitWide = false))}>关</button>
-								</div>
-								<span>横屏双页</span>
-								<div class="segmented">
-									<button class:on={prefs.spread} onclick={() => update(() => (prefs.spread = true))}>开</button>
-									<button class:on={!prefs.spread} onclick={() => update(() => (prefs.spread = false))}
-										>关</button
-									>
-								</div>
+								{#each pagedSettings as item (item.label)}
+									{@render segmented(item.label, item.options, item.current, (v) =>
+										update(() => item.pick(v as never))
+									)}
+								{/each}
 							{/if}
 							{#if touchDevice}
-								<span>图片</span>
-								<div class="segmented">
-									<button
-										class:on={prefs.quality === 'auto'}
-										onclick={() => update(() => (prefs.quality = 'auto'))}
-										title="按屏幕取缩小的图，放大时换原图">按屏幕</button
-									>
-									<button
-										class:on={prefs.quality === 'original'}
-										onclick={() => update(() => (prefs.quality = 'original'))}>原图</button
-									>
-								</div>
+								{@render segmented(
+									'图片',
+									[['auto', '按屏幕', '按屏幕取缩小的图，放大时换原图'], ['original', '原图']] as const,
+									prefs.quality,
+									(q) => update(() => (prefs.quality = q))
+								)}
 							{/if}
 							<span class="picker-label">配色</span>
 							<ThemePicker />
-							<span>滑动动画</span>
-							<div class="segmented">
-								{#each MOTIONS as [key, label] (key)}
-									<button class:on={prefs.motion === key} onclick={() => update(() => (prefs.motion = key))}
-										>{label}</button
-									>
-								{/each}
-							</div>
+							{@render segmented('滑动动画', MOTIONS, prefs.motion, (key) =>
+								update(() => (prefs.motion = key))
+							)}
 						</div>
 					</section>
 				</div>
@@ -1181,63 +1217,36 @@
 						<BookmarkButton archive={book.id} {members} bind:categories={categoryList} />
 						{#if pages.length > 0}
 							<!-- 和工具栏两端的按钮一样按阅读方向：从右往左读时左边是最后一页。 -->
-							<button
-								class="jump"
-								onclick={() => closePanel(() => jump(rtlPaged ? pages.length - 1 : 0))}
-								aria-label={rtlPaged ? '最后一页' : '回到第一页'}
-								title={rtlPaged ? '最后一页' : '回到第一页'}
-							>
-								<Icon name="chevrons-left" size={18} />
-							</button>
-							<button
-								class="jump"
-								onclick={() => closePanel(() => jump(rtlPaged ? 0 : pages.length - 1))}
-								aria-label={rtlPaged ? '回到第一页' : '最后一页'}
-								title={rtlPaged ? '回到第一页' : '最后一页'}
-							>
-								<Icon name="chevrons-right" size={18} />
-							</button>
+							{@render edgeJump(false, 'btn sm jump', '回到第一页', true)}
+							{@render edgeJump(true, 'btn sm jump', '回到第一页', true)}
 						{/if}
 						<FinishedButton
+							class="btn sm"
 							archive={book.id}
 							progress={latestProgress}
 							save={(id, finished) => reporter.mark(() => markFinished(id, finished))}
 							onchange={noteProgress}
 						/>
-						<a href="/a/{book.id}">相关作品</a>
+						<a class="btn sm" href="/a/{book.id}">相关作品</a>
 						{#if book.series}
-							<a href="/s/{book.series.id}">{book.series.name}的全部卷</a>
+							<a class="btn sm" href="/s/{book.series.id}">{book.series.name}的全部卷</a>
 						{/if}
 						{#if nextVolume !== null}
-							<a href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
+							<a class="btn sm" href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
 						{/if}
-						<a href={downloadUrl(book.id)} download>下载</a>
-						{#if offline}<a href={offline}>保存到离线书架</a>{/if}
-						<a href="/a/{book.id}?edit">编辑</a>
+						<a class="btn sm" href={downloadUrl(book.id)} download>下载</a>
+						{#if offline}<a class="btn sm" href={offline}>保存到离线书架</a>{/if}
+						<a class="btn sm" href="/a/{book.id}?edit">编辑</a>
 					</div>
 					<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
-					<TagTable rows={tagRows(book)} saveable />
+					<TagTable rows={bookTagRows} saveable />
 					{#if book.summary}<p class="summary">{book.summary}</p>{/if}
 				</div>
 				{#if pages.length > 0}
 					<div class="page-jumps">
-						<button
-							class="jump"
-							onclick={() => closePanel(() => jump(rtlPaged ? pages.length - 1 : 0))}
-							aria-label={rtlPaged ? '最后一页' : '回到第一页'}
-						>
-							<Icon name="chevrons-left" size={18} />
-							<span>{rtlPaged ? '最后一页' : '回到第一页'}</span>
-						</button>
-						<span class="counter">{pageLabel} / {pages.length}</span>
-						<button
-							class="jump"
-							onclick={() => closePanel(() => jump(rtlPaged ? 0 : pages.length - 1))}
-							aria-label={rtlPaged ? '回到第一页' : '最后一页'}
-						>
-							<span>{rtlPaged ? '回到第一页' : '最后一页'}</span>
-							<Icon name="chevrons-right" size={18} />
-						</button>
+						{@render edgeJump(false, 'btn sm jump', '回到第一页', true, true)}
+						<span class="counter tabular">{pageLabel} / {pages.length}</span>
+						{@render edgeJump(true, 'btn sm jump', '回到第一页', true, true)}
 					</div>
 				{/if}
 				<div class="overview-pages" bind:this={detailPages}>
@@ -1249,13 +1258,16 @@
 					/>
 				</div>
 				<!-- 阅读器的状态只在打开时读一次，换到别的书要整页重新加载，和“下一卷”一样。 -->
-				<div class="detail-bottom" data-sveltekit-reload>
-					<RelatedRow label="相似作品" archive={book.id} compact />
-				</div>
-				<!-- 手机上“相似”那一页：同样的推荐排成网格，占满整页。 -->
-				<div class="detail-similar" data-sveltekit-reload>
-					<RelatedRow label="相似作品" archive={book.id} grid />
-				</div>
+				{#if !phoneReader}
+					<div class="detail-bottom" data-sveltekit-reload>
+						<RelatedRow label="相似作品" archive={book.id} compact />
+					</div>
+				{:else if detailTab === 'similar'}
+					<!-- 手机上“相似”那一页：同样的推荐排成网格，占满整页。 -->
+					<div class="detail-similar" data-sveltekit-reload>
+						<RelatedRow label="相似作品" archive={book.id} grid />
+					</div>
+				{/if}
 			{/if}
 		</aside>
 	{/if}
@@ -1268,7 +1280,7 @@
 	{#if nextVolume !== null && (finishedVolume || (mode === 'scroll' && current === pages.length - 1))}
 		<p class="next-volume" role="status">
 			这一卷读完了
-			<a href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
+			<a class="btn primary" href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
 			{#if finishedVolume}
 				<button class="bar-button" onclick={() => (finishedVolume = false)} aria-label="关闭">
 					<Icon name="close" />
@@ -1324,13 +1336,6 @@
 		flex-direction: column;
 		min-width: 0;
 		margin: 0 0.4rem;
-	}
-
-	.title h1,
-	.page-info {
-		overflow: hidden;
-		white-space: nowrap;
-		text-overflow: ellipsis;
 	}
 
 	.title h1 {
@@ -1444,7 +1449,6 @@
 		color: #fff;
 		font: inherit;
 		font-size: 0.85rem;
-		font-variant-numeric: tabular-nums;
 		cursor: pointer;
 	}
 
@@ -1519,12 +1523,16 @@
 		overscroll-behavior: contain;
 	}
 
-	.scroll img {
-		display: block;
+	.scroll-page {
 		width: 100%;
 		max-width: var(--column, 960px);
-		height: auto;
 		margin: 0 auto;
+	}
+
+	.scroll-page img {
+		display: block;
+		width: 100%;
+		height: auto;
 	}
 
 	.bar {
@@ -1538,8 +1546,6 @@
 		padding: 0.4rem 0.6rem;
 		padding-bottom: max(0.4rem, env(safe-area-inset-bottom));
 		background: rgb(20 20 22 / 0.88);
-		backdrop-filter: blur(8px);
-		-webkit-backdrop-filter: blur(8px);
 	}
 
 	.bar-button {
@@ -1561,7 +1567,6 @@
 		border: none;
 		background: transparent;
 		font-size: 0.85rem;
-		font-variant-numeric: tabular-nums;
 		color: var(--muted);
 	}
 
@@ -1636,8 +1641,6 @@
 
 	.scrim {
 		position: absolute;
-		inset: 0;
-		background: rgb(0 0 0 / 0.45);
 	}
 
 	/* 宽屏是右侧抽屉，手机上是底部弹出的面板。 */
@@ -1682,10 +1685,9 @@
 		border-top: 1px solid var(--border);
 	}
 
-	/* 宽屏上三块同时显示，没有分页标签，也不用窄屏页面页的首尾页栏或网格版相似作品。 */
+	/* 宽屏上三块同时显示，没有分页标签，也不用窄屏页面页的首尾页栏。 */
 	.detail-tabs,
-	.page-jumps,
-	.detail-similar {
+	.page-jumps {
 		display: none;
 	}
 
@@ -1727,15 +1729,9 @@
 			margin-bottom: 0.75rem;
 		}
 
-		.detail-bottom {
-			display: none;
-		}
-
 		.panel[data-tab='pages'] .detail-top,
-		.panel[data-tab='pages'] .detail-similar,
 		.panel[data-tab='info'] .page-jumps,
 		.panel[data-tab='info'] .overview-pages,
-		.panel[data-tab='info'] .detail-similar,
 		.panel[data-tab='similar'] .page-jumps,
 		.panel[data-tab='similar'] .detail-top,
 		.panel[data-tab='similar'] .overview-pages {
@@ -1743,7 +1739,7 @@
 		}
 
 		.panel[data-tab='info'] .detail-top,
-		.panel[data-tab='similar'] .detail-similar {
+		.detail-similar {
 			display: block;
 			flex: 1 1 0;
 			max-height: none;
@@ -1763,15 +1759,6 @@
 		margin-bottom: 1rem;
 	}
 
-	.actions a {
-		padding: 0.4rem 0.8rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		color: var(--fg);
-		font-size: 0.85rem;
-		text-decoration: none;
-	}
-
 	.overview-pages {
 		flex: 1 1 0;
 		min-height: 5rem;
@@ -1779,37 +1766,12 @@
 		overflow-y: auto;
 	}
 
-	/* “标记读完”是子组件里的按钮，和这里的按钮用同一套样式。 */
-	.actions button,
-	.actions :global(.finished-button) {
-		padding: 0.4rem 0.8rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: transparent;
-		color: var(--fg);
-		font: inherit;
-		font-size: 0.85rem;
-		cursor: pointer;
-	}
-
-	.actions button.jump {
-		display: inline-flex;
-		align-items: center;
+	.actions .jump {
 		padding: 0.4rem 0.5rem;
 	}
 
 	.page-jumps .jump {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.3rem;
 		padding: 0.4rem 0.65rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: transparent;
-		color: var(--fg);
-		font: inherit;
-		font-size: 0.85rem;
-		cursor: pointer;
 	}
 
 	@media (max-width: 599px) {
@@ -1838,7 +1800,6 @@
 	.panel h2 {
 		flex: 1;
 		min-width: 0;
-		overflow-wrap: anywhere;
 		margin: 0.35rem 0 0;
 		font-size: 1rem;
 		line-height: 1.4;
@@ -1870,10 +1831,6 @@
 
 	.next-volume a {
 		padding: 0.3rem 0.8rem;
-		border-radius: 6px;
-		background: var(--accent);
-		color: var(--on-accent);
-		text-decoration: none;
 	}
 
 	.toast {

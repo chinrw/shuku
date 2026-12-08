@@ -46,13 +46,13 @@
 	}
 </script>
 
-<button class="trigger" onclick={open}>删除</button>
+<button class="btn danger" onclick={open}>删除</button>
 
 <!-- 点遮罩不关，免得误触；按 Esc 或“取消”关闭。 -->
-<dialog bind:this={dialog} oncancel={(event) => deleting && event.preventDefault()}>
+<dialog class="modal-dialog" bind:this={dialog} oncancel={(event) => deleting && event.preventDefault()}>
 	<form onsubmit={confirm}>
 		<h2>{multiple ? '删除一份文件' : '删除这本书'}</h2>
-		<p class="title">{book.title}</p>
+		<p class="title wrap-any">{book.title}</p>
 		{#if multiple}
 			<label>要删除的文件
 				<select bind:value={selected} disabled={deleting} onchange={() => (understood = false)}>
@@ -60,7 +60,7 @@
 				</select>
 			</label>
 		{:else}
-			<p class="path">{book.path} · {bytes(book.file_size)}</p>
+			<p class="path wrap-any">{book.path} · {bytes(book.file_size)}</p>
 		{/if}
 		{#if canDelete}
 			<p>
@@ -79,11 +79,11 @@
 		{#if error}<p class="error" role="alert">没有删除：{error}</p>{/if}
 		<div class="buttons">
 			{#if canDelete}
-				<button class="danger" disabled={!understood || deleting}>
+				<button class="btn fill-danger" disabled={!understood || deleting}>
 					{deleting ? '正在删除…' : '删除'}
 				</button>
 			{/if}
-			<button type="button" onclick={close} disabled={deleting}>
+			<button class="btn" type="button" onclick={close} disabled={deleting}>
 				{canDelete ? '取消' : '关闭'}
 			</button>
 		</div>
@@ -91,37 +91,9 @@
 </dialog>
 
 <style>
-	button {
-		padding: 0.5rem 0.9rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--surface);
-		color: inherit;
-		font: inherit;
-		cursor: pointer;
-	}
-
-	button:disabled {
-		opacity: 0.6;
-		cursor: default;
-	}
-
-	.trigger {
-		color: var(--danger);
-	}
-
 	dialog {
 		width: min(28rem, calc(100% - 2rem));
-		box-sizing: border-box;
-		padding: 1.1rem 1.2rem;
-		border: 1px solid var(--danger);
-		border-radius: 10px;
-		background: var(--raised);
-		color: inherit;
-	}
-
-	dialog::backdrop {
-		background: rgb(0 0 0 / 0.55);
+		border-color: var(--danger);
 	}
 
 	form {
@@ -143,14 +115,12 @@
 
 	.title {
 		font-weight: 600;
-		overflow-wrap: anywhere;
 	}
 
 	.path {
 		color: var(--muted);
 		font-family: ui-monospace, monospace;
 		font-size: 0.8rem;
-		overflow-wrap: anywhere;
 	}
 
 	.readonly {
@@ -172,7 +142,7 @@
 		margin-top: 0.3rem;
 	}
 
-	.danger {
+	.fill-danger {
 		border-color: var(--danger);
 		background: var(--danger);
 		color: var(--on-accent);

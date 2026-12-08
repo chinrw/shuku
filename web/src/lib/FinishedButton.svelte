@@ -9,13 +9,15 @@
 		archive,
 		progress,
 		save = markFinished,
-		onchange
+		onchange,
+		class: cls = ''
 	}: {
 		archive: number;
 		progress: Progress | null | undefined;
 		save?: typeof markFinished;
 		/** 改好后服务端现在的进度，页面自己留着进度时用它更新。 */
 		onchange?: (progress: Progress | null) => void;
+		class?: string;
 	} = $props();
 
 	let finished = $derived(finishedOf(archive, progress));
@@ -39,7 +41,7 @@
 </script>
 
 <button
-	class="finished-button"
+	class="finished-button {cls}"
 	class:on={finished}
 	aria-pressed={finished}
 	title={error ? `没有保存：${error}` : finished ? '读到过最后一页，点一下取消' : '不用读到最后一页也算读完'}

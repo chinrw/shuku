@@ -86,12 +86,9 @@
 				{/if}
 				{#if scanTask.error}<p class="error">{scanTask.error}</p>{/if}
 				<dl class="adm-kv left counts">
-					<dt>新增</dt><dd>{count(scanTask.report.added)}</dd>
-					<dt>更新</dt><dd>{count(scanTask.report.updated)}</dd>
-					<dt>移动</dt><dd>{count(scanTask.report.moved)}</dd>
-					<dt>未变</dt><dd>{count(scanTask.report.unchanged)}</dd>
-					<dt>其他文件</dt><dd>{count(scanTask.report.skipped)}</dd>
-					<dt>失败</dt><dd class:error={scanTask.report.failed > 0}>{count(scanTask.report.failed)}</dd>
+					{#each [['新增', scanTask.report.added], ['更新', scanTask.report.updated], ['移动', scanTask.report.moved], ['未变', scanTask.report.unchanged], ['其他文件', scanTask.report.skipped], ['失败', scanTask.report.failed]] as const as [label, val] (label)}
+						<dt>{label}</dt><dd class:error={label === '失败' && val > 0}>{count(val)}</dd>
+					{/each}
 				</dl>
 				<div class="adm-actions">
 					<button
