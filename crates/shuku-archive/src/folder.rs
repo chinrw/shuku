@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Seek},
+    io::{Read, Seek},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -154,7 +154,7 @@ fn scan_folder(dir: &Path, need_pages: bool, need_quick: bool) -> Result<FolderI
             let dims = match fast {
                 Err(_) if !full => {
                     file.rewind()?;
-                    probe_seekable(BufReader::with_capacity(HEADER_BUF_LEN, &mut file))?
+                    probe_seekable(&mut file)?
                 }
                 res => res,
             };
