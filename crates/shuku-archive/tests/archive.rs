@@ -1210,3 +1210,45 @@ fn read_page_rejects_oversized_or_mismatched_crafted_pages() {
     pg.size = MAX_PAGE_SIZE + 1;
     assert!(is_corrupt(read_zip_page(&mut open(&zp), &pg)));
 }
+
+#[test]
+fn corrupt_deflate_stream_reports_corrupt_entry_not_io_error() {
+    let img = bmp(7, 11);
+    let mut bad = vec![0, 26, 0, 229, 255];
+    bad.extend_from_slice(&img[..26]);
+    bad.push(7);
+    let trunc = bad[..bad.len() - 1].to_vec();
+    let assert_corrupt = |p: &Path| {
+        let (ps, br) = list_pages_with_broken(p).unwrap();
+        assert!(br.is_empty() && ps.iter().any(|g| (g.width, g.height) == (7, 11)));
+        let ch = content_hash(p).unwrap();
+        for res in [
+            verified_page_set(p, &ch).map(|_| ()),
+            fingerprint_zip_file(&mut open(p), None).map(|_| ()),
+        ] {
+            let err = res.unwrap_err();
+            assert!(matches!(err, Error::CorruptEntry { .. }), "{err:?}");
+            assert!(err.is_format_error());
+        }
+    };
+    let (_d, p) = temp_zip(&[]);
+    for stream in [&bad, &trunc] {
+        write_zip(&p, &[("1.bmp", Stored, stream.as_slice())]);
+        patch(&p, 0, 8, 10, &8_u16.to_le_bytes());
+        patch(&p, 0, 22, 24, &(img.len() as u32).to_le_bytes());
+        assert_corrupt(&p);
+    }
+    let big = bmp(300, 300);
+    write_zip(
+        &p,
+        &[
+            ("0.bmp", Stored, &big),
+            ("1.bmp", Stored, &big),
+            ("2.bmp", Stored, &big),
+            ("3.bmp", Stored, &bad),
+        ],
+    );
+    patch(&p, 3, 8, 10, &8_u16.to_le_bytes());
+    patch(&p, 3, 22, 24, &(img.len() as u32).to_le_bytes());
+    assert_corrupt(&p);
+}

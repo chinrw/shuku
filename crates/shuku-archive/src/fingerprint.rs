@@ -9,7 +9,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CompressionMethod, Page, Result, corrupt, folder, folder_quick_hash, identity, is_image,
+    CompressionMethod, Error, Page, Result, corrupt, folder, folder_quick_hash, identity, is_image,
     read_up_to, validate_zip_entry,
 };
 
@@ -119,15 +119,43 @@ pub(crate) fn hash_stream(
     Ok(())
 }
 
-fn hash_page(r: impl Read, p: &Page, expected_crc: u32, buf: &mut [u8]) -> Result<[u8; 32]> {
+struct TrackIo<R> {
+    r: R,
+    io_err: bool,
+}
+
+impl<R: Read> Read for TrackIo<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.r.read(buf) {
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                self.io_err = true;
+                Err(e)
+            }
+            res => res,
+        }
+    }
+}
+
+pub(crate) fn hash_page(
+    r: impl Read,
+    p: &Page,
+    expected_crc: u32,
+    buf: &mut [u8],
+) -> Result<[u8; 32]> {
     let (mut sha, mut crc, n, s) = (Sha256::new(), flate2::Crc::new(), &p.entry_name, p.size);
     match p.method {
         CompressionMethod::Stored => {
             hash_stream(r, n, s, buf, None, Some(&mut sha), Some(&mut crc))?
         }
         CompressionMethod::Deflate => {
-            let d = flate2::read::DeflateDecoder::new(r);
-            hash_stream(d, n, s, buf, None, Some(&mut sha), Some(&mut crc))?;
+            let mut d = flate2::read::DeflateDecoder::new(TrackIo { r, io_err: false });
+            match hash_stream(&mut d, n, s, buf, None, Some(&mut sha), Some(&mut crc)) {
+                Ok(()) => {}
+                Err(Error::Io(_)) if !d.get_ref().io_err => {
+                    return Err(corrupt(n, "压缩数据流损坏"));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     if crc.sum() != expected_crc {

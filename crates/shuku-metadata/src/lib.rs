@@ -188,24 +188,27 @@ pub(crate) fn unescape_html(text: &str) -> String {
     while let Some(start) = rest.find('&') {
         out.push_str(&rest[..start]);
         rest = &rest[start..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let e = &rest[1..end];
-            let ch = match e {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some(' '),
-                _ => e
-                    .strip_prefix("#x")
-                    .or_else(|| e.strip_prefix("#X"))
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .or_else(|| e.strip_prefix('#').and_then(|n| n.parse().ok()))
-                    .and_then(char::from_u32),
-            }?;
-            Some((ch, end))
-        });
+        let decoded = rest.as_bytes()[..rest.len().min(11)]
+            .iter()
+            .position(|&b| b == b';')
+            .and_then(|end| {
+                let e = &rest[1..end];
+                let ch = match e {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => e
+                        .strip_prefix("#x")
+                        .or_else(|| e.strip_prefix("#X"))
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .or_else(|| e.strip_prefix('#').and_then(|n| n.parse().ok()))
+                        .and_then(char::from_u32),
+                }?;
+                Some((ch, end))
+            });
         if let Some((ch, end)) = decoded {
             out.push(ch);
             rest = &rest[end + 1..];
@@ -248,5 +251,23 @@ pub(crate) mod test_util {
         );
         assert_eq!(parse_tag("full color").unwrap().namespace, "");
         assert!(parse_tag("artist: ").is_none() && parse_tag("  ").is_none());
+    }
+
+    #[test]
+    fn unescape_html_is_linear_without_semicolons_and_utf8_safe() {
+        // 大量 `&` 且无分号时只看前 11 字节，保持 O(N) 线性时间。
+        let many_amps = "&".repeat(200_000);
+        assert_eq!(unescape_html(&many_amps), many_amps);
+        assert_eq!(
+            unescape_html(&format!("{many_amps}&amp;")),
+            format!("{many_amps}&")
+        );
+        // 第 11 字节落在多字节 UTF-8 字符中间时不 panic，且超过 10 字节的分号不误匹配。
+        let utf8_boundary = "&啊啊啊啊;";
+        assert_eq!(unescape_html(utf8_boundary), utf8_boundary);
+        assert_eq!(
+            unescape_html("&#x10ffff;&#01114111;&#001114111;"),
+            "\u{10ffff}\u{10ffff}&#001114111;"
+        );
     }
 }
