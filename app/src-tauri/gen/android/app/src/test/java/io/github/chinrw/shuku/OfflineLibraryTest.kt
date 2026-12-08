@@ -295,8 +295,9 @@ class OfflineLibraryTest {
             else -> Reply(404, "text/plain", byteArrayOf())
         } }.use { server ->
             val oldBook = library.download("p", "测试", server.origin, 5, null) { _, _ -> }
-            val oldDir = File(files.root, "${oldBook.serverId}-5")
-            val brokenCanonicalDir = File(files.root, "${oldBook.serverId}-99")
+            val shelfRoot = File(files.root, "offline-books")
+            val oldDir = File(shelfRoot, "${oldBook.serverId}-5")
+            val brokenCanonicalDir = File(shelfRoot, "${oldBook.serverId}-99")
             assertTrue(brokenCanonicalDir.mkdir())
             redirect = true
 

@@ -85,7 +85,7 @@ fn expected_build(version: &Version) -> Result<u32, String> {
         .and_then(|n| n.checked_add(version.patch + 1))
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| (1..=2_100_000_000).contains(n))
-        .ok_or_else(|| "客户端更新构建号超出范围".into())?;
+        .ok_or("客户端更新构建号超出范围")?;
     let actual = number(version)?;
     if actual != expected {
         return Err("客户端版本构建号与版本号不匹配".into());
