@@ -10,7 +10,7 @@ pub use parser::{ParseError, ParsedQuery, ReadCondition, parse_query};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use roaring::RoaringBitmap;
 
@@ -201,6 +201,7 @@ pub struct Index {
     new_docs: RoaringBitmap,
     untagged_docs: RoaringBitmap,
     series_docs: RoaringBitmap,
+    collapsed_all: OnceLock<RoaringBitmap>,
     doc_series: FastHashMap<u32, (i64, u32)>,
 }
 
@@ -414,7 +415,16 @@ impl Index {
         };
         let mut matches = self.evaluate(query);
         if query.collapse_series && !self.series_docs.is_empty() && !matches.is_empty() {
-            self.collapse_series(matches.to_mut());
+            // 全库每页的代表卷相同；筛选后可能只命中后续卷，必须在命中集内重新选。
+            if matches.len() == self.ids.len() as u64 {
+                matches = Cow::Borrowed(self.collapsed_all.get_or_init(|| {
+                    let mut all = self.all_docs.clone();
+                    self.collapse_series(&mut all);
+                    all
+                }));
+            } else {
+                self.collapse_series(matches.to_mut());
+            }
         }
         let total = matches.len();
         if query.limit == 0 || total == 0 {
@@ -521,13 +531,16 @@ impl Index {
         matches.extend(first.into_values().map(|(_, _, doc)| doc));
     }
 
+    fn tags_of(&self, doc: u32) -> &[u32] {
+        let i = doc as usize;
+        &self.doc_tags[self.doc_tag_start[i]..self.doc_tag_start[i + 1]]
+    }
+
     fn top_tags_per_doc(&self, matches: &RoaringBitmap, limit: usize) -> TopTags {
         let mut counts = vec![0u32; self.tags.len()];
         let mut seen = Vec::new();
         for doc in matches {
-            for &tag in &self.doc_tags
-                [self.doc_tag_start[doc as usize]..self.doc_tag_start[doc as usize + 1]]
-            {
+            for &tag in self.tags_of(doc) {
                 if counts[tag as usize] == 0 {
                     seen.push(tag);
                 }
@@ -653,6 +666,25 @@ impl Index {
         }
     }
 
+    // 小分类配宽泛词条时，逐本查标签比先合并全库数万个倒排表再取交集便宜。
+    // 稀有词或大命中集仍走倒排路径。
+    fn masked_tag_docs(
+        &self,
+        mask: Option<&RoaringBitmap>,
+        candidates: u64,
+        matches: impl Fn(usize) -> bool,
+    ) -> Option<RoaringBitmap> {
+        let mask = mask?;
+        let size = mask.len();
+        if size > 1_024 || size * 4 >= candidates {
+            return None;
+        }
+        let docs = mask
+            .iter()
+            .filter(|&doc| self.tags_of(doc).iter().any(|&tag| matches(tag as usize)));
+        Some(RoaringBitmap::from_sorted_iter(docs).unwrap())
+    }
+
     fn term_docs<'a>(
         &'a self,
         term: &Term,
@@ -665,6 +697,11 @@ impl Index {
             },
             Term::TagPrefix(prefix) => {
                 let (lo, hi) = self.tags.prefix_range(normalize_tag_cow(prefix).as_ref());
+                if let Some(docs) =
+                    self.masked_tag_docs(mask, (hi - lo) as u64, |t| (lo..hi).contains(&t))
+                {
+                    return Cow::Owned(docs);
+                }
                 let bitmaps: Vec<_> = (lo..hi).map(|i| &self.tag_docs[i]).collect();
                 union_bitmaps(&bitmaps, mask)
             }
@@ -677,10 +714,18 @@ impl Index {
                     }
                     return Cow::Owned(all_tagged);
                 }
-                let bitmaps: Vec<_> = self
-                    .tags
-                    .contains_tags(needle.as_ref(), &self.tags_by_size)
-                    .into_iter()
+                let Some((candidates, exact)) = self.tags.candidate_ranks(&needle) else {
+                    return Cow::Owned(RoaringBitmap::new());
+                };
+                let finder = memchr::memmem::Finder::new(needle.as_bytes());
+                let contains = |t| finder.find(self.tags.name_bytes(t)).is_some();
+                if let Some(docs) = self.masked_tag_docs(mask, candidates.len(), contains) {
+                    return Cow::Owned(docs);
+                }
+                let bitmaps: Vec<_> = candidates
+                    .iter()
+                    .map(|r| self.tags_by_size[r as usize] as usize)
+                    .filter(|&t| exact || contains(t))
                     .map(|i| &self.tag_docs[i])
                     .collect();
                 union_bitmaps(&bitmaps, mask)
@@ -1061,6 +1106,7 @@ fn finish_index(
         new_docs,
         untagged_docs,
         series_docs,
+        collapsed_all: OnceLock::new(),
         doc_series: meta.doc_series,
     }
 }

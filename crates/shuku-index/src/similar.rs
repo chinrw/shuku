@@ -132,10 +132,6 @@ impl Index {
     fn title_rank(&self, doc: u32) -> u32 {
         self.by_title.rank[doc as usize]
     }
-
-    fn tags_of(&self, doc: u32) -> &[u32] {
-        &self.doc_tags[self.doc_tag_start[doc as usize]..self.doc_tag_start[doc as usize + 1]]
-    }
 }
 
 fn score_subset(
