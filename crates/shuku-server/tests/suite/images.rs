@@ -1,4 +1,4 @@
-use super::{Env, Fixture, arr};
+use super::{Env, Fixture, arr, restarted};
 use axum::http::StatusCode as S;
 use image::{
     Delay, DynamicImage, Frame, GenericImageView, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba,
@@ -7,7 +7,7 @@ use image::{
 };
 use std::{
     fs::{self, File},
-    io::Cursor,
+    io::{Cursor, Write},
     time::{Duration, UNIX_EPOCH},
 };
 use zip::CompressionMethod;
@@ -164,6 +164,123 @@ async fn originals_resizing_singleflight_cache_and_conditional_requests() {
     e.scan().await;
     e.gs(url, S::NOT_FOUND).await;
     assert_ne!(e.page0_url(id).await, url);
+}
+
+#[tokio::test]
+async fn prop_image_versions_never_reuse_an_old_sample_after_a_rescan() {
+    for zipped in [false, true] {
+        let e = Fixture::new().boot().await;
+        let name = if zipped { "book.cbz" } else { "book" };
+        let mut seen: Vec<(String, String, super::Resp)> = Vec::new();
+        let mut hashes = Vec::new();
+        // A → B → A′ → A″：既要防止跨代回到首尾相同的内容，也要发现连续的等长中段替换。
+        for (i, (edge, center)) in [(128, 0), (64, 64), (128, 255), (128, 128)]
+            .into_iter()
+            .enumerate()
+        {
+            let pixels = RgbImage::from_fn(800, 128, |_, y| {
+                Rgb([if (48..80).contains(&y) { center } else { edge }; 3])
+            });
+            let mut bmp = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(pixels)
+                .write_to(&mut bmp, ImageFormat::Bmp)
+                .unwrap();
+            let bytes = bmp.into_inner();
+            let file = if zipped {
+                // 首尾样本之外还要容纳两个文件头里的 CRC32。
+                let mut z = zip::ZipWriter::new(File::create(e.p(name)).unwrap());
+                let opt = zip::write::SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored);
+                z.start_file("pad.bin", opt).unwrap();
+                z.write_all(&vec![edge; 96 * 1024]).unwrap();
+                z.start_file("1.bmp", opt).unwrap();
+                z.write_all(&bytes).unwrap();
+                z.set_comment("a".repeat(65535)).unwrap();
+                z.finish().unwrap();
+                name
+            } else {
+                e.folder(name, &[("1.bmp", &bytes)]);
+                "book/1.bmp"
+            };
+            e.set_mtime(file, 1_700_000_000 + i as u64);
+            if let Some((_, cover, resp)) = seen.last() {
+                check_inm(&e, cover, resp, S::CONFLICT).await;
+            }
+            let report = e.scan().await;
+            assert_eq!(report.added + report.updated, 1);
+            let book = e.arch(name);
+            hashes.push(book.metadata.quick_hash);
+            let page = e.page0_url(book.id).await;
+            let cover = e.book(book.id).await["cover_url"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(e.search("").await["items"][0]["cover_url"], cover);
+            assert_eq!(e.gs(&page, S::OK).await.bytes, bytes);
+            let thumbnail = e.gs(&cover, S::OK).await;
+            for (old_page, old_cover, old) in &seen {
+                e.gs(old_page, S::NOT_FOUND).await;
+                check_inm(&e, old_cover, old, S::NOT_FOUND).await;
+                check_inm(&e, &cover, old, S::OK).await;
+            }
+            for jpeg in [&thumbnail, &e.gs(&format!("{page}&w=720"), S::OK).await] {
+                let im = image::load_from_memory(&jpeg.bytes).unwrap();
+                let pixel = im.get_pixel(im.width() / 2, im.height() / 2)[0];
+                assert!(pixel.abs_diff(center) <= 2);
+            }
+            seen.push((page, cover, thumbnail));
+            assert_eq!(e.hash().await.hashed, 1);
+        }
+        assert_ne!(hashes[0], hashes[1]);
+        assert_eq!(hashes[0], hashes[2]);
+        assert_eq!(hashes[2], hashes[3]);
+        // 重启及完整指纹已核实的纯移动不应造成缓存失效。
+        let e = restarted(e).await;
+        let id = e.id(name);
+        e.mv(name, if zipped { "moved.cbz" } else { "moved" });
+        assert_eq!(e.scan().await.moved, 1);
+        let (page, cover, thumbnail) = seen.pop().unwrap();
+        assert_eq!(e.page0_url(id).await, page);
+        check_inm(&e, &cover, &thumbnail, S::NOT_MODIFIED).await;
+    }
+}
+
+#[tokio::test]
+async fn merged_image_links_track_only_the_verified_version_through_redirects() {
+    let f = Fixture::new();
+    f.archive("a.cbz", 16, 24);
+    for path in ["b.cbz", "c.cbz", "d.cbz"] {
+        f.cp("a.cbz", path);
+    }
+    let e = f.boot_scan().await;
+    e.sql_batch("UPDATE archive SET auto_copy = 0");
+    let [a, b, c, d] = ["a.cbz", "b.cbz", "c.cbz", "d.cbz"].map(|p| e.id(p));
+    let original_b = e.page0_url(b).await;
+    e.set_mtime("b.cbz", 1_700_000_000);
+    e.scan().await;
+    e.hash().await;
+    let hash = shuku_archive::content_hash(e.p("a.cbz")).unwrap();
+    let old = format!("{}&w=720", e.page0_url(a).await);
+    for (source, target) in [(a, b), (b, c)] {
+        let body = serde_json::json!({"keep": target, "others": [source], "hash": hash});
+        e.post("/api/admin/duplicates/merge", body).await;
+        let redirected = e.gs(&old, S::TEMPORARY_REDIRECT).await;
+        let expected = format!("{}&w=720", e.page0_url(target).await);
+        assert_eq!(redirected.headers["location"], expected);
+        e.gs(&expected, S::OK).await;
+    }
+    e.gs(&original_b, S::NOT_FOUND).await;
+    // 模拟目标书重建页面清单后又归并到另一条第 0 代记录。已过期的图片不能复活。
+    e.sql_exec_i64(
+        "UPDATE archive SET image_revision=image_revision+1 WHERE id=?1",
+        c,
+    );
+    e.gs(&old, S::NOT_FOUND).await;
+    let body = serde_json::json!({"keep": d, "others": [c], "hash": hash});
+    e.post("/api/admin/duplicates/merge", body).await;
+    e.gs(&old, S::NOT_FOUND).await;
+    e.gs(&format!("/api/archives/{a}/pages"), S::TEMPORARY_REDIRECT)
+        .await;
 }
 
 #[tokio::test]
@@ -337,8 +454,10 @@ async fn download_range_pixel_limit_animated_gif_and_exif() {
     let f2 = Fixture::new();
     let orig2 = f2.archive("book.cbz", 800, 1200);
     let e2 = f2.boot_scan().await;
+    e2.hash().await;
     let mut store = e2.store();
     let id = e2.id("book.cbz");
+    let old_page = e2.page0_url(id).await;
     let mut pages = store.pages(id).unwrap();
     (pages[0].width, pages[0].height) = (8000, 8001);
     store
@@ -348,6 +467,8 @@ async fn download_range_pixel_limit_animated_gif_and_exif() {
             &pages,
         )
         .unwrap();
+    e2.refresh().await;
+    e2.gs(&old_page, S::NOT_FOUND).await;
     let item = &e2.search("").await["items"][0];
     let purl = e2.page0_url(id).await;
     assert_eq!(e2.gs(&purl, S::OK).await.bytes, orig2);

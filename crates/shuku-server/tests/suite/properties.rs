@@ -121,12 +121,10 @@ async fn prop_emptied_folder_zero_zip_webtoon_and_metadata_invariants() {
         .as_str()
         .unwrap()
         .to_owned();
-    let r = e.g(&cover).await;
-    assert!(
-        matches!(r.status, S::OK | S::UNPROCESSABLE_ENTITY),
-        "{} {}",
-        r.status,
-        r.text()
+    let r = e.gs(&cover, S::OK).await;
+    assert_eq!(
+        image::GenericImageView::dimensions(&image::load_from_memory(&r.bytes).unwrap()),
+        (1, u32::from(u16::MAX))
     );
     let bp = e.page0_url(broken_id).await;
     e.gh(&bp, &[("if-none-match", "*")])
@@ -488,21 +486,19 @@ async fn check_thumbnail_bounds(rng: &mut prop::Rng) {
     let cov = e.g(item["cover_url"].as_str().unwrap()).await;
     if broken {
         assert_eq!(cov.status, S::UNPROCESSABLE_ENTITY);
-    } else if sh <= u16::MAX as u32 {
+    } else {
         assert_eq!(cov.status, S::OK);
         let (cw, ch) =
             image::GenericImageView::dimensions(&image::load_from_memory(&cov.bytes).unwrap());
         assert_eq!(cw, sw.min(500));
         assert!(ch <= u16::MAX as u32);
-    } else {
-        assert!(matches!(cov.status, S::OK | S::UNPROCESSABLE_ENTITY));
     }
     let u = format!("{}&w={w}", e.page0_url(item["id"].as_i64().unwrap()).await);
     let r = e.g(&u).await;
     if ![720, 1080, 1440, 2160].contains(&w) {
         assert_eq!(r.status, S::BAD_REQUEST);
-    } else if broken || sh > u16::MAX as u32 {
-        assert!(matches!(r.status, S::OK | S::UNPROCESSABLE_ENTITY));
+    } else if broken {
+        assert_eq!(r.status, S::UNPROCESSABLE_ENTITY);
     } else {
         assert_eq!(r.status, S::OK);
     }
