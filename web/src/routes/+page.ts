@@ -4,7 +4,6 @@ import {
 	savedTags,
 	search,
 	serverInfo,
-	type ArchiveItem,
 	type Category,
 	type Filter
 } from '#lib/api.ts';
@@ -29,6 +28,7 @@ import { settings } from '#lib/settings.svelte.ts';
 import type { PageLoad } from './$types';
 
 type ShellView = {
+	readingRevision?: number;
 	categories: Category[];
 	newCount: number | null;
 	pinnedTags: string[] | null;
@@ -89,19 +89,20 @@ export const load: PageLoad = async ({ fetch, url }) => {
 						return '书库';
 					}
 				)
-			]).then(([{ categories, newCount }, pinnedTags, libraryName]) => ({
+			]).then(([{ categories, newCount, readingRevision }, pinnedTags, libraryName]) => ({
 				categories: categories ?? [],
 				newCount,
+				readingRevision,
 				pinnedTags,
 				libraryName
 			}));
 	// 最近阅读只在书库首页显示。它加载失败不影响列表，只是不显示这一栏。
-	const reading: Promise<ArchiveItem[]> =
+	const reading =
 		q || tags.length > 0 || category !== null || filter !== null || page > 1
-			? Promise.resolve([])
+			? null
 			: recent(fetch).catch((error) => {
 					console.warn('加载最近阅读失败', error);
-					return [];
+					return null;
 				});
 	const base = { q, sort, order, category, filter, filters, tags, page, pageSize, group, fetchedAt };
 	try {
@@ -127,18 +128,25 @@ export const load: PageLoad = async ({ fetch, url }) => {
 				setLibraryShell(loading.generation, {
 					categories,
 					newCount: shell.newCount,
+					readingRevision: shell.readingRevision,
 					pinnedTags: shell.pinnedTags,
 					libraryName: shell.libraryName
 				});
 			}
 			if (shell.pinnedTags) savedTagStore().set(shell.pinnedTags, pinnedMark);
 		}
+		// 并发查询可能跨过一次提交。版本不齐时不能直接从最新版本开始等，否则会漏掉变化。
+		const revision = result.reading_revision;
+		const mixed = [shell.readingRevision, recentItems?.reading_revision].some(
+			(v) => v !== undefined && v !== revision
+		);
 		return {
 			...base,
 			result,
+			readingRevision: revision !== undefined && mixed ? 0 : revision,
 			categories,
 			newCount: shell.newCount,
-			recent: recentItems,
+			recent: recentItems?.items ?? [],
 			libraryName: shell.libraryName,
 			queryError: null
 		};
@@ -149,6 +157,7 @@ export const load: PageLoad = async ({ fetch, url }) => {
 			return {
 				...base,
 				result: null,
+				readingRevision: undefined,
 				categories: loading.updatedCategories ?? shell.categories,
 				newCount: shell.newCount,
 				recent: [],

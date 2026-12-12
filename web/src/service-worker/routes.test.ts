@@ -39,6 +39,7 @@ describe('route', () => {
 			'/api/admin/status',
 			'/api/auth',
 			'/api/info',
+			'/api/reading/changes?since=42',
 			'/api/tags?q=a',
 			'/api/archives/7/file',
 			'/api/archives/7/metadata',

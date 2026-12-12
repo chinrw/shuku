@@ -56,6 +56,24 @@ it('keeps post-write counts when an earlier shell finishes after editing', async
 	expect(getLibraryShell('/')?.categories).toEqual(shelves(2));
 });
 
+it.each([
+	[8, 8, 8, 8],
+	[8, 7, 8, 0],
+	[7, 8, 8, 0],
+	[8, 8, 7, 0],
+	[undefined, undefined, undefined, undefined]
+])('starts listening from a coherent library snapshot (%s, %s, %s)', async (search, counts, recent, expected) => {
+	const fetch = async (path: string) => {
+		if (path === '/api/categories') return Response.json({ categories: [], new_count: 3, reading_revision: counts });
+		if (path === '/api/saved-tags') return Response.json({ tags: [] });
+		if (path === '/api/info') return Response.json({ name: '书库' });
+		if (path === '/api/recent') return Response.json({ items: [], reading_revision: recent });
+		return Response.json({ items: [], total: 0, reading_revision: search });
+	};
+	const data = await load({ fetch, url: new URL('http://shuku.local/') } as Parameters<typeof load>[0]);
+	expect(data?.readingRevision).toBe(expected);
+});
+
 it('ignores both shell and tag responses from a cleared load', async () => {
 	const tags = savedTagStore();
 	tags.set(['artist:kept'], tags.mark());

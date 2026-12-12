@@ -22,7 +22,8 @@
 	import { forgetMembers } from '#lib/membership.svelte.ts';
 	import { savedTagStore } from '#lib/savedTags.svelte.ts';
 	import FinishedBadge from '#lib/FinishedBadge.svelte';
-	import { effectiveProgress, settleFinished } from '#lib/finished.svelte.ts';
+	import { effectiveProgress, rememberProgress, settleFinished } from '#lib/finished.svelte.ts';
+	import { watchReading } from '#lib/readingChanges.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { PAGE_SIZES, pageCount, type PageSize } from '#lib/pages.ts';
 	import Pager from '#lib/Pager.svelte';
@@ -49,12 +50,28 @@
 	let serverList = $derived(serverListHref(route.url.href));
 
 	let items = $derived<ArchiveItem[]>(data.result?.items ?? []);
+	// 返回书库时的最后一次上报、其他标签页和设备的上报，都从本次列表的版本接着等。
+	$effect(() => {
+		const { readingRevision, q, filters } = data;
+		if (readingRevision === undefined) return;
+		return watchReading(readingRevision, ({ id, progress, filters_changed }) => {
+			// 进度条件可能让整本书进出结果，不能只改可见的卡片。
+			if (/read:/i.test(q) || (filters_changed && filters.some((f) => f !== 'untagged'))) return false;
+			if (findBook(id) || drawer?.id === id) rememberProgress(id, progress);
+			return true;
+		}, () => {
+			clearLibraryCache();
+			return refreshAll();
+		});
+	});
 	// 换上新取的列表时，它已经包含的读完标记改动不再需要本地记着。
 	$effect.pre(() => {
-		const fetchedAt = data.fetchedAt;
-		untrack(() => settleFinished(fetchedAt));
+		const { fetchedAt, readingRevision, result } = data;
+		untrack(() => settleFinished(fetchedAt, readingRevision !== undefined && !result?.offline));
 	});
-	let query = $derived(data.q);
+	// 自动刷新同一条搜索时，保留输入框里尚未提交的修改。
+	let submitted = $derived(data.q);
+	let query = $derived(submitted);
 	let pages = $derived(pageCount(data.result?.total ?? 0, data.pageSize));
 
 	const hrefWith = (patch: Partial<Parameters<typeof libraryHref>[0]>) =>
@@ -928,7 +945,7 @@
 </div>
 
 {#if drawer}
-	<BookDrawer item={drawer} bind:categories={() => categoryList, setCategories} onclose={closeDrawer} />
+	<BookDrawer item={drawer} fetchedAt={data.fetchedAt} bind:categories={() => categoryList, setCategories} onclose={closeDrawer} />
 {/if}
 
 {#if tagView}

@@ -46,6 +46,9 @@ export interface Series {
 }
 
 export interface SearchResult {
+	reading_revision?: number;
+	/** 仅在 Service Worker 断网回退时由客户端设置。 */
+	offline?: boolean;
 	total: number;
 	next_after: number | null;
 	degraded: boolean;
@@ -141,7 +144,7 @@ export const jsonInit = (method: string, body: unknown, extra?: RequestInit): Re
 	body: JSON.stringify(body)
 });
 
-export function search(
+export async function search(
 	fetch: Fetch,
 	params: {
 		q: string;
@@ -169,7 +172,10 @@ export function search(
 	if (params.offset) query.set('offset', String(params.offset));
 	if (params.limit !== undefined) query.set('limit', String(params.limit));
 	if (params.group != null) query.set('group', params.group);
-	return request(fetch, `/api/search?${query}`);
+	const response = await send(fetch, `/api/search?${query}`);
+	const result: SearchResult = await response.json();
+	if (response.headers.has(OFFLINE_HEADER)) result.offline = true;
+	return result;
 }
 
 /** 不需要令牌的服务器信息。 */
@@ -191,7 +197,7 @@ export function series(fetch: Fetch, id: number): Promise<Series> {
 
 /** 书库页的分类和全库新书数。旧服务器和旧离线缓存只有分类。 */
 export function categorySummary(fetch: Fetch) {
-	return request<{ categories: Category[]; new_count?: number }>(fetch, '/api/categories');
+	return request<{ categories: Category[]; new_count?: number; reading_revision?: number }>(fetch, '/api/categories');
 }
 
 export async function categories(fetch: Fetch): Promise<Category[]> {
@@ -322,8 +328,8 @@ const limitQuery = (limit?: number) =>
 	limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`;
 
 /** 最近读过的归档，按翻页时间从新到旧。 */
-export async function recent(fetch: Fetch, limit?: number): Promise<ArchiveItem[]> {
-	return (await request<{ items: ArchiveItem[] }>(fetch, `/api/recent${limitQuery(limit)}`)).items;
+export function recent(fetch: Fetch, limit?: number) {
+	return request<{ items: ArchiveItem[]; reading_revision?: number }>(fetch, `/api/recent${limitQuery(limit)}`);
 }
 
 /** 按标签和这本最相似的书，最相似的在前；不含同一系列的其他卷。 */

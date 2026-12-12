@@ -3,6 +3,7 @@
 import type { Category } from './api';
 
 export interface LibraryShell {
+	readingRevision?: number;
 	categories: Category[];
 	newCount: number;
 	pinnedTags: string[];
@@ -56,4 +57,9 @@ export function updateCachedCategories(categories: Category[]): void {
 	// 搜索仍在等待时，用户也能改分类。新查到的本数同时给当前页和在途导航。
 	currentLoad.updatedCategories = categories;
 	if (cached) cached.categories = categories;
+}
+
+/** 单本进度补丁不改变分类和新书数，仍可复用同一版本的壳层。 */
+export function advanceLibraryRevision(since: number, next: number) {
+	if (cached?.readingRevision === since) cached.readingRevision = next;
 }

@@ -20,7 +20,7 @@
 		all: boolean;
 		height?: number;
 		categories: Category[];
-		/** `delayed` 表示改了标签或读完标记，搜索结果要等服务端的快照刷新才看得到。 */
+		/** 只有标签改动需要等待索引重建。 */
 		ondone: (message: string, delayed: boolean) => void;
 		oncancel: () => void;
 	} = $props();
@@ -67,13 +67,12 @@
 		const target = selection;
 		try {
 			const changed = await batch(target, change);
-			// 按条件选的不知道具体是哪几本，等快照刷新。
+			// 按条件选的不知道具体是哪几本，以紧接着加载的列表为准。
 			if (change.finished !== undefined) {
 				if ('ids' in target) noteFinished(target.ids, change.finished);
 				else forgetFinished();
 			}
-			const delayed = tags || change.finished !== undefined;
-			ondone(`改了 ${changed} 本${delayed ? '，约 10 秒后出现在搜索结果里' : ''}`, delayed);
+			ondone(`改了 ${changed} 本${tags ? '，标签约 10 秒后出现在搜索结果里' : ''}`, tags);
 		} catch (cause) {
 			error = cause instanceof ApiError ? cause.message : '网络错误';
 		} finally {
