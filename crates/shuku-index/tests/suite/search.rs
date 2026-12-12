@@ -538,10 +538,21 @@ fn facets_suggest_tags_and_similar_contracts() {
     );
 
     for order in [[2, 3], [3, 2]] {
-        let mut recs = vec![record(1, "target", 1, &["t"]), record(4, "u", 4, &[])];
+        let mut recs = vec![record(1, "target", 1, &["t", "u"]), record(4, "u", 4, &[])];
         for id in order {
             recs.push(volume(id, if id == 2 { "Z" } else { "A" }, &["t"], 20, 1));
         }
-        assert_eq!(Index::build(recs).unwrap().similar(1, 10), [3]);
+        assert_eq!(Index::build(recs.clone()).unwrap().similar(1, 10), [3]);
+        // 同卷号但分数不同，推荐先选高分卷，系列折叠仍按标题选。
+        recs.iter_mut()
+            .find(|r| r.id == 2)
+            .unwrap()
+            .tags
+            .push("u".into());
+        let index = Index::build(recs).unwrap();
+        assert_eq!(index.similar(1, 10), [2]);
+        let mut grouped = query(vec![Term::Archives(vec![2, 3])]);
+        grouped.collapse_series = true;
+        assert_eq!(ids(&index, &grouped), [3]);
     }
 }

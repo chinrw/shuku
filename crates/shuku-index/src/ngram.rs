@@ -595,27 +595,6 @@ impl TagIndex {
         prefix_range_by(self.len(), prefix.as_bytes(), |i| self.name_bytes(i))
     }
 
-    pub(crate) fn contains_tags(&self, needle: &str, tags_by_size: &[u32]) -> Vec<usize> {
-        if needle.is_empty() {
-            return (0..self.len()).collect();
-        }
-        let Some((cands, exact)) = self.candidate_ranks(needle) else {
-            return Vec::new();
-        };
-        if exact {
-            return cands
-                .iter()
-                .map(|r| tags_by_size[r as usize] as usize)
-                .collect();
-        }
-        let finder = memmem::Finder::new(needle.as_bytes());
-        cands
-            .iter()
-            .map(|r| tags_by_size[r as usize] as usize)
-            .filter(|&tag| finder.find(self.name_bytes(tag)).is_some())
-            .collect()
-    }
-
     pub(crate) fn suggest(&self, prefix: &str, limit: usize, tags_by_size: &[u32]) -> Vec<usize> {
         if prefix.is_empty() || limit == 0 || self.len() == 0 {
             return Vec::new();
@@ -690,7 +669,8 @@ impl TagIndex {
         found
     }
 
-    fn candidate_ranks(&self, needle: &str) -> Option<(Cow<'_, RoaringBitmap>, bool)> {
+    /// 返回标签的热门度名次，第二项标明是否无需再做子串校验。
+    pub(crate) fn candidate_ranks(&self, needle: &str) -> Option<(Cow<'_, RoaringBitmap>, bool)> {
         let mut chars = needle.chars();
         let c0 = chars.next()?;
         let (c1, c2, c3) = (chars.next(), chars.next(), chars.next());
