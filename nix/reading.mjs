@@ -1,18 +1,21 @@
-// 用打包后的服务和浏览器验证翻页、后台缓存写入与断网回放。
+// 用同一套打包服务和 Chromium，分开验证阅读、手机交互、布局与控制台。
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { checkInteractions } from './interactions.mjs';
+import { checkLayout } from './layout.mjs';
 
 const { chromium } = await import(process.argv[2]);
+const mobile = { viewport: { width: 390, height: 844 }, hasTouch: true };
 
-test('打开条漫不写进度，滚动后立即返回、跨设备刷新和离线续读', { timeout: 60_000 }, async (t) => {
+test('打包版书库', { timeout: 60_000 }, async (t) => {
 	const browser = await chromium.launch();
 	t.after(() => browser.close());
-	const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+	const page = await browser.newPage(mobile);
 	const root = await mkdtemp(tmpdir() + '/reading-');
 	// 一页比半屏短，初次定位时视口中线落在另一页。
 	for (const [index, height] of [350, 1600].entries()) {
@@ -29,6 +32,11 @@ test('打开条漫不写进度，滚动后立即返回、跨设备刷新和离�
 		}
 	}
 	const args = ['--data-dir', root + '/data', '--content-dir', root + '/books'];
+	// 留一条确实丢失的记录，让控制台走真实的写事务。
+	await mkdir(root + '/books/missing');
+	await copyFile(root + '/books/A/0.png', root + '/books/missing/0.png');
+	execFileSync('shuku', [...args, 'scan']);
+	await rename(root + '/books/missing', root + '/removed');
 	execFileSync('shuku', [...args, 'scan']);
 	const server = spawn('shuku', [...args, '--listen', '127.0.0.1:0']);
 	t.after(() => server.kill('SIGINT'));
@@ -41,11 +49,49 @@ test('打开条漫不写进度，滚动后立即返回、跨设备刷新和离�
 		}
 	}
 	assert.ok(origin, '服务未启动');
-	const api = async (path) => (await fetch(origin + path)).json();
+	const api = async (path, init) => {
+		const response = await fetch(origin + path, init);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
 	const { items } = await api('/api/search?sort=title');
 	assert.equal(items.length, 2);
+	await t.test('打开条漫不写进度，滚动后立即返回、跨设备刷新和离线续读', async (t) => {
+		// 桌面端模拟局域网直连，请求计数不混入 Service Worker 接管时的补热请求。
+		const context = await browser.newContext({ serviceWorkers: 'block' });
+		t.after(() => context.close());
+		t.after(() => page.close());
+		await checkReading(page, context, origin, api, items);
+	});
+
+	const id = items[0].id;
+	await api('/api/archives/' + id, {
+		method: 'PATCH',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ title: '夜間読書錄'.repeat(15) + 'a'.repeat(48), add_tags: ['artist:aurora'] })
+	});
+	await api('/api/admin/refresh', { method: 'POST' });
+	for (const [name, check] of [
+		['手机触摸与抽屉焦点', checkInteractions],
+		['小屏布局与长书名', checkLayout]
+	]) {
+		await t.test(name, async (t) => {
+			const client = await browser.newPage({ ...mobile, reducedMotion: 'reduce' });
+			t.after(() => client.close());
+			await client.goto(origin);
+			await client.locator(`main [data-id="${id}"]`).waitFor();
+			await check(client, id);
+		});
+	}
+	await t.test('删除记录成功后刷新失败，重试只读取列表', async (t) => {
+		const admin = await browser.newPage({ serviceWorkers: 'block' });
+		t.after(() => admin.close());
+		await checkAdminRefresh(admin, origin);
+	});
+});
+
+async function checkReading(page, context, origin, api, items) {
 	// 新上下文不共享 Cookie、Service Worker 或页面内存，只能靠服务端知道另一个设备的进度。
-	const context = await browser.newContext();
 	const desktop = await context.newPage();
 	await desktop.goto(origin);
 	await desktop.waitForFunction(() => document.querySelector('.count')?.textContent === '2');
@@ -109,9 +155,10 @@ test('打开条漫不写进度，滚动后立即返回、跨设备刷新和离�
 	assert.equal(offline.book.progress.page, 1);
 
 	// 另一台设备继续翻这本书，电脑只改进度条，不重新请求书库列表。
-	const searches = [];
+	const reloads = [];
 	desktop.on('request', (r) => {
-		if (r.url().startsWith(origin + '/api/search?')) searches.push(r.url());
+		const path = new URL(r.url()).pathname;
+		if (['/api/search', '/api/recent', '/api/categories'].includes(path)) reloads.push(path);
 	});
 	const response = await fetch(origin + detail + '/progress', {
 		method: 'PUT',
@@ -120,5 +167,31 @@ test('打开条漫不写进度，滚动后立即返回、跨设备刷新和离�
 	});
 	assert.equal((await response.json()).accepted, true);
 	await show(desktop, 1);
-	assert.deepEqual(searches, []);
-});
+	assert.deepEqual(reloads, []);
+}
+
+async function checkAdminRefresh(page, origin) {
+	await page.goto(origin + '/admin/issues');
+	await page.getByRole('tab', { name: /文件丢失/ }).click();
+	const remove = page.getByRole('button', { name: '删除', exact: true });
+	await remove.waitFor();
+
+	// 只打断删除后的第一次读取。写入和手动刷新都由真实服务处理。
+	let writes = 0;
+	page.on('request', (request) => {
+		if (request.url() === origin + '/api/admin/missing/delete') writes++;
+	});
+	await page.route(origin + '/api/admin/issues', (route) =>
+		route.fulfill({ status: 503, json: { error: '列表暂不可用' } }), { times: 1 });
+	page.once('dialog', (dialog) => dialog.accept());
+	await remove.click();
+	const failure = page.getByText('加载失败：列表暂不可用');
+	await failure.or(page.getByText(/^没有删除：/)).waitFor();
+	assert.match(await page.getByRole('status').innerText(), /删除了 1 条/, '刷新失败不能覆盖已经提交的删除结果');
+	const retry = page.waitForResponse(origin + '/api/admin/issues');
+	await page.getByRole('button', { name: '刷新', exact: true }).click();
+	assert.equal((await (await retry).json()).missing.total, 0);
+	await page.getByText('没有丢失的文件。').waitFor();
+	assert.equal(await failure.count(), 0);
+	assert.equal(writes, 1);
+}

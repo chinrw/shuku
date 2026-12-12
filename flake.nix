@@ -38,7 +38,7 @@
           };
         } ''
           export HOME="$TMPDIR"
-          node ${./nix/reading.mjs} ${pkgs.playwright-driver}/index.mjs
+          node ${./nix}/reading.mjs ${pkgs.playwright-driver}/index.mjs
           touch "$out"
         '';
       });
