@@ -2,12 +2,12 @@
 	// 详情页和阅读器菜单里把这本书加进或移出静态分类。每次勾选立即提交，失败时恢复那一项。
 	import {
 		ApiError,
-		categories as listCategories,
 		createCategory,
 		setCategoryMember,
 		type Category
 	} from '#lib/api.ts';
-	import { membersOf, pending, pendingKey, setMember } from '#lib/membership.svelte.ts';
+	import { refreshCategories, toggleMember } from '#lib/categoryActions.ts';
+	import { membersOf, pending, pendingKey } from '#lib/membership.svelte.ts';
 
 	let {
 		archive,
@@ -39,28 +39,17 @@
 
 	/** 分类的本数来自服务端，增删后重新取一次。失败时保留本地的列表，只是本数不准。 */
 	async function reload() {
-		categories = await listCategories(fetch).catch(() => categories);
+		categories = await refreshCategories().catch(() => categories);
 	}
 
 	async function toggle(category: Category) {
-		// 同一个分类同时只有一个请求，否则先发的 DELETE 和后发的 PUT 可能倒序提交。
 		const target = archive;
-		const loaded = members;
-		const key = pendingKey(target, category.id);
-		if (pending.has(key)) return;
-		const member = !membersOf(target, loaded).includes(category.id);
-		setMember(target, category.id, member);
-		pending.add(key);
 		error = '';
 		try {
-			await setCategoryMember(category.id, target, member);
-			if (!stale(target)) await reload();
+			const list = await toggleMember(target, category.id, members);
+			if (list && !stale(target)) categories = list;
 		} catch (cause) {
-			// 只撤销这一项，同时进行的其他勾选可能已经成功。
-			setMember(target, category.id, !member);
 			if (!stale(target)) error = `没有保存：${message(cause)}`;
-		} finally {
-			pending.delete(key);
 		}
 	}
 

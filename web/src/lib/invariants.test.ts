@@ -17,6 +17,7 @@ import { parseId } from './load';
 import { appendLogs, LOG_LIMIT } from './logBuffer';
 import {
 	forgetMembers,
+	isMember,
 	memberMark,
 	membersOf,
 	pending,
@@ -318,7 +319,9 @@ describe('WEB-6b, P1#5 & Phase D perf: membership reconciliation and per-archive
 					}
 					// 每步对全部归档与参考模型做严格集合相等比对（杜绝空转）。
 					for (let id = 1; id <= 5; id++) {
-						expect(new Set(membersOf(id, baseLoaded))).toEqual(applyRef(local, id, baseLoaded));
+						const expected = applyRef(local, id, baseLoaded);
+						expect(new Set(membersOf(id, baseLoaded))).toEqual(expected);
+						expect(isMember(id, op.category, baseLoaded)).toBe(expected.has(op.category));
 					}
 					// 未修改过的归档返回原数组引用（零拷贝）。
 					const untouched = [99];

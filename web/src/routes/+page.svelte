@@ -2,7 +2,6 @@
 	import { goto } from '$app/navigation';
 	import {
 		ApiError,
-		categories as listCategories,
 		deleteCategory,
 		random,
 		suggestTags,
@@ -14,6 +13,7 @@
 	} from '#lib/api.ts';
 	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState, snapshot } from '$app/navigation';
 	import { clearLibraryCache, updateCachedCategories } from '#lib/libraryCache.ts';
+	import { refreshCategories } from '#lib/categoryActions.ts';
 	import { page as route } from '$app/state';
 	import { serverListHref } from '#lib/nativeApp.ts';
 	import BatchBar from '#lib/BatchBar.svelte';
@@ -291,7 +291,7 @@
 
 	async function reloadShelves() {
 		try {
-			categoryList = await listCategories(fetch);
+			setCategories(await refreshCategories());
 		} catch (cause) {
 			editError = `书架已保存，但分类列表未刷新：${cause instanceof Error ? cause.message : String(cause)}`;
 		}
@@ -305,9 +305,9 @@
 		editError = null;
 		try {
 			await deleteCategory(category.id);
-			categoryList = await listCategories(fetch).catch(() =>
+			setCategories(await refreshCategories().catch(() =>
 				categoryList.filter((other) => other.id !== category.id)
-			);
+			));
 			// 正在按这个分类筛选时回到不筛选。悬停时可能已经预加载了删除前的数据，
 			// 换完地址再让 load 重新跑一遍，分类列表和结果都以删除后的为准。
 			if (data.category === category.id) await goto(categoryHref(category.id));
@@ -353,7 +353,10 @@
 	// 分类按钮和抽屉共用。抽屉里新建分类或改了成员后重新取一次带本数的列表，
 	// 按钮跟着变；换一次搜索又回到这一页加载的数据。
 	let categoryList = $derived(data.categories);
-	$effect(() => updateCachedCategories(categoryList));
+	function setCategories(next: Category[]) {
+		categoryList = next;
+		updateCachedCategories(next);
+	}
 
 	// LRR 查重插件标记的疑似重复是待处理的问题，放在控制台里，不当书架显示。
 	let shelves = $derived(categoryList.filter((category) => !category.duplicates));
@@ -910,7 +913,7 @@
 						<BookmarkButton
 							archive={item.id}
 							members={item.categories}
-							bind:categories={categoryList}
+							bind:categories={() => categoryList, setCategories}
 							bar
 						/>
 					{/if}
@@ -922,7 +925,7 @@
 </div>
 
 {#if drawer}
-	<BookDrawer item={drawer} bind:categories={categoryList} onclose={closeDrawer} />
+	<BookDrawer item={drawer} bind:categories={() => categoryList, setCategories} onclose={closeDrawer} />
 {/if}
 
 {#if tagView}
