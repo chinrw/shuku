@@ -22,6 +22,18 @@ impl Reader {
         )
     }
 
+    /// 只在保留书仍是合并时的版本时，返回其 ID、共同的快速指纹和合并前后的图片代次。
+    pub fn redirected_image(&self, old: i64) -> Result<Option<(i64, String, i64, i64)>> {
+        query_opt(
+            &self.connection,
+            "SELECT a.id, a.quick_hash, r.old_image_revision, a.image_revision
+             FROM archive_redirect r JOIN archive a ON a.id = r.archive_id
+             WHERE r.old_id = ?1 AND r.target_image_revision = a.image_revision",
+            [old],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+    }
+
     /// 只把没有导入 LRR 资料的新记录归到更早的 ID；已有独立资料的书留给用户决定。
     pub fn automatic_copy_pairs(&self) -> Result<Vec<(i64, i64)>> {
         query_vec(
@@ -54,6 +66,30 @@ impl Writer<'_> {
             "UPDATE archive SET copy_stamp=?2 WHERE id=?1",
             params![id, stamp],
         )?;
+        Ok(())
+    }
+
+    /// 删掉硬链接后的路径可能已升为主路径；只更新原记录，不能把已移除的路径重新插入。
+    pub fn refresh_link_stamp(
+        &mut self,
+        id: i64,
+        path: &str,
+        old: Option<i64>,
+        stamp: i64,
+    ) -> Result<()> {
+        let values = params![id, path, old, stamp];
+        if exec(
+            self.connection,
+            "UPDATE archive SET copy_stamp=?4 WHERE id=?1 AND path=?2 AND copy_stamp IS ?3",
+            values,
+        )? == 0
+        {
+            exec(
+                self.connection,
+                "UPDATE archive_copy SET stamp=?4 WHERE archive_id=?1 AND path=?2 AND stamp IS ?3",
+                values,
+            )?;
+        }
         Ok(())
     }
 
@@ -141,27 +177,49 @@ impl Writer<'_> {
              ON CONFLICT(archive_id, provider) DO UPDATE SET
                  found=excluded.found, fetched_at=excluded.fetched_at
              WHERE excluded.fetched_at > metadata_candidate.fetched_at",
-            "INSERT INTO progress (archive_id, page, client_time, updated_at, finished)
-             SELECT ?1, page, client_time, updated_at, finished FROM progress WHERE archive_id=?2
-             ON CONFLICT(archive_id) DO UPDATE SET
-                 page=CASE WHEN excluded.client_time > progress.client_time THEN excluded.page ELSE progress.page END,
-                 client_time=max(progress.client_time, excluded.client_time),
-                 updated_at=max(progress.updated_at, excluded.updated_at),
-                 finished=max(progress.finished, excluded.finished)",
             "UPDATE archive_copy SET archive_id=?1 WHERE archive_id=?2",
-            "UPDATE archive_redirect SET archive_id=?1 WHERE archive_id=?2",
         ] {
             exec(self.connection, sql, [keep, other])?;
         }
-        // 通过统一入队方法转移来源队列，避免裸插默认 version=0 被旧在途 worker 误消费。
-        let queued_providers: Vec<String> = query_vec(
+        // 压平合并链时只延续仍有效的图片映射；无效的保留书号跳转，不再恢复图片跳转。
+        exec(
             self.connection,
-            "SELECT provider FROM metadata_queue WHERE archive_id=?1 ORDER BY provider",
-            [other],
-            |r| r.get(0),
+            "UPDATE archive_redirect SET archive_id=?1,
+                 target_image_revision=CASE WHEN target_image_revision=?3 THEN ?4 END
+             WHERE archive_id=?2",
+            params![keep, other, source.image_revision, target.image_revision],
         )?;
-        for provider in queued_providers {
-            self.queue_metadata(keep, &provider)?;
+        // 相同文件可能由不同版本扫描，进度以保留的页面清单为界。
+        if let Some(p) = source.progress
+            && let Some(last) = target.page_count.checked_sub(1)
+        {
+            exec(
+                self.connection,
+                "INSERT INTO progress (archive_id, page, client_time, updated_at, finished)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(archive_id) DO UPDATE SET
+                     page=CASE WHEN excluded.client_time > progress.client_time THEN excluded.page ELSE progress.page END,
+                     client_time=max(progress.client_time, excluded.client_time),
+                     updated_at=max(progress.updated_at, excluded.updated_at),
+                     finished=max(progress.finished, excluded.finished)",
+                params![keep, p.page.min(last), p.client_time, p.updated_at, p.finished || p.page > last],
+            )?;
+        }
+        // 手动合并也可能把另一侧的 LRR 身份带给主书。先撤销旧自动任务，再转移明确请求。
+        let imported = target.metadata.lrr_id.is_some() || source.metadata.lrr_id.is_some();
+        if imported {
+            self.cancel_auto_metadata(keep)?;
+        }
+        let queued_providers: Vec<(String, bool)> = query_vec(
+            self.connection,
+            "SELECT provider, manual FROM metadata_queue WHERE archive_id=?1 ORDER BY provider",
+            [other],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        for (provider, manual) in queued_providers {
+            if manual || !imported {
+                self.enqueue_metadata(keep, &provider, manual)?;
+            }
         }
         exec(
             self.connection,
@@ -181,8 +239,9 @@ impl Writer<'_> {
         )?;
         exec(
             self.connection,
-            "INSERT INTO archive_redirect(old_id,archive_id) VALUES (?2,?1)",
-            [keep, other],
+            "INSERT INTO archive_redirect(old_id, archive_id, old_image_revision, target_image_revision)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![other, keep, source.image_revision, target.image_revision],
         )?;
         Ok(true)
     }

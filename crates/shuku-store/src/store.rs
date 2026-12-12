@@ -60,6 +60,11 @@ impl Store {
         Ok(value)
     }
 
+    /// 当前写连接累计改动的行数，包括后来回滚的改动。
+    pub fn total_changes(&self) -> u64 {
+        self.reader.connection.total_changes()
+    }
+
     pub fn disable_auto_checkpoint(&self) -> Result<()> {
         let conn = &self.reader.connection;
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -215,6 +220,9 @@ impl Writer<'_> {
     ) -> Result<i64> {
         let broken = pages.iter().filter(|p| p.width == 0).count() as i64;
         let count = pages.len() as u64;
+        let mut buf = std::mem::take(&mut self.page_buf);
+        buf.clear();
+        self.page_buf = postcard::to_extend(pages, buf)?;
         let values = params![
             m.path,
             m.title,
@@ -239,20 +247,24 @@ impl Writer<'_> {
                 self.connection.last_insert_rowid()
             }
             Some(id) => {
+                // 原书移动且页序未变才复用缓存。快速指纹不同也要推进代次，避免 A → B → A′ 命中旧图。
                 let sql = "UPDATE archive SET path=?1, title=?2, summary=?3, file_size=?4, mtime=?5,
                                quick_hash=?6, content_hash=?7, page_count=?8, date_added=?9,
-                               source_url=?10, is_new=?11, lrr_id=?12, broken_pages=?13, rescan_required=0
+                               source_url=?10, is_new=?11, lrr_id=?12, broken_pages=?13, rescan_required=0,
+                               image_revision=CASE WHEN content_hash=?7 AND content_hash<>'' AND quick_hash=?6
+                                   AND ?15=(SELECT pages FROM page_list WHERE archive_id=?14)
+                                   THEN image_revision ELSE image_revision + 1 END
                            WHERE id=?14";
-                let all = values.iter().copied().chain([&id as &dyn rusqlite::ToSql]);
+                let all = values
+                    .iter()
+                    .copied()
+                    .chain([&id as &dyn rusqlite::ToSql, &self.page_buf]);
                 if self.exec(sql, rusqlite::params_from_iter(all))? == 0 {
                     return Err(Error::ArchiveNotFound(id));
                 }
                 id
             }
         };
-        let mut buf = std::mem::take(&mut self.page_buf);
-        buf.clear();
-        self.page_buf = postcard::to_extend(pages, buf)?;
         let sql = "INSERT INTO page_list (archive_id, pages) VALUES (?1, ?2)
                    ON CONFLICT(archive_id) DO UPDATE SET pages = excluded.pages";
         self.exec(sql, params![saved, &self.page_buf])?;
@@ -398,6 +410,7 @@ impl Writer<'_> {
         if self.exec(sql, p)? == 0 {
             return Err(Error::ArchiveNotFound(id));
         }
+        self.cancel_auto_metadata(id)?;
         self.set_archive_tags(id, &lrr.tags)
     }
 
