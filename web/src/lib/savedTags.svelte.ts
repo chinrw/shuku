@@ -12,7 +12,7 @@ class SavedTags {
 	private server: string[] = [];
 	private loaded = false;
 	private loading: Promise<void> | null = null;
-	/** 每次本地改动开始和写完各加一。读取开始后有过改动，读到的列表可能比写完的旧，就不用。 */
+	/** 新读取、写入开始或写完都会让之前的读取失效。 */
 	private version = 0;
 	// 写请求排队一个一个发：服务端每次返回整个列表，并发时晚到的旧列表会盖掉新的。
 	private queue: Promise<void> = Promise.resolve();
@@ -25,7 +25,7 @@ class SavedTags {
 
 	/** 开始读取前取一个标记，读完交给 `set`。 */
 	mark(): number {
-		return this.version;
+		return ++this.version;
 	}
 
 	/** 书库页加载时取到的列表。读取期间本地改过的话丢掉它，以写请求返回的为准。 */

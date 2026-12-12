@@ -1,4 +1,4 @@
-use super::{Env, Fixture, arr, encode_q, item_ids, item_titles};
+use super::{Env, Fixture, arr, encode_q, item_ids, item_titles, prop};
 use axum::http::StatusCode as S;
 use serde_json::{Value, json as v};
 use shuku_store::LrrCategory;
@@ -269,6 +269,50 @@ async fn facets_tags_escaped_wildcards_and_similar() {
         e3.gs(&u, S::BAD_REQUEST).await;
     }
     e3.gs("/api/archives/x/similar", S::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn recent_and_new_counts_match_visible_archives_after_refresh() {
+    let e = Env::new().await;
+    let mut rng = prop::Rng::from_env();
+    // 稀疏的归档 ID、失踪记录、时间相同的进度，以及超过最近阅读上限的书库。
+    for n in [0, 1, 99, 100, 101, 250, 500] {
+        let mut sql = String::from("BEGIN; DELETE FROM archive;");
+        let mut recent = Vec::new();
+        let mut new_count = 0;
+        for i in 1..=n {
+            let id = i * 7;
+            let missing = n > 101 && rng.usize(5) == 0;
+            let marked = rng.bool();
+            sql.push_str(&format!(
+                "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,missing)
+                 VALUES({id},'{id}.cbz','书','',1,1,'q',2,1,{marked},{missing});"
+            ));
+            if n <= 101 || rng.bool() {
+                let time = rng.range(1, 10);
+                sql.push_str(&format!("INSERT INTO progress(archive_id,page,client_time,updated_at) VALUES({id},0,{time},1);"));
+                if !missing {
+                    recent.push((time, id));
+                }
+            } else if !missing && marked {
+                new_count += 1;
+            }
+        }
+        sql.push_str("COMMIT;");
+        e.sql_batch(&sql);
+        e.refresh().await;
+        recent.sort_unstable_by(|a, b| b.cmp(a));
+        for limit in [1, 20, 100] {
+            let items = e.j(&format!("/api/recent?limit={limit}")).await;
+            let expected: Vec<_> = recent.iter().take(limit).map(|&(_, id)| id).collect();
+            assert_eq!(item_ids(&items), expected);
+        }
+        assert_eq!(e.j("/api/categories").await["new_count"], new_count);
+        assert_eq!(
+            e.j("/api/search?filter=new&limit=1").await["total"],
+            new_count
+        );
+    }
 }
 
 #[tokio::test]

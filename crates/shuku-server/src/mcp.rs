@@ -104,7 +104,7 @@ const FETCH_F: &[Field] = &[
 ];
 const ID_F: &[Field] = &[("id", Prop::Int, true)];
 const CAND_F: &[Field] = &[("id", Prop::Int, true), ("provider", Prop::Str, true)];
-const LIM100_F: &[Field] = &[("limit", Prop::Lim(100), false)];
+const LIM100_F: &[Field] = &[("limit", Prop::Lim(crate::api::LIST_LIMIT as u64), false)];
 
 #[derive(Clone, Copy)]
 enum Dispatch {

@@ -4,7 +4,8 @@ use crate::{App, Result, lock, now_ms};
 use shuku_index::{Index, Query, ReadCondition, Term};
 use shuku_store::{Category, LibraryArchive, LibraryTag, Progress, Reader, Series, Tag};
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -46,12 +47,15 @@ struct Listing {
     series: Vec<Series>,
     namespaces: Vec<NamespaceCount>,
     used_tags: usize,
+    marked_new: usize,
 }
 
 impl Listing {
     fn new(tags: Vec<LibraryTag>, archives: Vec<LibraryArchive>, series: Vec<Series>) -> Self {
         let mut uses = vec![0_usize; tags.len()];
+        let mut marked_new = 0;
         for archive in &archives {
+            marked_new += usize::from(archive.is_new);
             for &pos in &archive.tags {
                 uses[pos as usize] += 1;
             }
@@ -78,6 +82,7 @@ impl Listing {
             series,
             namespaces,
             used_tags,
+            marked_new,
         }
     }
 
@@ -88,6 +93,8 @@ impl Listing {
 }
 
 pub(crate) struct ProgressSets {
+    recent: Vec<i64>,
+    pub(crate) new_count: usize,
     pub(crate) map: HashMap<i64, Progress>,
     pub(crate) read_ids: Vec<i64>,
     pub(crate) finished_ids: Vec<i64>,
@@ -98,20 +105,38 @@ impl ProgressSets {
     fn build(map: HashMap<i64, Progress>, listing: &Listing) -> Self {
         let (mut read_ids, mut finished_ids, mut reading_ids) =
             (Vec::with_capacity(map.len()), Vec::new(), Vec::new());
+        let mut new_count = listing.marked_new;
+        let mut recent = BinaryHeap::new();
         for (&id, progress) in &map {
+            let Some(archive) = listing.archive(id) else {
+                continue;
+            };
+            new_count -= usize::from(archive.is_new);
             read_ids.push(id);
             if progress.finished {
                 finished_ids.push(id);
             }
-            if listing
-                .archive(id)
-                .is_some_and(|a| progress.page.saturating_add(1) < a.page_count)
-            {
+            if progress.page.saturating_add(1) < archive.page_count {
                 reading_ids.push(id);
+            }
+            // 堆顶是保留的记录中最旧的一本。同一时刻翻过的书按 ID 倒序。
+            let key = Reverse((progress.client_time, id));
+            if recent.len() < crate::api::LIST_LIMIT {
+                recent.push(key);
+            } else if let Some(mut oldest) = recent.peek_mut()
+                && key < *oldest
+            {
+                *oldest = key;
             }
         }
         Self {
             map,
+            new_count,
+            recent: recent
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse((_, id))| id)
+                .collect(),
             read_ids,
             finished_ids,
             reading_ids,
@@ -190,7 +215,7 @@ fn compute_category_counts(
         .iter()
         .map(|category| {
             let mut query = Query {
-                limit: 1,
+                limit: 0,
                 ..Default::default()
             };
             if apply_category_query(progress, &mut query, category).is_err() {
@@ -289,21 +314,11 @@ impl Snapshot {
     }
 
     pub(crate) fn recently_read(&self, limit: usize) -> Vec<Item<'_>> {
-        let mut read: Vec<(i64, i64)> = self
-            .progress
-            .map
+        self.progress
+            .recent
             .iter()
-            .filter(|(id, _)| self.listing.archive(**id).is_some())
-            .map(|(&id, p)| (p.client_time, id))
-            .collect();
-        let newest = |a: &(i64, i64), b: &(i64, i64)| b.cmp(a);
-        if read.len() > limit {
-            read.select_nth_unstable_by(limit, newest);
-            read.truncate(limit);
-        }
-        read.sort_unstable_by(newest);
-        read.into_iter()
-            .filter_map(|(_, id)| self.item(id))
+            .take(limit)
+            .filter_map(|&id| self.item(id))
             .collect()
     }
 
