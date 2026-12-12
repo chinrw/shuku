@@ -532,7 +532,11 @@ fn list_item(snap: &crate::snapshot::Snapshot, item: &crate::snapshot::Item<'_>)
         is_new: item.archive.is_new,
         progress: progress_view(item.progress),
         tags: tag_groups(item.tags()),
-        cover_url: format!("/api/archives/{id}/thumbnail?v={}", item.archive.quick_hash),
+        cover_url: crate::images::cover_url(
+            id,
+            &item.archive.quick_hash,
+            item.archive.image_revision,
+        ),
         date_added: item.archive.date_added,
         source_url: item.archive.source_url.clone(),
         series: item
@@ -662,7 +666,8 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
         "file_size": archive.metadata.file_size, "path": source, "files": paths,
         "missing": missing, "deletable": crate::files::can_delete(&path),
         "progress": progress_view(archive.progress.as_ref()), "tags": tag_groups(&archive.tags),
-        "categories": categories, "cover_url": format!("/api/archives/{id}/thumbnail?v={}", archive.metadata.quick_hash),
+        "categories": categories,
+        "cover_url": crate::images::cover_url(id, &archive.metadata.quick_hash, archive.image_revision),
         "series": series,
     }))
 }
@@ -673,7 +678,7 @@ async fn pages(State(app): State<App>, ValidPath(id): ValidPath<i64>) -> Result<
             .reader()?
             .archive_with_pages(id)?
             .ok_or_else(Error::not_found)?;
-        let hash = &archive.metadata.quick_hash;
+        let version = crate::images::version(&archive.metadata.quick_hash, archive.image_revision);
         let webtoon = app.settings().server.detect_webtoons
             && crate::webtoon::looks_like_webtoon(pages.iter().map(|p| (p.width, p.height)));
         let pages: Vec<_> = pages
@@ -688,8 +693,8 @@ async fn pages(State(app): State<App>, ValidPath(id): ValidPath<i64>) -> Result<
                 };
                 json!({
                     "width": width, "height": height, "broken": broken, "size": p.size,
-                    "url": format!("/api/archives/{id}/pages/{n}?v={hash}"),
-                    "thumbnail_url": format!("/api/archives/{id}/pages/{n}/thumbnail?v={hash}"),
+                    "url": format!("/api/archives/{id}/pages/{n}?v={version}"),
+                    "thumbnail_url": format!("/api/archives/{id}/pages/{n}/thumbnail?v={version}"),
                 })
             })
             .collect();
