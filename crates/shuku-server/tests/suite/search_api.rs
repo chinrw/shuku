@@ -55,7 +55,7 @@ async fn progress_and_finished_contracts() {
         .await;
     let cur = v!({"page": 0, "client_time": 2001, "finished": true});
     assert_eq!(e.book(id).await["progress"], cur);
-    assert_eq!(e.search("").await["items"][0]["progress"], Value::Null);
+    assert_eq!(e.search("").await["items"][0]["progress"], cur);
     e.refresh().await;
     assert_eq!(e.search("").await["items"][0]["progress"], cur);
     let nf = v!({"page": 0, "client_time": 1});
@@ -92,21 +92,137 @@ async fn progress_and_finished_contracts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn search_shows_new_progress_once_the_delayed_refresh_runs() {
+async fn committed_progress_is_immediate_and_the_timer_still_reconciles() {
     let (e, ids) = Env::scanned(&["book.cbz"]).await;
-    let started = tokio::time::Instant::now();
+    let index = e.app.index();
     let u = format!("/api/archives/{}/progress", ids[0]);
     e.put(&u, v!({"page": 1, "client_time": 1000})).await;
+    assert_eq!(e.j("/api/categories").await["new_count"], 0);
+    assert_eq!(e.j("/api/recent").await["items"][0]["progress"]["page"], 1);
+    assert_eq!(e.search("filter=finished").await["total"], 1);
+    // 模拟另一个写连接更正进度，等原上报触发的后台校准，不手动 refresh。
+    e.store().write_progress(ids[0], 0, 2000).unwrap();
+    let started = tokio::time::Instant::now();
     loop {
         let p = e.search("").await["items"][0]["progress"].clone();
-        if p != Value::Null {
-            assert_eq!(p, v!({"page": 1, "client_time": 1000, "finished": true}));
+        if p["client_time"] == 2000 {
+            assert_eq!(p, v!({"page": 0, "client_time": 2000, "finished": true}));
             break;
         }
         assert!(started.elapsed() < Duration::from_secs(60));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(std::sync::Arc::ptr_eq(&index, &e.app.index()));
+}
+
+#[tokio::test]
+async fn reading_changes_wake_waiters_and_catch_up_late_subscribers() {
+    let (e, ids) = Env::scanned(&["book.cbz"]).await;
+    let id = ids[0];
+    let first = e.search("").await["reading_revision"].as_i64().unwrap();
+    assert_eq!(e.j("/api/recent").await["reading_revision"], first);
+    assert_eq!(e.j("/api/categories").await["reading_revision"], first);
+    let listen = |since| format!("/api/reading/changes?since={since}");
+    let put = format!("/api/archives/{id}/progress");
+    let wait = listen(first);
+    let (a, b, saved) = tokio::join!(
+        biased;
+        e.g(&wait),
+        e.g(&wait),
+        e.put(&put, v!({"page":0, "client_time":100})),
+    );
+    assert_eq!(saved["accepted"], true);
+    assert_eq!(a.headers["cache-control"], "no-store");
+    let update = a.expect_json(S::OK);
+    assert_eq!(b.expect_json(S::OK), update);
+    assert_eq!(update, v!({"reading_revision":first+1, "patch":null}));
+    assert_eq!(e.j(&wait).await, update);
+
+    let saved = e.put(&put, v!({"page":1, "client_time":200})).await;
+    let patch = e.j(&listen(first + 1)).await;
+    assert_eq!(
+        patch,
+        v!({"reading_revision":first+2, "patch":{"id":id,"progress":saved["progress"], "filters_changed":true}})
+    );
+    // 隐藏期间跨了两次提交，最后一条补丁不足以恢复中间的榜单变化。
+    assert_eq!(
+        e.j(&wait).await,
+        v!({"reading_revision":first+2, "patch":null})
+    );
+    assert_eq!(
+        e.put(&put, v!({"page":0, "client_time":150})).await["accepted"],
+        false
+    );
+    assert_eq!(e.search("").await["reading_revision"], first + 2);
+    e.gs("/api/reading/changes", S::BAD_REQUEST).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_reading_changes_time_out_without_data_and_stop_does_not_wait() {
+    let e = Env::new().await;
+    let rev = e.j("/api/categories").await["reading_revision"].clone();
+    let wait = format!("/api/reading/changes?since={rev}");
+    let start = tokio::time::Instant::now();
+    let idle = e.gs(&wait, S::NO_CONTENT).await;
+    assert!(idle.bytes.is_empty());
+    assert_eq!(idle.headers["cache-control"], "no-store");
+    assert_eq!(start.elapsed(), Duration::from_secs(25));
+    let start = tokio::time::Instant::now();
+    tokio::join!(biased; e.gs(&wait, S::NO_CONTENT), async { e.app.stop() });
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn incremental_read_sets_match_a_fresh_snapshot_after_each_batch() {
+    async fn view(e: &Env) -> Value {
+        let counts = e.j("/api/categories").await;
+        let recent = e.j("/api/recent?limit=100").await;
+        let mut sets = Vec::new();
+        for filter in ["new", "unread", "reading", "finished", "unfinished"] {
+            sets.push(e.ids(&format!("filter={filter}&limit=200")).await);
+        }
+        v!([
+            counts["new_count"],
+            counts["categories"],
+            recent["items"],
+            sets
+        ])
+    }
+    let e = Env::new().await;
+    let mut rng = prop::Rng::from_env();
+    // 同分片、时间相同、缺失、榜外首次标记，以及不改变页码的反复取消和恢复。
+    let mut sql = String::from("BEGIN;");
+    let mut ids = Vec::new();
+    for i in 0..160 {
+        let id = i * 256 + 1;
+        ids.push(id);
+        sql.push_str(&format!(
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,missing)
+             VALUES({id},'{id}.cbz','book','',1,1,'q',{},1,{},{});",
+            2+i%2, rng.bool(), i%17==0
+        ));
+        if i < 120 {
+            sql.push_str(&format!("INSERT INTO progress(archive_id,page,client_time,updated_at,finished) VALUES({id},{},10,1,{});", i%2, rng.bool()));
+        }
+    }
+    e.sql_batch(&(sql + "COMMIT;"));
+    e.refresh().await;
+    for q in [
+        "read:0",
+        "read:>=2",
+        "pages:3,-read:0,read:<3",
+        "pages:2,-read:1",
+    ] {
+        e.create_cat(v!({"name": q, "search":q})).await;
+    }
+    for turn in 0..20 {
+        let batch: Vec<_> = (0..rng.range(1, 18)).map(|_| *rng.pick(&ids)).collect();
+        e.post("/api/batch", v!({"ids":batch, "finished":rng.bool()}))
+            .await;
+        let delta = view(&e).await;
+        e.refresh().await;
+        assert_eq!(delta, view(&e).await, "batch {turn}");
+    }
 }
 
 #[tokio::test]
@@ -140,6 +256,12 @@ async fn concurrent_progress_reports_commit_together_and_fail_one_by_one() {
         assert_eq!(t.await.unwrap(), exp, "{n}");
     }
     let store = e.store();
+    assert_eq!(e.search("filter=finished").await["total"], 7);
+    assert_eq!(e.j("/api/categories").await["new_count"], 1);
+    let mut expected = ids.clone();
+    expected.remove(3);
+    expected.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(item_ids(&e.j("/api/recent").await), expected);
     for (n, id) in ids.iter().enumerate() {
         let got = store
             .archive(*id)
@@ -319,7 +441,7 @@ async fn recent_and_new_counts_match_visible_archives_after_refresh() {
 async fn recent_categories_webtoons_and_allowed_hosts() {
     let (e, ids) = Env::scanned(&["a.cbz", "b.cbz", "c.cbz", "unread.cbz"]).await;
     let (a, b, cid) = (ids[0], ids[1], ids[2]);
-    assert_eq!(e.j("/api/recent").await, v!({"items": []}));
+    assert_eq!(e.j("/api/recent").await["items"], v!([]));
     for (id, p, t) in [(a, 1, 2000), (b, 0, 3000), (cid, 1, 1000)] {
         e.store().write_progress(id, p, t).unwrap();
     }

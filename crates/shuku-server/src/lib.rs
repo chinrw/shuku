@@ -27,7 +27,6 @@ mod snapshot;
 mod watch;
 mod webtoon;
 
-use arc_swap::ArcSwap;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use serde::de::DeserializeOwned;
 use shuku_index::Index;
@@ -197,9 +196,7 @@ struct Inner {
     config: Config,
     database: Arc<db::Database>,
     writes: SyncSender<db::Request>,
-    snapshot: ArcSwap<snapshot::Snapshot>,
-    refresh_lock: Mutex<()>,
-    changed: Arc<Notify>,
+    snapshots: Arc<snapshot::Snapshots>,
     listing_changed: AtomicBool,
     scan_lock: Mutex<()>,
     hash_lock: Mutex<()>,
@@ -245,15 +242,13 @@ impl App {
             let metadata = metadata::MetadataState::load(&reader)?;
             let auth = auth::AuthState::load(reader.setting(auth::KEY));
             drop(reader);
-            let changed = Arc::new(Notify::new());
-            let writes = db::spawn_writer(database.clone(), changed.clone())?;
+            let snapshots = Arc::new(snapshot::Snapshots::new(snapshot));
+            let writes = db::spawn_writer(database.clone(), snapshots.clone())?;
             Ok(Self(Arc::new(Inner {
                 config,
                 database,
                 writes,
-                snapshot: ArcSwap::from_pointee(snapshot),
-                refresh_lock: Mutex::new(()),
-                changed,
+                snapshots,
                 listing_changed: AtomicBool::new(false),
                 scan_lock: Mutex::new(()),
                 hash_lock: Mutex::new(()),
@@ -279,6 +274,7 @@ impl App {
 
     pub fn stop(&self) {
         self.0.stopping.store(true, Ordering::Relaxed);
+        self.0.snapshots.stop();
         self.metadata_queued();
     }
 
