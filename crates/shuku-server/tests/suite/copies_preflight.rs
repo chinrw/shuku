@@ -212,6 +212,43 @@ async fn check_dup(e: &Env, hashes: &[&str]) -> Value {
     e.post(CHECK, json!({"page_sha256": hashes})).await
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_either_hard_link_keeps_the_survivor_readable_and_indexed() {
+    let page = Fixture::gif_bytes([0, 0, 0]);
+    for (remove, keep) in [("a.cbz", "b.cbz"), ("b.cbz", "a.cbz")] {
+        let f = Fixture::new();
+        f.zip("a.cbz", CompressionMethod::Stored, &[("1.gif", &page)]);
+        fs::hard_link(f.p("a.cbz"), f.p("b.cbz")).unwrap();
+        fs::hard_link(f.p("a.cbz"), f.p("c.cbz")).unwrap();
+        let e = f.boot_scan().await;
+        e.hash().await;
+        let id = e.id(keep);
+        assert_eq!(e.find(remove), Some(id));
+        let url = e.page0_url(id).await;
+        for (path, primary) in [("c.cbz", "a.cbz"), (remove, keep)] {
+            e.ds(
+                &format!("/api/archives/{id}?file=true&path={path}"),
+                S::NO_CONTENT,
+            )
+            .await;
+            assert!(!e.p(path).exists());
+            assert_eq!(e.find(path), None);
+            let book = e.arch(primary);
+            assert!(
+                book.file_paths()
+                    .all(|(_, _, stamp)| stamp == book.copy_stamp)
+            );
+            assert_eq!(e.gs(&url, S::OK).await.bytes, page);
+            assert_eq!(
+                check_dup(&e, &[A]).await,
+                json!({"status": "duplicate", "matches": [{"id": id, "path": primary}], "pending_archives": 0})
+            );
+        }
+        assert_eq!(e.scan().await.unchanged, 1);
+    }
+}
+
 #[tokio::test]
 async fn preflight_multiset_coverage_and_validation() {
     let f = Fixture::new();

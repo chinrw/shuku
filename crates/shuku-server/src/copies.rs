@@ -161,6 +161,43 @@ impl App {
         Ok(primary)
     }
 
+    /// unlink 会改变同一 inode 上所有硬链接的 ctime。只在写事务外复核一次完整指纹，
+    /// 无法确认的路径保留旧标识，交给后续扫描处理。
+    #[cfg(unix)]
+    pub(crate) fn surviving_links<'a>(
+        &self,
+        book: &'a Archive,
+        removed: &std::fs::Metadata,
+    ) -> Vec<(&'a str, Option<i64>, i64)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut links = Vec::new();
+        let Some(hash) = book.metadata.content_hash.as_deref() else {
+            return links;
+        };
+        if removed.nlink() <= 1 {
+            return links;
+        }
+        let mut verified = None;
+        for (name, mtime, old) in book.file_paths() {
+            let path = self.0.config.content_dir.join(name);
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if (meta.dev(), meta.ino()) != (removed.dev(), removed.ino()) {
+                continue;
+            }
+            if let Ok(Some((current, stamp))) = matching_file(&path, book, verified, hash)
+                && current == mtime
+            {
+                verified = Some(stamp);
+                if old != verified {
+                    links.push((name, old, stamp));
+                }
+            }
+        }
+        links
+    }
+
     pub(crate) fn reconcile_copies(
         &self,
         files: &mut Vec<PathBuf>,
@@ -504,12 +541,33 @@ pub(crate) async fn redirect_old_link(
     let Ok(id) = old.parse::<i64>() else {
         return Ok(response);
     };
-    let Some(id) = app
-        .blocking(move |app| Ok(app.reader()?.redirected_archive(id)?))
-        .await?
-    else {
-        return Ok(response);
+    let (id, query) = if suffix == "/thumbnail" || suffix.starts_with("/pages/") {
+        let Some((id, hash, old, current)) = app
+            .blocking(move |app| Ok(app.reader()?.redirected_image(id)?))
+            .await?
+        else {
+            return Ok(response);
+        };
+        let mut params: Vec<(String, String)> =
+            serde_urlencoded::from_str(uri.query().unwrap_or_default())
+                .map_err(Error::bad_request)?;
+        let Some((_, v)) = params.iter_mut().find(|(k, _)| k == "v") else {
+            return Ok(response);
+        };
+        if *v != crate::images::version(&hash, old) {
+            return Ok(response);
+        }
+        *v = crate::images::version(&hash, current).into_owned();
+        let query = serde_urlencoded::to_string(params).map_err(Error::bad_request)?;
+        (id, format!("?{query}"))
+    } else {
+        let Some(id) = app
+            .blocking(move |app| Ok(app.reader()?.redirected_archive(id)?))
+            .await?
+        else {
+            return Ok(response);
+        };
+        (id, uri.query().map(|q| format!("?{q}")).unwrap_or_default())
     };
-    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     Ok(Redirect::temporary(&format!("/api/archives/{id}{suffix}{query}")).into_response())
 }

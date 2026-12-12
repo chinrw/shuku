@@ -191,10 +191,11 @@ async fn search_paginates_and_returns_details_pages_and_query_errors() {
     let pages = e.pages(id).await;
     assert_eq!(arr(&pages, "pages").len(), 2);
     assert!(pages["pages"][0]["size"].as_u64().unwrap() > 0);
-    let (u0, u1) = (
-        format!("/api/archives/{id}/pages/0?v={}", meta.quick_hash),
-        format!("/api/archives/{id}/pages/1/thumbnail?v={}", meta.quick_hash),
-    );
+    // 尚未补算完整指纹，重新写入清单后列表、详情和页面应使用相同的新版本。
+    let version = format!("{}.1", meta.quick_hash);
+    assert_eq!(cov, format!("/api/archives/{id}/thumbnail?v={version}"));
+    let u0 = format!("/api/archives/{id}/pages/0?v={version}");
+    let u1 = format!("/api/archives/{id}/pages/1/thumbnail?v={version}");
     chk!(pages; "pages.0.width" => 80, "pages.0.height" => 120, "pages.0.url" => u0, "pages.1.thumbnail_url" => u1);
 
     let bad = [

@@ -9,6 +9,7 @@ use fast_image_resize::{PixelType, Resizer, images::Image};
 use serde::Deserialize;
 use shuku_store::{Archive, Page};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs,
     io::Write,
@@ -18,6 +19,20 @@ use std::{
 
 const WIDTHS: [u32; 4] = [720, 1080, 1440, 2160];
 pub(crate) const MAX_PIXELS: u64 = 64_000_000;
+
+/// 第 0 代沿用旧库已经分发的 URL 和缓存键。
+pub(crate) fn version(quick_hash: &str, revision: i64) -> Cow<'_, str> {
+    if revision == 0 {
+        Cow::Borrowed(quick_hash)
+    } else {
+        Cow::Owned(format!("{quick_hash}.{revision}"))
+    }
+}
+
+pub(crate) fn cover_url(id: i64, quick_hash: &str, revision: i64) -> String {
+    let v = version(quick_hash, revision);
+    format!("/api/archives/{id}/thumbnail?v={v}")
+}
 
 struct Flight {
     done: Mutex<bool>,
@@ -210,7 +225,8 @@ fn respond(
         .reader()?
         .archive_with_pages(id)?
         .ok_or_else(Error::not_found)?;
-    if params.v != archive.metadata.quick_hash {
+    let version = version(&archive.metadata.quick_hash, archive.image_revision);
+    if params.v != version {
         return Err(Error::not_found());
     }
     let n = match which {
@@ -237,7 +253,7 @@ fn respond(
         Some(w) => format!("w{w}"),
         None => "original".into(),
     };
-    let key = format!("{id}-{}-{n}-{variant}", archive.metadata.quick_hash);
+    let key = format!("{id}-{version}-{n}-{variant}");
     let etag = format!("\"{key}\"");
     let mut response = Response::new(Body::empty());
     response.headers_mut().insert(
@@ -334,7 +350,7 @@ pub(crate) fn too_many_pixels() -> Error {
 }
 
 fn resize(bytes: &[u8], width: u32) -> Result<Vec<u8>> {
-    let source = crate::decode::decode(bytes, MAX_PIXELS)?.to_rgb8();
+    let source = crate::decode::decode(bytes, MAX_PIXELS)?.into_rgb8();
     let (sw, sh) = (source.width(), source.height());
     let mut w = width.min(sw).max(1);
     let mut h = (u64::from(sh) * u64::from(w) / u64::from(sw)).max(1) as u32;

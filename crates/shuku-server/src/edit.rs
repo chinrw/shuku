@@ -206,6 +206,8 @@ impl App {
         let mut metadata = archive.metadata.clone();
         name.clone_into(&mut metadata.path);
         metadata.mtime = mtime;
+        #[cfg(unix)]
+        let mut links = Vec::new();
         match std::fs::symlink_metadata(&path) {
             Ok(kind) => {
                 if !archive.copies.is_empty()
@@ -216,6 +218,10 @@ impl App {
                     return Err(conflict("所选文件已不是这本书的副本，请重新扫描"));
                 }
                 files::remove_book(content, &path, &metadata, &pages)?;
+                #[cfg(unix)]
+                if !archive.copies.is_empty() {
+                    links = self.surviving_links(&archive, &kind);
+                }
             }
             Err(e)
                 if matches!(
@@ -242,6 +248,10 @@ impl App {
                 }
             } else {
                 w.remove_copy(id, name)?;
+            }
+            #[cfg(unix)]
+            for (path, old, stamp) in links {
+                w.refresh_link_stamp(id, path, old, stamp)?;
             }
             Ok(())
         })?;

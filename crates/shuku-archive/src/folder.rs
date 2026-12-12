@@ -29,7 +29,7 @@ pub struct Identity {
     pub newest: SystemTime,
 }
 
-fn candidate_entries(dir: &Path) -> Result<Vec<(String, fs::DirEntry)>> {
+fn candidate_names(dir: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir)? {
         let e = e?;
@@ -38,29 +38,29 @@ fn candidate_entries(dir: &Path) -> Result<Vec<(String, fs::DirEntry)>> {
             && is_image(&n)
             && e.file_type()?.is_file()
         {
-            out.push((n, e));
+            out.push(n);
         }
     }
-    out.sort_by(|a, b| crate::page_order(&a.0, &b.0));
+    out.sort_by(|a, b| crate::page_order(a, b));
     Ok(out)
 }
 
-fn open_image(path: &Path) -> Result<File> {
+fn open_image(path: &Path) -> Result<(File, fs::Metadata)> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
     let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(corrupt(path.display().to_string(), "不是普通文件"));
     }
-    Ok(file)
+    Ok((file, meta))
 }
 
-fn open_non_zip(path: &Path, buf: &mut [u8], cap: usize) -> Result<Option<(File, u64, usize)>> {
-    let mut file = open_image(path)?;
-    let size = file.metadata()?.len();
-    let want = size.min(cap as u64) as usize;
+fn open_non_zip(path: &Path, buf: &mut [u8]) -> Result<Option<(File, fs::Metadata, usize)>> {
+    let (mut file, meta) = open_image(path)?;
+    let want = meta.len().min(buf.len() as u64) as usize;
     let n = read_up_to(&mut file, &mut buf[..want])?;
     if n >= 4 && is_zip_magic(&buf[..4]) {
         return Ok(None);
@@ -68,7 +68,7 @@ fn open_non_zip(path: &Path, buf: &mut [u8], cap: usize) -> Result<Option<(File,
     if n != want {
         return Err(corrupt(path.display().to_string(), "图片大小与清单不符"));
     }
-    Ok(Some((file, size, n)))
+    Ok(Some((file, meta, n)))
 }
 
 fn unix_nanos(t: SystemTime) -> i128 {
@@ -103,16 +103,13 @@ pub fn identity(path: impl AsRef<Path>) -> Result<Identity> {
     let (mut size, mut newest, mut h) = (0, own, blake3::Hasher::new());
     let (mut child, mut magic) = (path.to_path_buf(), [0_u8; 4]);
     h.update(&unix_nanos(own).to_le_bytes());
-    for (name, entry) in candidate_entries(path)? {
-        let meta = entry.metadata()?;
-        if meta.len() >= 4 {
-            child.push(&name);
-            let keep = open_non_zip(&child, &mut magic, 4)?.is_some();
-            child.pop();
-            if !keep {
-                continue;
-            }
-        }
+    for name in candidate_names(path)? {
+        child.push(&name);
+        let opened = open_non_zip(&child, &mut magic)?;
+        child.pop();
+        let Some((_, meta, _)) = opened else {
+            continue;
+        };
         let m = meta.modified()?;
         size += meta.len();
         newest = newest.max(m);
@@ -134,13 +131,14 @@ fn scan_folder(dir: &Path, need_pages: bool, need_quick: bool) -> Result<FolderI
     let (mut pages, mut broken) = (Vec::new(), Vec::new());
     let cap = [HEADER_BUF_LEN, QUICK_SAMPLE_LEN][usize::from(need_quick)];
     let (mut child, mut buf) = (dir.to_path_buf(), vec![0_u8; cap]);
-    for (name, _) in candidate_entries(dir)? {
+    for name in candidate_names(dir)? {
         child.push(&name);
-        let opened = open_non_zip(&child, &mut buf, cap)?;
+        let opened = open_non_zip(&child, &mut buf)?;
         child.pop();
-        let Some((mut file, size, n)) = opened else {
+        let Some((mut file, meta, n)) = opened else {
             continue;
         };
+        let size = meta.len();
         if need_pages && size > MAX_PAGE_SIZE {
             return Err(corrupt(name, "图片超过单页大小上限"));
         }
@@ -213,13 +211,14 @@ pub(super) fn hash_folder_full(dir: &Path, need_pages: bool) -> Result<(String, 
     content.update(b"shuku-folder-v1");
     let (mut digests, mut child, mut buf) =
         (Vec::new(), dir.to_path_buf(), vec![0_u8; QUICK_SAMPLE_LEN]);
-    for (name, _) in candidate_entries(dir)? {
+    for name in candidate_names(dir)? {
         child.push(&name);
-        let opened = open_non_zip(&child, &mut buf, 4)?;
+        let opened = open_non_zip(&child, &mut buf[..4])?;
         child.pop();
-        let Some((file, size, n)) = opened else {
+        let Some((file, meta, n)) = opened else {
             continue;
         };
+        let size = meta.len();
         if need_pages && size > MAX_PAGE_SIZE {
             return Err(corrupt(name, "图片超过单页大小上限"));
         }
@@ -253,8 +252,8 @@ pub(crate) fn read_folder_page(dir: &Path, page: &Page) -> Result<Vec<u8>> {
     if !ok || page.size > MAX_PAGE_SIZE {
         return Err(corrupt(name, "文件夹页面无效或超过上限"));
     }
-    let file = open_image(&dir.join(name))?;
-    if file.metadata()?.len() != page.size {
+    let (file, meta) = open_image(&dir.join(name))?;
+    if meta.len() != page.size {
         return Err(corrupt(name, "图片大小与清单不符"));
     }
     let mut bytes = Vec::with_capacity(page.size.min(4 * 1024 * 1024) as usize);
