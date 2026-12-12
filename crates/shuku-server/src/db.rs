@@ -104,7 +104,12 @@ impl Database {
 
     pub(crate) fn write<T>(&self, work: impl FnOnce(&mut Writer<'_>) -> Result<T>) -> Result<T> {
         let mut store = self.store.lock().map_err(|_| Error::Lock)?;
+        let before = store.total_changes();
         let value = store.write(work)?;
+        // 事务内可能只做了查询（例如番外尚无正篇），无需使快照失效或推迟 checkpoint。
+        if store.total_changes() == before {
+            return Ok(value);
+        }
         self.write_gen.fetch_add(1, Ordering::Release);
         let mut wal = self.wal.lock().map_err(|_| Error::Lock)?;
         wal.dirty = true;
@@ -309,6 +314,10 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let s1 = db.stamp().unwrap();
         assert_eq!(s1, db.stamp().unwrap());
+
+        db.write(|w| Ok(w.archive(1)?)).unwrap();
+        assert_eq!(s1, db.stamp().unwrap());
+        assert!(!db.wal.lock().unwrap().dirty);
 
         db.write(|w| Ok(w.set_setting("k", &"v1")?)).unwrap();
         let s2 = db.stamp().unwrap();

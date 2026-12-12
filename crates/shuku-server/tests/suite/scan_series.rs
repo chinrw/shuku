@@ -517,6 +517,19 @@ async fn series_grouping_navigation_decimals_and_missing_volumes() {
 }
 
 #[tokio::test]
+async fn unassigned_extras_reuse_the_index_until_a_main_volume_arrives() {
+    let (e, _) = Env::scanned(&["作品/番外.cbz", "作品/特典.cbz"]).await;
+    let index = e.app.index();
+    assert_eq!(e.scan().await.unchanged, 2);
+    assert!(std::sync::Arc::ptr_eq(&index, &e.app.index()));
+
+    e.archive_with_pages("作品/01.cbz", 1);
+    assert_eq!(e.scan().await.added, 1);
+    assert!(!std::sync::Arc::ptr_eq(&index, &e.app.index()));
+    chk!(sg(&e).await; "total" => 1, "items.0.series.volumes" => 3);
+}
+
+#[tokio::test]
 async fn series_moves_keys_and_regrouping() {
     let (e, _) = Env::scanned_pages(&[("漫画/作品/01.zip", 1), ("漫画/作品/02.zip", 2)]).await;
     e.mv("漫画/作品", "已整理/作品");
