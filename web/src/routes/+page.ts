@@ -1,6 +1,5 @@
 import {
 	ApiError,
-	categories,
 	recent,
 	savedTags,
 	search,
@@ -10,6 +9,7 @@ import {
 	type Filter
 } from '#lib/api.ts';
 import {
+	beginLibraryLoad,
 	clearLibraryCache,
 	currentLibraryShellGeneration,
 	getLibraryShell,
@@ -24,6 +24,7 @@ import {
 	parseTags
 } from '#lib/libraryUrl.ts';
 import { savedTagStore } from '#lib/savedTags.svelte.ts';
+import { loadLibraryCounts } from '#lib/load.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import type { PageLoad } from './$types';
 
@@ -61,29 +62,18 @@ export const load: PageLoad = async ({ fetch, url }) => {
 	// 停留在书库内翻页/筛选/搜索且前次全部壳层请求与主搜索均成功时才复用/写入缓存；跨路由进入或降级结果不缓存。
 	const fromPathname = typeof location === 'undefined' ? '/' : location.pathname;
 	const cached = getLibraryShell(fromPathname);
-	const gen = currentLibraryShellGeneration();
+	const loading = beginLibraryLoad();
 	const reuse = cached !== null && url.href !== lastHref;
 	lastHref = url.href;
-	const pinnedMark = savedTagStore().mark();
+	const pinnedMark = reuse ? null : savedTagStore().mark();
 	let shellOk = true;
 	const shellPromise: Promise<ShellView> = reuse
 		? Promise.resolve(cached)
 		: Promise.all([
-				// 分类按钮加载失败不影响列表，只是不显示这一排。
-				categories(fetch).catch((error) => {
-					shellOk = false;
-					console.warn('加载分类失败', error);
-					return [];
+				loadLibraryCounts(fetch).then((counts) => {
+					if (counts.categories === null) shellOk = false;
+					return counts;
 				}),
-				// “新书”按钮上的本数是全库的，和当前搜索无关。取不到时按钮照样能点，只是不显示本数。
-				search(fetch, { q: '', sort: 'title', filters: ['new'], limit: 1 }).then(
-					(result) => result.total,
-					(error) => {
-						shellOk = false;
-						console.warn('统计新书失败', error);
-						return null;
-					}
-				),
 				// 收藏的标签加载失败不影响列表，只是筛选行上不显示它们。
 				savedTags(fetch).catch((error) => {
 					shellOk = false;
@@ -99,8 +89,8 @@ export const load: PageLoad = async ({ fetch, url }) => {
 						return '书库';
 					}
 				)
-			]).then(([categoryList, newCount, pinnedTags, libraryName]) => ({
-				categories: categoryList,
+			]).then(([{ categories, newCount }, pinnedTags, libraryName]) => ({
+				categories: categories ?? [],
 				newCount,
 				pinnedTags,
 				libraryName
@@ -131,10 +121,11 @@ export const load: PageLoad = async ({ fetch, url }) => {
 			shellPromise,
 			reading
 		]);
-		if (!reuse) {
+		const categories = loading.updatedCategories ?? shell.categories;
+		if (pinnedMark !== null && loading.generation === currentLibraryShellGeneration()) {
 			if (shellOk && shell.newCount !== null && shell.pinnedTags !== null) {
-				setLibraryShell(gen, {
-					categories: shell.categories,
+				setLibraryShell(loading.generation, {
+					categories,
 					newCount: shell.newCount,
 					pinnedTags: shell.pinnedTags,
 					libraryName: shell.libraryName
@@ -145,7 +136,7 @@ export const load: PageLoad = async ({ fetch, url }) => {
 		return {
 			...base,
 			result,
-			categories: shell.categories,
+			categories,
 			newCount: shell.newCount,
 			recent: recentItems,
 			libraryName: shell.libraryName,
@@ -158,14 +149,14 @@ export const load: PageLoad = async ({ fetch, url }) => {
 			return {
 				...base,
 				result: null,
-				categories: shell.categories,
+				categories: loading.updatedCategories ?? shell.categories,
 				newCount: shell.newCount,
 				recent: [],
 				libraryName: shell.libraryName,
 				queryError: error.message
 			};
 		}
-		clearLibraryCache();
+		if (loading.generation === currentLibraryShellGeneration()) clearLibraryCache();
 		throw error;
 	}
 };

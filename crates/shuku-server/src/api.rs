@@ -327,7 +327,7 @@ async fn recent(
     State(app): State<App>,
     ValidQuery(p): ValidQuery<ScopeParams>,
 ) -> Result<Json<Value>> {
-    let limit = tag_limit(p.limit, 20)?;
+    let limit = list_limit(p.limit, 20)?;
     app.blocking(move |app| {
         let snap = app.snapshot();
         let items: Vec<_> = snap
@@ -458,7 +458,9 @@ pub(crate) async fn categories(State(app): State<App>) -> Result<Json<Value>> {
             "count": count, "bookmark": bookmark == Some(c.id), "duplicates": duplicates == Some(c.id),
         }))
         .collect();
-    Ok(Json(json!({ "categories": list })))
+    Ok(Json(
+        json!({ "categories": list, "new_count": snap.progress_sets().new_count }),
+    ))
 }
 
 #[derive(Serialize)]
@@ -570,7 +572,7 @@ async fn similar(
     ValidPath(id): ValidPath<i64>,
     ValidQuery(p): ValidQuery<ScopeParams>,
 ) -> Result<Json<Value>> {
-    let limit = tag_limit(p.limit, 12)?;
+    let limit = list_limit(p.limit, 12)?;
     app.blocking(move |app| {
         let snap = app.snapshot();
         let ids = snap.index.similar(id, limit);
@@ -583,7 +585,7 @@ async fn facets(
     State(app): State<App>,
     ValidQuery(p): ValidQuery<ScopeParams>,
 ) -> Result<Json<Value>> {
-    let (limit, filters) = (tag_limit(p.limit, 20)?, parse_filters(&p.filter)?);
+    let (limit, filters) = (list_limit(p.limit, 20)?, parse_filters(&p.filter)?);
     app.blocking(move |app| {
         let snap = app.snapshot();
         let (query, _) = build_query(&snap, &p.q, p.category, &filters, &[])?;
@@ -602,16 +604,21 @@ async fn suggest_tags(
     State(app): State<App>,
     ValidQuery(p): ValidQuery<SuggestParams>,
 ) -> Result<Json<Value>> {
-    let limit = tag_limit(p.limit, 10)?;
+    let limit = list_limit(p.limit, 10)?;
     Ok(Json(tag_counts(
         app.snapshot().index.suggest_tags(&p.prefix, limit),
     )))
 }
 
-fn tag_limit(limit: Option<usize>, default: usize) -> Result<usize> {
+/// 最近阅读、推荐、标签统计和补全的共同上限；快照只保留这么多条最近阅读。
+pub(crate) const LIST_LIMIT: usize = 100;
+
+fn list_limit(limit: Option<usize>, default: usize) -> Result<usize> {
     let limit = limit.unwrap_or(default);
-    if !(1..=100).contains(&limit) {
-        return Err(Error::bad_request("limit 必须在 1 到 100 之间"));
+    if !(1..=LIST_LIMIT).contains(&limit) {
+        return Err(Error::bad_request(format!(
+            "limit 必须在 1 到 {LIST_LIMIT} 之间"
+        )));
     }
     Ok(limit)
 }

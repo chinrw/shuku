@@ -14,10 +14,16 @@ export const LIBRARY_SHELL_TTL_MS = 30_000;
 
 let cached: LibraryShell | null = null;
 let cachedAt = 0;
-let currentGen = 0;
+let currentLoad: { generation: number; updatedCategories?: Category[] } = { generation: 0 };
+
+/** 并行导航时只有最后发起的加载可以回填共享状态。 */
+export function beginLibraryLoad() {
+	currentLoad = { generation: currentLoad.generation + 1 };
+	return currentLoad;
+}
 
 export function currentLibraryShellGeneration(): number {
-	return currentGen;
+	return currentLoad.generation;
 }
 
 /**
@@ -34,18 +40,20 @@ export function getLibraryShell(fromPathname: string | null, now = Date.now()): 
 
 /** 仅当请求发起时的代次仍为当前代次时写入，避免清理、跨路由或登出后的在途响应回填。 */
 export function setLibraryShell(generation: number, shell: LibraryShell, now = Date.now()): void {
-	if (generation === currentGen) {
+	if (generation === currentLoad.generation) {
 		cached = shell;
 		cachedAt = now;
 	}
 }
 
 export function clearLibraryCache(): void {
-	currentGen++;
+	beginLibraryLoad();
 	cached = null;
 	cachedAt = 0;
 }
 
 export function updateCachedCategories(categories: Category[]): void {
+	// 搜索仍在等待时，用户也能改分类。新查到的本数同时给当前页和在途导航。
+	currentLoad.updatedCategories = categories;
 	if (cached) cached.categories = categories;
 }
