@@ -9,12 +9,10 @@
 
 mod redis_source;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub use redis_source::RedisSource;
 use shuku_store::{LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Store, Tag};
-
-const ONLINE_PROVIDERS: [&str; 3] = ["ehentai", "bangumi", "anilist"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -63,17 +61,9 @@ struct Record {
     progress: Option<(u32, i64)>,
 }
 
-/// 一本归档所属的分类和 Tankoubon，暂存时随元数据一起保存。
-#[derive(Default)]
-struct Memberships {
-    cats: Vec<String>,
-    tanks: Vec<(String, u32)>,
-}
-
-#[derive(Default)]
 struct Coalesced<'a> {
     path: &'a str,
-    archive: Option<&'a LrrArchive>,
+    archive: &'a LrrArchive,
     cats: Vec<String>,
     tanks: Vec<(String, u32)>,
     progress: Option<(u32, i64)>,
@@ -107,117 +97,94 @@ pub fn migrate(
     let categories = read_categories(source)?;
     let tankoubons = read_tankoubons(source)?;
 
-    let mut memberships: HashMap<&str, Memberships> = HashMap::new();
+    report.categories = categories.len();
+    report.tankoubons = tankoubons.len();
+
+    // 先按规范路径归并。最后一个 LRR ID 提供元数据；进度取最新一次，另保留读到过的最高页。
+    let mut merged = Vec::new();
+    let mut by_path = HashMap::new();
+    let mut by_lrr = HashMap::with_capacity(records.len());
+    for record in &records {
+        let i = *by_path.entry(record.path.as_str()).or_insert_with(|| {
+            merged.push(Coalesced {
+                path: &record.path,
+                archive: &record.archive,
+                cats: Vec::new(),
+                tanks: Vec::new(),
+                progress: None,
+                max_page: None,
+            });
+            merged.len() - 1
+        });
+        by_lrr.insert(record.archive.lrr_id.as_str(), i);
+        let item = &mut merged[i];
+        item.archive = &record.archive;
+        if let Some((page, ts)) = record.progress {
+            if item.progress.is_none_or(|(p, t)| (ts, page) > (t, p)) {
+                item.progress = Some((page, ts));
+            }
+            item.max_page = Some(item.max_page.map_or(page, |m| m.max(page)));
+        }
+    }
+    drop(by_path);
+
+    // 同一分组连续处理，多条记录指向同一路径时只记一次，合集取首次出现的位置。
     for category in &categories {
         for member in &category.members {
-            memberships
-                .entry(member)
-                .or_default()
-                .cats
-                .push(category.value.lrr_id.clone());
+            let Some(&i) = by_lrr.get(member.as_str()) else {
+                report.missing_members += 1;
+                continue;
+            };
+            let cats = &mut merged[i].cats;
+            if cats.last() != Some(&category.value.lrr_id) {
+                cats.push(category.value.lrr_id.clone());
+            }
         }
     }
     for tankoubon in &tankoubons {
         for (position, member) in (1_u32..).zip(&tankoubon.members) {
-            memberships
-                .entry(member)
-                .or_default()
-                .tanks
-                .push((tankoubon.value.lrr_id.clone(), position));
-        }
-    }
-
-    let known: HashSet<&str> = records.iter().map(|r| r.archive.lrr_id.as_str()).collect();
-    for members in categories
-        .iter()
-        .map(|c| &c.members)
-        .chain(tankoubons.iter().map(|t| &t.members))
-    {
-        report.missing_members += members
-            .iter()
-            .filter(|m| !known.contains(m.as_str()))
-            .count();
-    }
-    report.categories = categories.len();
-    report.tankoubons = tankoubons.len();
-
-    let paths: HashMap<&str, &str> = records
-        .iter()
-        .map(|r| (r.archive.lrr_id.as_str(), r.path.as_str()))
-        .collect();
-
-    // 在单一写事务内先更新分类与 Tankoubon，再清空并立即重写暂存记录，
-    // 消除清空与分批写入窗口期被在线扫描抢跑误入自动元数据队列或半途崩溃丢失暂存的竞态。
-    let (archives, pending, undated) = store.write(|writer| -> Result<(usize, usize, usize)> {
-        let mut path_ids: HashMap<&str, Option<i64>> = HashMap::new();
-        for (&lrr_id, &path) in &paths {
-            if !path_ids.contains_key(path) {
-                path_ids.insert(path, writer.find_by_path(path)?);
+            let Some(&i) = by_lrr.get(member.as_str()) else {
+                report.missing_members += 1;
+                continue;
+            };
+            let tanks = &mut merged[i].tanks;
+            if tanks
+                .last()
+                .is_none_or(|(id, _)| id != &tankoubon.value.lrr_id)
+            {
+                tanks.push((tankoubon.value.lrr_id.clone(), position));
             }
-            let _ = lrr_id;
         }
-        let id_of = |member: &str| {
-            paths
-                .get(member)
-                .and_then(|p| path_ids.get(p).copied().flatten())
-        };
-        for c in &categories {
-            let archives = c.members.iter().filter_map(|m| id_of(m)).collect();
-            writer.import_lrr_category(&LrrCategory {
-                archives,
-                ..c.value.clone()
-            })?;
+    }
+
+    // 匹配路径、更新分组与重建暂存必须在同一事务内，避免在线扫描抢先认领。
+    let (archives, pending, undated) = store.write(|writer| -> Result<(usize, usize, usize)> {
+        let ids = merged
+            .iter()
+            .map(|item| writer.find_by_path(item.path))
+            .collect::<shuku_store::Result<Vec<_>>>()?;
+        let id_of = |member: &String| by_lrr.get(member.as_str()).and_then(|&i| ids[i]);
+        for mut c in categories {
+            c.value.archives = c.members.iter().filter_map(id_of).collect();
+            writer.import_lrr_category(&c.value)?;
         }
-        for t in &tankoubons {
-            let archives = (1_u32..)
+        for mut t in tankoubons {
+            t.value.archives = (1_u32..)
                 .zip(&t.members)
                 .filter_map(|(pos, m)| id_of(m).map(|id| (id, pos)))
                 .collect();
-            writer.import_lrr_tankoubon(&LrrTankoubon {
-                archives,
-                ..t.value.clone()
-            })?;
+            writer.import_lrr_tankoubon(&t.value)?;
         }
         writer.clear_lrr_pending()?;
 
-        let mut merged: Vec<Coalesced<'_>> = Vec::new();
-        let mut by_path: HashMap<&str, usize> = HashMap::new();
-        for record in &records {
-            let idx = *by_path.entry(record.path.as_str()).or_insert_with(|| {
-                let i = merged.len();
-                merged.push(Coalesced {
-                    path: record.path.as_str(),
-                    ..Default::default()
-                });
-                i
-            });
-            let slot = &mut merged[idx];
-            slot.archive = Some(&record.archive);
-            if let Some(own) = memberships.get(record.archive.lrr_id.as_str()) {
-                push_unique(&mut slot.cats, &own.cats);
-                merge_tanks(&mut slot.tanks, &own.tanks);
-            }
-            if let Some((page, ts)) = record.progress {
-                if slot
-                    .progress
-                    .is_none_or(|(ep, ets)| ts > ets || (ts == ets && page > ep))
-                {
-                    slot.progress = Some((page, ts));
-                }
-                slot.max_page = Some(slot.max_page.map_or(page, |m| m.max(page)));
-            }
-        }
-
         let (mut archives, mut pending, mut undated) = (0, 0, 0);
-        for item in &merged {
-            let archive = item.archive.unwrap();
+        for (item, id) in merged.into_iter().zip(ids) {
+            let archive = item.archive;
             undated += usize::from(archive.date_added.is_none());
-            if let Some(id) = path_ids.get(item.path).copied().flatten() {
+            if let Some(id) = id {
                 writer.import_lrr_archive_from(id, archive, Some(item.path))?;
-                writer.write_lrr_progress(id, item.progress, item.max_page)?;
-                writer.add_lrr_memberships(id, &item.cats, &item.tanks)?;
-                for provider in ONLINE_PROVIDERS {
-                    writer.dequeue_metadata(id, provider)?;
+                if item.progress.is_some() {
+                    writer.write_lrr_progress(id, item.progress, item.max_page)?;
                 }
                 archives += 1;
             } else {
@@ -226,8 +193,8 @@ pub fn migrate(
                     &LrrPending {
                         archive: archive.clone(),
                         progress: item.progress,
-                        categories: item.cats.clone(),
-                        tankoubons: item.tanks.clone(),
+                        categories: item.cats,
+                        tankoubons: item.tanks,
                         max_page: item.max_page,
                     },
                 )?;
@@ -240,24 +207,6 @@ pub fn migrate(
     report.pending = pending;
     report.undated = undated;
     Ok(report)
-}
-
-fn push_unique(dst: &mut Vec<String>, src: &[String]) {
-    for item in src {
-        if !dst.contains(item) {
-            dst.push(item.clone());
-        }
-    }
-}
-
-fn merge_tanks(dst: &mut Vec<(String, u32)>, src: &[(String, u32)]) {
-    for (id, pos) in src {
-        if let Some(entry) = dst.iter_mut().find(|(existing, _)| existing == id) {
-            entry.1 = entry.1.min(*pos);
-        } else {
-            dst.push((id.clone(), *pos));
-        }
-    }
 }
 
 fn normalize_path(prefix: &str, file: &str) -> Option<String> {
