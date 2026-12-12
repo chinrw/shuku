@@ -3,20 +3,23 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import { afterNavigate, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
-	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-	import { downloadUrl, putProgress, type Progress } from '#lib/api.ts';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { downloadUrl, putProgress } from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import FinishedButton from '#lib/FinishedButton.svelte';
-	import { markFinished, noteFinished } from '#lib/finished.svelte.ts';
+	import { effectiveProgress, markFinished, rememberProgress } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { bytes } from '#lib/format.ts';
 	import { fade, panelEdge, slide, turn } from '#lib/motion.ts';
 	import PageGrid from '#lib/PageGrid.svelte';
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter } from '#lib/progress.ts';
+	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
 	import { MOTIONS, settings, WEBTOON_WIDTH } from '#lib/settings.svelte.ts';
-	import { buildSpreads, originalDimensions, pageHalf, turnPage, type PageDimensions } from '#lib/spreads.ts';
+	import {
+		buildSpreads, originalDimensions, pageHalf, turnPage, withPageOrientation, type PageDimensions
+	} from '#lib/spreads.ts';
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
@@ -139,14 +142,17 @@
 	);
 
 	// 清单可能记的是编码方向；排版用浏览器实际显示的主图比例，不看垫底的缩略图。
-	const measured = new SvelteMap<number, PageDimensions>();
-	const pageSize = (index: number) => measured.get(index) ?? pages[index];
+	const measured = $state<Record<number, PageDimensions>>({});
+	let layout = $state.raw<PageDimensions[]>(pages);
+	const pageSize = (index: number) => measured[index] ?? pages[index];
 	function measurePage(index: number, image: HTMLImageElement) {
 		const { naturalWidth: width, naturalHeight: height } = image;
 		if (!width || !height) return;
 		const size = pageSize(index);
 		if (size.width && size.height && width * size.height === height * size.width) return;
-		measured.set(index, { width, height });
+		const actual = { width, height };
+		measured[index] = actual;
+		layout = withPageOrientation(layout, index, actual);
 	}
 	function indexSpreads(screens: number[][]) {
 		const map = new Int32Array(pages.length);
@@ -158,11 +164,11 @@
 
 	const singlePages = pages.map((_, index) => [index]);
 	let paired = $derived(prefs.spread && landscape);
-	let spreads = $derived(paired ? buildSpreads(pages.map((_, i) => pageSize(i))) : singlePages);
-	let pageToSpread = $derived(indexSpreads(spreads));
 	// 选下载档位只看清单，不让原图与缩小图的方向差异触发来回换图。
 	let fileSpreads = $derived(paired ? buildSpreads(pages) : singlePages);
-	let filePageToSpread = $derived(paired ? indexSpreads(fileSpreads) : pageToSpread);
+	let filePageToSpread = $derived(indexSpreads(fileSpreads));
+	let spreads = $derived(paired && layout !== pages ? buildSpreads(layout) : fileSpreads);
+	let pageToSpread = $derived(spreads === fileSpreads ? filePageToSpread : indexSpreads(spreads));
 	let spreadIndex = $derived(pageToSpread[current] ?? 0);
 	let visible = $derived(spreads[spreadIndex] ?? []);
 	let rtlPaged = $derived(mode === 'paged' && prefs.direction === 'rtl');
@@ -230,14 +236,8 @@
 	});
 
 	const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-	// 这本书最新的进度：打开时来自直接读库的详情接口，之后按上报和“标记读完”的回复更新。
-	// 读完标记也记进 finished.svelte.ts，回到书库时角标不等快照刷新就是对的。
-	let latestProgress = $state(untrack(() => book.progress));
-	function noteProgress(progress: Progress | null) {
-		latestProgress = progress;
-		noteFinished([book.id], progress?.finished ?? false);
-	}
-	untrack(() => noteProgress(book.progress));
+	// 手动标记只由 markFinished 回填，避免迟到的标记回复覆盖随后翻页的进度。
+	let latestProgress = $derived(effectiveProgress(book.id, book.progress, pages.length));
 	let offline = $derived(offlineBookHref(book.id, book.title, (route.shallow?.url ?? route.url).href));
 
 	const reporter = new ProgressReporter(
@@ -248,8 +248,8 @@
 		},
 		async (id, progress, options) => {
 			const result = await putProgress(id, progress, options);
-			if (!latestProgress || result.progress.client_time >= latestProgress.client_time) {
-				noteProgress(result.progress);
+			if (!latestProgress || result.progress.client_time > latestProgress.client_time) {
+				rememberProgress(id, result.progress);
 			}
 			return result;
 		}
@@ -743,14 +743,6 @@
 		event.preventDefault();
 	}
 
-	// 滚动模式下中线所在的页，面板关上时如果和当前页不同就补记。
-	let middle: number | null = null;
-	$effect(() => {
-		if (panel === null && mode === 'scroll' && middle !== null && middle !== untrack(() => current)) {
-			record(middle);
-		}
-	});
-
 	// 图片加载完先解码再显示：`decoding="async"` 时 load 之后还没解码完，直接去掉垫底的
 	// 缩略图会空一下。解码期间换了地址（放大换原图、改了设置）时不动，由新地址的 load 负责显示。
 	// 放大换上的原图解码完后也撤掉垫在背景里的缩小的图，免得透过透明的地方露出来。
@@ -775,62 +767,61 @@
 		if (image.complete && image.naturalWidth > 0) reveal(image);
 	}
 
-	const SCROLL_BUFFER = 4;
-	const scrollWindow = new SvelteSet<number>();
-	const scrollVisible = (index: number) =>
-		Math.abs(index - current) <= SCROLL_BUFFER || scrollWindow.has(index);
+	// 每个占位元素只订阅自己的开关。翻页时不让整本书跟着 current 和观察器重算。
+	const scrollImages = $state<Record<number, boolean>>({});
+	const observed = new Set<number>();
+	let mounted = new Set<number>();
+	function syncImages(center: number) {
+		const next = scrollWindow(observed, center, last);
+		for (const i of mounted) if (!next.has(i)) delete scrollImages[i];
+		for (const i of next) if (!mounted.has(i)) scrollImages[i] = true;
+		mounted = next;
+	}
+	$effect.pre(() => {
+		if (mode === 'scroll') syncImages(current);
+	});
 
-	// 页面中线所在的那一页算当前页；同时只挂载可视缓冲区内的 <img>，长条漫不堆满整本解码位图。
+	let position: ScrollPosition | undefined;
+	let pendingMiddle: number | null = null;
+	function scrolled() {
+		const middle = position?.middle();
+		if (middle == null) return;
+		if (panel || route.state.panel) pendingMiddle = middle;
+		else if (middle !== current) record(middle);
+	}
+
+	// 面板开着时不报进度；等后退完成再补记，免得历史记录冲掉刚更新的页码。
+	$effect(() => {
+		if (panel || route.state.panel || pendingMiddle === null) return;
+		const middle = pendingMiddle;
+		pendingMiddle = null;
+		untrack(() => {
+			if (middle !== current) record(middle);
+		});
+	});
+
 	function trackScroll(node: HTMLElement) {
-		const middleObserver = new IntersectionObserver(
-			(entries) => {
-				for (const entry of entries) {
-					const index = Number((entry.target as HTMLElement).dataset.index);
-					if (!entry.isIntersecting) continue;
-					middle = index;
-					// 面板开着时（例如从书库只打开详情）不上报，关上面板后再补记。
-					if (!panel && index !== current) record(index);
-				}
-			},
-			{ root: node, rootMargin: '-50% 0px -50% 0px' }
-		);
+		const slots = Array.from(node.children) as HTMLElement[];
+		position = new ScrollPosition(node, slots);
+		position.jump(untrack(() => current));
 		const windowObserver = new IntersectionObserver(
 			(entries) => {
 				for (const entry of entries) {
 					const index = Number((entry.target as HTMLElement).dataset.index);
-					if (entry.isIntersecting) scrollWindow.add(index);
-					else scrollWindow.delete(index);
+					if (entry.isIntersecting) observed.add(index);
+					else observed.delete(index);
 				}
+				syncImages(current);
 			},
 			{ root: node, rootMargin: '150% 0px 150% 0px' }
 		);
-		for (const child of node.children) {
-			middleObserver.observe(child);
-			windowObserver.observe(child);
-		}
-		// 每页都按宽高比占好位置，图片还没加载也能直接滚到目标页。
-		node.children[untrack(() => current)]?.scrollIntoView();
+		for (const slot of slots) windowObserver.observe(slot);
 		return () => {
-			middleObserver.disconnect();
 			windowObserver.disconnect();
-			scrollWindow.clear();
+			observed.clear();
+			position = undefined;
+			pendingMiddle = null;
 		};
-	}
-
-	/**
-	 * 滚动视图里跳到下一张或上一张图的顶端。按现在的滚动位置找，不按当前页：当前页按屏幕
-	 * 中线判定，一屏有好几张短图时从当前页往前数会原地不动。
-	 */
-	function scrollToImage(direction: 1 | -1) {
-		const view = scroller;
-		if (!view) return;
-		const top = view.scrollTop;
-		const images = [...view.children] as HTMLElement[];
-		const target =
-			direction > 0
-				? images.find((image) => image.offsetTop > top + 1)
-				: images.findLast((image) => image.offsetTop < top - 1);
-		if (target) view.scrollTo({ top: target.offsetTop });
 	}
 
 	// 空格和 PageDown 在滚动视图里滚一屏，留一点上一屏的底边方便接着读。
@@ -839,14 +830,13 @@
 	}
 
 	/** 工具栏上的左右按钮和两侧点击一致：从右往左读时左边是下一页。 */
-	function stepLeft() {
-		if (mode === 'scroll') scrollToImage(-1);
-		else step(prefs.direction === 'rtl' ? 1 : -1);
-	}
-
-	function stepRight() {
-		if (mode === 'scroll') scrollToImage(1);
-		else step(prefs.direction === 'rtl' ? -1 : 1);
+	function stepHorizontal(direction: 1 | -1) {
+		if (mode === 'scroll') {
+			const page = position?.adjacent(current, direction);
+			if (page != null) jump(page);
+		} else {
+			step(rtlPaged ? -direction : direction);
+		}
 	}
 
 	// 滚动模式下明确选了某页就直接记下：整本放得进一屏时滚不动，观察器不会再报。
@@ -855,8 +845,8 @@
 			go(spreads[pageToSpread[page]]?.[0] ?? page);
 			return;
 		}
-		scroller?.children[page]?.scrollIntoView();
-		middle = page;
+		position?.jump(page);
+		pendingMiddle = null;
 		go(page);
 	}
 
@@ -949,7 +939,7 @@
 				{@render edgeJump(false, 'bar-button ends', '第一页')}
 				<button
 					class="bar-button step"
-					onclick={stepLeft}
+					onclick={() => stepHorizontal(-1)}
 					aria-label={rtlPaged ? '下一页' : '上一页'}
 					title={rtlPaged ? '下一页' : '上一页'}
 				>
@@ -960,7 +950,7 @@
 				</button>
 				<button
 					class="bar-button step"
-					onclick={stepRight}
+					onclick={() => stepHorizontal(1)}
 					aria-label={rtlPaged ? '上一页' : '下一页'}
 					title={rtlPaged ? '上一页' : '下一页'}
 				>
@@ -1069,6 +1059,7 @@
 				class="scroll"
 				style:--column={Number.isFinite(columnWidth) ? `${columnWidth}px` : 'none'}
 				bind:this={scroller}
+				onscroll={scrolled}
 				onclick={() => {
 					if (immersive) overlay = !overlay;
 				}}
@@ -1082,7 +1073,7 @@
 						style:aspect-ratio={size.width && size.height ? `${size.width} / ${size.height}` : null}
 						style:min-height={!size.width || !size.height ? '4rem' : null}
 					>
-						{#if scrollVisible(index)}
+						{#if scrollImages[index]}
 							<img
 								data-index={index}
 								src={src(index)}
@@ -1225,7 +1216,6 @@
 							archive={book.id}
 							progress={latestProgress}
 							save={(id, finished) => reporter.mark(() => markFinished(id, finished))}
-							onchange={noteProgress}
 						/>
 						<a class="btn sm" href="/a/{book.id}">相关作品</a>
 						{#if book.series}
