@@ -8,7 +8,9 @@ use std::collections::{BTreeSet, HashMap};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use shuku_index::{ArchiveId, ArchiveRecord, Comparison, Index, Query, Sort, TagCount, Term};
+use shuku_index::{
+    ArchiveId, ArchiveRecord, Comparison, Index, Query, Sort, TagCount, Term, parse_query,
+};
 
 use crate::build_dense_from_records;
 
@@ -145,6 +147,51 @@ fn index_matches_a_brute_force_scan() {
             exp,
             "dense similar({target}, {limit})"
         );
+    }
+}
+
+#[test]
+fn grouped_tag_search_matches_scan_across_mask_sizes() {
+    // 每个系列的首卷没有标签。先缓存全集代表卷，再筛选时必须能选出后续卷。
+    let mut records: Vec<_> = (0..1_100)
+        .map(|i| ArchiveRecord {
+            id: i + 1,
+            title: format!("卷{i}"),
+            series: Some((i / 10, (i % 10) as u32)),
+            tags: if i % 10 == 0 {
+                vec![]
+            } else {
+                (0..5).map(|j| format!("Artist:作者{i}-{j}")).collect()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let naive = Naive::new(&records);
+    let mut rng = StdRng::seed_from_u64(SEED);
+    records.shuffle(&mut rng);
+    let index = build_dense_from_records(&records);
+    for size in [None, Some(1), Some(50), Some(1_024), Some(1_025), None] {
+        for text in [
+            "",
+            "ARTIST:",
+            "作者",
+            "artist",
+            "-artist:",
+            "-作者",
+            "artist:作者52-",
+        ] {
+            let mut q = parse_query(text).unwrap().query;
+            if let Some(n) = size {
+                q.include
+                    .push(Term::Archives(records[..n].iter().map(|r| r.id).collect()));
+            }
+            q.collapse_series = true;
+            q.reverse = rng.random_bool(0.5);
+            q.limit = 23;
+            let expected = naive.search(&q);
+            check_pages(&index, &q, &expected);
+            check_offsets(&index, &q, &expected);
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use shuku_index::{ArchiveRecord, Comparison, DenseArchive, Index, Query, Sort, Term};
+use shuku_index::{ArchiveRecord, Comparison, DenseArchive, Index, Query, Sort, Term, parse_query};
 
 const SEED: u64 = 0x5348_554b_5501;
 const ARCHIVES: usize = 300_000;
@@ -313,7 +313,7 @@ fn main() {
 
     drop(index);
     let dataset = generate_dense();
-    let dense_views: Vec<DenseArchive<'_>> = (0..ARCHIVES)
+    let mut dense_views: Vec<DenseArchive<'_>> = (0..ARCHIVES)
         .map(|i| DenseArchive {
             id: i as i64 + 1,
             title: &dataset.titles[i],
@@ -332,6 +332,46 @@ fn main() {
         "零拷贝 build_from_dense 构建索引：{:.3} s",
         dense_build.as_secs_f64()
     );
+    drop(dense_index);
+
+    // 模拟网页默认的按系列合并、按加入时间倒序，每 100 本里前 50 本分成 5 个十卷系列。
+    for (i, archive) in dense_views.iter_mut().enumerate() {
+        archive.series = (i % 100 < 50).then_some(((i / 10) as i64, (i % 10) as u32));
+    }
+    let index = Index::build_from_dense(&dataset.vocab, &dense_views).unwrap();
+    let home = Query {
+        sort: Sort::DateAddedNewest,
+        collapse_series: true,
+        limit: 100,
+        ..Query::default()
+    };
+    let started = Instant::now();
+    let total = index.search(&home).unwrap().total;
+    let cold = started.elapsed();
+    let (warm, _) = time(|| {
+        black_box(index.search(&home).unwrap());
+    });
+    println!(
+        "系列合并首页（{total} 项）：首次 {} ms，热查询 {} ms",
+        ms(cold),
+        ms(warm)
+    );
+
+    let category = Term::Archives((0..50).map(|i| i * 137 + 1).collect());
+    for text in ["artist:", "artist", "a", "魔法"] {
+        let mut query = parse_query(text).unwrap().query;
+        query.include.push(category.clone());
+        query.collapse_series = true;
+        query.limit = 100;
+        let total = index.search(&query).unwrap().total;
+        let (median, _) = time(|| {
+            black_box(index.search(&query).unwrap());
+        });
+        println!(
+            "50 本分类 ∩ {text:?}（{total} 项）：中位数 {:.2} µs",
+            median.as_secs_f64() * 1e6
+        );
+    }
 }
 
 /// 返回生成的归档，以及其中实际出现的不同标签数。
