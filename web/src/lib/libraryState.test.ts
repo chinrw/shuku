@@ -28,6 +28,32 @@ function page(id: number, search: Promise<Response>) {
 	return load({ fetch, url: new URL(`http://shuku.local/?q=${id}`) } as Parameters<typeof load>[0]);
 }
 
+it('uses one search per page and only loads the shell and recent reads on entry', async () => {
+	const requests: string[] = [];
+	const fetch = async (path: string) => {
+		const route = path.split('?')[0];
+		requests.push(route);
+		switch (route) {
+			case '/api/categories': return Response.json({ categories: [], new_count: 0 });
+			case '/api/saved-tags': return Response.json({ tags: [] });
+			case '/api/info': return Response.json({ name: '书库' });
+			case '/api/recent': return Response.json({ items: [] });
+			case '/api/search': return Response.json({ items: [], total: 300 });
+			default: throw new Error(path);
+		}
+	};
+	const visit = (path: string) =>
+		load({ fetch, url: new URL(path, 'http://shuku.local') } as Parameters<typeof load>[0]);
+
+	// 新书数为零也是有效统计，不应再发一次全库筛选。
+	await expect(visit('/')).resolves.toMatchObject({ newCount: 0 });
+	expect(requests.filter((r) => r === '/api/search')).toHaveLength(1);
+	expect(requests.filter((r) => r === '/api/recent')).toHaveLength(1);
+	requests.length = 0;
+	await expect(visit('/?p=2')).resolves.toMatchObject({ page: 2, newCount: 0 });
+	expect(requests).toEqual(['/api/search']);
+});
+
 it('property: simultaneous loads cannot restore an older shell or saved tags', async () => {
 	await forAllAsync(
 		'library-response-order',
