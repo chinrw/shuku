@@ -84,16 +84,12 @@ self.addEventListener('fetch', (event) => {
 // 网页端自己的文件不含书库数据，留着。请求开始时记下代次，清掉之后才返回的旧请求不再写入。
 let generation = 0;
 let cleanedGeneration = 0;
-let opSeq = 0;
-// 只在 GET 尚未返回时记住交错的写入和删除，不让慢请求挡住其它读写。
-type ProgressSnapshot = { client_time: number; [key: string]: unknown };
-type RecordedProgress = { progress: ProgressSnapshot; manual: boolean; seq: number };
-type PendingRead = { url: string; startedSeq: number; gone?: boolean; progress?: RecordedProgress };
-const reads = new Set<PendingRead>();
+type ProgressSnapshot = { page: number; client_time: number };
+type RecordedProgress = { progress: ProgressSnapshot; manual: boolean };
+// GET 在发出时入队，PUT 在收到确认响应头时入队。只保留尚未写完缓存的操作。
+type Pending = { url: string; kind: 'read' | 'write'; stale?: 'progressOnly' | 'discard'; progress?: RecordedProgress };
+const pending = new Set<Pending>();
 const manualWrites = new Map<string, Promise<Response>>();
-/** 记录每本归档最近一次本地 `PUT /finished` 完成与最近一次写入缓存的 GET 发起序号。 */
-const manualDone = new Map<string, number>();
-const latestReadSeq = new Map<string, number>();
 /** 最近一次缓存清理的完成信号与在途清理任务；清理失败时保持 `cleanedGeneration < generation` 及持久化标记。 */
 let activePurge: Promise<void> | null = null;
 let forgetting: Promise<void> = Promise.resolve();
@@ -118,9 +114,9 @@ async function checkBootPurge(): Promise<boolean> {
 	if (bootChecked) return true;
 	if (bootCheck) return bootCheck;
 	const check = (async () => {
-		const pending = await hasPurgePending();
+		const needsPurge = await hasPurgePending();
 		bootChecked = true;
-		if (pending && cleanedGeneration >= generation) generation++;
+		if (needsPurge && cleanedGeneration >= generation) generation++;
 		return true;
 	})().catch((error) => {
 		console.warn('检查待清理离线缓存标记失败', error);
@@ -154,10 +150,8 @@ function runPurge(target: number): Promise<void> {
 
 function forget(): Promise<void> {
 	const target = ++generation;
-	reads.clear();
+	pending.clear();
 	manualWrites.clear();
-	manualDone.clear();
-	latestReadSeq.clear();
 	return runPurge(target);
 }
 
@@ -188,12 +182,18 @@ async function ensureClean(): Promise<boolean> {
  * 同一归档进度的新旧判定：翻页时间更新者胜；同时间戳下只有显式手动标记（`PUT /finished`，
  * 已按归档串行化）能覆盖，普通 `PUT /progress` 绝不覆盖同时间戳的手动标记或更新的详情。
  */
-function supersedes(candidate: RecordedProgress, current?: RecordedProgress): boolean {
+function supersedes(candidate: RecordedProgress, current?: ProgressSnapshot | null): boolean {
 	if (!current) return true;
-	if (candidate.progress.client_time !== current.progress.client_time) {
-		return candidate.progress.client_time > current.progress.client_time;
+	if (candidate.progress.client_time !== current.client_time) {
+		return candidate.progress.client_time > current.client_time;
 	}
 	return candidate.manual;
+}
+
+function applyProgress(archive: { page_count: number; progress: ProgressSnapshot | null }, change: RecordedProgress) {
+	if (change.progress.page >= archive.page_count || !supersedes(change, archive.progress)) return false;
+	archive.progress = change.progress;
+	return true;
 }
 
 // 写接口和控制台的请求不经过这里，它们收到 401 时由网页端发来消息（`#lib/auth.ts`）。
@@ -248,35 +248,26 @@ async function sendProgress(event: FetchEvent, detail: string, manual: boolean, 
 	const response = await fetch(event.request);
 	await forgetOnDenied(response, started);
 	if (started === generation && storable(response)) {
-		const completedSeq = ++opSeq;
-		if (manual) manualDone.set(detail, completedSeq);
-		// 仅对在本次写入完成之前就已发起（在途并发）的 GET 附加覆盖，完成后新发起的 GET 视为更新的服务端状态。
-		const pending = [...reads].filter((read) => read.url === detail && read.startedSeq < completedSeq);
+		const write: Pending = { url: detail, kind: 'write' };
+		pending.add(write);
+		const current = () => generation === started && cleanedGeneration >= generation && !write.stale;
 		const updated = response.clone().json().then(async ({ progress }) => {
-			if (!progress || !(await ensureClean())) return;
-			return api.update(detail, () => generation === started && cleanedGeneration >= generation, async (cached) => {
-				// 在写队列内解析完响应体后再核对缓存归档与 latestReadSeq：
-				// ① 0 页归档无合法页码，禁止写回非空进度；
-				// ② 若本条 PUT 完成后已有更新的鲜活 GET 落盘并将 progress 明确清空（null），旧 PUT 绝不可将其复活；
-				// ③ 若已有更新的鲜活 GET 落盘，慢到的旧手动标记不再享有同戳 manual 覆写权。
-				const lastRead = latestReadSeq.get(detail) ?? 0;
-				const archive = cached && (await cached.json());
-				if (archive && (archive.page_count === 0 || (lastRead > completedSeq && archive.progress == null))) {
-					return;
+			if (!progress || !(await ensureClean()) || !current()) return;
+			const change = { progress, manual };
+			// 只补发起在本次确认之前、可能尚未读到这笔写入的 GET。
+			for (const read of pending) {
+				if (read === write) break;
+				if (read.kind === 'read' && read.url === detail && supersedes(change, read.progress?.progress)) {
+					read.progress = change;
 				}
-				const effectiveManual = manual && lastRead <= completedSeq;
-				const incoming: RecordedProgress = { progress, manual: effectiveManual, seq: completedSeq };
-				const cachedState: RecordedProgress | undefined = archive?.progress
-					? { progress: archive.progress, manual: false, seq: 0 }
-					: undefined;
-				const useIncoming = supersedes(incoming, cachedState);
-				const confirmed = useIncoming ? incoming : cachedState!;
-				for (const read of pending) {
-					if (supersedes(confirmed, read.progress)) read.progress = confirmed;
-				}
-				if (archive && useIncoming) return Response.json({ ...archive, progress });
+			}
+			return api.update(detail, current, async (cached) => {
+				if (!cached) return;
+				const archive = await cached.json();
+				if (applyProgress(archive, change)) return Response.json(archive);
 			});
-		}).catch((error) => console.warn('未更新离线阅读位置', error));
+		}).catch((error) => console.warn('未更新离线阅读位置', error))
+			.finally(() => pending.delete(write));
 		event.waitUntil(updated);
 		if (manual) await updated;
 	}
@@ -301,13 +292,15 @@ async function shellFirst(request: Request): Promise<Response> {
 const storable = (response: Response) => response.status === 200 && response.type === 'basic';
 
 function store(event: FetchEvent, cache: BoundedCache, started: number, response: Response) {
-	if (!storable(response)) return;
+	if (started !== generation || !storable(response)) return;
 	const url = event.request.url;
+	// respondWith 会立即消费原响应，必须在异步检查之前分出缓存用的副本。
+	const copy = response.clone();
 	event.waitUntil(
 		ensureClean()
 			.then((clean) =>
 				clean
-					? cache.put(url, response.clone(), () => generation === started && cleanedGeneration >= generation)
+					? cache.put(url, copy, () => generation === started && cleanedGeneration >= generation)
 					: undefined
 			)
 			.catch((error) => console.warn('没能存进离线缓存', url, error))
@@ -328,62 +321,74 @@ async function cacheFirst(event: FetchEvent, cache: BoundedCache): Promise<Respo
 	return response;
 }
 
-async function saveApiRead(cache: BoundedCache, read: PendingRead, response: Response, started: number) {
-	if (started !== generation || !(await ensureClean())) return;
-	const current = () => generation === started && cleanedGeneration >= generation && !read.gone;
-	if (response.status === 404 || response.status === 410) {
-		for (const other of reads) if (other.url === read.url) other.gone = true;
-		manualDone.delete(read.url);
-		latestReadSeq.delete(read.url);
-		return cache.remove(read.url, () => generation === started && cleanedGeneration >= generation);
+// 发起顺序不代表服务端提交顺序。同址 200 只阻止先发的读回滚后发的读；
+// 404/410 优先于所有在途响应，观察到删除之后重新发起的 GET 才能重建缓存。
+function supersedePending(read: Pending, mode: 'delete' | 'replace' | 'merge') {
+	for (const other of pending) {
+		if (mode !== 'delete' && other === read) break;
+		if (other.url !== read.url) continue;
+		if (mode === 'merge' && other.kind === 'read') other.stale ??= 'progressOnly';
+		else other.stale = 'discard';
 	}
-	if (!storable(response) || read.gone) return;
-	if (!DETAIL.test(new URL(read.url).pathname)) return cache.put(read.url, response.clone(), current);
-	// 先读完网络响应，再进本地写队列；一份详情下载得慢不妨碍其它书。
-	const archive = await response.clone().json();
-	await cache.update(read.url, current, async (cached) => {
-		// 若已有晚于本请求发起的鲜活 GET 写入了最新详情，本条旧 GET 不可将其回滚。
-		const lastRead = latestReadSeq.get(read.url) ?? 0;
-		if (read.startedSeq < lastRead) return;
-		latestReadSeq.set(read.url, read.startedSeq);
-		const lastManual = manualDone.get(read.url);
-		if (lastManual !== undefined && read.startedSeq > lastManual) manualDone.delete(read.url);
-		if (archive.page_count === 0) {
-			archive.progress = null;
-			return Response.json(archive);
-		}
+}
 
-		const previous = cached && (await cached.json()).progress;
-		if (previous && (!archive.progress || previous.client_time > archive.progress.client_time))
-			archive.progress = previous;
-		const base: RecordedProgress | undefined = archive.progress
-			? { progress: archive.progress, manual: false, seq: 0 }
-			: undefined;
+async function saveApiRead(cache: BoundedCache, read: Pending, response: Response, started: number) {
+	if (started !== generation) return;
+	const sameSession = () => generation === started && cleanedGeneration >= generation;
+	if (response.status === 404 || response.status === 410) {
+		supersedePending(read, 'delete');
+		if (await ensureClean()) return cache.remove(read.url, sameSession);
+		return;
+	}
+	if (!storable(response) || read.stale === 'discard') return;
+	const copy = response.clone();
+	if (!(await ensureClean()) || !sameSession()) return;
+	// 在写队列里决定是否覆盖。已排在前面的操作仍能先写入其确认的进度。
+	const takeTurn = (mergeProgress = false) => {
+		if (!sameSession()) return false;
+		if (read.stale) return mergeProgress && read.stale === 'progressOnly';
+		supersedePending(read, mergeProgress ? 'merge' : 'replace');
+		return true;
+	};
+	if (!DETAIL.test(new URL(read.url).pathname)) return cache.put(read.url, copy, takeTurn);
+	const archive = await copy.json();
+	// 即使没见过中途重扫为 0 页，也不能从旧缓存补回已清空的进度。
+	const canMerge = archive.page_count !== 0 && archive.progress != null;
+	if (archive.page_count === 0) archive.progress = null;
+	else if (read.progress) applyProgress(archive, read.progress);
+	if (!canMerge) return cache.put(read.url, Response.json(archive), takeTurn);
+	return cache.update(read.url, () => takeTurn(true), async (cached) => {
+		const previous = cached && (await cached.json());
+		// 先发的请求可能读到更大的 client_time。仅在内容版本相同且两边进度都非空时取较新的位置，
+		// 其余字段始终取后发 GET，旧请求不能撤销同时间戳的新标记。
+		const target = read.stale ? previous : archive;
+		const source = read.stale ? archive : previous;
 		if (
-			read.progress &&
-			(!read.progress.manual || read.startedSeq < read.progress.seq) &&
-			supersedes(read.progress, base)
+			target?.progress && source?.progress &&
+			target.cover_url === source.cover_url &&
+			target.page_count === source.page_count &&
+			applyProgress(target, { progress: source.progress, manual: false })
 		) {
-			archive.progress = read.progress.progress;
+			return Response.json(target);
 		}
-		return Response.json(archive);
+		if (!read.stale) return Response.json(archive);
 	});
 }
 
 /** JSON 先走网络，只在连不上时用上次的结果；服务端返回错误时照常返回错误。 */
 async function networkFirst(event: FetchEvent, cache: BoundedCache): Promise<Response> {
 	const started = generation;
-	const read: PendingRead = { url: event.request.url, startedSeq: ++opSeq };
-	reads.add(read);
+	const read: Pending = { url: event.request.url, kind: 'read' };
+	pending.add(read);
 	try {
 		const response = await fetch(event.request);
 		await forgetOnDenied(response, started);
 		event.waitUntil(saveApiRead(cache, read, response, started)
 			.catch((error) => console.warn('未更新离线缓存', read.url, error))
-			.finally(() => reads.delete(read)));
+			.finally(() => pending.delete(read)));
 		return response;
 	} catch (error) {
-		reads.delete(read);
+		pending.delete(read);
 		if (started !== generation || !(await ensureClean())) throw error;
 		const cached = await cache.matchAfterWrites(read.url);
 		if (cached && started === generation && cleanedGeneration >= generation) {

@@ -39,7 +39,8 @@ async function setup(stores = new Map<string, Map<string, Response>>()) {
 			const entries = getStore(name);
 			return {
 				keys: async () => [...entries.keys()].map((url) => new Request(url)),
-				put: async (url: string, response: Response) => {
+				put: async (key: string | Request, response: Response) => {
+					const url = typeof key === 'string' ? key : key.url;
 					await hooks.onPut?.(name, url);
 					entries.delete(url);
 					entries.set(url, response);
@@ -93,6 +94,91 @@ async function setup(stores = new Map<string, Map<string, Response>>()) {
 	}
 	return { dispatch, request, network, detail, stores, hooks, sendForget };
 }
+
+it('caches both cold and warm responses even when respondWith consumes the body immediately', async () => {
+	const { dispatch, request, network, detail } = await setup();
+	for (const suffix of ['', '/pages', '/pages/0?v=a', '/thumbnail?v=a']) {
+		const url = detail + suffix;
+		const body = { id: 7, page_count: 1, progress: null, url };
+		network.mockResolvedValueOnce(basic(body));
+		const live = dispatch(url)!;
+		// 浏览器不会等 waitUntil 完成才接手网络响应流。
+		expect(await (await live.response).json()).toEqual(body);
+		await live.settled;
+		expect(await (await request(url))!.json()).toEqual(body);
+	}
+});
+
+it('property: overlapping GETs cannot roll back a page list; 404/410 wins until a new read starts', async () => {
+	await forAllAsync(
+		'sw-get-order',
+		(rng) => ({
+			order: rng.shuffle([0, 1, 2]),
+			gone: rng.pick([-1, -1, 0, 1, 2]),
+			status: rng.pick([404, 410]),
+			suffix: rng.pick(['/pages', '', '/similar'])
+		}),
+		async ({ order, gone, status, suffix }) => {
+			const { request, network, detail } = await setup();
+			const url = detail + suffix;
+			const gates = order.map(() => Promise.withResolvers<Response>());
+			const reads = gates.map(({ promise }) => {
+				network.mockReturnValueOnce(promise);
+				return request(url);
+			});
+			for (const i of order) {
+				gates[i].resolve(i === gone ? new Response(null, { status }) : basic({ version: i }));
+				await reads[i];
+			}
+			if (gone === -1) {
+				expect(await (await request(url))!.json()).toEqual({ version: 2 });
+			} else {
+				await expect(request(url)).rejects.toThrow('offline');
+				network.mockResolvedValueOnce(basic({ version: 3 }));
+				await request(url);
+				expect(await (await request(url))!.json()).toEqual({ version: 3 });
+			}
+		},
+		{ runs: 40 }
+	);
+});
+
+it.each([false, true])('keeps the newer same-version position when overlapping GETs settle in reverse: %s', async (reverse) => {
+	const { request, network, detail } = await setup();
+	const latest = { page: 6, client_time: 200, finished: false };
+	const earlier = { page: 2, client_time: 100, finished: false };
+	const book = { id: 7, page_count: 10, cover_url: '/cover?v=a', title: '新标题', progress: earlier };
+	const gates = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()];
+	const reads = gates.map((gate) => {
+		network.mockReturnValueOnce(gate.promise);
+		return request(detail);
+	});
+	for (const i of reverse ? [1, 0] : [0, 1]) {
+		gates[i].resolve(basic(i === 0 ? { ...book, title: '旧标题', progress: latest } : book));
+		await reads[i];
+	}
+	expect(await (await request(detail))!.json()).toEqual({ ...book, progress: latest });
+	const changed = { ...book, cover_url: '/cover?v=b' };
+	network.mockResolvedValueOnce(basic(changed));
+	await request(detail);
+	expect(await (await request(detail))!.json()).toEqual(changed);
+});
+
+it('clearing progress breaks ties with all previously outstanding reads, even after reading again', async () => {
+	const { request, network, detail } = await setup();
+	const slow = Promise.withResolvers<Response>();
+	network.mockReturnValueOnce(slow.promise);
+	const old = request(detail);
+	const book = { id: 7, page_count: 10, cover_url: '/cover?v=a' };
+	network.mockResolvedValueOnce(basic({ ...book, progress: null }));
+	await request(detail);
+	const restarted = { page: 1, client_time: 100, finished: false };
+	network.mockResolvedValueOnce(basic({ progress: restarted }));
+	await request(detail + '/progress', 'PUT');
+	slow.resolve(basic({ ...book, progress: { page: 8, client_time: 200, finished: false } }));
+	await old;
+	expect((await (await request(detail))!.json()).progress).toEqual(restarted);
+});
 
 it('reopens at the confirmed position offline and never resurrects a deleted detail or substitutes HTML for a download', async () => {
 	const { request, network, detail } = await setup();
@@ -326,7 +412,7 @@ it('P1#3: slow PUT /finished response body never overwrites a fresher GET that a
 	};
 	network.mockResolvedValueOnce(delayedBodyRes);
 	const slowManual = dispatch(detail + '/finished', 'PUT')!;
-	// 等 fetch 返回响应头并登记 completedSeq，但响应体仍阻塞在 bodyGate。
+	// 等 fetch 返回响应头并登记写入，但响应体仍阻塞在 bodyGate。
 	await Promise.resolve();
 	await Promise.resolve();
 
@@ -492,6 +578,22 @@ it('R3-P1#3: delayed PUT /finished never restores old page onto a 0-page rescann
 	slowB.gate.resolve();
 	await putB.settled;
 	expect(await (await request(detail2))!.json()).toEqual({ id: 8, page_count: 10, progress: null });
+
+	// 场景 C：客户端没看到中途的 0 页重扫，新详情已恢复 3 页，但旧页码已无效。
+	const detail3 = worker.location.origin + '/api/archives/9';
+	const old = { page: 8, client_time: 3000, finished: false };
+	network.mockResolvedValueOnce(basic({ id: 9, page_count: 10, progress: old }));
+	await request(detail3);
+	const delayed = Promise.withResolvers<Response>();
+	network.mockReturnValueOnce(delayed.promise);
+	const putC = request(detail3 + '/progress', 'PUT');
+	const fresh = { id: 9, page_count: 3, progress: null };
+	network.mockResolvedValueOnce(basic(fresh));
+	await request(detail3);
+	expect(await (await request(detail3))!.json()).toEqual(fresh);
+	delayed.resolve(basic({ accepted: true, progress: old }));
+	await putC;
+	expect(await (await request(detail3))!.json()).toEqual(fresh);
 });
 
 it('property: truly concurrent out-of-order interleavings preserve SW-2 purge, SW-3/P1#7 monotonicity, and SW-5 no-resurrection', async () => {

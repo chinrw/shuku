@@ -5,6 +5,7 @@ import { BoundedCache } from './bounded';
 /** 只实现 BoundedCache 用到的部分，按存入顺序保存，和 Cache Storage 一样。 */
 class FakeCache {
 	entries = new Map<string, Response>();
+	requests = new Map<string, Request>();
 	keysCalls = 0;
 	matchCalls = 0;
 	peakBytes = 0;
@@ -17,7 +18,9 @@ class FakeCache {
 		return sum;
 	}
 
-	async put(url: string, response: Response) {
+	async put(key: string | Request, response: Response) {
+		const request = typeof key === 'string' ? new Request(key) : key;
+		const url = request.url;
 		const incoming = Number(response.headers.get('content-length')) || 0;
 		const existing = Number(this.entries.get(url)?.headers.get('content-length')) || 0;
 		const projected = this.totalBytes() - existing + incoming;
@@ -26,6 +29,7 @@ class FakeCache {
 		}
 		this.entries.delete(url);
 		this.entries.set(url, response);
+		this.requests.set(url, request);
 		this.peakBytes = Math.max(this.peakBytes, this.totalBytes());
 	}
 	async match(key: string | Request) {
@@ -34,10 +38,12 @@ class FakeCache {
 	}
 	async keys() {
 		this.keysCalls++;
-		return [...this.entries.keys()].map((url) => new Request(url));
+		return [...this.entries.keys()].map((url) => this.requests.get(url)!);
 	}
 	async delete(key: Request | string) {
-		return this.entries.delete(typeof key === 'string' ? key : key.url);
+		const url = typeof key === 'string' ? key : key.url;
+		this.requests.delete(url);
+		return this.entries.delete(url);
 	}
 }
 
@@ -56,8 +62,8 @@ function setup(budget: number) {
 			return true;
 		}
 	};
-	const cache = new BoundedCache('pages', async () => budget, storage);
-	return { fake: () => fake, cache };
+	const restart = (limit = budget) => new BoundedCache('pages', async () => limit, storage);
+	return { fake: () => fake, cache: restart(), restart };
 }
 
 describe('BoundedCache', () => {
@@ -135,6 +141,84 @@ describe('BoundedCache', () => {
 		expect(fake.entries.size).toBe(5);
 		await cache.put(url(5), image(20));
 		expect(fake.entries.size).toBe(4);
+	});
+
+	it('rebuilds byte counts from cache keys, falling back for legacy entries and colliding Vary', async () => {
+		const { fake, cache, restart } = setup(100);
+		const compressed = image(20);
+		compressed.headers.set('content-encoding', 'gzip');
+		compressed.headers.set('content-length', '4');
+		await cache.put(url(0), compressed);
+		await cache.put(url(1), image(20, false));
+		const variant = image(20);
+		variant.headers.set('vary', 'Accept-Encoding, X-Shuku-Cache-Bytes');
+		await cache.put(url(2), variant);
+		await fake().put(url(3), image(20));
+		expect(fake().requests.get(url(2))!.headers.has('x-shuku-cache-bytes')).toBe(false);
+		const cold = restart();
+		await cold.put(url(4), image(20));
+		expect(fake().matchCalls).toBe(2);
+		await cold.put(url(5), image(20));
+		expect([...fake().entries.keys()]).toEqual([url(2), url(3), url(4), url(5)]);
+		// 即便新响应不再带 Vary，替换时仍须匹配旧响应。
+		await cold.put(url(2), image(5));
+		expect(fake().requests.get(url(2))!.headers.has('x-shuku-cache-bytes')).toBe(false);
+		const uncacheable = image(2);
+		uncacheable.headers.set('vary', '*');
+		await cold.put(url(2), uncacheable);
+		expect(await cold.match(url(2))).toBeUndefined();
+	});
+
+	it('enforces a smaller post-restart budget on existing entries, including the single-entry cap', async () => {
+		const { fake, cache, restart } = setup(100);
+		for (let n = 0; n < 3; n++) await cache.put(url(n), image(20));
+		await cache.put(url(3), image(8));
+		await restart(40).put(url(4), image(5));
+		expect([...fake().entries.keys()]).toEqual([url(3), url(4)]);
+		await restart(0).put(url(5), image(1));
+		expect(fake().entries.size).toBe(0);
+	});
+
+	it('only makes necessary room before put succeeds, not the extra 10% trim', async () => {
+		const { fake, cache } = setup(100);
+		for (let i = 0; i < 10; i++) await cache.put(url(i), image(10));
+		fake().put = async () => { throw new Error('disk error'); };
+		await expect(cache.put(url(10), image(8))).rejects.toThrow('disk error');
+		expect(fake().totalBytes()).toBe(90);
+	});
+
+	it('property: pre-trim and failed quota retries share one cap; successful trim retains FIFO', async () => {
+		await forAllAsync(
+			'full-cache',
+			(rng) => {
+				const entries: number[] = [];
+				for (let left = 100; left > 0;) {
+					const size = rng.int(1, Math.min(left, 25));
+					entries.push(size);
+					left -= size;
+				}
+				return { entries, incoming: rng.int(1, 25) };
+			},
+			async ({ entries, incoming }) => {
+				for (const full of [false, true]) {
+					const { fake, cache } = setup(100);
+					for (const [i, bytes] of entries.entries()) await cache.put(url(i), image(bytes));
+					if (full) fake().hardCap = 0;
+					const put = cache.put(url(entries.length), image(incoming));
+					if (full) {
+						await expect(put).rejects.toMatchObject({ name: 'QuotaExceededError' });
+						expect(100 - fake().totalBytes()).toBeLessThanOrEqual(Math.max(incoming * 2, 25));
+					} else {
+						await put;
+						let first = 0;
+						let total = 100 + incoming;
+						while (total > 90) total -= entries[first++];
+						expect([...fake().entries.keys()]).toEqual([...entries, incoming].map((_, i) => url(i)).slice(first));
+						expect(fake().peakBytes).toBeLessThanOrEqual(100);
+					}
+				}
+			}
+		);
 	});
 
 	it('SW-1 & P1#3/#4: pre-trims, deletes stale oversized entry, accounts decoded gzip bytes, and caps QuotaExceededError eviction', async () => {
@@ -222,7 +306,7 @@ describe('BoundedCache', () => {
 		await fake.put(url(0), image(20));
 		const gate = Promise.withResolvers<void>();
 		const origPut = fake.put.bind(fake);
-		fake.put = async (u: string, r: Response) => {
+		fake.put = async (u, r) => {
 			await gate.promise;
 			return origPut(u, r);
 		};
