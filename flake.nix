@@ -28,6 +28,8 @@
         nixos-module = import ./nix/test.nix { inherit self pkgs; };
         reading = pkgs.runCommand "shuku-reading" {
           nativeBuildInputs = [ pkgs.nodejs self.packages.${pkgs.stdenv.hostPlatform.system}.shuku ];
+          # 构建沙箱没有宿主机的字体配置，Chromium 绘制书库首页时需要中文字体。
+          FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.noto-fonts-cjk-sans ]; };
           PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.selectBrowsers {
             withChromium = false;
             withFirefox = false;
