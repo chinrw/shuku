@@ -189,9 +189,13 @@ export function series(fetch: Fetch, id: number): Promise<Series> {
 	return request(fetch, `/api/series/${id}`);
 }
 
-/** 书库页的分类按钮，置顶的在前。 */
+/** 书库页的分类和全库新书数。旧服务器和旧离线缓存只有分类。 */
+export function categorySummary(fetch: Fetch) {
+	return request<{ categories: Category[]; new_count?: number }>(fetch, '/api/categories');
+}
+
 export async function categories(fetch: Fetch): Promise<Category[]> {
-	return (await request<{ categories: Category[] }>(fetch, '/api/categories')).categories;
+	return (await categorySummary(fetch)).categories;
 }
 
 /** 新建分类，`search` 为空是静态分类。 */
