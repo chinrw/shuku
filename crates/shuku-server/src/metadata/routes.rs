@@ -49,7 +49,7 @@ impl App {
         provider: Provider,
         found: Option<Metadata>,
     ) -> Result<Metadata> {
-        let applied = self.write(|writer| {
+        self.write_metadata(|writer, settings| {
             let candidate = writer
                 .take_metadata_candidate(id, provider.as_str())?
                 .ok_or_else(Error::not_found)?;
@@ -57,10 +57,9 @@ impl App {
                 Some(found) => found,
                 None => parse_found(&candidate.found)?,
             };
-            apply_in(writer, id, metadata)
-        })?;
-        self.listing_changed();
-        Ok(applied)
+            let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
+            apply_in(writer, settings, &archive, metadata)
+        })
     }
 }
 
@@ -273,11 +272,10 @@ async fn add_to_queue(
             app.write(|writer| {
                 let (mut queued, mut missing) = (Vec::new(), Vec::new());
                 for id in body.ids {
-                    if writer.archive(id)?.is_none() {
-                        missing.push(id);
-                    } else {
-                        writer.queue_metadata(id, provider.as_str())?;
+                    if writer.request_metadata(id, provider.as_str())? {
                         queued.push(id);
+                    } else {
+                        missing.push(id);
                     }
                 }
                 Ok((queued, missing))

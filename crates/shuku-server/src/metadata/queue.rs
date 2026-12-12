@@ -1,7 +1,7 @@
 //! 在线来源的后台队列。每个来源一条队列、一个后台任务、各自限速。
 
 use super::Provider;
-use crate::{App, Error, now_ms};
+use crate::{App, Error, Result, now_ms};
 use std::{sync::atomic::Ordering, time::Duration};
 
 const RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -66,6 +66,34 @@ impl App {
         }
     }
 
+    // 审核设置、队列版本和归档身份必须属于同一写事务。
+    pub(super) fn finish_metadata_job(
+        &self,
+        provider: Provider,
+        id: i64,
+        version: i64,
+        found: shuku_metadata::Metadata,
+    ) -> Result<bool> {
+        let name = provider.as_str();
+        self.write_metadata(|writer, settings| {
+            let Some(manual) = writer.take_metadata_job(id, name, version)? else {
+                return Ok((false, false));
+            };
+            let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
+            // v17 可能已把副本的自动任务转给 LRR 主书。无法确认来源的结果只放候选。
+            if settings.review(provider) || (!manual && archive.metadata.lrr_id.is_some()) {
+                let json =
+                    serde_json::to_string(&found).map_err(|e| Error::Write(e.to_string()))?;
+                super::edit_from(found, false, false).validate()?;
+                writer.save_metadata_candidate(id, name, &json, now_ms())?;
+                Ok((true, false))
+            } else {
+                let (_, changed) = super::apply_in(writer, settings, &archive, found)?;
+                Ok((true, changed))
+            }
+        })
+    }
+
     async fn process_queued(&self, provider: Provider, id: i64, version: i64) {
         let generation = self.queue_status(provider, |s| {
             s.current = Some(id);
@@ -74,35 +102,8 @@ impl App {
         let name = provider.as_str();
         let result = match self.run_network(provider, id, None).await {
             Ok(found) => {
-                // 在同一个 SQLite 写事务内读取已提交的 review 设置并按 `(id, provider, version)` 原子条件出队落盘，
-                // 避免开启审核后在途任务绕过候选直改归档，也防止清空再入队时旧任务消费新条目。
-                self.blocking(move |app| {
-                    let (dequeued, applied) = app.write(|writer| {
-                        if !writer.dequeue_metadata_version(id, name, version)? {
-                            return Ok((false, false));
-                        }
-                        let review = writer
-                            .setting::<super::Settings>(super::SETTING_KEY)?
-                            .unwrap_or_default()
-                            .review(provider);
-                        if review {
-                            super::edit_from(found.clone(), false, false).validate()?;
-                            let json = serde_json::to_string(&found)
-                                .map_err(|e| Error::Write(e.to_string()))?;
-                            writer.archive(id)?.ok_or_else(Error::not_found)?;
-                            writer.save_metadata_candidate(id, name, &json, now_ms())?;
-                            Ok((true, false))
-                        } else {
-                            super::apply_in(writer, id, found)?;
-                            Ok((true, true))
-                        }
-                    })?;
-                    if applied {
-                        app.listing_changed();
-                    }
-                    Ok(dequeued)
-                })
-                .await
+                self.blocking(move |app| app.finish_metadata_job(provider, id, version, found))
+                    .await
             }
             Err(error) => Err(error),
         };

@@ -145,6 +145,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    // 读本次写事务可见的设置，避免持写锁时再拿 metadata.settings。
+    fn committed(writer: &shuku_store::Writer<'_>) -> Result<Self> {
+        Ok(writer.setting(SETTING_KEY)?.unwrap_or_default())
+    }
+
     fn auto(&self, provider: Provider) -> bool {
         match provider {
             Provider::Filename => self.filename.auto,
@@ -183,7 +188,6 @@ impl MetadataState {
 pub(crate) struct ScanPlugins {
     filename: Option<FilenameParser>,
     comicinfo: bool,
-    replace_title: bool,
     queued: Vec<Provider>,
 }
 
@@ -223,25 +227,31 @@ impl ScanPlugins {
             .flatten()
     }
 
+    pub(crate) fn replace_title(&self, writer: &shuku_store::Writer<'_>) -> Result<bool> {
+        Ok((self.filename.is_some() || self.comicinfo)
+            && Settings::committed(writer)?.replace_title)
+    }
+
     pub(crate) fn edit_for_new(
         &self,
         relative: &str,
         name: &str,
         comicinfo: Option<Metadata>,
+        replace_title: bool,
     ) -> Option<ArchiveEdit> {
-        let mut metadata = Metadata::default();
-        if let Some(p) = &self.filename
-            && let Some(parsed) = p.parse(name)
-        {
-            metadata.merge(parsed);
-        }
-        if let Some(c) = comicinfo {
-            metadata.merge(c);
-        }
+        let parsed = self.filename.as_ref().and_then(|p| p.parse(name));
+        let metadata = match (parsed, comicinfo) {
+            (Some(mut parsed), Some(info)) => {
+                parsed.merge(info);
+                parsed
+            }
+            (parsed, info) => parsed.or(info)?,
+        };
+        let metadata = proposal(metadata, replace_title);
         if metadata.is_empty() {
             return None;
         }
-        let edit = edit_from(proposal(metadata, self.replace_title), false, false);
+        let edit = edit_from(metadata, false, false);
         edit.validate()
             .inspect_err(|e| tracing::warn!(path = relative, error = %e, "文件名或 ComicInfo 的元数据无效，没有写入"))
             .ok()
@@ -267,7 +277,6 @@ impl App {
                 .then(|| FilenameParser::new(&s.filename.options))
                 .transpose()?,
             comicinfo: s.comicinfo.auto,
-            replace_title: s.replace_title,
             queued: Provider::NETWORK
                 .into_iter()
                 .filter(|p| s.auto(*p))
@@ -297,13 +306,29 @@ impl App {
 
     fn preview_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
         let archive = crate::api::require_archive(&*self.reader()?, id)?;
-        Ok(applied(&changes_for(&archive, metadata)?))
+        Ok(applied(changes_for(&archive, metadata)?))
     }
 
     fn apply_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
-        let applied = self.write(|w| apply_in(w, id, metadata))?;
-        self.listing_changed();
-        Ok(applied)
+        self.write_metadata(|w, settings| {
+            let archive = w.archive(id)?.ok_or_else(Error::not_found)?;
+            apply_in(w, settings, &archive, metadata)
+        })
+    }
+
+    // 只有列表字段发生变化才重建书库；候选、队列和简介都不在搜索快照中。
+    fn write_metadata<T>(
+        &self,
+        work: impl FnOnce(&mut shuku_store::Writer<'_>, &Settings) -> Result<(T, bool)>,
+    ) -> Result<T> {
+        let (value, changed) = self.write(|writer| {
+            let settings = Settings::committed(writer)?;
+            work(writer, &settings)
+        })?;
+        if changed {
+            self.listing_changed();
+        }
+        Ok(value)
     }
 
     fn save_metadata_settings(&self, patch: &Value) -> Result<Arc<Settings>> {
@@ -362,20 +387,24 @@ impl App {
 
 fn apply_in(
     writer: &mut shuku_store::Writer<'_>,
-    id: i64,
+    settings: &Settings,
+    archive: &shuku_store::Archive,
     mut metadata: Metadata,
-) -> Result<Metadata> {
-    let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
-    // 在写事务内直接读 setting 表确认 `replace_title`，避免持有写锁时再拿 `metadata.settings`（INV-V1/M3）。
-    if !writer
-        .setting::<Settings>(SETTING_KEY)?
-        .is_none_or(|s| s.replace_title)
-    {
+) -> Result<(Metadata, bool)> {
+    if !settings.replace_title {
         metadata.title = None;
     }
-    let edit = changes_for(&archive, metadata)?;
-    edit.apply(writer, id)?;
-    Ok(applied(&edit))
+    let edit = changes_for(archive, metadata)?;
+    let changed = edit
+        .title
+        .as_ref()
+        .is_some_and(|t| t != &archive.metadata.title)
+        || edit.source_url.is_some()
+        || matches!(&edit.tags, TagEdit::Merge { add, .. } if !add.is_empty());
+    if changed || edit.summary.is_some() {
+        edit.apply(writer, archive.id)?;
+    }
+    Ok((applied(edit), changed))
 }
 
 /// 按书眼下的资料取差集：空串/空白来源视为缺失；先对标签去重再做数量和格式校验。
@@ -387,7 +416,9 @@ fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<Arc
         .is_some_and(|u| !u.trim().is_empty());
     let has_summary = !archive.metadata.summary.trim().is_empty();
     let mut edit = edit_from(metadata, has_source, has_summary);
-    if let TagEdit::Merge { add, .. } = &mut edit.tags {
+    if let TagEdit::Merge { add, .. } = &mut edit.tags
+        && !add.is_empty()
+    {
         let mut seen: HashSet<_> = archive
             .tags
             .iter()
@@ -498,15 +529,15 @@ fn edit_from(metadata: Metadata, has_source: bool, has_summary: bool) -> Archive
     }
 }
 
-fn applied(edit: &ArchiveEdit) -> Metadata {
+fn applied(edit: ArchiveEdit) -> Metadata {
     Metadata {
-        title: edit.title.clone(),
-        summary: edit.summary.clone(),
-        tags: match &edit.tags {
-            TagEdit::Merge { add, .. } => add.clone(),
+        title: edit.title,
+        summary: edit.summary,
+        tags: match edit.tags {
+            TagEdit::Merge { add, .. } => add,
             _ => Vec::new(),
         },
-        source_url: edit.source_url.clone().flatten(),
+        source_url: edit.source_url.flatten(),
         volume: None,
     }
 }
@@ -582,6 +613,146 @@ fn metadata_json(m: &Metadata) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Write, sync::atomic::Ordering};
+
+    async fn test_library() -> (tempfile::TempDir, App) {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        fs::create_dir(&config.content_dir).unwrap();
+        (root, App::open(config).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn scan_rechecks_replace_title_at_each_batch() {
+        for initial in [true, false] {
+            let (_root, app) = test_library().await;
+            let dir = &app.0.config.content_dir;
+            let empty = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let bytes = empty.finish().unwrap().into_inner();
+            for n in 0..64 {
+                fs::write(dir.join(format!("{n:02}.cbz")), &bytes).unwrap();
+            }
+            fs::write(dir.join("[Artist] Title.cbz"), &bytes).unwrap();
+            let mut zip = zip::ZipWriter::new(fs::File::create(dir.join("book.cbz")).unwrap());
+            zip.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"<ComicInfo><Title>XML</Title><Genre>Magic</Genre></ComicInfo>")
+                .unwrap();
+            zip.finish().unwrap();
+            app.save_metadata_settings(&json!({
+                "filename":{"auto":true}, "comicinfo":{"auto":true}, "replace_title":initial
+            }))
+            .unwrap();
+            let weak = Arc::downgrade(&app.0);
+            let mut first = true;
+            *app.0.scan_batch_hook.lock().unwrap() = Some(Box::new(move || {
+                if first {
+                    first = false;
+                    App(weak.upgrade().unwrap())
+                        .save_metadata_settings(&json!({"replace_title":!initial}))
+                        .unwrap();
+                }
+            }));
+            assert_eq!(app.scan().await.unwrap().added, 66);
+            let reader = app.reader().unwrap();
+            for (stem, title, tag) in [
+                ("[Artist] Title", "Title", "Artist"),
+                ("book", "XML", "Magic"),
+            ] {
+                let id = reader
+                    .find_by_path(&format!("{stem}.cbz"))
+                    .unwrap()
+                    .unwrap();
+                let book = reader.archive(id).unwrap().unwrap();
+                assert_eq!(book.metadata.title, if initial { stem } else { title });
+                assert_eq!(book.tags[0].value, tag);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_lrr_jobs_cannot_replace_titles_without_an_explicit_request() {
+        let (_root, app) = test_library().await;
+        let path = app.0.config.data_dir.join("shuku.sqlite");
+        // 模拟升级前就已排在 LRR 主书上的任务，无法区分用户手动请求和副本转移。
+        shuku_store::open_connection(path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,lrr_id)
+                 VALUES(1,'a.cbz','LRR','',1,1,'q',1,1,0,'book');
+                 INSERT INTO metadata_queue(archive_id,provider) VALUES(1,'ehentai');",
+            )
+            .unwrap();
+        let provider = Provider::Ehentai;
+        let found = || Metadata {
+            title: Some("新标题".into()),
+            ..Default::default()
+        };
+        assert!(app.finish_metadata_job(provider, 1, 0, found()).unwrap());
+        let reader = app.reader().unwrap();
+        let title = || reader.archive(1).unwrap().unwrap().metadata.title;
+        assert_eq!(title(), "LRR");
+        assert!(reader.metadata_candidate(1, "ehentai").unwrap().is_some());
+
+        app.write(|w| Ok(w.request_metadata(1, "ehentai")?))
+            .unwrap();
+        let (_, version) = reader
+            .next_queued_metadata_entry("ehentai")
+            .unwrap()
+            .unwrap();
+        assert!(!app.finish_metadata_job(provider, 1, 0, found()).unwrap());
+        assert!(
+            app.finish_metadata_job(provider, 1, version, found())
+                .unwrap()
+        );
+        assert_eq!(title(), "新标题");
+    }
+
+    #[tokio::test]
+    async fn only_changes_to_listing_fields_invalidate_the_index() {
+        let (_root, app) = test_library().await;
+        let dir = app.0.config.content_dir.join("[Artist] Title");
+        fs::create_dir(&dir).unwrap();
+        image::RgbImage::new(4, 6).save(dir.join("1.png")).unwrap();
+        app.scan().await.unwrap();
+        let id = app
+            .reader()
+            .unwrap()
+            .find_by_path("[Artist] Title")
+            .unwrap()
+            .unwrap();
+        let changed = || app.0.listing_changed.load(Ordering::Acquire);
+        let run = || {
+            app.apply_found(id, app.run_local(id, Provider::Filename).unwrap())
+                .unwrap()
+        };
+        assert_eq!(run().tags.len(), 1);
+        assert!(changed());
+        app.refresh().await.unwrap();
+        assert!(run().tags.is_empty());
+        assert!(!changed());
+        let summary = Metadata {
+            summary: Some("简介".into()),
+            ..Metadata::default()
+        };
+        app.apply_found(id, summary).unwrap();
+        assert_eq!(
+            app.reader()
+                .unwrap()
+                .archive(id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .summary,
+            "简介"
+        );
+        assert!(!changed());
+    }
 
     #[test]
     fn unknown_setting_keys_are_rejected_and_objects_merge() {
