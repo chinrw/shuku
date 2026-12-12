@@ -6,12 +6,21 @@ export function originalDimensions(file: PageDimensions, display: PageDimensions
 	return rotated ? { width: file.height, height: file.width } : file;
 }
 
+const wide = (page: PageDimensions) => page.width > page.height;
+
+/** 双页分组只关心横竖；缩图取整改变了长宽比时，沿用原分组和预取队列。 */
+export function withPageOrientation(pages: PageDimensions[], index: number, size: PageDimensions) {
+	if (wide(pages[index]) === wide(size)) return pages;
+	const next = pages.slice();
+	next[index] = size;
+	return next;
+}
+
 /**
  * 双页模式下每一屏显示的页码。封面单独一屏；宽大于高的页面本身就是跨页图，
  * 也单独一屏；其余相邻两页成对。
  */
 export function buildSpreads(pages: PageDimensions[]): number[][] {
-	const wide = (page: PageDimensions) => page.width > page.height;
 	const spreads: number[][] = [];
 	let index = 0;
 	while (index < pages.length) {

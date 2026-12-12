@@ -139,7 +139,37 @@ describe('ProgressReporter', () => {
 		expect(send.mock.lastCall?.[1]).toEqual({ page: 6, client_time: 6100 });
 	});
 
-	it('property: arbitrary turn/clock-jump/flush/mark/failure interleavings satisfy strict monotonicity and accepted semantics', async () => {
+	it('only an accepted report containing the latest last-page visit clears it, under arbitrary reply order', async () => {
+		await forAllAsync(
+			'progress-out-of-order',
+			(rng) => {
+				const reports = rng.array(2, 12, (r) => ({ page: r.pick([8, 9]), accepted: r.bool() }));
+				return { reports, replies: rng.shuffle(reports.map((_, index) => index)) };
+			},
+			async ({ reports, replies }) => {
+				const gates = reports.map(() => Promise.withResolvers<{ accepted: boolean }>());
+				const send = vi.fn().mockResolvedValue({ accepted: true });
+				for (const gate of gates) send.mockReturnValueOnce(gate.promise);
+				const reporter = new ProgressReporter(7, 9, onError, send);
+				// 先发出全部请求，再把响应按随机顺序交给上报器。
+				const inFlight = reports.map(({ page }, index) => {
+					reporter.turn(page, 1000 + index);
+					return reporter.flush();
+				});
+				for (const index of replies) {
+					gates[index].resolve({ accepted: reports[index].accepted });
+					await inFlight[index];
+				}
+				const lastVisit = reports.findLastIndex(({ page }) => page === 9);
+				const pending = lastVisit >= 0 && !reports.slice(lastVisit).some(({ accepted }) => accepted);
+				reporter.turn(8, 2000);
+				await reporter.flush();
+				expect(send.mock.lastCall?.[1].last_page_time).toBe(pending ? 1000 + lastVisit : undefined);
+			}
+		);
+	});
+
+	it('property: arbitrary turn/clock-jump/flush/mark/failure sequences satisfy strict monotonicity and accepted semantics', async () => {
 		class OfflineError extends Error {}
 		type Step =
 			| { kind: 'turn'; page: number; now: number }

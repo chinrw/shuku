@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { forAll, shrinkArray } from './prop.test-util';
-import { buildSpreads, originalDimensions, pageHalf, turnPage } from './spreads';
+import { buildSpreads, originalDimensions, pageHalf, turnPage, withPageOrientation } from './spreads';
 
 const tall = { width: 1200, height: 1700 };
 const wide = { width: 2400, height: 1700 };
@@ -26,6 +26,35 @@ describe('buildSpreads', () => {
 
 	it('handles books with no pages', () => {
 		expect(buildSpreads([])).toEqual([]);
+	});
+
+	it('keeps the same layout for rounded variants but regroups when the browser rotates a page', () => {
+		const files = [tall, { width: 2500, height: 3400 }, tall];
+		expect(withPageOrientation(files, 1, { width: 1440, height: 1958 })).toBe(files);
+		const rotated = withPageOrientation(files, 1, wide);
+		expect(buildSpreads(rotated)).toEqual([[0], [1], [2]]);
+		expect(buildSpreads(files)).toEqual([[0], [1, 2]]);
+	});
+
+	it('incremental orientation changes always match grouping by the latest measured sizes', () => {
+		forAll(
+			'measured-spreads',
+			(rng) => {
+				const sizes = [tall, wide, { width: 0, height: 0 }, { width: 100, height: 100 }];
+				const files = rng.array(1, 32, (r) => r.pick(sizes));
+				const updates = rng.array(1, 16, (r) => ({ index: r.int(0, files.length - 1), size: r.pick(sizes) }));
+				return { files, updates };
+			},
+			({ files, updates }) => {
+				const actual = files.slice();
+				let layout = files;
+				for (const { index, size } of updates) {
+					actual[index] = size;
+					layout = withPageOrientation(layout, index, size);
+					expect(buildSpreads(layout)).toEqual(buildSpreads(actual));
+				}
+			}
+		);
 	});
 });
 
