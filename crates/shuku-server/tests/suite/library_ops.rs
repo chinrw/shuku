@@ -146,14 +146,34 @@ async fn batch_edits_and_atomic_validation() {
     );
     assert_eq!(e.titles("q=artist:x$").await, ["a", "b"]);
 
-    let f_t = v!({"ids": [ids[0], ids[1]], "finished": true});
+    let revision = e.j("/api/categories").await["reading_revision"]
+        .as_i64()
+        .unwrap();
+    let f_t = v!({"ids": [ids[0], ids[1]], "finished": true, "add_to_category": fav});
     assert_eq!(e.post("/api/batch", f_t).await, v!({"archives": 2}));
-    e.refresh().await;
     assert_eq!(e.search("filter=finished").await["total"], 2);
+    let mixed = e.search(&format!("filter=finished&category={fav}")).await;
+    assert_eq!(mixed["total"], 2);
+    assert_eq!(mixed["reading_revision"], revision + 1);
+    assert_eq!(e.j("/api/categories").await["new_count"], 1);
+    assert_eq!(
+        e.j("/api/recent").await["items"].as_array().unwrap().len(),
+        2
+    );
     e.post("/api/batch", v!({"ids": [ids[0]], "finished": false}))
         .await;
-    e.refresh().await;
     assert_eq!(e.search("filter=finished").await["total"], 1);
+    // 一笔批量事务后半段失败，前半段的增量也不能发布。
+    let before = e.j("/api/categories").await;
+    e.ms(
+        "POST",
+        "/api/batch",
+        v!({"ids": [ids[2], 999], "finished": true}),
+        S::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(e.j("/api/categories").await, before);
+    assert_eq!(e.ids("filter=unread").await, [ids[2]]);
 
     let id = ids[0];
     for body in [

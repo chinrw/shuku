@@ -1,6 +1,9 @@
 //! 唯一的写连接、只读连接池，以及把进度上报和指纹补算合并提交的写队列。
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    snapshot::{ProgressUpdates, Snapshots},
+};
 use shuku_store::{PooledReader, Progress, Reader, ReaderPool, ScanEntry, Store, Writer};
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 
 const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE_CAPACITY: usize = 1024;
@@ -154,6 +157,7 @@ pub(crate) struct ProgressRequest {
 }
 
 pub(crate) struct ProgressReply {
+    id: i64,
     pub(crate) accepted: bool,
     pub(crate) progress: Option<Progress>,
 }
@@ -167,12 +171,12 @@ pub(crate) struct HashRequest {
 
 pub(crate) fn spawn_writer(
     database: Arc<Database>,
-    changed: Arc<Notify>,
+    snapshots: Arc<Snapshots>,
 ) -> Result<SyncSender<Request>> {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     std::thread::Builder::new()
         .name("shuku-writer".into())
-        .spawn(move || run_writer(&database, &receiver, &changed))?;
+        .spawn(move || run_writer(&database, &receiver, &snapshots))?;
     Ok(sender)
 }
 
@@ -180,7 +184,7 @@ pub(crate) fn queue_stopped() -> Error {
     Error::Write("写队列已停止".into())
 }
 
-fn run_writer(database: &Database, receiver: &Receiver<Request>, changed: &Notify) {
+fn run_writer(database: &Database, receiver: &Receiver<Request>, snapshots: &Snapshots) {
     let mut pending = Vec::new();
     let mut last_commit: Option<Instant> = None;
     loop {
@@ -192,7 +196,7 @@ fn run_writer(database: &Database, receiver: &Receiver<Request>, changed: &Notif
             Ok(request) => pending.push(request),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                commit(database, std::mem::take(&mut pending), changed);
+                commit(database, std::mem::take(&mut pending), snapshots);
                 return;
             }
         }
@@ -207,7 +211,7 @@ fn run_writer(database: &Database, receiver: &Receiver<Request>, changed: &Notif
             && (pending.len() >= QUEUE_CAPACITY
                 || last_commit.is_none_or(|last| last.elapsed() >= COMMIT_INTERVAL))
         {
-            commit(database, std::mem::take(&mut pending), changed);
+            commit(database, std::mem::take(&mut pending), snapshots);
             last_commit = Some(Instant::now());
         }
         if let Err(error) = database.checkpoint_if_due() {
@@ -216,7 +220,7 @@ fn run_writer(database: &Database, receiver: &Receiver<Request>, changed: &Notif
     }
 }
 
-fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
+fn commit(database: &Database, requests: Vec<Request>, snapshots: &Snapshots) {
     if requests.is_empty() {
         return;
     }
@@ -227,7 +231,7 @@ fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
             Request::ContentHash(r) => hashes.push(r),
         }
     }
-    let outcomes = database.write(|writer| {
+    let commit = |writer: &mut Writer<'_>, updates: &mut ProgressUpdates| -> Result<_> {
         let p = progress
             .iter()
             .map(|r| writer.savepoint(|w| write_progress(w, r)))
@@ -248,8 +252,18 @@ fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
                 })
             })
             .collect::<shuku_store::Result<Vec<_>>>()?;
+        for reply in p.iter().flatten().filter(|r| r.accepted) {
+            if let Some(progress) = &reply.progress {
+                updates.rows.insert(reply.id, progress.clone());
+            }
+        }
         Ok((p, h))
-    });
+    };
+    let outcomes = if progress.is_empty() {
+        database.write(|w| commit(w, &mut ProgressUpdates::default()))
+    } else {
+        snapshots.write_progress(database, commit)
+    };
     let (p_out, h_out) = match outcomes {
         Ok(outcomes) => outcomes,
         Err(error) => {
@@ -265,9 +279,6 @@ fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
             )
         }
     };
-    if p_out.iter().any(|o| o.as_ref().is_ok_and(|r| r.accepted)) {
-        changed.notify_one();
-    }
     for (req, out) in progress.into_iter().zip(p_out) {
         let _ = req.reply.send(out);
     }
@@ -278,34 +289,69 @@ fn commit(database: &Database, requests: Vec<Request>, changed: &Notify) {
 
 fn write_progress(writer: &mut Writer<'_>, request: &ProgressRequest) -> Result<ProgressReply> {
     let id = writer.progress_archive_id(request.id)?;
-    let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
-    if request.page >= archive.page_count {
+    if request.page >= writer.page_count(id)? {
         return Err(Error::bad_request("page 超出归档页数"));
     }
-    if request
-        .last_page_time
-        .is_some_and(|time| time > request.client_time)
-    {
-        return Err(Error::bad_request("到达末页的时刻不能晚于此次翻页"));
-    }
+    let reached_end = if let Some(time) = request.last_page_time {
+        if time > request.client_time {
+            return Err(Error::bad_request("到达末页的时刻不能晚于此次翻页"));
+        }
+        writer
+            .progress(id)?
+            .is_none_or(|prev| prev.client_time < time)
+    } else {
+        false
+    };
     let accepted = writer.write_progress(id, request.page, request.client_time)?;
-    if accepted
-        && request.last_page_time.is_some_and(|time| {
-            archive
-                .progress
-                .as_ref()
-                .is_none_or(|prev| prev.client_time < time)
-        })
-    {
+    if accepted && reached_end {
         writer.set_finished(id, true)?;
     }
-    let progress = writer.archive(id)?.ok_or_else(Error::not_found)?.progress;
-    Ok(ProgressReply { accepted, progress })
+    let progress = writer.progress(id)?;
+    Ok(ProgressReply {
+        id,
+        accepted,
+        progress,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::Database;
+
+    #[tokio::test]
+    async fn one_commit_publishes_only_the_final_accepted_position_per_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shuku.sqlite");
+        let db = Database::open(&path).unwrap();
+        shuku_store::open_connection(&path).unwrap().execute_batch(
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+             VALUES(1,'book.cbz','book','',1,1,'q',4,1,1);"
+        ).unwrap();
+        let first =
+            crate::snapshot::Snapshot::load(&db.reader().unwrap(), db.stamp().unwrap()).unwrap();
+        let since = first.reading_revision;
+        let snapshots = super::Snapshots::new(first.clone());
+        let reports = [(3, 100), (0, 200), (7, 300), (1, 150)].map(|(page, client_time)| {
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            super::Request::Progress(super::ProgressRequest {
+                id: 1,
+                page,
+                client_time,
+                last_page_time: None,
+                reply,
+            })
+        });
+        super::commit(&db, reports.into(), &snapshots);
+        let next = snapshots.wait_for_change(since).await.unwrap();
+        assert_eq!(next.reading_revision, since + 1);
+        assert!(first.item(1).unwrap().progress.is_none());
+        assert_eq!(first.progress_sets().new_count, 1);
+        assert_eq!(next.progress_sets().new_count, 0);
+        let p = next.item(1).unwrap().progress.unwrap();
+        assert_eq!((p.page, p.client_time, p.finished), (0, 200, true));
+        assert_eq!(next.recently_read(100).len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first.index, &next.index));
+    }
 
     #[test]
     fn db_stamp_tracks_internal_and_external_commits_via_data_version() {

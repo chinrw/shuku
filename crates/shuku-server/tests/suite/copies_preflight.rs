@@ -140,6 +140,13 @@ async fn manual_merge_and_equal_quick_hash_safety() {
     let p = store.archive(a).unwrap().unwrap().progress.unwrap();
     assert_eq!((p.page, p.finished), (0, true));
     assert_eq!(e.search("").await["total"], 2);
+    // 归并前已经打开的阅读器仍用旧 ID 上报。增量必须发布在保留的 ID 上。
+    e.put(
+        &format!("/api/archives/{b}/progress"),
+        json!({"page":1, "client_time":300}),
+    )
+    .await;
+    chk!(e.j("/api/recent").await; "items.0.id" => a, "items.0.progress.page" => 1);
 
     let f2 = Fixture::new();
     let png = f2.archive("kept.zip", 12, 24);

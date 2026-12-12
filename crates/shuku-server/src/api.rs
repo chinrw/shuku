@@ -61,6 +61,7 @@ fn cached_api_routes(app: &App) -> Router<App> {
                 .route("/api/facets", get(facets))
                 .route("/api/tags", get(suggest_tags))
                 .route("/api/recent", get(recent))
+                .route("/api/reading/changes", get(reading_changes))
                 .route("/api/random", get(random))
                 .route("/api/series/{id}", get(series))
                 .route("/api/archives/{id}/pages", get(pages))
@@ -189,15 +190,14 @@ async fn write_finished(
     ValidJson(b): ValidJson<FinishedInput>,
 ) -> Result<Json<Value>> {
     app.blocking(move |app| {
-        let archive = app.write(|w| {
-            let id = w.progress_archive_id(id)?;
-            w.set_finished(id, b.finished)?;
-            w.archive(id)?.ok_or_else(Error::not_found)
-        })?;
-        app.progress_changed();
-        Ok(Json(
-            json!({"progress": progress_view(archive.progress.as_ref())}),
-        ))
+        let progress = app
+            .0
+            .snapshots
+            .write_progress(&app.0.database, |w, updates| {
+                let id = w.progress_archive_id(id)?;
+                updates.set_finished(w, id, b.finished)
+            })?;
+        Ok(Json(json!({"progress": progress_view(progress.as_ref())})))
     })
     .await
 }
@@ -237,6 +237,7 @@ fn exact_tags(pairs: Vec<(String, String)>) -> Vec<String> {
 
 #[derive(Serialize)]
 struct SearchResponse {
+    reading_revision: i64,
     total: u64,
     next_after: Option<i64>,
     degraded: bool,
@@ -271,6 +272,7 @@ async fn search(
         query.collapse_series = collapse_series;
         let res = snap.index.search(&query).map_err(Error::bad_request)?;
         Ok(Json(SearchResponse {
+            reading_revision: snap.reading_revision,
             total: res.total,
             next_after: res.next_after,
             degraded,
@@ -335,9 +337,41 @@ async fn recent(
             .iter()
             .map(|i| list_item(&snap, i))
             .collect();
-        Ok(Json(json!({ "items": items })))
+        Ok(Json(
+            json!({ "items": items, "reading_revision": snap.reading_revision }),
+        ))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct ReadingCursor {
+    since: i64,
+}
+
+/// 可见的书库页一次只等一个版本，超时不返回书库内容。
+async fn reading_changes(
+    State(app): State<App>,
+    ValidQuery(cursor): ValidQuery<ReadingCursor>,
+) -> Response {
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    let Some(snapshot) = app.0.snapshots.wait_for_change(cursor.since).await else {
+        return (StatusCode::NO_CONTENT, headers).into_response();
+    };
+    let patch = snapshot
+        .reading_patch(cursor.since)
+        .map(|(patch, progress)| {
+            let mut value = json!({"id":patch.id, "progress":progress_view(Some(progress))});
+            if patch.filters_changed {
+                value["filters_changed"] = Value::Bool(true);
+            }
+            value
+        });
+    (
+        headers,
+        Json(json!({"reading_revision": snapshot.reading_revision, "patch": patch})),
+    )
+        .into_response()
 }
 
 fn restrict_to_category(
@@ -350,7 +384,11 @@ fn restrict_to_category(
         .iter()
         .find(|c| c.id == id)
         .ok_or_else(|| Error::bad_request(format!("分类 {id} 不存在")))?;
-    Ok(crate::snapshot::apply_category_query(snap.progress(), query, cat).unwrap_or(false))
+    Ok(crate::snapshot::apply_category_query(
+        snap.progress_sets(),
+        query,
+        cat,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,7 +433,7 @@ pub(crate) fn build_query(
             .map(|t| shuku_index::Term::Tag(crate::saved_tags::normalize_tag(t))),
     );
     for cond in parsed.read {
-        crate::snapshot::restrict_by_read(snap.progress(), &mut query, cond);
+        crate::snapshot::restrict_by_read(snap.progress_sets(), &mut query, cond);
     }
     if let Some(id) = category {
         degraded |= restrict_to_category(snap, &mut query, id)?;
@@ -406,17 +444,13 @@ pub(crate) fn build_query(
         match filter {
             Filter::New => {
                 query.include.push(Term::New);
-                query.exclude.push(Term::Archives(sets.read_ids.clone()));
+                query.exclude.push(Term::Archives(sets.read_ids()));
             }
             Filter::Untagged => query.include.push(Term::Untagged),
-            Filter::Unread => query.exclude.push(Term::Archives(sets.read_ids.clone())),
-            Filter::Reading => query.include.push(Term::Archives(sets.reading_ids.clone())),
-            Filter::Finished => query
-                .include
-                .push(Term::Archives(sets.finished_ids.clone())),
-            Filter::Unfinished => query
-                .exclude
-                .push(Term::Archives(sets.finished_ids.clone())),
+            Filter::Unread => query.exclude.push(Term::Archives(sets.read_ids())),
+            Filter::Reading => query.include.push(Term::Archives(sets.reading_ids())),
+            Filter::Finished => query.include.push(Term::Archives(sets.finished_ids())),
+            Filter::Unfinished => query.exclude.push(Term::Archives(sets.finished_ids())),
         }
     }
     Ok((query, degraded))
@@ -459,7 +493,7 @@ pub(crate) async fn categories(State(app): State<App>) -> Result<Json<Value>> {
         }))
         .collect();
     Ok(Json(
-        json!({ "categories": list, "new_count": snap.progress_sets().new_count }),
+        json!({ "categories": list, "new_count": snap.progress_sets().new_count, "reading_revision": snap.reading_revision }),
     ))
 }
 

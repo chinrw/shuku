@@ -7,7 +7,8 @@ use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 use crate::reader::read_archive;
 use crate::{
     Archive, ArchiveMetadata, Error, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Page,
-    Reader, Result, ScanEntry, Tag, exec, open_connection, query_one, query_opt, query_vec,
+    Progress, Reader, Result, ScanEntry, Tag, exec, open_connection, query_one, query_opt,
+    query_vec,
 };
 
 /// 读写连接，打开时完成迁移。读方法通过 [`Deref`] 来自 [`Reader`]。
@@ -628,6 +629,32 @@ impl Writer<'_> {
                      AND NOT EXISTS (SELECT 1 FROM series WHERE key = ?1)";
         self.exec(sql, params![key, id])?;
         Ok(())
+    }
+
+    /// 同一批次一起变更的分类和进度要从同一个事务取值。
+    pub fn categories(&self) -> Result<Vec<crate::Category>> {
+        crate::reader::read_categories(self.connection)
+    }
+
+    /// 进度上报需要按同一写事务里的页数检查越界。
+    pub fn page_count(&self, id: i64) -> Result<u32> {
+        archive_page_count(self.connection, id)
+    }
+
+    /// 在当前写事务里取进度，不读取书名、标签和副本。
+    pub fn progress(&self, id: i64) -> Result<Option<Progress>> {
+        self.opt(
+            "SELECT page, client_time, updated_at, finished FROM progress WHERE archive_id=?1",
+            [id],
+            |r| {
+                Ok(Progress {
+                    page: r.get(0)?,
+                    client_time: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    finished: r.get(3)?,
+                })
+            },
+        )
     }
 
     /// 仅接受翻页时间严格更新的上报；空归档返回 `Ok(false)`，越界页码钳制至末页（INV-S6）。
