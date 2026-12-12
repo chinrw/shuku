@@ -39,3 +39,13 @@
 - 相似作品把这本书每个标签的位图按 ln(全部本数 / 标签本数) 加权累加，取总分最高的几本，同分按标题自然序；超过全部 1/10 且多于 100 本的标签不计，这样也限制了要累加的位图大小。同系列的其他卷不列，别的系列只留得分最高的一卷。30 万本的合成数据上取 12 本中位数约 0.2 ms，最慢约 0.7 ms。
 - 索引构建后不可变。数据变化后由服务端重建，并用 `ArcSwap` 换入新快照。
 - 合成基准：`nix develop -c cargo run --release -p shuku-index --example synthetic` 生成 30 万本、约 7.7 万个标签的书库，输出构建耗时、索引内存和各类查询的耗时，包括带系列的首页和小分类内的标签筛选。2026-10 在开发机上构建约 0.6 s、索引约 81 MiB，第一页加总数最慢的查询约 2 ms。
+
+## 日常回归检查
+
+以下检查随 `nix develop -c cargo test --workspace --locked` 执行，也能在仓库根目录单独复跑：
+
+- `nix develop -c cargo test --locked -p shuku-index --test web_query`：用开发环境自带的 Node 运行真实网页标签点击、补全函数，把 3,264 个结果交给 Rust 解析器，检查保留字、转义和数字边界不会改变原意。不需要安装网页依赖。
+- `nix develop -c cargo test --locked -p shuku-index --lib grouped_pages_and_small_categories`：全库翻页不应重新遍历系列；小分类内的宽泛前缀和子串搜索不应合并全库的标签倒排表。
+- `nix develop -c cargo test --locked -p shuku-server --lib home_and_page_turn`：访问真实的首页接口并经写队列提交翻页，统计进度访问量，检查索引、书目和未改分片的复用。
+
+计数只在测试构建中启用。日常检查限制工作量，不按共享运行器上的毫秒数判失败。改动算法时，仍可用上面的合成基准比较实际耗时和内存。

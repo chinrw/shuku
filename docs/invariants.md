@@ -114,7 +114,7 @@
   1. 第 161-163 行若 `namespace` 或 `value` 任一字符带 `escaped == true`，立即返回 `Numeric::No`。
   2. 第 174-180 行对非 `pages`/`read` 命名空间，仅在 `!quoted && operator.is_some() && integer` 时返 `Numeric::Unsupported`（`artist:=LOVE`、`"other:<3"`、`"artist:=LOVE"`、`other:\<3$`、`pages:\>20$`、`pages:\20$`、`read:\0$` 均返回 `Numeric::No`）。
   3. **构造性证明**：对任意合法 $t = \text{ns}:\text{val}$，构造 $q = \text{concat}(\{\text{'\\'} + c \mid c \in t\}) + \text{"\$"}$。`parse_query` 不在转义字符处切分/开引号，`decode` 赋予 $t$ 全部字符 `escaped = true`、`$` 为 `escaped = false`；`numeric_condition` 命中 161 行返 `Numeric::No`；通配符检测均要求 `!escaped` 故全假；270 行按 `piece.ch == ':'` 认出 `namespaced = true`，299-300 行产出精确 `Term::Tag(t)`。
-- **跨端约束**：存在可用表达式不等于实际生成了它。原页面生成的 `"read:0"` 会被解释成未读条件。`tagTerm` 在拼出完整标签后按大小写不敏感的方式识别数值命名空间，转义首字母。`crates/shuku-index/tests/tag-terms.tsv` 同时供 Rust 解析器和 Web 点击、补全测试读取。裸标签链接用精确筛选，不改变手输裸词的子串语义。
+- **跨端约束**：存在可用表达式不等于实际生成了它。原页面生成的 `"read:0"` 会被解释成未读条件。`tagTerm` 在拼出完整标签后按大小写不敏感的方式识别数值命名空间，转义首字母。两端共用 `tag-terms.tsv` 固定样例；[跨层测试](storage.md#日常回归检查)还把网页生成的表达式直接交给 Rust，要求解析结果只包含原标签，不附带阅读条件或降级匹配。裸标签链接用精确筛选，不改变手输裸词的子串语义。
 
 ### `INV-I7` `Query::limit == 0` 的游标契约
 - **形式化陈述**：按 `shuku-index/src/lib.rs:104-105` 显式文档契约，`Query::limit == 0` 表示仅统计 `total`，在校验非法 `after` 游标后返回 `ids: []`、精确 `total` 与 `next_after: None`。
