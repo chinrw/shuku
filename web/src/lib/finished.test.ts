@@ -72,6 +72,15 @@ describe('finished overrides', () => {
 		expect(finishedOf(1, done)).toBe(true);
 	});
 
+	it('a fresh committed list supersedes an earlier mark even when the page time is unchanged', () => {
+		const before = Date.now() - 1;
+		rememberProgress(1, done);
+		settleFinished(before, true);
+		expect(finishedOf(1, null)).toBe(true);
+		settleFinished(Date.now() + 1, true);
+		expect(finishedOf(1, { ...done, finished: false })).toBe(false);
+	});
+
 	it('drops everything after a batch over search results', () => {
 		noteFinished([2], true);
 		forgetFinished();

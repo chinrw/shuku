@@ -5,8 +5,7 @@
 	import Icon from './Icon.svelte';
 	import { ago } from './time';
 
-	// 书库首页顶部的一排最近读过的本子，点封面直接继续读。链接不带页码：这里的进度来自
-	// 搜索快照，可能落后约 10 秒，阅读器自己读详情接口的最新进度。
+	// 点封面直接继续读。链接不带页码，阅读器自己读详情接口，避免在途的上报被旧链接盖过。
 	// 和书库的卡片一样：点封面接着读，点标题打开详情抽屉（ondetail）。
 	let { items, ondetail }: { items: ArchiveItem[]; ondetail: (item: ArchiveItem) => void } =
 		$props();

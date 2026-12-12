@@ -27,7 +27,7 @@ export async function loadLibraryCounts(fetch: Fetch) {
 			return null;
 		}
 	);
-	return { categories: summary?.categories ?? null, newCount };
+	return { categories: summary?.categories ?? null, newCount, readingRevision: summary?.reading_revision };
 }
 
 /** 把接口的 404 转成 SvelteKit 的错误页，其他错误原样抛出。 */

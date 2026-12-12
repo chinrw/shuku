@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { forAllAsync, shrinkArray } from './prop.test-util';
-import { ProgressReporter } from './progress';
+import { ProgressReporter, resumePage } from './progress';
 
 describe('ProgressReporter', () => {
 	const onError = (error: unknown) => {
@@ -30,6 +30,27 @@ describe('ProgressReporter', () => {
 		await vi.advanceTimersByTimeAsync(1000);
 		await reporter.flush(true);
 		expect(send).toHaveBeenCalledOnce();
+	});
+
+	it('resumes only the pending book and never lets a late reply discard the next turn', async () => {
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		const send = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const old = new ProgressReporter(7, 9, onError, send);
+		old.turn(1, 100);
+		const slow = old.flush(true);
+		expect(resumePage(7, null)).toBe(1);
+		expect(resumePage(8, null)).toBe(0);
+		expect(resumePage(7, { page: 8, client_time: 110, finished: false })).toBe(8);
+		const next = new ProgressReporter(7, 9, onError, send);
+		next.turn(2, 120);
+		const pending = next.flush(true);
+		first.resolve();
+		await slow;
+		expect(resumePage(7, null)).toBe(2);
+		second.reject(new Error('offline'));
+		await expect(pending).rejects.toThrow('offline');
+		expect(resumePage(7, null)).toBe(0);
 	});
 
 	it('passes failures of a direct flush to the caller', async () => {
