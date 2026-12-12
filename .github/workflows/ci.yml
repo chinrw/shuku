@@ -28,6 +28,7 @@ jobs:
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
       web: ${{ steps.paths.outputs.web }}
+      query: ${{ steps.paths.outputs.query }}
       package: ${{ steps.paths.outputs.package }}
       clients: ${{ steps.paths.outputs.clients }}
     steps:
@@ -39,7 +40,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          rust=false web=false package=false clients=false
+          rust=false web=false query=false package=false clients=false
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
             rust=true web=true package=true clients=true
           else
@@ -49,14 +50,17 @@ jobs:
               case "$path" in
                 *.md|docs/*) ;;
                 app/*|.github/workflows/clients.yml) clients=true ;;
+                web/src/lib/query.ts) web=true query=true package=true ;;
+                # 网页端和索引解析器共用同一组固定样例。
+                crates/shuku-index/tests/tag-terms.tsv) rust=true web=true package=true ;;
                 web/*) web=true package=true ;;
                 crates/*|Cargo.*) rust=true package=true ;;
-                nix/package.nix|nix/reading.mjs) package=true ;;
+                nix/package.nix|nix/*.mjs) package=true ;;
                 *) rust=true web=true package=true ;;
               esac
             done < "$RUNNER_TEMP/paths"
           fi
-          printf 'rust=%s\nweb=%s\npackage=%s\nclients=%s\n' "$rust" "$web" "$package" "$clients" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\nclients=%s\n' "$rust" "$web" "$query" "$package" "$clients" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: changes
@@ -109,6 +113,10 @@ jobs:
             pnpm test
           '
 
+      # Rust 工作区测试已含此项。只改网页词条时，单独编译索引测试即可。
+      - name: Check generated tags against the Rust parser
+        if: needs.changes.outputs.query == 'true' && needs.changes.outputs.rust != 'true'
+        run: nix develop -c cargo test --locked -p shuku-index --test web_query
 
   package:
     needs: changes
