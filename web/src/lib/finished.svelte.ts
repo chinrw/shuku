@@ -1,64 +1,72 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { setFinished, type Progress } from './api';
 
-// 这次打开网页以来手动改过、或者阅读器上报到最后一页的“读完”标记，都是服务端已经
-// 写进去的结果。书库的列表来自搜索快照，约 10 秒后才包含它们，这段时间里角标和按钮
-// 按这里的显示；之后重新取到的列表或详情以服务端为准，别的设备后来的改动不会被盖住。
-// 服务端的快照刷新延迟（10 秒）加一点余量，和书库页重新加载的延迟一致。
+// 列表来自延迟约 10 秒的搜索快照。单本写入返回完整进度，批量接口只确认读完标记。
 const SNAPSHOT_LAG = 11_000;
-const overrides = new SvelteMap<number, { finished: boolean; at: number }>();
+type Change = { value: Progress | null | boolean; at: number; firstMark?: number };
+const overrides = new SvelteMap<number, Change>();
 const queues = new Map<number, Promise<unknown>>();
-const versions = new Map<number, number>();
-let epoch = 0;
+// 每本书至多一个标记请求在途。期间收到翻页或批量写入的结果，就撤销该请求回填的资格。
+const awaitingMark = new Set<number>();
 
-function bump(id: number): number {
-	const next = (versions.get(id) ?? 0) + 1;
-	versions.set(id, next);
-	return next;
+/** 角标、进度条和续读入口读取同一份进度。批量标读完时，有进度的书仍停在原页。 */
+export function effectiveProgress(id: number, loaded: Progress | null, pageCount: number): Progress | null {
+	if (pageCount === 0) return null;
+	const change = overrides.get(id);
+	if (!change) return loaded;
+	const { value, firstMark } = change;
+	if (typeof value !== 'boolean') {
+		// 重扫缩页时，即使旧回执的时间戳更大，也不能重新显示不存在的页。
+		if (!value || value.page >= pageCount) return loaded;
+		return loaded && loaded.client_time > value.client_time ? loaded : value;
+	}
+	if (loaded) return loaded.finished === value ? loaded : { ...loaded, finished: value };
+	// 首次批量标读完会生成末页进度，再取消仍保留该页。仅在显示期间用确认时间排序。
+	return firstMark === undefined ? null : { page: pageCount - 1, client_time: firstMark, finished: value };
 }
 
-/** 这本书现在算不算读完：刚改过的看这里，否则看服务端给的进度。 */
-export function finishedOf(id: number, progress: Progress | null | undefined): boolean {
-	return overrides.get(id)?.finished ?? progress?.finished ?? false;
+export function rememberProgress(id: number, progress: Progress | null) {
+	awaitingMark.delete(id);
+	overrides.set(id, { value: progress, at: Date.now() });
 }
 
 /** 记下一批书已经写进服务端的新标记。 */
 export function noteFinished(ids: number[], finished: boolean) {
 	const at = Date.now();
 	for (const id of ids) {
-		bump(id);
-		overrides.set(id, { finished, at });
+		awaitingMark.delete(id);
+		const change = overrides.get(id);
+		const previous = change?.value;
+		const value = previous && typeof previous !== 'boolean' ? { ...previous, finished } : finished;
+		overrides.set(id, { value, at, firstMark: change?.firstMark ?? (finished ? at : undefined) });
 	}
 }
 
 /** 换上了 `now` 时从搜索快照取的列表：快照已经包含的改动不用再记着。 */
 export function settleFinished(now: number) {
 	for (const [id, { at }] of overrides) {
-		if (now - at >= SNAPSHOT_LAG) {
-			overrides.delete(id);
-			if (!queues.has(id)) versions.delete(id);
-		}
+		if (now - at >= SNAPSHOT_LAG) overrides.delete(id);
 	}
 }
 
 /** 按条件批量改了标记，不知道是哪几本：全部丢掉，等快照刷新。 */
 export function forgetFinished() {
-	epoch++;
 	overrides.clear();
-	versions.clear();
+	awaitingMark.clear();
 }
 
-/** 标记读完或取消：同一本书的请求串行发出并按版本号防乱序，不同书互不阻塞。 */
+/** 标记读完或取消：同一本书的请求串行发出，不同书互不阻塞。 */
 export function markFinished(id: number, finished: boolean): Promise<Progress | null> {
 	const previous = queues.get(id);
 	const run = async (): Promise<Progress | null> => {
-		const startedEpoch = epoch;
-		const token = bump(id);
-		const progress = await setFinished(id, finished);
-		if (epoch === startedEpoch && versions.get(id) === token) {
-			overrides.set(id, { finished: progress?.finished ?? false, at: Date.now() });
+		awaitingMark.add(id);
+		try {
+			const progress = await setFinished(id, finished);
+			if (awaitingMark.has(id)) rememberProgress(id, progress);
+			return progress;
+		} finally {
+			awaitingMark.delete(id);
 		}
-		return progress;
 	};
 	const task = previous ? previous.then(run, run) : run();
 	queues.set(id, task);

@@ -1,8 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { forAllAsync } from './prop.test-util';
-import { finishedOf, forgetFinished, markFinished, noteFinished, settleFinished } from './finished.svelte';
+import { forAll, forAllAsync } from './prop.test-util';
+import {
+	effectiveProgress,
+	forgetFinished,
+	markFinished,
+	noteFinished,
+	rememberProgress,
+	settleFinished
+} from './finished.svelte';
+import { nextVolume } from './series';
+import type { ArchiveItem, Progress } from './api';
 
 const done = { page: 9, client_time: 1, finished: true };
+const finishedOf = (id: number, progress: Progress | null) =>
+	effectiveProgress(id, progress, 10)?.finished ?? false;
 
 afterEach(() => {
 	forgetFinished();
@@ -10,6 +21,47 @@ afterEach(() => {
 });
 
 describe('finished overrides', () => {
+	it('uses the server page and timestamp before a new volume enters the reading snapshot', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ progress: done })));
+		await markFinished(1, true);
+		const first = { id: 1, page_count: 10, progress: effectiveProgress(1, null, 10) };
+		const second = { id: 2, page_count: 10, progress: null };
+		expect(first.progress).toEqual(done);
+		expect(nextVolume([first, second] as ArchiveItem[])?.id).toBe(2);
+		const reread = { ...done, page: 3, client_time: 2 };
+		expect(effectiveProgress(1, reread, 10)).toBe(reread);
+	});
+
+	it('does not let a delayed unmark overwrite a newer last-page report', async () => {
+		const reply = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn(() => reply.promise));
+		const pending = markFinished(1, false);
+		rememberProgress(1, done);
+		reply.resolve(Response.json({ progress: { ...done, page: 7, client_time: 0, finished: false } }));
+		await pending;
+		expect(effectiveProgress(1, null, 10)).toBe(done);
+	});
+
+	it('keeps the confirmed page for batch changes and never invents a page for an empty archive', () => {
+		const started = { ...done, page: 3, finished: false };
+		rememberProgress(1, started);
+		noteFinished([1, 2, 3, 4], true);
+		expect(effectiveProgress(1, null, 10)).toEqual({ ...started, finished: true });
+		expect(effectiveProgress(2, started, 10)).toEqual({ ...started, finished: true });
+		expect(effectiveProgress(3, null, 10)).toMatchObject({ page: 9, finished: true });
+		expect(effectiveProgress(4, null, 0)).toBeNull();
+		noteFinished([3], false);
+		expect(effectiveProgress(3, null, 10)).toMatchObject({ page: 9, finished: false });
+	});
+
+	it('property: a shorter archive never displays a stale page outside the new list', () => {
+		forAll('shorter-archive', (rng) => rng.int(0, 100), (count) => {
+			const latest = count ? { page: count - 1, client_time: 1, finished: false } : null;
+			rememberProgress(42, { page: count + 1, client_time: 2, finished: true });
+			expect(effectiveProgress(42, latest, count)).toBe(latest);
+		});
+	});
+
 	it('shows a fresh change until the snapshot has caught up', () => {
 		forgetFinished();
 		noteFinished([1], false);

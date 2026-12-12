@@ -5,6 +5,7 @@
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import FinishedButton from '#lib/FinishedButton.svelte';
+	import { effectiveProgress } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { fade, slide } from '#lib/motion.ts';
 	import { artistQueries } from '#lib/related.ts';
@@ -52,7 +53,8 @@
 
 	let missing = $derived(detail?.id === book.id && detail.missing);
 	// 列表项的进度来自快照，可能比服务端旧，所以继续阅读的链接不带页码，由阅读器取最新进度。
-	let resume = $derived(book.progress?.page ?? 0);
+	let latest = $derived(detail?.id === book.id ? detail : book);
+	let progress = $derived(effectiveProgress(book.id, latest.progress, latest.page_count));
 
 	// 窄屏用浏览器的模态焦点管理；宽屏直接展开，不抢焦点，也不挡书库。
 	function present(dialog: HTMLDialogElement) {
@@ -111,21 +113,21 @@
 		{/if}
 		<div class="info">
 			<h2 class="wrap-any">{book.title}</h2>
-			<p class="meta">{book.page_count} 页</p>
+			<p class="meta">{latest.page_count} 页</p>
 			{#if missing}
 				<a href="/a/{book.id}">查看缺失记录</a>
 			{:else}
-				<a class="btn primary" href="/a/{book.id}/read">{book.progress ? '继续阅读' : '开始阅读'}</a>
+				<a class="btn primary" href="/a/{book.id}/read">{progress ? '继续阅读' : '开始阅读'}</a>
 				<div class="reading-links">
-					{#if book.progress}<a href="/a/{book.id}/read?page=0">从头</a>{/if}
+					{#if progress}<a href="/a/{book.id}/read?page=0">从头</a>{/if}
 					<a href="/a/{book.id}/read?panel=detail">详情</a>
 				</div>
 			{/if}
 		</div>
 	</div>
 	<div class="reading-state">
-		<span class="meta">{book.progress ? `读到第 ${resume + 1} 页` : '还没开始阅读'}</span>
-		<FinishedButton class="btn-reset" archive={book.id} progress={book.progress} />
+		<span class="meta">{progress ? `读到第 ${progress.page + 1} 页` : '还没开始阅读'}</span>
+		{#key book.id}<FinishedButton class="btn-reset" archive={book.id} {progress} />{/key}
 	</div>
 	{#if detail?.id === book.id}
 		<section class="section" aria-label="分类">

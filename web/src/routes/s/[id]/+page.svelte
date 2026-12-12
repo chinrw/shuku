@@ -3,21 +3,18 @@
 	import { untrack } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
 	import { nextVolume } from '#lib/series.ts';
-	import { finishedOf, settleFinished } from '#lib/finished.svelte.ts';
+	import { effectiveProgress, settleFinished } from '#lib/finished.svelte.ts';
 
 	// 系列页：一部作品的各卷按卷号排列，“继续阅读”打开接下来该读的那一卷。
 	let { data } = $props();
-	let volumes = $derived(data.series.items);
-	let resume = $derived(
-		nextVolume(
-			volumes.map((item) =>
-				item.progress
-					? { ...item, progress: { ...item.progress, finished: finishedOf(item.id, item.progress) } }
-					: item
-			)
-		)
+	let volumes = $derived(
+		data.series.items.map((item) => {
+			const progress = effectiveProgress(item.id, item.progress, item.page_count);
+			return progress === item.progress ? item : { ...item, progress };
+		})
 	);
-	let finished = $derived(volumes.filter((item) => finishedOf(item.id, item.progress)).length);
+	let resume = $derived(nextVolume(volumes));
+	let finished = $derived(volumes.filter((item) => item.progress?.finished).length);
 	$effect.pre(() => {
 		const fetchedAt = data.fetchedAt;
 		untrack(() => settleFinished(fetchedAt));

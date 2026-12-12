@@ -22,7 +22,7 @@
 	import { forgetMembers } from '#lib/membership.svelte.ts';
 	import { savedTagStore } from '#lib/savedTags.svelte.ts';
 	import FinishedBadge from '#lib/FinishedBadge.svelte';
-	import { finishedOf, settleFinished } from '#lib/finished.svelte.ts';
+	import { effectiveProgress, settleFinished } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { PAGE_SIZES, pageCount, type PageSize } from '#lib/pages.ts';
 	import Pager from '#lib/Pager.svelte';
@@ -821,8 +821,9 @@
 
 {#if prefs.view === 'grid'}
 	<main class="grid" onclickcapture={pickCard}>
-		{#each items as item (item.id)}
+		{#each items as item, index (item.id)}
 			{@const series = seriesOf(item)}
+			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
 			<div class="card" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
 				{#if series}
 					<a class="title clamp-2" href="/s/{series.id}" title={series.name}>{series.name}</a>
@@ -837,13 +838,13 @@
 					data-sveltekit-preload-data={series ? undefined : 'off'}
 					href={series ? `/s/${series.id}` : `/a/${item.id}/read`}>
 					<img src={item.cover_url} alt="" loading="lazy" />
-					{#if item.is_new && !item.progress}<span class="badge new">新</span>{/if}
-					{#if !series && finishedOf(item.id, item.progress)}<FinishedBadge />{/if}
+					{#if item.is_new && !progress}<span class="badge new">新</span>{/if}
+					{#if !series && progress?.finished}<FinishedBadge />{/if}
 					<span class="badge pages">{series ? `${series.volumes} 卷` : `${item.page_count}P`}</span>
-					{#if !series && item.progress && item.page_count > 0}
+					{#if !series && progress && item.page_count > 0}
 						<div
 							class="cover-progress"
-							style:width="{((item.progress.page + 1) / item.page_count) * 100}%"
+							style:width="{((progress.page + 1) / item.page_count) * 100}%"
 						></div>
 					{/if}
 				</a>
@@ -857,7 +858,8 @@
 						onpointerenter={(event) => hoverIn(event, item)}
 						onpointerleave={hoverOut}
 					>
-						<TagLine groups={item.tags} />
+						<!-- 首屏立即着色，后面的卡先用一份完整文本排版。 -->
+						<TagLine groups={item.tags} eager={index < 20} />
 					</button>
 				{/if}
 			</div>
@@ -874,7 +876,8 @@
 		{#each items as item (item.id)}
 			{@const series = seriesOf(item)}
 			{@const href = series ? `/s/${series.id}` : `/a/${item.id}/read`}
-			{@const read = item.progress ? item.progress.page + 1 : 0}
+			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
+			{@const read = progress ? progress.page + 1 : 0}
 			{@const author = byline(item.tags)}
 			<article class="row" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
 				<a class="thumb cover-box" data-sveltekit-preload-data={series ? undefined : 'off'} {href} aria-label="阅读 {series?.name ?? item.title}">
@@ -902,7 +905,7 @@
 								style:width="{item.page_count ? (read / item.page_count) * 100 : 0}%"
 							></span></span
 						>
-						{#if finishedOf(item.id, item.progress)}<span class="done"><Icon name="check" size={12} />读完</span>{/if}
+						{#if progress?.finished}<span class="done"><Icon name="check" size={12} />读完</span>{/if}
 						{#if read}{read} / {item.page_count}{:else}<span class:fresh={item.is_new}
 								>{item.is_new ? '新' : '没读过'}</span
 							>{/if}

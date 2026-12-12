@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { ArchiveItem } from './api';
 	import FinishedBadge from './FinishedBadge.svelte';
-	import { finishedOf } from './finished.svelte';
+	import { effectiveProgress } from './finished.svelte';
 	import Icon from './Icon.svelte';
 	import { ago } from './time';
 
@@ -45,11 +45,12 @@
 	</button>
 	<div class="strip-row strip" bind:this={strip} onscroll={measure}>
 		{#each items as item (item.id)}
-			{@const page = item.progress?.page ?? 0}
+			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
+			{@const page = progress?.page ?? 0}
 			<div class="book">
 				<a class="cover-box" data-sveltekit-preload-data="off" href="/a/{item.id}/read" aria-label="接着读 {item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
-					{#if finishedOf(item.id, item.progress)}<FinishedBadge />{/if}
+					{#if progress?.finished}<FinishedBadge />{/if}
 					{#if item.page_count > 0}
 						<span class="cover-progress" style:width="{((page + 1) / item.page_count) * 100}%"></span>
 					{/if}
@@ -57,7 +58,7 @@
 				<button class="btn-reset title clamp-2" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
 				<span class="meta">
 					{page + 1}/{item.page_count}
-					{#if item.progress}· {ago(item.progress.client_time, now)}{/if}
+					{#if progress}· {ago(progress.client_time, now)}{/if}
 				</span>
 			</div>
 		{/each}
