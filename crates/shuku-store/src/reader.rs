@@ -594,7 +594,7 @@ pub(crate) fn find_by_path(conn: &Connection, path: &str) -> Result<Option<i64>>
     query_opt(conn, sql, [path], |r| r.get(0))
 }
 
-fn read_categories(conn: &Connection) -> Result<Vec<Category>> {
+pub(crate) fn read_categories(conn: &Connection) -> Result<Vec<Category>> {
     let sql = "SELECT id, name, search, pinned FROM category ORDER BY pinned DESC, name, id";
     let mut cats = query_vec(conn, sql, [], |r| {
         Ok(Category {

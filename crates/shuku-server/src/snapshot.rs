@@ -1,21 +1,27 @@
 //! 搜索和列表页读的内存快照：索引、列表元数据、阅读进度、预计算统计和分类本数。
 
-use crate::{App, Result, lock, now_ms};
-use shuku_index::{Index, Query, ReadCondition, Term};
-use shuku_store::{Category, LibraryArchive, LibraryTag, Progress, Reader, Series, Tag};
+use crate::{App, Result, db::Database, lock, now_ms};
+use arc_swap::ArcSwap;
+use shuku_index::{Index, ParsedQuery, Query, ReadCondition, Term};
+use shuku_store::{Category, LibraryArchive, LibraryTag, Progress, Reader, Series, Tag, Writer};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
+use tokio::sync::{Notify, watch};
 
 #[cfg(not(test))]
 const REFRESH_DELAY: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const REFRESH_DELAY: Duration = Duration::from_millis(100);
 
+#[derive(Clone)]
 pub(crate) struct Snapshot {
+    pub(crate) reading_revision: i64,
+    // 只有最新一次提交可用单本进度替代重取列表。跨过多个版本时必须重新加载。
+    patch: Option<ReadingPatch>,
     pub(crate) index: Arc<Index>,
     listing: Arc<Listing>,
     timing: Timing,
@@ -23,6 +29,7 @@ pub(crate) struct Snapshot {
     progress: Arc<ProgressSets>,
     categories: Arc<Vec<Category>>,
     category_counts: Arc<Vec<u64>>,
+    read_categories: Arc<Vec<ReadCategory>>,
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -92,35 +99,40 @@ impl Listing {
     }
 }
 
+// 每次提交只复制涉及的分片。已经开始的搜索继续使用原快照，不必持锁遍历索引。
+const SHARDS: usize = 256;
+
+// 相邻 ID 尽量留在同一片。这样全量构建后拼出的阅读筛选列表接近有序，
+// 不必在索引里把 256 路交错的文档号重新排序。片数固定，稀疏大 ID 也不会撑大数组。
+fn progress_shard(id: i64) -> usize {
+    (id as usize / 2048) % SHARDS
+}
+
+#[derive(Clone, Default)]
+struct ProgressShard {
+    map: HashMap<i64, Progress>,
+    read: Vec<i64>,
+    reading: Vec<i64>,
+    finished: Vec<i64>,
+}
+
+#[derive(Clone)]
 pub(crate) struct ProgressSets {
-    recent: Vec<i64>,
+    shards: Vec<Arc<ProgressShard>>,
+    recent: Vec<(i64, i64)>,
     pub(crate) new_count: usize,
-    pub(crate) map: HashMap<i64, Progress>,
-    pub(crate) read_ids: Vec<i64>,
-    pub(crate) finished_ids: Vec<i64>,
-    pub(crate) reading_ids: Vec<i64>,
 }
 
 impl ProgressSets {
     fn build(map: HashMap<i64, Progress>, listing: &Listing) -> Self {
-        let (mut read_ids, mut finished_ids, mut reading_ids) =
-            (Vec::with_capacity(map.len()), Vec::new(), Vec::new());
-        let mut new_count = listing.marked_new;
+        let mut sets = Self {
+            shards: vec![Arc::default(); SHARDS],
+            recent: Vec::new(),
+            new_count: listing.marked_new,
+        };
         let mut recent = BinaryHeap::new();
-        for (&id, progress) in &map {
-            let Some(archive) = listing.archive(id) else {
-                continue;
-            };
-            new_count -= usize::from(archive.is_new);
-            read_ids.push(id);
-            if progress.finished {
-                finished_ids.push(id);
-            }
-            if progress.page.saturating_add(1) < archive.page_count {
-                reading_ids.push(id);
-            }
-            // 堆顶是保留的记录中最旧的一本。同一时刻翻过的书按 ID 倒序。
-            let key = Reverse((progress.client_time, id));
+        let mut add = |archive: &LibraryArchive, progress: Progress| {
+            let key = Reverse((progress.client_time, archive.id));
             if recent.len() < crate::api::LIST_LIMIT {
                 recent.push(key);
             } else if let Some(mut oldest) = recent.peek_mut()
@@ -128,18 +140,108 @@ impl ProgressSets {
             {
                 *oldest = key;
             }
+            sets.insert(archive, progress);
+        };
+        // 少数书有进度时逐本二分；进度稠密时顺序访问书目，避免按哈希表的随机次序反复二分。
+        if map.len() < listing.archives.len() / 16 {
+            for (id, progress) in map {
+                if let Some(archive) = listing.archive(id) {
+                    add(archive, progress);
+                }
+            }
+        } else {
+            for archive in &listing.archives {
+                if let Some(progress) = map.get(&archive.id) {
+                    add(archive, progress.clone());
+                }
+            }
         }
-        Self {
-            map,
-            new_count,
-            recent: recent
-                .into_sorted_vec()
-                .into_iter()
-                .map(|Reverse((_, id))| id)
-                .collect(),
-            read_ids,
-            finished_ids,
-            reading_ids,
+        sets.recent = recent
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(key)| key)
+            .collect();
+        sets
+    }
+
+    fn get(&self, id: i64) -> Option<&Progress> {
+        self.shards[progress_shard(id)].map.get(&id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&i64, &Progress)> {
+        self.shards.iter().flat_map(|s| &s.map)
+    }
+
+    fn ids(&self, pick: impl Fn(&ProgressShard) -> &[i64]) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(self.shards.iter().map(|s| pick(s).len()).sum());
+        for shard in &self.shards {
+            ids.extend_from_slice(pick(shard));
+        }
+        ids
+    }
+
+    pub(crate) fn read_ids(&self) -> Vec<i64> {
+        self.ids(|s| &s.read)
+    }
+    pub(crate) fn reading_ids(&self) -> Vec<i64> {
+        self.ids(|s| &s.reading)
+    }
+    pub(crate) fn finished_ids(&self) -> Vec<i64> {
+        self.ids(|s| &s.finished)
+    }
+
+    fn insert(&mut self, archive: &LibraryArchive, progress: Progress) -> Option<Progress> {
+        let id = archive.id;
+        let shard = Arc::make_mut(&mut self.shards[progress_shard(id)]);
+        let reading = |p: &Progress| p.page.saturating_add(1) < archive.page_count;
+        let (is_reading, finished) = (reading(&progress), progress.finished);
+        let old = shard.map.insert(id, progress);
+        if old.is_none() {
+            shard.read.push(id);
+            self.new_count -= usize::from(archive.is_new);
+        }
+        let update = |ids: &mut Vec<i64>, was, now| {
+            if was == now {
+                return;
+            }
+            if now {
+                ids.push(id);
+            } else {
+                let at = ids.iter().position(|&other| other == id).unwrap();
+                ids.swap_remove(at);
+            }
+        };
+        update(
+            &mut shard.reading,
+            old.as_ref().is_some_and(reading),
+            is_reading,
+        );
+        update(
+            &mut shard.finished,
+            old.as_ref().is_some_and(|p| p.finished),
+            finished,
+        );
+        old
+    }
+
+    // 翻页只接受更晚的时间，手动标记保留原时间。榜内的书只可能前移，榜外只需比较尾项。
+    fn promote(&mut self, id: i64, old: Option<&Progress>, time: i64) {
+        let key = (time, id);
+        if let Some(previous) = old {
+            if previous.client_time == time {
+                return;
+            }
+            if let Ok(at) = self
+                .recent
+                .binary_search_by(|k| (previous.client_time, id).cmp(k))
+            {
+                self.recent.remove(at);
+            }
+        }
+        let at = self.recent.partition_point(|k| *k > key);
+        if at < crate::api::LIST_LIMIT {
+            self.recent.insert(at, key);
+            self.recent.truncate(crate::api::LIST_LIMIT);
         }
     }
 }
@@ -161,7 +263,7 @@ impl Item<'_> {
 }
 
 pub(crate) fn restrict_by_read(
-    progress: &HashMap<i64, Progress>,
+    progress: &ProgressSets,
     query: &mut Query,
     condition: ReadCondition,
 ) {
@@ -178,52 +280,91 @@ pub(crate) fn restrict_by_read(
     }
 }
 
+fn category_query(category: &Category) -> ParsedQuery {
+    let ids = if category.search.is_empty() {
+        category.archives.clone()
+    } else {
+        match shuku_index::parse_query(&category.search) {
+            Ok(parsed) => return parsed,
+            Err(error) => {
+                tracing::warn!(id = category.id, search = %category.search, %error, "分类的搜索语句无法解析");
+                Vec::new()
+            }
+        }
+    };
+    ParsedQuery {
+        query: Query {
+            include: vec![Term::Archives(ids)],
+            ..Default::default()
+        },
+        read: Vec::new(),
+        degraded: false,
+    }
+}
+
 pub(crate) fn apply_category_query(
-    progress: &HashMap<i64, Progress>,
+    progress: &ProgressSets,
     query: &mut Query,
     category: &Category,
-) -> std::result::Result<bool, ()> {
-    if category.search.is_empty() {
-        query
-            .include
-            .push(Term::Archives(category.archives.clone()));
-        return Ok(false);
+) -> bool {
+    let parsed = category_query(category);
+    query.include.extend(parsed.query.include);
+    query.exclude.extend(parsed.query.exclude);
+    for condition in parsed.read {
+        restrict_by_read(progress, query, condition);
     }
-    match shuku_index::parse_query(&category.search) {
-        Ok(parsed) => {
-            query.include.extend(parsed.query.include);
-            query.exclude.extend(parsed.query.exclude);
-            for cond in &parsed.read {
-                restrict_by_read(progress, query, *cond);
-            }
-            Ok(parsed.degraded)
+    parsed.degraded
+}
+
+// 分类的标签、标题等部分随列表重建；只有带 read: 的分类会因翻页改变本数。
+struct ReadCategory {
+    position: usize,
+    query: Query,
+    conditions: Vec<ReadCondition>,
+}
+
+impl ReadCategory {
+    fn matches(&self, pages: u32) -> bool {
+        self.conditions
+            .iter()
+            .all(|c| c.comparison.matches(pages) != c.excluded)
+    }
+
+    fn count(&self, index: &Index, ids: Vec<i64>) -> u64 {
+        if ids.is_empty() || (self.query.include.is_empty() && self.query.exclude.is_empty()) {
+            return ids.len() as u64;
         }
-        Err(error) => {
-            tracing::warn!(id = category.id, search = %category.search, %error, "分类的搜索语句无法解析");
-            query.include.push(Term::Archives(Vec::new()));
-            Err(())
-        }
+        let mut query = self.query.clone();
+        query.include.push(Term::Archives(ids));
+        index.search(&query).unwrap().total
     }
 }
 
 fn compute_category_counts(
     index: &Index,
-    progress: &HashMap<i64, Progress>,
+    progress: &ProgressSets,
     categories: &[Category],
-) -> Vec<u64> {
-    categories
-        .iter()
-        .map(|category| {
-            let mut query = Query {
-                limit: 0,
-                ..Default::default()
-            };
-            if apply_category_query(progress, &mut query, category).is_err() {
-                return 0;
+) -> (Vec<u64>, Vec<ReadCategory>) {
+    let mut dynamic = Vec::new();
+    let mut counts = Vec::with_capacity(categories.len());
+    for (position, category) in categories.iter().enumerate() {
+        let ParsedQuery {
+            mut query, read, ..
+        } = category_query(category);
+        query.limit = 0;
+        if !read.is_empty() {
+            dynamic.push(ReadCategory {
+                position,
+                query: query.clone(),
+                conditions: read.clone(),
+            });
+            for condition in read {
+                restrict_by_read(progress, &mut query, condition);
             }
-            index.search(&query).map_or(0, |r| r.total)
-        })
-        .collect()
+        }
+        counts.push(index.search(&query).unwrap().total);
+    }
+    (counts, dynamic)
 }
 
 impl Snapshot {
@@ -235,7 +376,7 @@ impl Snapshot {
         let listing = Arc::new(Listing::new(library.tags, library.archives, library.series));
         let progress = Arc::new(ProgressSets::build(library.progress, &listing));
         let categories = Arc::new(library.categories);
-        let category_counts = Arc::new(compute_category_counts(&index, &progress.map, &categories));
+        let (counts, read_categories) = compute_category_counts(&index, &progress, &categories);
         let elapsed_ms = start.elapsed().as_millis();
         tracing::info!(
             count = listing.archives.len(),
@@ -244,6 +385,8 @@ impl Snapshot {
             "快照构建完成"
         );
         Ok(Self {
+            reading_revision: now_ms(),
+            patch: None,
             timing: Timing {
                 built_at: now_ms(),
                 archives: listing.archives.len(),
@@ -255,24 +398,90 @@ impl Snapshot {
             listing,
             progress,
             categories,
-            category_counts,
+            category_counts: Arc::new(counts),
+            read_categories: Arc::new(read_categories),
         })
     }
 
     fn with_parts(&self, progress: Arc<ProgressSets>, categories: Arc<Vec<Category>>) -> Self {
-        let category_counts = Arc::new(compute_category_counts(
-            &self.index,
-            &progress.map,
-            &categories,
-        ));
+        let (counts, read_categories) =
+            compute_category_counts(&self.index, &progress, &categories);
         Self {
-            index: self.index.clone(),
-            listing: self.listing.clone(),
-            timing: self.timing,
-            db_stamp: self.db_stamp,
             progress,
             categories,
-            category_counts,
+            category_counts: Arc::new(counts),
+            read_categories: Arc::new(read_categories),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn reading_patch(&self, since: i64) -> Option<(ReadingPatch, &Progress)> {
+        let patch = self.patch?;
+        if since != self.reading_revision - 1 {
+            return None;
+        }
+        Some((patch, self.progress.get(patch.id)?))
+    }
+
+    // 只有一本书变化时，分类本数没变就意味着分类成员也没变。最近阅读只看顺序，不比较时间。
+    fn patch_to(&self, next: &Self, id: i64) -> Option<ReadingPatch> {
+        if self.progress.new_count != next.progress.new_count
+            || self.category_counts != next.category_counts
+            || self
+                .progress
+                .recent
+                .iter()
+                .map(|p| p.1)
+                .ne(next.progress.recent.iter().map(|p| p.1))
+        {
+            return None;
+        }
+        let pages = self.listing.archive(id)?.page_count;
+        let status = |p: &Progress| (p.finished, p.page.saturating_add(1) < pages);
+        let filters_changed =
+            self.progress.get(id).map(status) != next.progress.get(id).map(status);
+        Some(ReadingPatch {
+            id,
+            filters_changed,
+        })
+    }
+
+    fn apply_progress(&mut self, updates: HashMap<i64, Progress>) {
+        let sets = Arc::make_mut(&mut self.progress);
+        let mut pages = Vec::new();
+        for (id, progress) in updates {
+            let Some(archive) = self.listing.archive(id) else {
+                continue;
+            };
+            let time = progress.client_time;
+            let read = progress.page.saturating_add(1);
+            let old = sets.insert(archive, progress);
+            sets.promote(id, old.as_ref(), time);
+            if !self.read_categories.is_empty() {
+                let before = old.map_or(0, |p| p.page.saturating_add(1));
+                if before != read {
+                    pages.push((id, before, read));
+                }
+            }
+        }
+        if pages.is_empty() {
+            return;
+        }
+        for category in self.read_categories.iter() {
+            let (mut added, mut removed) = (Vec::new(), Vec::new());
+            for &(id, before, after) in &pages {
+                match (category.matches(before), category.matches(after)) {
+                    (true, false) => removed.push(id),
+                    (false, true) => added.push(id),
+                    _ => {}
+                }
+            }
+            if added.is_empty() && removed.is_empty() {
+                continue;
+            }
+            let count = &mut Arc::make_mut(&mut self.category_counts)[category.position];
+            *count += category.count(&self.index, added);
+            *count -= category.count(&self.index, removed);
         }
     }
 
@@ -280,9 +489,6 @@ impl Snapshot {
         self.db_stamp
     }
 
-    pub(crate) fn progress(&self) -> &HashMap<i64, Progress> {
-        &self.progress.map
-    }
     pub(crate) fn progress_sets(&self) -> &ProgressSets {
         &self.progress
     }
@@ -307,9 +513,8 @@ impl Snapshot {
 
     pub(crate) fn read_since(&self, since: i64) -> usize {
         self.progress
-            .map
             .iter()
-            .filter(|(id, p)| p.client_time >= since && self.listing.archive(**id).is_some())
+            .filter(|(_, p)| p.client_time >= since)
             .count()
     }
 
@@ -318,7 +523,7 @@ impl Snapshot {
             .recent
             .iter()
             .take(limit)
-            .filter_map(|&id| self.item(id))
+            .filter_map(|&(_, id)| self.item(id))
             .collect()
     }
 
@@ -326,7 +531,7 @@ impl Snapshot {
         let archive = self.listing.archive(id)?;
         Some(Item {
             archive,
-            progress: self.progress.map.get(&id),
+            progress: self.progress.get(id),
             series: archive.series.and_then(|(s, _)| self.series(s)),
             tags: &self.listing.tags,
         })
@@ -342,26 +547,133 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadingPatch {
+    pub(crate) id: i64,
+    pub(crate) filters_changed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ProgressUpdates {
+    // 一个事务里同一本书可以有多次翻页；只发布最后一次成功写入的值。
+    pub(crate) rows: HashMap<i64, Progress>,
+    // 同一批次同时改读完标记和分类时，一起发布，避免读者看到半批结果。
+    pub(crate) categories: Option<Vec<Category>>,
+}
+
+impl ProgressUpdates {
+    pub(crate) fn set_finished(
+        &mut self,
+        writer: &mut Writer<'_>,
+        id: i64,
+        finished: bool,
+    ) -> Result<Option<Progress>> {
+        writer.set_finished(id, finished)?;
+        let progress = writer.progress(id)?;
+        if let Some(value) = &progress {
+            self.rows.insert(id, value.clone());
+        }
+        Ok(progress)
+    }
+}
+
+pub(crate) struct Snapshots {
+    current: ArcSwap<Snapshot>,
+    refresh: Mutex<()>,
+    changed: Arc<Notify>,
+    published: watch::Sender<Option<i64>>,
+}
+
+impl Snapshots {
+    pub(crate) fn new(snapshot: Snapshot) -> Self {
+        Self {
+            published: watch::Sender::new(Some(snapshot.reading_revision)),
+            current: ArcSwap::from_pointee(snapshot),
+            refresh: Mutex::new(()),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    // 调用者持有 refresh 锁。先发布数据再通知，接到通知的读者一定能看到新版本或更新的版本。
+    fn publish(&self, mut next: Snapshot, patch: Option<ReadingPatch>) {
+        let revision = self.current.load().reading_revision + 1;
+        next.reading_revision = revision;
+        next.patch = patch;
+        self.current.store(Arc::new(next));
+        self.published.send_replace(Some(revision));
+    }
+
+    pub(crate) fn stop(&self) {
+        // 不让长轮询拖住 HTTP 服务退出。
+        self.published.send_replace(None);
+    }
+
+    pub(crate) async fn wait_for_change(&self, since: i64) -> Option<Arc<Snapshot>> {
+        let mut rx = self.published.subscribe();
+        // 等待时不持有快照、数据库连接或锁。订阅后先比较当前值，避免在两次请求之间漏掉更新。
+        let changed =
+            tokio::time::timeout(Duration::from_secs(25), rx.wait_for(|&v| v != Some(since))).await;
+        match changed {
+            Ok(Ok(value)) if value.is_some() => Some(self.current.load_full()),
+            _ => None,
+        }
+    }
+
+    /// 增量提交和校准共用发布顺序；只在 SQLite 提交成功后发布，不让旧校准覆盖新进度。
+    pub(crate) fn write_progress<T>(
+        &self,
+        database: &Database,
+        work: impl FnOnce(&mut Writer<'_>, &mut ProgressUpdates) -> Result<T>,
+    ) -> Result<T> {
+        let _refresh = lock(&self.refresh);
+        let mut updates = ProgressUpdates::default();
+        let result = database.write(|w| work(w, &mut updates))?;
+        let ProgressUpdates {
+            mut rows,
+            categories,
+        } = updates;
+        let current = self.current.load_full();
+        if !rows.is_empty() {
+            self.changed.notify_one();
+            rows.retain(|&id, p| {
+                current.listing.archive(id).is_some() && current.progress.get(id) != Some(p)
+            });
+        }
+        if rows.is_empty() && categories.is_none() {
+            return Ok(result);
+        }
+        let single = (rows.len() == 1).then(|| *rows.keys().next().unwrap());
+        let mut next = (*current).clone();
+        next.apply_progress(rows);
+        if let Some(categories) = categories {
+            self.publish(
+                next.with_parts(next.progress.clone(), Arc::new(categories)),
+                None,
+            );
+        } else {
+            let patch = single.and_then(|id| current.patch_to(&next, id));
+            self.publish(next, patch);
+        }
+        Ok(result)
+    }
+}
+
 impl App {
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
-        self.0.snapshot.load_full()
+        self.0.snapshots.current.load_full()
     }
 
     pub async fn refresh(&self) -> Result<()> {
         self.blocking(|app| app.refresh_blocking()).await
     }
 
-    pub(crate) fn progress_changed(&self) {
-        self.0.changed.notify_one();
-    }
-
     pub(crate) fn listing_changed(&self) {
         self.0.listing_changed.store(true, Ordering::Release);
-        self.0.changed.notify_one();
+        self.0.snapshots.changed.notify_one();
     }
 
     pub(crate) fn refresh_blocking(&self) -> Result<()> {
-        let _refresh = lock(&self.0.refresh_lock);
+        let _refresh = lock(&self.0.snapshots.refresh);
         self.0.listing_changed.store(false, Ordering::Release);
         let snapshot = self
             .0
@@ -369,7 +681,7 @@ impl App {
             .stamp()
             .and_then(|stamp| Snapshot::load(&*self.reader()?, stamp))
             .inspect_err(|_| self.0.listing_changed.store(true, Ordering::Release))?;
-        self.0.snapshot.store(Arc::new(snapshot));
+        self.0.snapshots.publish(snapshot, None);
         Ok(())
     }
 
@@ -377,30 +689,46 @@ impl App {
         if self.0.listing_changed.load(Ordering::Acquire) {
             return self.refresh_blocking();
         }
-        let _refresh = lock(&self.0.refresh_lock);
-        let raw = self.reader()?.progress()?;
         let cur = self.snapshot();
-        let next = cur.with_parts(
-            Arc::new(ProgressSets::build(raw, &cur.listing)),
-            cur.categories.clone(),
-        );
-        self.0.snapshot.store(Arc::new(next));
+        // 锁外从 SQLite 独立重算，翻页无需等全表校准。期间已有提交时丢弃旧结果。
+        let raw = self.reader()?.progress()?;
+        let progress = ProgressSets::build(raw, &cur.listing);
+        let next = cur.with_parts(Arc::new(progress), cur.categories.clone());
+        let changed = next.progress.recent != cur.progress.recent
+            || next.progress.new_count != cur.progress.new_count
+            || next.category_counts != cur.category_counts
+            || next
+                .progress
+                .shards
+                .iter()
+                .zip(&cur.progress.shards)
+                .any(|(a, b)| a.map != b.map);
+        let _refresh = lock(&self.0.snapshots.refresh);
+        if !Arc::ptr_eq(&cur, &self.snapshot()) {
+            self.0.snapshots.changed.notify_one();
+        } else if changed {
+            self.0.snapshots.publish(next, None);
+        } else {
+            // 校准也替换派生集合，但没有可见变化时不唤醒客户端。
+            self.0.snapshots.current.store(Arc::new(next));
+        }
         Ok(())
     }
 
     pub(crate) fn refresh_categories(&self) -> Result<()> {
-        let _refresh = lock(&self.0.refresh_lock);
+        let _refresh = lock(&self.0.snapshots.refresh);
         let categories = Arc::new(self.reader()?.categories()?);
         let cur = self.snapshot();
         self.0
-            .snapshot
+            .snapshots
+            .current
             .store(Arc::new(cur.with_parts(cur.progress.clone(), categories)));
         Ok(())
     }
 
     pub(crate) fn spawn_progress_refresher(&self) {
         let app = Arc::downgrade(&self.0);
-        let changed = self.0.changed.clone();
+        let changed = self.0.snapshots.changed.clone();
         tokio::spawn(async move {
             loop {
                 changed.notified().await;

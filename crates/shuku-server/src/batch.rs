@@ -99,7 +99,9 @@ impl App {
     /// 在一个事务里改完 `ids`，返回改了几本。按条件选出的书在快照之后被删掉的跳过；
     /// 明确给出的 ID 不存在时整批失败，返回 404。
     fn apply_batch(&self, ids: &[i64], batch: &Batch, skip_missing: bool) -> Result<usize> {
-        let changed = self.write_categories(|writer| {
+        let categories = batch.add_to_category.is_some() || batch.remove_from_category.is_some();
+        let apply = |writer: &mut shuku_store::Writer<'_>,
+                     updates: &mut crate::snapshot::ProgressUpdates| {
             // 一本都没选中时也要报出分类不存在或是动态分类，不能悄悄返回 0。
             for category in [batch.add_to_category, batch.remove_from_category]
                 .into_iter()
@@ -121,7 +123,7 @@ impl App {
                         tags.apply(writer, id)?;
                     }
                     if let Some(finished) = batch.finished {
-                        writer.set_finished(id, finished)?;
+                        updates.set_finished(writer, id, finished)?;
                     }
                     Ok(())
                 })();
@@ -131,12 +133,20 @@ impl App {
                     Err(error) => return Err(error),
                 }
             }
+            if categories && batch.finished.is_some() {
+                updates.categories = Some(writer.categories()?);
+            }
             Ok(changed)
-        })?;
+        };
+        let changed = if batch.finished.is_some() {
+            self.0.snapshots.write_progress(&self.0.database, apply)?
+        } else if categories {
+            self.write_categories(|w| apply(w, &mut Default::default()))?
+        } else {
+            self.write(|w| apply(w, &mut Default::default()))?
+        };
         if batch.tags.is_some() {
             self.listing_changed();
-        } else if batch.finished.is_some() {
-            self.progress_changed();
         }
         Ok(changed)
     }

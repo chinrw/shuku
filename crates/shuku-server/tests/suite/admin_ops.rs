@@ -282,12 +282,17 @@ async fn refresh_retries_after_failed_reads_and_rebuilds() {
     let started = tokio::time::Instant::now();
     let pu = format!("/api/archives/{}/progress", ids[0]);
     e.put(&pu, json!({"page": 1, "client_time": 1000})).await;
+    // 已提交的增量不依赖校准；模拟外部更正后第一次校准读库失败。
+    e.store().write_progress(ids[0], 0, 2000).unwrap();
     rename_table(&e, "progress", "progress_hidden");
     tokio::time::pause();
     tokio::time::sleep(Duration::from_secs(15)).await;
-    assert_eq!(e.search("").await["items"][0]["progress"], Value::Null);
+    assert_eq!(
+        e.search("").await["items"][0]["progress"]["client_time"],
+        1000
+    );
     rename_table(&e, "progress_hidden", "progress");
-    wait_paused(async || e.search("").await["items"][0]["progress"] != Value::Null).await;
+    wait_paused(async || e.search("").await["items"][0]["progress"]["client_time"] == 2000).await;
     assert!(started.elapsed() >= Duration::from_secs(20));
 
     let e2 = Env::new().await;
