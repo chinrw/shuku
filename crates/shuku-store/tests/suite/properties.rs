@@ -194,6 +194,109 @@ fn prop_inv_s4_s7_concurrent_snapshots_and_pool_lifecycle_no_deadlock() {
     });
 }
 
+fn save_hashed_copy(store: &mut Store, path: &str, count: usize) -> i64 {
+    let mut m = metadata(path);
+    m.content_hash = Some("same".into());
+    store
+        .save_archive(None, &m, &vec![pages().remove(0); count])
+        .unwrap()
+}
+
+#[test]
+fn prop_lrr_merge_preserves_only_manual_queue_entries() {
+    for imported_target in [false, true] {
+        for request_target in [false, true] {
+            for request_source in [false, true] {
+                let mut store = Store::open(":memory:").unwrap();
+                let keep = save_hashed_copy(&mut store, "a.cbz", 2);
+                let other = save_hashed_copy(&mut store, "b.cbz", 2);
+                for (id, request) in [(keep, request_target), (other, request_source)] {
+                    if request {
+                        assert!(store.write(|w| w.request_metadata(id, "anilist")).unwrap());
+                    }
+                    store.write(|w| w.queue_metadata(id, "anilist")).unwrap();
+                }
+                let old = store
+                    .next_queued_metadata_entry("anilist")
+                    .unwrap()
+                    .unwrap();
+                let imported = if imported_target { keep } else { other };
+                store
+                    .import_lrr_archive(imported, &lrr_pending("lrr", None).archive)
+                    .unwrap();
+                // LRR 主书可自动接收副本；反向合并必须由用户指定。
+                assert!(
+                    store
+                        .write(|w| w.merge_copy(keep, other, "same", None, None, imported_target))
+                        .unwrap()
+                );
+                let queued = store.next_queued_metadata_entry("anilist").unwrap();
+                if request_target {
+                    assert_eq!(queued, Some(old));
+                } else if request_source {
+                    assert!(queued.is_some_and(|(id, v)| id == keep && v > old.1));
+                    assert!(
+                        !store
+                            .write(|w| w.dequeue_metadata_version(keep, "anilist", old.1))
+                            .unwrap()
+                    );
+                } else {
+                    assert_eq!(queued, None);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prop_merge_progress_is_bounded_by_the_retained_page_list() {
+    // 同一文件可能在不同版本下生成过不同长度的页面清单。
+    let mut store = Store::open(":memory:").unwrap();
+    let mut n = 0;
+    for target_len in [0, 1, 2, 5] {
+        for source_len in [1, 3, 6] {
+            for source_page in 0..source_len {
+                for target_time in [None, Some(1), Some(2), Some(3)] {
+                    n += 1;
+                    let keep = save_hashed_copy(&mut store, &format!("{n}-a.cbz"), target_len);
+                    let other = save_hashed_copy(&mut store, &format!("{n}-b.cbz"), source_len);
+                    if let Some(t) = target_time {
+                        store.write_progress(keep, 0, t).unwrap();
+                    }
+                    store.write_progress(other, source_page as u32, 2).unwrap();
+                    assert!(
+                        store
+                            .write(|w| w.merge_copy(keep, other, "same", None, None, true))
+                            .unwrap()
+                    );
+                    let actual = get(&store, keep).progress;
+                    if target_len == 0 {
+                        assert_eq!(actual, None);
+                        continue;
+                    }
+                    let p = actual.unwrap();
+                    let latest = target_time.is_some_and(|t| t >= 2);
+                    let pos = if latest {
+                        0
+                    } else {
+                        source_page.min(target_len - 1)
+                    };
+                    assert_eq!(
+                        (p.page as usize, p.client_time),
+                        (pos, target_time.unwrap_or(0).max(2))
+                    );
+                    assert_eq!(
+                        p.finished,
+                        (target_time.is_some() && target_len == 1)
+                            || source_page + 1 == source_len
+                            || source_page >= target_len
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn prop_inv_s5_s6_s8_and_i5_invariants() {
     // INV-S5: NULL 指纹带多条副本不进入重复组，总数与返回长度一致。

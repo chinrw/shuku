@@ -58,7 +58,30 @@ const MIGRATIONS: &[Migration] = &[
     (include_str!("migrations/015_page_fingerprint.sql"), None),
     (include_str!("migrations/016_rescan_required.sql"), None),
     (include_str!("migrations/017_perf_indexes.sql"), None),
+    (
+        include_str!("migrations/018_library.sql"),
+        Some(upgrade_metadata_queue),
+    ),
 ];
+
+fn upgrade_metadata_queue(connection: &Connection) -> Result<()> {
+    // 早期 v17 只加了索引，尚没有入队版本号。新版 v17 的版本和序列都要原样保留。
+    if !connection.column_exists(None, "metadata_queue", "version")? {
+        connection.execute_batch(
+            "ALTER TABLE metadata_queue ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE metadata_queue_seq (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 next INTEGER NOT NULL
+             );
+             INSERT INTO metadata_queue_seq (id, next) VALUES (1, 1);",
+        )?;
+    }
+    connection.execute(
+        "ALTER TABLE metadata_queue ADD COLUMN manual INTEGER NOT NULL DEFAULT 0",
+        [],
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

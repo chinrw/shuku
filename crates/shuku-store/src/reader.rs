@@ -204,7 +204,7 @@ impl Reader {
             let positions = build_tag_positions(&tag_ids, max_tag_id);
             let names = read_series_names(tx)?;
             let sql = "SELECT id, title, page_count, quick_hash, is_new, date_added, source_url,
-                              series_id, volume FROM archive WHERE missing = 0 ORDER BY id";
+                              series_id, volume, image_revision FROM archive WHERE missing = 0 ORDER BY id";
             let mut archives = query_vec(tx, sql, [], |r| {
                 let series = r.get::<_, Option<i64>>(7)?;
                 let volume = r.get::<_, Option<f64>>(8)?.unwrap_or(0.0);
@@ -213,6 +213,7 @@ impl Reader {
                     title: r.get(1)?,
                     page_count: r.get(2)?,
                     quick_hash: r.get(3)?,
+                    image_revision: r.get(9)?,
                     is_new: r.get(4)?,
                     date_added: r.get(5)?,
                     source_url: r.get(6)?,
@@ -387,15 +388,11 @@ impl Reader {
 
     /// 控制台优先列出仍有多个归档 ID 的组；排除 `content_hash IS NULL`（INV-S5）。
     pub fn duplicates(&self, limit: usize) -> Result<(u64, Vec<Vec<DuplicateFile>>)> {
-        const CTE: &str = "WITH hashes AS (
-            SELECT content_hash, id FROM archive WHERE content_hash IS NOT NULL
-            UNION ALL
-            SELECT a.content_hash, a.id
-            FROM archive_copy c JOIN archive a ON a.id = c.archive_id
-            WHERE a.content_hash IS NOT NULL
-        ), groups AS (
-            SELECT content_hash, min(id) != max(id) AS pending
-            FROM hashes GROUP BY content_hash HAVING count(*) > 1
+        // 先沿完整指纹索引分组；只有单 ID 的组才需判断是否另有副本。
+        const CTE: &str = "WITH groups AS (
+            SELECT content_hash, count(*) > 1 AS pending
+            FROM archive WHERE content_hash IS NOT NULL GROUP BY content_hash
+            HAVING count(*) > 1 OR min(id) IN (SELECT archive_id FROM archive_copy)
         )";
         ReadTx::run(&self.connection, |tx| {
             let total: u64 =
@@ -534,7 +531,7 @@ pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>
                       a.content_hash, a.page_count, a.date_added, a.source_url, a.is_new,
                       a.lrr_id, a.missing, a.copy_stamp,
                       p.page, p.client_time, p.updated_at, p.finished,
-                      EXISTS(SELECT 1 FROM archive_copy WHERE archive_id = a.id)
+                      EXISTS(SELECT 1 FROM archive_copy WHERE archive_id = a.id), a.image_revision
                FROM archive a LEFT JOIN progress p ON p.archive_id = a.id WHERE a.id = ?1";
     let found = query_opt(conn, sql, [id], |r| {
         let progress = match r.get::<_, Option<u32>>(15)? {
@@ -563,6 +560,7 @@ pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>
             copies: Vec::new(),
             copy_stamp: r.get(14)?,
             id: r.get(0)?,
+            image_revision: r.get(20)?,
             missing: r.get(13)?,
             metadata,
             page_count: r.get(8)?,

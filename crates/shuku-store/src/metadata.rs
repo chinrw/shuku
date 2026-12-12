@@ -8,6 +8,28 @@ use crate::{MetadataCandidate, Reader, Result, Writer, exec, query_one, query_op
 /// 列表接口一次最多给这么多条。
 const PAGE_LIMIT: usize = 1000;
 
+// 按来源翻页时直接走 (provider, archive_id) 索引；可空参数的 OR 条件会退回主键扫描。
+fn metadata_page<T>(
+    connection: &Connection,
+    select: &str,
+    provider: Option<&str>,
+    after: Option<(i64, &str)>,
+    limit: usize,
+    row: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let (id, source) = after.unwrap_or((i64::MIN, ""));
+    let limit = limit.min(PAGE_LIMIT);
+    let (filter, args) = if provider.is_some() {
+        ("provider = ? AND ", params![provider, id, source, limit])
+    } else {
+        ("", params![id, source, limit])
+    };
+    let sql = format!(
+        "{select} WHERE {filter}(archive_id, provider) > (?, ?) ORDER BY archive_id, provider LIMIT ?"
+    );
+    query_vec(connection, &sql, args, row)
+}
+
 impl Reader {
     /// 某个来源队列里的下一本，按 ID 从小到大。
     pub fn next_queued_metadata(&self, provider: &str) -> Result<Option<i64>> {
@@ -36,13 +58,12 @@ impl Reader {
         after: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<(i64, String)>> {
-        let (after_id, after_provider) = after.unwrap_or((i64::MIN, ""));
-        query_vec(
+        metadata_page(
             &self.connection,
-            "SELECT archive_id, provider FROM metadata_queue
-             WHERE (?1 IS NULL OR provider = ?1) AND (archive_id, provider) > (?2, ?3)
-             ORDER BY archive_id, provider LIMIT ?4",
-            params![provider, after_id, after_provider, limit.min(PAGE_LIMIT)],
+            "SELECT archive_id, provider FROM metadata_queue",
+            provider,
+            after,
+            limit,
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
@@ -68,13 +89,12 @@ impl Reader {
         after: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<MetadataCandidate>> {
-        let (after_id, after_provider) = after.unwrap_or((i64::MIN, ""));
-        query_vec(
+        metadata_page(
             &self.connection,
-            "SELECT archive_id, provider, found, fetched_at FROM metadata_candidate
-             WHERE (?1 IS NULL OR provider = ?1) AND (archive_id, provider) > (?2, ?3)
-             ORDER BY archive_id, provider LIMIT ?4",
-            params![provider, after_id, after_provider, limit.min(PAGE_LIMIT)],
+            "SELECT archive_id, provider, found, fetched_at FROM metadata_candidate",
+            provider,
+            after,
+            limit,
             candidate,
         )
     }
@@ -86,16 +106,54 @@ impl Reader {
 }
 
 impl Writer<'_> {
-    /// 把归档放进某个来源的队列，已经在里面的不变；新入队分配严格递增版本号。归档不存在时返回外键错误。
+    /// 扫描新书时自动入队。归档不存在时返回外键错误。
     pub fn queue_metadata(&mut self, archive_id: i64, provider: &str) -> Result<()> {
-        let present = query_opt(
+        self.enqueue_metadata(archive_id, provider, false)
+    }
+
+    /// 用户明确请求查找，即使在导入 LRR 或归并副本后也应保留。归档不存在时返回 false。
+    pub fn request_metadata(&mut self, archive_id: i64, provider: &str) -> Result<bool> {
+        if !query_one(
             self.connection,
-            "SELECT 1 FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2",
+            "SELECT EXISTS(SELECT 1 FROM archive WHERE id = ?1)",
+            [archive_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        self.enqueue_metadata(archive_id, provider, true)?;
+        Ok(true)
+    }
+
+    pub(crate) fn cancel_auto_metadata(&mut self, archive_id: i64) -> Result<()> {
+        exec(
+            self.connection,
+            "DELETE FROM metadata_queue WHERE archive_id = ?1 AND manual = 0",
+            [archive_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn enqueue_metadata(
+        &mut self,
+        archive_id: i64,
+        provider: &str,
+        manual: bool,
+    ) -> Result<()> {
+        // 手动重复入队只改变来源标记，不使当前请求失效。仅新条目分配新版本号。
+        if let Some(requested) = query_opt(
+            self.connection,
+            "SELECT manual FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2",
             params![archive_id, provider],
-            |_| Ok(()),
-        )?
-        .is_some();
-        if present {
+            |r| r.get::<_, bool>(0),
+        )? {
+            if manual && !requested {
+                exec(
+                    self.connection,
+                    "UPDATE metadata_queue SET manual = 1 WHERE archive_id = ?1 AND provider = ?2",
+                    params![archive_id, provider],
+                )?;
+            }
             return Ok(());
         }
         let version: i64 = query_one(
@@ -106,8 +164,8 @@ impl Writer<'_> {
         )?;
         exec(
             self.connection,
-            "INSERT INTO metadata_queue (archive_id, provider, version) VALUES (?1, ?2, ?3)",
-            params![archive_id, provider, version],
+            "INSERT INTO metadata_queue (archive_id, provider, version, manual) VALUES (?1, ?2, ?3, ?4)",
+            params![archive_id, provider, version, manual],
         )?;
         Ok(())
     }
@@ -128,11 +186,25 @@ impl Writer<'_> {
         provider: &str,
         version: i64,
     ) -> Result<bool> {
-        Ok(exec(
+        Ok(self
+            .take_metadata_job(archive_id, provider, version)?
+            .is_some())
+    }
+
+    /// 版本未变时出队并返回是否有明确的手动请求。旧库没有记录请求来源。
+    pub fn take_metadata_job(
+        &mut self,
+        archive_id: i64,
+        provider: &str,
+        version: i64,
+    ) -> Result<Option<bool>> {
+        query_opt(
             self.connection,
-            "DELETE FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2 AND version = ?3",
+            "DELETE FROM metadata_queue WHERE archive_id = ?1 AND provider = ?2 AND version = ?3
+             RETURNING manual",
             params![archive_id, provider, version],
-        )? > 0)
+            |row| row.get(0),
+        )
     }
 
     /// 清空一个来源的队列，`None` 清空全部，返回去掉了几条。

@@ -2,7 +2,8 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const MIGRATIONS: [&str; 16] = [
+const CURRENT_VERSION: i64 = 18;
+const MIGRATIONS: [&str; 17] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
     concat!(
@@ -22,14 +23,17 @@ const MIGRATIONS: [&str; 16] = [
     include_str!("../../src/migrations/014_archive_copies.sql"),
     include_str!("../../src/migrations/015_page_fingerprint.sql"),
     include_str!("../../src/migrations/016_rescan_required.sql"),
+    include_str!("../../src/migrations/017_perf_indexes.sql"),
 ];
 
 fn apply_up_to(conn: &Connection, version: usize) {
+    let tx = conn.unchecked_transaction().unwrap();
     for sql in &MIGRATIONS[..version] {
-        conn.execute_batch(sql).unwrap();
+        tx.execute_batch(sql).unwrap();
     }
-    conn.pragma_update(None, "user_version", version as i64)
+    tx.pragma_update(None, "user_version", version as i64)
         .unwrap();
+    tx.commit().unwrap();
 }
 
 fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
@@ -44,7 +48,7 @@ fn pragma_i64(conn: &Connection, name: &str) -> i64 {
 fn rejects_newer_versions_and_rolls_back_failed_migrations() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shuku.sqlite");
-    for version in [18i64, 19] {
+    for version in [CURRENT_VERSION + 1, CURRENT_VERSION + 2] {
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "user_version", version).unwrap();
         let err = open_connection(&path);
@@ -68,7 +72,7 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shuku.sqlite");
     let conn = open_connection(&path).unwrap();
-    assert_eq!(pragma_i64(&conn, "user_version"), 17);
+    assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
     assert_eq!(pragma_i64(&conn, "synchronous"), 1);
     assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
     assert_eq!(pragma_i64(&conn, "mmap_size"), 0x7fff_0000);
@@ -137,7 +141,7 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
 }
 
 #[test]
-fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
+fn migrations_pack_pages_keep_categories_and_upgrade_queue() {
     let dir = tempfile::tempdir().unwrap();
 
     let p2 = dir.path().join("v2.sqlite");
@@ -257,7 +261,7 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
     .unwrap();
     drop(conn);
     let upgraded = open_connection(&p16).unwrap();
-    assert_eq!(pragma_i64(&upgraded, "user_version"), 17);
+    assert_eq!(pragma_i64(&upgraded, "user_version"), CURRENT_VERSION);
     let repaired: Vec<(i64, u32, i64)> = upgraded
         .prepare("SELECT archive_id, page, finished FROM progress ORDER BY archive_id")
         .unwrap()
@@ -268,7 +272,7 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
     assert_eq!(repaired, [(2, 2, 1)]);
     drop(upgraded);
 
-    // 验证 v16 升 v17 后 A(id=2) 队列项版本为 0，清空并入队 B 后把 B 合并到 A，
+    // 验证 v16 升级后 A(id=2) 队列项版本为 0，清空并入队 B 后把 B 合并到 A，
     // 新转移到 A 的队列项分配递增版本号（>0），旧在途 worker 传 version=0 不得误出队。
     let mut upgraded_store = Store::open(&p16).unwrap();
     assert_eq!(
@@ -368,6 +372,90 @@ fn migrations_pack_pages_keep_categories_and_upgrade_to_v17() {
         assert!(
             plans.iter().any(|p| p.contains(index)),
             "未命中索引 {index}：{plans:?}"
+        );
+    }
+}
+
+#[test]
+fn both_v17_schemas_upgrade_without_losing_queue_versions_or_used_tags() {
+    for early in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v17.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        apply_up_to(&conn, 17);
+        if early {
+            // 还原 b588713 的 v17：分类反查索引重复，队列没有 version 和序列表。
+            conn.execute_batch(
+                "CREATE INDEX category_archive_by_archive ON category_archive(archive_id, category_id);
+                 ALTER TABLE metadata_queue DROP COLUMN version;
+                 DROP TABLE metadata_queue_seq;",
+            ).unwrap();
+        }
+        conn.execute_batch(
+            "WITH books(id,n) AS (VALUES (1,0),(2,3),(3,4),(4,5))
+             INSERT INTO archive(id,path,title,summary,page_count,file_size,mtime,quick_hash,date_added,is_new)
+             SELECT id,id||'.zip','书','',n,10,1,'q',1,0 FROM books;
+             INSERT INTO progress(archive_id,page,client_time,updated_at,finished)
+             VALUES (1,0,10,10,1),(2,9,20,20,0),(3,-1,30,30,0),(4,4,40,40,0);
+             INSERT INTO archive_redirect(old_id,archive_id) VALUES (10,2);
+             INSERT INTO metadata_queue(archive_id,provider) VALUES (2,'anilist');
+             INSERT INTO tag(id,namespace,value,full) VALUES (1,'','a','a'),(2,'','b','b'),(3,'','c','c');
+             INSERT INTO archive_tag(tag_id,archive_id) VALUES (1,2);
+             INSERT INTO tankoubon(id,name,summary) VALUES (1,'合集','');
+             INSERT INTO tankoubon_tag(tankoubon_id,tag_id) VALUES (1,2);",
+        ).unwrap();
+        if !early {
+            conn.execute_batch(
+                "UPDATE metadata_queue SET version=37;
+                 UPDATE metadata_queue_seq SET next=49;",
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut db = Store::open(&path).unwrap();
+        let version = if early { 0 } else { 37 };
+        assert_eq!(
+            db.next_queued_metadata_entry("anilist").unwrap(),
+            Some((2, version))
+        );
+        let progress = db.progress().unwrap();
+        assert_eq!(progress.len(), 3);
+        for (id, page, finished) in [(2, 2, true), (3, 0, false), (4, 4, false)] {
+            assert_eq!(
+                (progress[&id].page, progress[&id].finished),
+                (page, finished)
+            );
+        }
+        let conn = open_connection(&path).unwrap();
+        assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT count(*) FROM sqlite_schema WHERE name='category_archive_by_archive'"
+            ),
+            0
+        );
+        assert_eq!(scalar::<i64>(&conn, "SELECT manual FROM metadata_queue"), 0);
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT group_concat(full) FROM (SELECT full FROM tag ORDER BY full)"
+            ),
+            "a,b"
+        );
+        assert!(scalar::<bool>(
+            &conn,
+            "SELECT old_image_revision = 0 AND target_image_revision IS NULL FROM archive_redirect"
+        ));
+        assert_eq!(
+            scalar::<i64>(&conn, "SELECT max(image_revision) FROM archive"),
+            0
+        );
+        db.write(|w| w.queue_metadata(2, "bangumi")).unwrap();
+        assert_eq!(
+            db.next_queued_metadata_entry("bangumi").unwrap(),
+            Some((2, if early { 2 } else { 50 }))
         );
     }
 }
