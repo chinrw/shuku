@@ -1,8 +1,16 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { createCategory } from './api';
+import { createCategory, search } from './api';
+import { OFFLINE_HEADER } from '../service-worker/routes';
 import { loadLibraryCounts } from './load';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('does not mistake a cached search with a revision for a fresh response', async () => {
+	const send = vi.fn().mockResolvedValue(Response.json(
+		{ items: [], reading_revision: 123 }, { headers: { [OFFLINE_HEADER]: '1' } }
+	));
+	await expect(search(send, { q: '', sort: 'date' })).resolves.toMatchObject({ offline: true, reading_revision: 123 });
+});
 
 it.each([0, 13])('loads the new count (%i) together with categories', async (new_count) => {
 	const send = vi.fn().mockResolvedValue(Response.json({ categories: [], new_count }));

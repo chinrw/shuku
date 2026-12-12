@@ -138,7 +138,7 @@
 						<dt>耗时</dt><dd>读库 {status.snapshot.read_ms} ms，建索引 {status.snapshot.build_ms} ms</dd>
 						<dt>本数</dt><dd>{count(status.snapshot.archives)}</dd>
 					</dl>
-					<p class="adm-note">写入后约 10 秒自动刷新，一般不用手动重建。用迁移工具在服务运行时导入后可以点这里。</p>
+					<p class="adm-note">阅读进度提交后立即更新，标签等改动约 10 秒后自动刷新。在服务运行时用迁移工具导入后可以点这里。</p>
 					<div class="adm-actions">
 						<button class="adm-button" disabled={pending !== null} onclick={rebuild}>
 							<Icon name="refresh" size={16} />重建快照

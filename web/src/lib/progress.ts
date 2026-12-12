@@ -6,6 +6,15 @@ type Send = (
 	options: { keepalive: boolean }
 ) => Promise<{ accepted: boolean; progress: Progress }>;
 
+// 从书库立刻重新点进同一本时，上个阅读器的 PUT 可能还在合批。只用于定位，不当成写入回执。
+const inFlight = new Map<number, ProgressReport>();
+
+export function resumePage(id: number, saved: Progress | null): number {
+	const pending = inFlight.get(id);
+	if (pending && (!saved || pending.client_time > saved.client_time)) return pending.page;
+	return saved?.page ?? 0;
+}
+
 /**
  * 翻页时记下页码和翻页时刻，停顿一段时间后只上报最后一页。
  * 服务端按 client_time 判断新旧，所以时刻取翻页的那一刻，不取发送的时刻。
@@ -49,10 +58,12 @@ export class ProgressReporter {
 			if (result?.accepted && this.#lastPageTime === visit) this.#lastPageTime = undefined;
 		});
 		this.#sending.add(sending);
+		inFlight.set(this.id, progress);
 		try {
 			await sending;
 		} finally {
 			this.#sending.delete(sending);
+			if (inFlight.get(this.id) === progress) inFlight.delete(this.id);
 		}
 	}
 

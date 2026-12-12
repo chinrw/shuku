@@ -17,9 +17,10 @@
 	// 抽屉开着也能点别的书换一本；手机上抽屉占满屏幕宽，点遮罩关闭。
 	let {
 		item,
+		fetchedAt,
 		categories = $bindable(),
 		onclose
-	}: { item: ArchiveItem; categories: Category[]; onclose: () => void } = $props();
+	}: { item: ArchiveItem; fetchedAt: number; categories: Category[]; onclose: () => void } = $props();
 
 	// 关掉抽屉时父页面先把 item 置空再销毁这个组件，分类勾选的回调晚到时还会读归档 ID，
 	// 所以下面都用最后显示的那一本。
@@ -28,15 +29,18 @@
 		if (item) lastItem = item;
 	});
 	let book = $derived(item ?? lastItem);
+	let bookId = $derived(book.id);
 
 	// 文件是否缺失、当前分类和简介从详情接口读取。
 	let detail = $state.raw<ArchiveDetail | null>(null);
 	let detailError = $state('');
 	// 换书或关掉抽屉后，晚到的回复丢掉；关掉后 item 已经不可用，回调里不能再读它。
 	$effect(() => {
-		const id = book.id;
+		const id = bookId;
+		// 另一台设备开始阅读后，这本书可能已从“未读”列表消失，仍打开的抽屉也要重新取详情。
+		void fetchedAt;
 		let current = true;
-		detail = null;
+		if (untrack(() => detail?.id) !== id) detail = null;
 		detailError = '';
 		loadArchive(fetch, id).then(
 			(book) => {

@@ -1,7 +1,7 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { setFinished, type Progress } from './api';
 
-// 列表来自延迟约 10 秒的搜索快照。单本写入返回完整进度，批量接口只确认读完标记。
+// 写入确认时可能已有旧列表在途。单本写入返回完整进度，批量接口只确认读完标记。
 const SNAPSHOT_LAG = 11_000;
 type Change = { value: Progress | null | boolean; at: number; firstMark?: number };
 const overrides = new SvelteMap<number, Change>();
@@ -43,9 +43,9 @@ export function noteFinished(ids: number[], finished: boolean) {
 }
 
 /** 换上了 `now` 时从搜索快照取的列表：快照已经包含的改动不用再记着。 */
-export function settleFinished(now: number) {
+export function settleFinished(now: number, synchronized = false) {
 	for (const [id, { at }] of overrides) {
-		if (now - at >= SNAPSHOT_LAG) overrides.delete(id);
+		if (synchronized ? now >= at : now - at >= SNAPSHOT_LAG) overrides.delete(id);
 	}
 }
 

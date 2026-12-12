@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { offlineBookHref } from '#lib/nativeApp.ts';
 	import { onMount, tick, untrack } from 'svelte';
-	import { afterNavigate, pushState, replaceState } from '$app/navigation';
+	import { afterNavigate, beforeNavigate, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { downloadUrl, putProgress } from '#lib/api.ts';
@@ -14,7 +14,7 @@
 	import { fade, panelEdge, slide, turn } from '#lib/motion.ts';
 	import PageGrid from '#lib/PageGrid.svelte';
 	import RelatedRow from '#lib/RelatedRow.svelte';
-	import { ProgressReporter } from '#lib/progress.ts';
+	import { ProgressReporter, resumePage } from '#lib/progress.ts';
 	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
 	import { MOTIONS, settings, WEBTOON_WIDTH } from '#lib/settings.svelte.ts';
 	import {
@@ -39,7 +39,8 @@
 
 	// 前进回到阅读器时，load 可能按最初的入口取数，浅层历史地址才有上次翻到的页和半边。
 	const initialQuery = untrack(() => (route.shallow?.url ?? route.url).searchParams);
-	const requested = Number(initialQuery.get('page') ?? book.progress?.page ?? 0);
+	const requested = Number(initialQuery.get('page') ??
+		resumePage(book.id, effectiveProgress(book.id, book.progress, pages.length)));
 	const last = Math.max(pages.length - 1, 0);
 	let current = $state(Number.isInteger(requested) ? Math.min(Math.max(requested, 0), last) : 0);
 	// 平时顶部有工具栏，和 LRR 一样；全屏时收起，点屏幕中间临时叫出底栏。
@@ -503,6 +504,12 @@
 			// 清掉 src 让浏览器停止还没下载完的请求。
 			for (const image of started) if (!image.complete) image.src = '';
 		};
+	});
+
+	beforeNavigate(({ from, to }) => {
+		if (from?.route.id !== to?.route.id) {
+			reporter.flush(true).catch((error) => (progressError = errorText(error)));
+		}
 	});
 
 	$effect(() => {
