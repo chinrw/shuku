@@ -129,6 +129,54 @@ async fn automatic_and_lrr_scan_metadata_and_queue() {
 }
 
 #[tokio::test]
+async fn lrr_copy_merge_only_transfers_explicit_metadata_requests() {
+    let f = Fixture::new();
+    f.archive("a.cbz", 4, 6);
+    f.stage_lrr("a.cbz", &"a".repeat(40), "LRR 标题", &[], None, None);
+    let e = f.boot().await;
+    e.set(
+        "metadata",
+        v!({"ehentai":{"auto":true}, "bangumi":{"auto":true}}),
+    )
+    .await;
+    e.scan().await;
+    let keep = e.id("a.cbz");
+    let mut store = e.store();
+    assert!(store.metadata_queue_counts().unwrap().is_empty());
+    e.cp("a.cbz", "b.cbz");
+    e.scan().await;
+    let other = e.id("b.cbz");
+    let next = |p| store.next_queued_metadata_entry(p).unwrap();
+    let auto = next("ehentai").unwrap();
+    let explicit = next("bangumi").unwrap();
+    assert_eq!((auto.0, explicit.0), (other, other));
+    // 手动重复入队，不增加任务或改变在途版本。
+    e.post(
+        "/api/metadata/queue",
+        v!({"provider":"bangumi","ids":[other]}),
+    )
+    .await;
+    assert_eq!(next("bangumi"), Some(explicit));
+    e.hash().await;
+    assert_eq!(e.find("b.cbz"), Some(keep));
+    assert_eq!(next("ehentai"), None);
+    let (id, version) = next("bangumi").unwrap();
+    assert_eq!(id, keep);
+    assert!(version > explicit.1);
+    for (provider, (_, stale)) in [("ehentai", auto), ("bangumi", explicit)] {
+        assert!(
+            !store
+                .write(|w| w.dequeue_metadata_version(other, provider, stale))
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        store.archive(keep).unwrap().unwrap().metadata.title,
+        "LRR 标题"
+    );
+}
+
+#[tokio::test]
 async fn manual_apply_preview_and_translation_db() {
     let f = Fixture::new();
     archive_with_comicinfo(&f, "[Artist] Title.cbz", COMICINFO);

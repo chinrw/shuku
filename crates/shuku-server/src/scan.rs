@@ -214,6 +214,7 @@ impl App {
             any_change = true;
             let queued = self.write(|writer| {
                 let mut queued = false;
+                let replace_title = plugins.replace_title(writer)?;
                 for prepared in saves {
                     let prior = existing.get(prepared.path.as_str()).copied();
                     let existing_id = prior.map(|e| e.id);
@@ -325,7 +326,8 @@ impl App {
                         writer.allow_auto_copy(saved)?;
                     }
                     if fresh {
-                        if let Some(edit) = plugins.edit_for_new(&path, &title, prepared.comicinfo)
+                        if let Some(edit) =
+                            plugins.edit_for_new(&path, &title, prepared.comicinfo, replace_title)
                         {
                             edit.apply(writer, saved)?;
                         }

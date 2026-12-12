@@ -439,7 +439,17 @@ fn staged_lrr_metadata_progress_and_removed_members() {
 #[test]
 fn running_again_overwrites_from_lrr_without_duplicating_rows() {
     let mut lib = Library::new();
+    assert!(
+        lib.store
+            .write(|w| w.request_metadata(lib.one, "anilist"))
+            .unwrap()
+    );
+    let requested = lib.store.next_queued_metadata_entry("anilist").unwrap();
     lib.run(&mut lrr()).unwrap();
+    assert_eq!(
+        lib.store.next_queued_metadata_entry("anilist").unwrap(),
+        requested
+    );
     let conn = lib.conn();
     let snap = || {
         [
@@ -450,6 +460,7 @@ fn running_again_overwrites_from_lrr_without_duplicating_rows() {
             "SELECT * FROM tankoubon_archive ORDER BY 1, 2",
             "SELECT * FROM tankoubon_tag ORDER BY 1, 2",
             "SELECT archive_id, page, client_time FROM progress ORDER BY 1",
+            "SELECT archive_id, provider, version FROM metadata_queue ORDER BY 1, 2",
             "SELECT path FROM lrr_pending ORDER BY 1",
         ]
         .map(|sql| rows(&conn, sql))
