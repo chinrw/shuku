@@ -10,6 +10,8 @@ pub use parser::{ParseError, ParsedQuery, ReadCondition, parse_query};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use roaring::RoaringBitmap;
@@ -203,6 +205,10 @@ pub struct Index {
     series_docs: RoaringBitmap,
     collapsed_all: OnceLock<RoaringBitmap>,
     doc_series: FastHashMap<u32, (i64, u32)>,
+    #[cfg(test)]
+    series_visits: AtomicUsize,
+    #[cfg(test)]
+    tag_bitmaps: AtomicUsize,
 }
 
 impl Index {
@@ -515,6 +521,9 @@ impl Index {
 
     fn collapse_series(&self, matches: &mut RoaringBitmap) {
         let members = &*matches & &self.series_docs;
+        #[cfg(test)]
+        self.series_visits
+            .fetch_add(members.len() as usize, Ordering::Relaxed);
         if members.is_empty() {
             return;
         }
@@ -703,6 +712,8 @@ impl Index {
                     return Cow::Owned(docs);
                 }
                 let bitmaps: Vec<_> = (lo..hi).map(|i| &self.tag_docs[i]).collect();
+                #[cfg(test)]
+                self.tag_bitmaps.fetch_add(bitmaps.len(), Ordering::Relaxed);
                 union_bitmaps(&bitmaps, mask)
             }
             Term::TagContains(needle) => {
@@ -728,6 +739,8 @@ impl Index {
                     .filter(|&t| exact || contains(t))
                     .map(|i| &self.tag_docs[i])
                     .collect();
+                #[cfg(test)]
+                self.tag_bitmaps.fetch_add(bitmaps.len(), Ordering::Relaxed);
                 union_bitmaps(&bitmaps, mask)
             }
             Term::TitleContains(needle) => {
@@ -1108,6 +1121,10 @@ fn finish_index(
         series_docs,
         collapsed_all: OnceLock::new(),
         doc_series: meta.doc_series,
+        #[cfg(test)]
+        series_visits: AtomicUsize::new(0),
+        #[cfg(test)]
+        tag_bitmaps: AtomicUsize::new(0),
     }
 }
 
@@ -1305,7 +1322,54 @@ fn scan_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::{ArchiveRecord, BuildError, Index, MAX_ENTRIES, Query, Term, check_capacity};
+
+    #[test]
+    fn grouped_pages_and_small_categories_avoid_repeating_library_wide_work() {
+        // 每两本一组，只有第二卷带标签。精确核对结果，不能靠复用错误的代表卷通过预算。
+        let index = Index::build((1..=256).map(|id| ArchiveRecord {
+            id,
+            title: format!("卷{id}"),
+            series: Some(((id - 1) / 2, (id % 2 == 0) as u32)),
+            tags: if id % 2 == 0 {
+                vec![format!("artist:作者{id}")]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut q = Query {
+            collapse_series: true,
+            limit: 2,
+            ..Default::default()
+        };
+        assert_eq!(index.search(&q).unwrap().ids, [1, 3]);
+        index.series_visits.store(0, Ordering::Relaxed);
+        q.offset = 2;
+        assert_eq!(index.search(&q).unwrap().ids, [5, 7]);
+        assert_eq!(
+            index.series_visits.load(Ordering::Relaxed),
+            0,
+            "全库翻页不应重新折叠系列"
+        );
+
+        q.offset = 0;
+        for term in [
+            Term::TagPrefix("artist:".into()),
+            Term::TagContains("作者".into()),
+        ] {
+            q.include = vec![term, Term::Archives(vec![1, 2, 4, 5])];
+            assert_eq!(index.search(&q).unwrap().ids, [2, 4]);
+            let combined = index.tag_bitmaps.swap(0, Ordering::Relaxed);
+            assert!(
+                combined <= 4,
+                "4 本书的分类不应合并 {combined} 个标签倒排表"
+            );
+        }
+    }
 
     #[test]
     fn capacity_checks_reject_overflow_above_u32_max() {

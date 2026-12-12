@@ -121,6 +121,9 @@ pub(crate) struct ProgressSets {
     shards: Vec<Arc<ProgressShard>>,
     recent: Vec<(i64, i64)>,
     pub(crate) new_count: usize,
+    // 只跟踪这一组快照的进度访问量，跨 HTTP 阻塞线程和写队列计数。
+    #[cfg(test)]
+    visits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ProgressSets {
@@ -129,6 +132,8 @@ impl ProgressSets {
             shards: vec![Arc::default(); SHARDS],
             recent: Vec::new(),
             new_count: listing.marked_new,
+            #[cfg(test)]
+            visits: Arc::default(),
         };
         let mut recent = BinaryHeap::new();
         let mut add = |archive: &LibraryArchive, progress: Progress| {
@@ -165,11 +170,18 @@ impl ProgressSets {
     }
 
     fn get(&self, id: i64) -> Option<&Progress> {
+        #[cfg(test)]
+        self.visits.fetch_add(1, Ordering::Relaxed);
         self.shards[progress_shard(id)].map.get(&id)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&i64, &Progress)> {
-        self.shards.iter().flat_map(|s| &s.map)
+        let rows = self.shards.iter().flat_map(|s| &s.map);
+        #[cfg(test)]
+        let rows = rows.inspect(|_| {
+            self.visits.fetch_add(1, Ordering::Relaxed);
+        });
+        rows
     }
 
     fn ids(&self, pick: impl Fn(&ProgressShard) -> &[i64]) -> Vec<i64> {
@@ -177,6 +189,8 @@ impl ProgressSets {
         for shard in &self.shards {
             ids.extend_from_slice(pick(shard));
         }
+        #[cfg(test)]
+        self.visits.fetch_add(ids.len(), Ordering::Relaxed);
         ids
     }
 
@@ -740,5 +754,107 @@ impl App {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, db};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    #[test]
+    fn home_and_page_turn_do_not_walk_all_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        std::fs::create_dir(&config.content_dir).unwrap();
+        std::fs::create_dir(&config.data_dir).unwrap();
+        // 稀疏书号覆盖多个分片。除第一本外都有进度，数量超过最近阅读榜的容量。
+        shuku_store::open_connection(config.data_dir.join("shuku.sqlite")).unwrap().execute_batch(
+            "BEGIN;
+             WITH RECURSIVE books(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM books WHERE n<512)
+             INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+             SELECT n*n,n||'.cbz','书','',1,1,'q',4,n,1 FROM books;
+             INSERT INTO series(id,name,key) VALUES (1,'两卷','volumes');
+             UPDATE archive SET series_id=1,volume=id WHERE id>510*510;
+             INSERT INTO progress(archive_id,page,client_time,updated_at)
+             SELECT id,0,id,1 FROM archive WHERE id<>1;
+             INSERT INTO category(name,search,pinned) VALUES ('读到第二页','read:>=2',0);
+             COMMIT;"
+        ).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = runtime.block_on(App::open(config)).unwrap();
+        let before = app.snapshot();
+        let visits = &before.progress.visits;
+        visits.store(0, Ordering::Relaxed);
+        let check = |operation: &str, budget| {
+            let n = visits.swap(0, Ordering::Relaxed);
+            assert!(n <= budget, "{operation} 访问了 {n} 条进度，预算 {budget}");
+        };
+        let get = |uri: &str| {
+            runtime.block_on(async {
+                let response = app
+                    .router()
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            })
+        };
+        for (uri, limit) in [
+            ("/api/search?sort=date&limit=100&group=series", 100),
+            ("/api/recent?limit=20", 20),
+        ] {
+            assert_eq!(get(uri)["items"].as_array().unwrap().len(), limit);
+            check(uri, 4 * limit);
+        }
+        assert_eq!(get("/api/categories")["new_count"], 1);
+        check("分类和新书数", 4);
+
+        // 不驱动单线程运行时，保证后台校准不会抢在检查之前替换分片。写队列有独立线程。
+        let (reply, result) = tokio::sync::oneshot::channel();
+        app.enqueue(db::Request::Progress(db::ProgressRequest {
+            id: 1,
+            page: 1,
+            client_time: 1_000_000,
+            last_page_time: None,
+            reply,
+        }))
+        .unwrap();
+        assert!(result.blocking_recv().unwrap().unwrap().accepted);
+        let after = app.snapshot();
+        assert_eq!(after.progress.new_count, 0);
+        assert_eq!(after.recently_read(1)[0].archive.id, 1);
+        assert_eq!(after.category_counts(), [1]);
+        check("单本翻页", 16);
+        assert!(Arc::ptr_eq(&before.index, &after.index));
+        assert!(Arc::ptr_eq(&before.listing, &after.listing));
+        let shared: usize = before
+            .progress
+            .shards
+            .iter()
+            .zip(&after.progress.shards)
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .map(|(shard, _)| shard.map.len())
+            .sum();
+        assert!(
+            shared > before.archive_count() / 2,
+            "单本翻页只复用了 {shared} 条原进度"
+        );
     }
 }
