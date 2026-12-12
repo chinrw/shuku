@@ -72,7 +72,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
   "page_count": 180,
   "is_new": false,
   "progress": { "page": 12, "client_time": 1761800000000, "finished": false },
-  "cover_url": "/api/archives/42/thumbnail?v=<quick_hash>",
+  "cover_url": "/api/archives/42/thumbnail?v=<图片版本>",
   "date_added": 1700000000,
   "source_url": null,
   "tags": [
@@ -90,13 +90,13 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 列表项带上全部标签和加入时间、来源，网页端在列表和标签弹窗里直接显示，不用逐本请求详情。LRR 把加入时间和来源存成 `date_added`、`source` 标签，Shuku 存在归档表的列里，显示时由网页端还原成这两行。`tags` 的格式与归档详情相同。
 
-`cover_url` 和页面 URL 都由服务端生成，客户端原样使用，不自己拼接。URL 里的 `v` 是归档的快速指纹，文件内容变化后 URL 随之变化，所以图片响应可以永久缓存。
+`cover_url` 和页面 URL 都由服务端生成，客户端原样使用，不自己拼接。URL 里的 `v` 是不透明的图片版本，不能从快速指纹推算。重扫换版后，旧 URL 回源返回 404，此时重新读取页面清单。
 
 ## 搜索
 
 `GET /api/search?q=&category=&filter=&sort=&order=&after=&limit=&group=`
 
-- `q`：LRR 风格的搜索语句，语法见 `docs/plan/m1-backend.md` 的 T3。为空时返回全部。和 LRR 一样支持 `pages:` 和 `read:` 数值条件：后面跟 `>`、`<`、`>=`、`<=`、`=` 或不带运算符的非负整数，例如 `pages:>20`、`read:0`，前面加 `-` 表示排除。`read:` 比较的是读到的页码，从 1 开始，没读过是 0，所以 `read:0` 是没读过的书。
+- `q`：LRR 风格的搜索语句，语法见 `docs/plan/m1-backend.md` 的 T3。为空时返回全部。和 LRR 一样支持 `pages:` 和 `read:` 数值条件：后面跟 `>`、`<`、`>=`、`<=`、`=` 或不带运算符的非负整数，例如 `pages:>20`、`read:0`，前面加 `-` 表示排除。`read:` 比较的是读到的页码，从 1 开始，没读过是 0，所以 `read:0` 是没读过的书。查询同名标签时要转义命名空间的首字母，例如 `"\read:0"`；只加双引号仍是数值条件。
 - `category`：分类 ID（见下面的分类接口），只返回这个分类里的归档，和 `q` 同时生效。静态分类按成员筛选；动态分类按它的搜索语句筛选，语句 Shuku 还不能解析时这个分类为空。分类不存在时返回 400。
 - `tag`：可以重复，每个都是要完整匹配的标签名（`artist:某某`，没有命名空间时只有值，不分大小写），全部同时生效。书库筛选行上选中的收藏标签用它查：搜索语句里没有命名空间的词条总是子串匹配，表达不了“正好是这个标签”。随机接口也接受，批量接口按搜索条件选书时写成 `"tags": [...]`。
 - `filter`：书库页的快捷筛选，逗号分隔，同时生效。`new` 是新入库还没读过的书（`is_new` 为真且没有进度），`unread` 是没读过的，`reading` 是现在停在最后一页之前的（包括读完以后又从头重看的），`finished` 是读到过最后一页的（之后重读到前面也算，见进度上报），`unfinished` 是从没读到过最后一页的（包括没读过的，书库页“隐藏读完的”开关用它），`untagged` 是一个标签都没有的。其他值返回 400。
@@ -126,10 +126,11 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `GET /api/categories`
 
-书库页搜索框下面的一排按钮，和 LRR 首页一样是用户自己的分类（从 LRR 导入），置顶的在前，再按名字排。`count` 是分类里的本数，和搜索结果一样来自内存快照。
+书库页搜索框下面的一排按钮，和 LRR 首页一样是用户自己的分类（从 LRR 导入），置顶的在前，再按名字排。`count` 是分类里的本数，和搜索结果一样来自内存快照。`new_count` 是同一快照里全库的新书本数，等于不带其他条件、也不折叠系列的 `filter=new` 搜索总数。
 
 ```json
 {
+  "new_count": 17,
   "categories": [
     {
       "id": 2, "name": "Favorites", "pinned": true, "dynamic": false, "count": 812,
@@ -218,7 +219,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
   "path": "作品/作品名 第1卷.cbz",
   "missing": false,
   "progress": null,
-  "cover_url": "/api/archives/42/thumbnail?v=<quick_hash>",
+  "cover_url": "/api/archives/42/thumbnail?v=<图片版本>",
   "categories": [2],
   "tags": [
     { "namespace": "", "values": ["独立标签"] },
@@ -333,8 +334,8 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
       "height": 1700,
       "broken": false,
       "size": 482133,
-      "url": "/api/archives/42/pages/0?v=<quick_hash>",
-      "thumbnail_url": "/api/archives/42/pages/0/thumbnail?v=<quick_hash>"
+      "url": "/api/archives/42/pages/0?v=<图片版本>",
+      "thumbnail_url": "/api/archives/42/pages/0/thumbnail?v=<图片版本>"
     }
   ]
 }
@@ -348,19 +349,19 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 ## 图片
 
-`GET /api/archives/{id}/pages/{n}?v=<quick_hash>[&w=<宽度>]`
+`GET /api/archives/{id}/pages/{n}?v=<图片版本>[&w=<宽度>]`
 
 返回第 `n` 页（从 0 开始）的图片。不带 `w` 时返回原始字节，`Content-Type` 按图片格式设置。带 `w` 时返回缩到该宽度的 JPEG，原图不比 `w` 宽或者是动图（GIF、APNG、动画 WebP）时返回原图；缩放结果缓存在数据目录。`w` 只接受 720、1080、1440、2160 这几档，其他值返回 400，避免同一页缓存过多变体。超过 6400 万像素的图片不缩放，请求 `w` 或缩略图时返回 422。认不出格式的坏页也返回 422。
 
-`GET /api/archives/{id}/thumbnail?v=<quick_hash>`
+`GET /api/archives/{id}/thumbnail?v=<图片版本>`
 
 返回封面缩到 500 宽的 JPEG。封面是第一张不是坏页的页，通常就是第 0 页。
 
-`GET /api/archives/{id}/pages/{n}/thumbnail?v=<quick_hash>`
+`GET /api/archives/{id}/pages/{n}/thumbnail?v=<图片版本>`
 
 返回第 `n` 页缩到 500 宽的 JPEG，规则和封面相同，第 0 页与封面共用同一份缓存。
 
-两个图片接口都带 `Cache-Control: public, max-age=31536000, immutable` 和 `ETag`，请求带匹配的 `If-None-Match` 时返回 304。
+这些图片接口都带 `ETag` 和 `Cache-Control: public, max-age=31536000, immutable`，受保护图片将 `public` 换成 `private`。验源通过后，匹配的 `If-None-Match` 返回 304。
 
 ## 下载原文件
 
@@ -402,7 +403,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `GET /api/recent?limit=`
 
-最近读过的归档，按 `progress.client_time` 从新到旧，网页端书库首页的“最近阅读”一栏用它。`limit` 默认 20，范围 1 到 100。从 LRR 导入的进度用 LRR 的 `lastreadtime` 作为翻页时间，所以导入后就有内容。和搜索一样读内存快照，新上报的进度约 10 秒后出现。
+最近读过的归档，按 `progress.client_time` 从新到旧，同一时刻按归档 ID 倒序。网页端书库首页的“最近阅读”一栏用它。`limit` 默认 20，范围 1 到 100。从 LRR 导入的进度用 LRR 的 `lastreadtime` 作为翻页时间，所以导入后就有内容。和搜索一样读内存快照，新上报的进度约 10 秒后出现。
 
 ```json
 { "items": [ArchiveItem] }
@@ -410,7 +411,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 ## 元数据功能
 
-内置的元数据来源：本地的文件名解析和 ComicInfo.xml，在线的 E-Hentai/ExHentai（可以把标签译成中文，代替 LRR 的 ETagCN）、Bangumi 和 AniList。和 LRR 的插件一样只加标签、不删已有的标签；标题按设置决定换不换（Bangumi 和 AniList 查的是系列，不给标题）；来源地址和简介只在书还没有时写入。写入后和编辑接口一样安排一次延迟的快照刷新。这些接口有和分类一样的同源检查。
+内置的元数据来源：本地的文件名解析和 ComicInfo.xml，在线的 E-Hentai/ExHentai（可以把标签译成中文，代替 LRR 的 ETagCN）、Bangumi 和 AniList。和 LRR 的插件一样只加标签、不删已有的标签；标题按设置决定换不换（Bangumi 和 AniList 查的是系列，不给标题）；来源地址和简介只在书还没有时写入。标题、来源或标签有变化时安排一次延迟的快照刷新。这些接口有和分类一样的同源检查。
 
 扫描新加入的书（不是从 LRR 迁移来的，也不是移动了位置的旧书）时，打开了自动运行的文件名和 ComicInfo 在扫描的事务里直接写入；打开了自动运行的在线来源把这本书放进各自的后台队列。队列存在数据库里，服务重启后接着处理。每个来源各自限速：E-Hentai 两次查找至少隔 4 秒（被提示太快时 40 秒），Bangumi 1 秒（30 秒），AniList 2 秒（60 秒）。队列里的书不管自动运行开没开都会查，自动运行只决定新书放不放进来。只有 HTTP 服务处理队列，`shuku scan` 不联网。
 
@@ -438,7 +439,7 @@ E-Hentai 的查找顺序：指定的画廊地址、归档已有的 E-Hentai 来�
   "items": [{ "id": 42, "provider": "bangumi", "title": "葬送的芙莉莲 第01卷" }] }
 ```
 
-`POST /api/metadata/queue` 把书放进一个在线来源的队列，请求体 `{"provider": "bangumi", "ids": [42, 43]}`，一次 1 到 1000 本，已经在队列里的不变。返回 `{"queued": [42], "not_found": [43]}`。`DELETE /api/metadata/queue?provider=` 清空一个来源的队列（不带 `provider` 时清空全部），返回 `{"removed": 12}`。
+`POST /api/metadata/queue` 把书放进一个在线来源的队列，请求体 `{"provider": "bangumi", "ids": [42, 43]}`，一次 1 到 1000 本。对已在队列里的书重复请求会将任务标为手动，不重复排队，也不使在途任务失效。返回 `{"queued": [42], "not_found": [43]}`。`DELETE /api/metadata/queue?provider=` 清空一个来源的队列（不带 `provider` 时清空全部），返回 `{"removed": 12}`。
 
 `GET /api/metadata/candidates?provider=&after=&after_provider=&limit=`
 
