@@ -95,6 +95,8 @@ pub struct Archive {
     pub copies: Vec<(String, i64, Option<i64>)>,
     pub copy_stamp: Option<i64>,
     pub id: i64,
+    /// 图片缓存代次。首尾采样指纹相同并不保证页面内容相同。
+    pub image_revision: i64,
     pub missing: bool,
     pub metadata: ArchiveMetadata,
     pub page_count: u32,
@@ -208,13 +210,14 @@ pub struct LibraryTag {
     pub full: String,
 }
 
-/// 列表页需要的元数据。内容指纹由服务端用来生成封面 URL。
+/// 列表页需要的元数据。快速指纹和图片代次共同决定封面 URL。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibraryArchive {
     pub id: i64,
     pub title: String,
     pub page_count: u32,
     pub quick_hash: String,
+    pub image_revision: i64,
     pub is_new: bool,
     /// Unix 秒。
     pub date_added: i64,
