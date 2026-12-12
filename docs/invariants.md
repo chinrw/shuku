@@ -169,10 +169,10 @@
 - **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
 - **证明**：Phase 3 全量扫描 `crates/shuku-server/src/` 所有 `.lock(` / `lock(` / `.write(` 调用，捕获并修复了 `approve_candidate` 曾引入的 `database.store → metadata.settings` 逆向边（`metadata/mod.rs:363-379` 改为写事务内直读 `writer.setting` 零锁查询）。当前全仓完整锁边集为：
   - `hash_lock → {scan_lock, tasks, database.store}`（`hash.rs:39-60`, `copies.rs:282`, `preflight.rs:165`）；
-  - `scan_lock → {refresh_lock, tasks, settings, metadata.settings, database.store, database.observer}`（`scan.rs`, `copies.rs`, `edit.rs`）；
+  - `scan_lock → {snapshots.refresh, tasks, settings, metadata.settings, database.store, database.observer}`（`scan.rs`, `copies.rs`, `edit.rs`）；
   - `watcher → settings → database.store`（`watch.rs:62-84`, `settings.rs:265-270`）；
   - `auth.settings → database.store`（`auth.rs:179-180`）；`metadata.settings → database.store`（`metadata/mod.rs:310-355`）；
-  - `database.store → {database.wal, ReaderPool.slots, LIFECYCLE}`（`db.rs:105-127`, `auth.rs:180-183`）；`refresh_lock → {database.observer, ReaderPool.slots, LIFECYCLE}`（`snapshot.rs:349-377`）；
+  - `database.store → {database.wal, ReaderPool.slots, LIFECYCLE}`；`snapshots.refresh → {database.store, database.observer, ReaderPool.slots, LIFECYCLE}`。进度写入先取发布锁再开事务；其他写入先退出写事务再刷快照。校准不持有读连接等待发布锁，长轮询不持有发布锁、读连接或旧快照。
   - 全部叶锁（锁内不获取其他锁）：`database.observer`（`db.rs:49,81-92` 仅执行 `PRAGMA data_version`）、`tasks`、`cache_usage`、`stats_cache`、`auth.touched`、`logs::BUFFER`、`metadata.network.status`、`metadata.network.translations`、`image_cache.flights`、`Flight.done`（`images.rs:47-77` 中与 `flights` 分离持有）、`watch.new_dirs`、`watch.watcher_inner`、`HashQueue.state`、`Index.by_namespace`、`ReaderPool.slots`、`LIFECYCLE`；
   - 异步锁 `metadata.network.next`（`metadata/network.rs:156-209`）仅在锁内读取 `metadata.settings`，而 `save_metadata_settings` 永不获取 `next`。
   - 拓扑序严格无环（DAG），全局无死锁。
@@ -247,9 +247,10 @@
 - **形式化陈述**：① 任意 SQLite 提交（含外部 `Store` 写入后触发扫描）的快照刷新单调不倒退、不丢变更且绝不裸 `open/close` 数据库文件破坏 POSIX 锁；② 缺失归档不出现在搜索、分类计数、最近阅读、近 7 日阅读统计、系列与推荐；③ `ArchiveItem` 与 `Archive` 详情的 `categories` 顺序、非 ASCII 标签大小写与收藏标签标准化一致（含旧格式标签删除与去重）。
 - **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
 - **证明**：
-  1. 线性化、外部写入感知与 SQLite 锁安全：`snapshot.rs:348-384` 以 `refresh_lock` 串行化刷新；`db.rs:22-99` 的 `DbStamp` 结合 `write_gen` 与常驻只读 `observer: Mutex<Reader>` 的 `PRAGMA data_version`（`shuku-store/src/reader.rs:101-106`），彻底消除对主库/`-shm` 的裸 `File::open/close`（已由 `db.rs` 跨连接 `BEGIN IMMEDIATE` 写锁保持单测实证），`storage_bytes()` 仅调用 `stat(2)`（`db.rs:37-43,94-99`）；`scan.rs:385-390` 在无磁盘变更时若 `snapshot.db_stamp() != database.stamp()` 仍强制 `refresh_blocking()`，保证外部 `Store` 写入立即可见。
-  2. 缺失排除与标签/分类一致：`Snapshot::read_since`（`snapshot.rs:283-289`）已过滤 `self.listing.archive(**id).is_some()`；`list_item`（`api.rs:520-526`）对 `categories` 升序排列与 `detail_json` 对齐；`shuku-store/src/models.rs:282-304`（`Tag::write_full_name`）与 `saved_tags.rs:66-121` 对非 ASCII 完整 `"ns:val"` 一次性 `.to_lowercase()` 保持希腊词尾 `Σ` 折叠一致，`apply_change`（66-86 行）按规范化键匹配增删与去重旧格式标签并保留顺序，且 `valid_tag` 按 `split_tag` 判值非空（不再误拒 `"title:Re:"`）。
+  1. `Snapshots::write_progress` 用 `snapshots.refresh` 串行化进度提交和快照发布。事务失败不交换快照；成功后按归并后的 ID 保留最后一次成功写入的值，先发布不可变快照，再通知等待读者和回复请求。后台校准从 SQLite 重新计算，重新取锁后仅当基准 `Arc` 仍相同时才能发布，否则重排校准。扫描仍通过 `DbStamp` 的写代数和常驻只读连接的 `PRAGMA data_version` 感知外部写入。`storage_bytes()` 仅用 `stat(2)`，不裸开关主库和 `-shm`，跨连接写锁测试见 `db.rs`。
+  2. 缺失排除与标签/分类一致：`ProgressSets::build` 和增量发布都只接纳可见归档，`Snapshot::read_since` 直接遍历可见进度；`list_item`（`api.rs:520-526`）对 `categories` 升序排列与 `detail_json` 对齐；`shuku-store/src/models.rs:282-304`（`Tag::write_full_name`）与 `saved_tags.rs:66-121` 对非 ASCII 完整 `"ns:val"` 一次性 `.to_lowercase()` 保持希腊词尾 `Σ` 折叠一致，`apply_change`（66-86 行）按规范化键匹配增删与去重旧格式标签并保留顺序，且 `valid_tag` 按 `split_tag` 判值非空（不再误拒 `"title:Re:"`）。
 - **最近阅读与新书数**：V 为可见书、N 为带新书标记的书、P 为有进度的书。每个可见 ID 至多扣减一次，所以 `new_count = |V∩N| − |V∩N∩P|`。按 (client_time, id) 从大到小排列，堆未满时插入，满时只用更大的键替掉最小键。对处理记录数归纳，堆始终保留已见可见进度的前 100 本或全部不足 100 本的记录。故对任意合法 limit 取前缀与全排序一致。
+- **增量保持上述结果**：首次进度只扣一次新书数。翻页只接受更大的时间，手动标记不降低已有时间，因此只需删除该书的旧键，按新键插入前 100 并截尾，其他书的相对顺序不变。每个含 `read:` 的分类只对通过其余条件、且阅读条件从假变真或从真变假的归档分别加一或减一。`incremental_read_sets_match_a_fresh_snapshot_after_each_batch` 用随机批次对照从库重建的结果。
 
 ### `INV-V13` MCP 工具路由、安全边界与 JSON-RPC 参数契约
 - **形式化陈述**：① 所有工具带调用方凭据走进程内 HTTP 路由且不暴露删文件工具；② 输出截断不破坏 UTF-8；③ 非法工具参数（含空 `provider`）返回 JSON-RPC `-32602`，批量数组受上限约束。
@@ -510,6 +511,7 @@ v17 队列没有记录请求来源。已在 LRR 书上排队、无法确认来�
 #### `INV-WEB-6` 乐观读完、分类成员、收藏标签、壳层缓存与系列续读一致性
 - **形式化陈述**：① 连续切换读完标记后 UI 最终与服务端一致；② 新鲜详情不被过时本地成员覆写遮蔽，且离线旧缓存或写前在途旧详情不得撤销已确认改动；③ `savedTags.ensure()` 不因并发写失败永久锁死空列表；④ 首页壳层缓存不缓存降级值、跨路由/超短 TTL/登出均递增代次阻断旧响应回填；⑤ `nextVolume` 兼顾读完状态与“重读前页留在当前卷”契约。
 - **回执顺序**：单本标记和真实翻页统一读取确认进度；标记在途时若收到更新的翻页结果，旧标记不能再独立回填。批量接口没有逐本进度，已有页码不动，无进度时仅临时按末页展示。第 50/100 页手动标读完与重读前页在协议上不可区分，所以只有确实停在末页且已读完才跳下一卷。
+- **跨设备进度**：版本随快照一起读取。查询版本不齐时重取；等待端先订阅再比较，关闭和切换页面会取消等待。只有紧邻的单本变化且榜单与计数不变才可应用补丁，查询条件可能改变成员时仍需重取。重开同一本时仅把更新的在途页码用于初始定位，不冒充回执，也不触发上报。
 - **分类和收藏**：单个归档和分类的改动互斥，全局分类计数只允许一次刷新在途，写入时若已有刷新则补取最新结果。成员标记用版本区分提交前后的 GET。只有当前导航代次能回填书库缓存和收藏标签；请求部分失败不缓存降级结果。见 `libraryState.test.ts`、`finished.test.ts` 和 `invariants.test.ts`。
 
 ### 4. 客户端更新验证与发布管线（`INV-UPD-1`–`INV-UPD-3`）
