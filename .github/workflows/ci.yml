@@ -51,7 +51,7 @@ jobs:
                 app/*|.github/workflows/clients.yml) clients=true ;;
                 web/*) web=true package=true ;;
                 crates/*|Cargo.*) rust=true package=true ;;
-                nix/package.nix) package=true ;;
+                nix/package.nix|nix/reading.mjs) package=true ;;
                 *) rust=true web=true package=true ;;
               esac
             done < "$RUNNER_TEMP/paths"
@@ -123,8 +123,8 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
       # Nix 包使用 Nixpkgs 的 SQLite，构建时会在该库上运行存储层测试。
-      - name: Nix package
-        run: nix build .#default --no-link
+      - name: Nix package and browser reading test
+        run: nix build .#checks.x86_64-linux.reading --no-link -L
 
   clients:
     needs: changes
