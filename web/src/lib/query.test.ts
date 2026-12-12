@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import tagTerms from '../../../crates/shuku-index/tests/tag-terms.tsv?raw';
 import { forAll, shrinkString } from './prop.test-util';
 import {
 	addTerm,
@@ -11,6 +12,16 @@ import {
 } from './query';
 
 describe('tagTerm', () => {
+	it('uses the Rust parser’s exact tag syntax on clicks and completions', () => {
+		for (const line of tagTerms.trim().split(/\r?\n/)) {
+			const [name, term] = line.split('\t');
+			const colon = name.indexOf(':');
+			expect(tagTerm(name.slice(0, colon), name.slice(colon + 1))).toBe(term);
+			expect(completeTerm('-a', name)).toBe('-' + term + ', ');
+			expect(completeWord('book a', name)).toBe('book, ' + term + ', ');
+		}
+	});
+
 	it('quotes namespaced tags for an exact match', () => {
 		expect(tagTerm('artist', 'Alpha, Beta')).toBe('"artist:Alpha, Beta"');
 	});

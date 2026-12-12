@@ -7,23 +7,17 @@ use crate::build_dense_from_records;
 use crate::suite::prop::{Rng, forall, shrink_string, shrink_vec};
 use crate::suite::random::{Naive, natural_cmp_big};
 
-fn quote_tag(ns: &str, val: &str, escape_numeric_first: bool) -> String {
-    let numeric_ns = escape_numeric_first
-        && (ns.eq_ignore_ascii_case("pages") || ns.eq_ignore_ascii_case("read"));
+fn quote_tag(ns: &str, val: &str) -> String {
     let mut out = String::from("\"");
-    let push_escaped = |out: &mut String, s: &str, force_first: bool| {
-        for (i, ch) in s.chars().enumerate() {
-            if matches!(ch, '\\' | '"' | '*' | '%' | '?' | '_') || (force_first && i == 0) {
-                out.push('\\');
-            }
-            out.push(ch);
-        }
-    };
-    if !ns.is_empty() {
-        push_escaped(&mut out, ns, false);
-        out.push(':');
+    if ns.eq_ignore_ascii_case("pages") || ns.eq_ignore_ascii_case("read") {
+        out.push('\\');
     }
-    push_escaped(&mut out, val, numeric_ns);
+    for ch in format!("{ns}:{val}").chars() {
+        if matches!(ch, '\\' | '"' | '*' | '%' | '?' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
     out.push('"');
     out
 }
@@ -47,20 +41,23 @@ fn shrink_ns_val((ns, val): &(String, String)) -> Vec<(String, String)> {
 
 #[test]
 fn prop_bug20_and_inv_i6_tag_escaping_roundtrip() {
-    // 1. 网页 `tagTerm` 对所有非 pages/read 命名空间精确往返（含 = < > ! * % ? _ \ " $ -）。
+    // 网页生成的词条应精确往返，包括通配符、比较符和保留命名空间。
     forall(
         "web_tag_term_roundtrip",
         0x2026_0001,
         500,
         |rng| {
             (
-                (*rng.pick(&["artist", "other", "rating", "female", "parody", "角色"])).into(),
+                (*rng.pick(&[
+                    "artist", "other", "rating", "female", "parody", "角色", "pages", "read",
+                ]))
+                .into(),
                 gen_tag_val(rng),
             )
         },
         shrink_ns_val,
         |(ns, val)| {
-            let (full, q) = (format!("{ns}:{val}"), quote_tag(ns, val, false));
+            let (full, q) = (format!("{ns}:{val}"), quote_tag(ns, val));
             let p = parse_query(&q).map_err(|e| format!("{q:?} -> {e}"))?;
             if p.degraded
                 || !p.read.is_empty()
@@ -73,7 +70,7 @@ fn prop_bug20_and_inv_i6_tag_escaping_roundtrip() {
         },
     );
 
-    // 2. INV-I6 通用存在性：包含 pages/read 在内的所有合法命名空间均存在精确搜索串。
+    // INV-I6：集中覆盖容易被解析成数值条件的标签。
     forall(
         "inv_i6_universal_searchable",
         0x2026_0002,
@@ -96,7 +93,7 @@ fn prop_bug20_and_inv_i6_tag_escaping_roundtrip() {
         },
         shrink_ns_val,
         |(ns, val)| {
-            let (full, q) = (format!("{ns}:{val}"), quote_tag(ns, val, true));
+            let (full, q) = (format!("{ns}:{val}"), quote_tag(ns, val));
             let p = parse_query(&q).map_err(|e| format!("{q:?} -> {e}"))?;
             if p.degraded || !p.read.is_empty() || p.query.include != [Term::Tag(full)] {
                 return Err(format!("INV-I6 违背: q={q:?}, parsed={p:?}"));

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { forAll } from './prop.test-util';
+import { parseTags } from './libraryUrl';
 import { byline, namespaceClass, parseTagText, rowTags, tagLine, tagRows, tagText } from './tags';
 import { httpUrl } from './url';
 
@@ -37,7 +38,7 @@ describe('tagRows', () => {
 
 	it('links tags to an exact search and keeps the bare tag unprefixed', () => {
 		const other = rows.find((row) => row.label === 'Other')!;
-		expect(other.values[0].href).toBe(`/?q=${encodeURIComponent('"独立标签"')}`);
+		expect(other.values[0].href).toBe(`/?t=${encodeURIComponent('独立标签')}`);
 		expect(other.values[1].href).toBe(`/?q=${encodeURIComponent('"other:full color"')}`);
 	});
 
@@ -149,6 +150,20 @@ describe('byline and rowTags', () => {
 });
 
 describe('tag properties', () => {
+	it('property: bare tag links survive URL decoding as a single exact filter, not a title query', () => {
+		forAll(
+			'bare-tag-link',
+			(rng) => rng.string(1, 20, 'ABCcat中文 #&%?+=-*_"\\').trim() || 'cat',
+			(value) => {
+				const rows = tagRows({ ...item, tags: [{ namespace: '', values: [value] }] });
+				const link = rows.find((row) => row.namespace === 'other')!.values[0];
+				const { searchParams } = new URL(link.href!, 'http://shuku.local');
+				expect(searchParams.has('q')).toBe(false);
+				expect(parseTags(searchParams.getAll('t'))).toEqual([value.toLowerCase()]);
+			}
+		);
+	});
+
 	it('property: tagLine maintains non-decreasing group keys, stability, and skips time namespaces', () => {
 		const namespaces = ['', 'other', 'artist', 'group', 'parody', 'female', 'date_added', 'timestamp', 'uploader'];
 		forAll(

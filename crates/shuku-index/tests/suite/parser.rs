@@ -176,6 +176,21 @@ fn parses_wildcards_as_prefixes_or_degraded_fragments() {
 }
 
 #[test]
+fn web_tag_terms_are_exact_not_numeric() {
+    for line in include_str!("../tag-terms.tsv").lines() {
+        let (name, term) = line.split_once('\t').unwrap();
+        assert_eq!(
+            parse_query(term),
+            Ok(parsed(vec![tag(name)], vec![], false))
+        );
+        assert_eq!(
+            parse_query(&format!("-{term}, ")),
+            Ok(parsed(vec![], vec![tag(name)], false))
+        );
+    }
+}
+
+#[test]
 fn parses_numeric_conditions_and_inv_i6_operator_tags() {
     use Comparison::*;
     let pages = |c| Ok((vec![Term::Pages(c)], vec![], vec![]));

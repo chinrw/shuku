@@ -37,7 +37,8 @@ function tagValue(namespace: string, value: string): TagValue {
 	const text = TIME.test(namespace) && Number.isFinite(seconds) ? formatDate(seconds) : value;
 	return {
 		text,
-		href: `/?q=${encodeURIComponent(tagTerm(namespace, value))}`,
+		// 没有命名空间时，带引号的 q 也会匹配标题子串；改走和收藏标签相同的精确筛选。
+		href: namespace ? `/?q=${encodeURIComponent(tagTerm(namespace, value))}` : `/?t=${encodeURIComponent(value)}`,
 		external: false,
 		tag: fullTag(namespace, value)
 	};
@@ -67,7 +68,11 @@ export function tagRows(item: {
 	source_url: string | null;
 }): TagRow[] {
 	const rows = new Map<string, TagValue[]>();
-	const add = (key: string, value: TagValue) => rows.set(key, [...(rows.get(key) ?? []), value]);
+	const add = (key: string, value: TagValue) => {
+		const values = rows.get(key);
+		if (values) values.push(value);
+		else rows.set(key, [value]);
+	};
 	for (const group of item.tags) {
 		for (const value of group.values) add(groupKey(group.namespace), tagValue(group.namespace, value));
 	}
