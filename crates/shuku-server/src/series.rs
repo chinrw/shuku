@@ -152,15 +152,15 @@ impl App {
         found.sort_by_key(|(_, vol, _)| vol.needs_main);
         let mut assigned = 0;
         for batch in found.chunks(ASSIGN_BATCH) {
-            assigned += self.write(|w| {
+            let count = self.write(|w| {
                 let mut n = 0;
                 for (id, vol, file_title) in batch {
-                    let Some(archive) = w.archive(*id)? else {
-                        continue;
-                    };
                     if !vol.joinable(w)? {
                         continue;
                     }
+                    let Some(archive) = w.archive(*id)? else {
+                        continue;
+                    };
                     n += 1;
                     w.set_series(*id, &vol.key, &vol.series, vol.volume)?;
                     if let Some(title) = &vol.title
@@ -172,7 +172,10 @@ impl App {
                 }
                 Ok(n)
             })?;
-            self.listing_changed();
+            if count > 0 {
+                assigned += count;
+                self.listing_changed();
+            }
         }
         Ok(assigned)
     }

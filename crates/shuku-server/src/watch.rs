@@ -20,6 +20,8 @@ pub const MAX_DELAY: Duration = Duration::from_secs(120);
 
 struct Changes {
     signal: Notify,
+    #[cfg(test)]
+    waiting_for_scan: Notify,
     count: AtomicU64,
     last_ms: AtomicU64,
     epoch: Instant,
@@ -86,6 +88,8 @@ impl App {
     pub fn watch_content(&self, quiet: Duration, max_delay: Duration) -> Result<ContentWatcher> {
         let changes = Arc::new(Changes {
             signal: Notify::new(),
+            #[cfg(test)]
+            waiting_for_scan: Notify::new(),
             count: AtomicU64::new(0),
             last_ms: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -175,16 +179,18 @@ impl App {
             }
             let Some(inner) = app.upgrade() else { return };
             let this = App(inner);
+            if !this.claim_scan(&changes, quiet).await {
+                return;
+            }
+            // 先划定本轮事件边界再取新目录。等待扫描期间入队的目录也要注册，
+            // 之后到达的事件则由下一轮处理。
+            handled = changes.count.load(Ordering::Acquire);
             let scan_hidden = this.settings().scan.scan_hidden;
             if scan_hidden != watched_hidden {
                 changes.rewatch.store(true, Ordering::Release);
                 watched_hidden = scan_hidden;
             }
             this.add_watches(&watcher, &changes, scan_hidden).await;
-            if !this.claim_scan(&changes, quiet).await {
-                return;
-            }
-            handled = changes.count.load(Ordering::Acquire);
             tracing::info!("内容目录有变化，开始扫描");
             if let Err(error) = this.scan().await {
                 tracing::error!(%error, "扫描失败");
@@ -230,6 +236,8 @@ impl App {
             if self.tasks(|t| t.scan.claim()) {
                 return true;
             }
+            #[cfg(test)]
+            changes.waiting_for_scan.notify_one();
             tokio::time::sleep(retry).await;
         }
     }
@@ -345,13 +353,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn directories_added_while_waiting_for_a_scan_are_watched() {
+        let (_root, app) = temp_app().await;
+        assert!(app.tasks(|t| t.scan.claim()));
+        let quiet = Duration::from_millis(10);
+        let watcher = app.watch_content(quiet, Duration::from_secs(1)).unwrap();
+        let dir = app.0.config.content_dir.join("new");
+        watcher.changes.record();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            watcher.changes.waiting_for_scan.notified().await;
+            std::fs::create_dir(&dir).unwrap();
+            while watcher.changes.count.load(super::Ordering::Acquire) < 2 {
+                tokio::time::sleep(quiet).await;
+            }
+            app.tasks(|t| t.scan.finish(&Ok(Default::default())));
+            while !app.tasks(|t| t.scan.run.started_at.is_some() && !t.scan.run.running) {
+                tokio::time::sleep(quiet).await;
+            }
+            // 只在新目录里加书，不靠上级目录的其它事件补扫。
+            let mut empty_zip = [0; 22];
+            empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+            std::fs::write(dir.join("book.cbz"), empty_zip).unwrap();
+            while !app.reader().unwrap().has_archives().unwrap() {
+                tokio::time::sleep(quiet).await;
+            }
+        })
+        .await
+        .expect("等待扫描期间创建的目录没有持续受到监视");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn dropping_the_watcher_while_it_waits_for_a_scan_starts_none() {
         let (_root, app) = temp_app().await;
         assert!(app.tasks(|t| t.scan.claim()));
         let quiet = Duration::from_millis(50);
         let watcher = app.watch_content(quiet, Duration::from_secs(1)).unwrap();
         std::fs::write(app.0.config.content_dir.join("a.cbz"), b"x").unwrap();
-        tokio::time::sleep(quiet * 6).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            watcher.changes.waiting_for_scan.notified(),
+        )
+        .await
+        .expect("监视器没有尝试开始扫描");
         drop(watcher);
         app.tasks(|t| t.scan.finish(&Ok(Default::default())));
         tokio::time::sleep(quiet * 6).await;
