@@ -26,6 +26,19 @@
       # 虚拟机测试要 KVM：`nix build .#checks.x86_64-linux.nixos-module`。
       checks = forAllSystems (pkgs: {
         nixos-module = import ./nix/test.nix { inherit self pkgs; };
+        reading = pkgs.runCommand "shuku-reading" {
+          nativeBuildInputs = [ pkgs.nodejs self.packages.${pkgs.stdenv.hostPlatform.system}.shuku ];
+          PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.selectBrowsers {
+            withChromium = false;
+            withFirefox = false;
+            withWebkit = false;
+            withFfmpeg = false;
+          };
+        } ''
+          export HOME="$TMPDIR"
+          node ${./nix/reading.mjs} ${pkgs.playwright-driver}/index.mjs
+          touch "$out"
+        '';
       });
 
       devShells = forAllSystems (pkgs: {
