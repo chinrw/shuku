@@ -11,18 +11,22 @@ export function pendingKey(archive: number, category: number): string {
 
 // 这次打开网页以来在这里加进或移出的归档分类，按归档 ID 分桶存放，
 // 使单本改分类时只触发该书的响应式订阅，避免列表视图 O(R×C) 全量广播。
-const changed = new SvelteMap<number, SvelteMap<number, boolean>>();
-const revisions = new Map<number, Map<number, number>>();
+type Change = { member: boolean; revision: number };
+const changed = new SvelteMap<number, SvelteMap<number, Change>>();
 let rev = 0;
+
+/** 书签只查一个分类，不必重建整份成员列表。 */
+export function isMember(archive: number, category: number, loaded: number[]): boolean {
+	return changed.get(archive)?.get(category)?.member ?? loaded.includes(category);
+}
 
 /** 这本书现在所在的静态分类：页面加载的 `loaded` 加上这里改过的。 */
 export function membersOf(archive: number, loaded: number[]): number[] {
 	const overrides = changed.get(archive);
-	if (!overrides || overrides.size === 0) return loaded;
-	let members = loaded;
-	for (const [category, member] of overrides) {
-		const others = members.filter((other) => other !== category);
-		members = member ? [...others, category] : others;
+	if (!overrides) return loaded;
+	const members = loaded.filter((category) => !overrides.has(category));
+	for (const [category, { member }] of overrides) {
+		if (member) members.push(category);
 	}
 	return members;
 }
@@ -35,13 +39,9 @@ export function setMember(archive: number, category: number, member: boolean) {
 		overrides = new SvelteMap();
 		changed.set(archive, overrides);
 	}
-	overrides.set(category, member);
-	let revs = revisions.get(archive);
-	if (!revs) {
-		revs = new Map();
-		revisions.set(archive, revs);
-	}
-	revs.set(category, rev);
+	const previous = overrides.get(category);
+	if (previous?.member === member) previous.revision = rev;
+	else overrides.set(category, { member, revision: rev });
 }
 
 /** 写请求提交成功后再次推进对账版本，防止写前已发出的旧详情 GET 误撤已确认的分类改动。 */
@@ -61,24 +61,16 @@ export function memberMark(): number {
 export function reconcileMembers(archive: number, serverCategories: readonly number[], mark: number) {
 	const overrides = changed.get(archive);
 	if (!overrides) return;
-	const revs = revisions.get(archive);
 	const present = new Set(serverCategories);
-	for (const [category, member] of [...overrides]) {
+	for (const [category, { member, revision }] of overrides) {
 		if (pending.has(pendingKey(archive, category))) continue;
-		if ((revs?.get(category) ?? 0) <= mark && member !== present.has(category)) {
-			overrides.delete(category);
-			revs?.delete(category);
-		}
+		if (revision <= mark && member !== present.has(category)) overrides.delete(category);
 	}
-	if (overrides.size === 0) {
-		changed.delete(archive);
-		revisions.delete(archive);
-	}
+	if (overrides.size === 0) changed.delete(archive);
 }
 
 /** 批量改了分类成员以后，以服务端重新加载的数据为准。 */
 export function forgetMembers() {
 	rev++;
 	changed.clear();
-	revisions.clear();
 }
