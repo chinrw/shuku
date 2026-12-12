@@ -1,11 +1,12 @@
 /**
- * 点击标签时生成精确匹配的搜索词条。整个标签放在引号里，引号能包住逗号；
- * 反斜杠、引号和通配符 `* % ? _` 前面补一个反斜杠，服务端把转义后的字符
- * 当普通字符，所以值里含 `_` 的标签也能精确匹配。
+ * 带命名空间的标签精确匹配，裸词仍按子串匹配。
+ * 引号包住逗号，转义反斜杠、引号和通配符，保留字面含义。
  */
 export function tagTerm(namespace: string, value: string): string {
 	const tag = namespace ? `${namespace}:${value}` : value;
-	return `"${tag.replace(/[\\"*%?_]/g, '\\$&')}"`;
+	// 数值条件即使加引号也生效。补全传入的是完整标签，拼好后再转义命名空间首字母。
+	const prefix = /^(?:read|pages):/i.test(tag) ? '\\' : '';
+	return `"${prefix}${tag.replace(/[\\"*%?_]/g, '\\$&')}"`;
 }
 
 /** 词条末尾的 `ch` 前面有奇数个反斜杠时它是被转义的普通字符，不算语法。 */
