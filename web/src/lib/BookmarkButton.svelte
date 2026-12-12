@@ -1,13 +1,9 @@
 <script lang="ts">
 	// LRR 的书签：一点把这本书加进或移出书签分类（服务端认出的“收藏”）。没有书签分类时不显示。
-	import {
-		ApiError,
-		categories as listCategories,
-		setCategoryMember,
-		type Category
-	} from '#lib/api.ts';
+	import { ApiError, type Category } from '#lib/api.ts';
+	import { toggleMember } from '#lib/categoryActions.ts';
 	import Icon from '#lib/Icon.svelte';
-	import { membersOf, pending, pendingKey, setMember } from '#lib/membership.svelte.ts';
+	import { isMember, pending, pendingKey } from '#lib/membership.svelte.ts';
 
 	let {
 		archive,
@@ -24,35 +20,18 @@
 	} = $props();
 
 	let bookmark = $derived(categories.find((category) => category.bookmark));
-	let marked = $derived(
-		bookmark !== undefined && membersOf(archive, members).includes(bookmark.id)
-	);
+	let marked = $derived(bookmark !== undefined && isMember(archive, bookmark.id, members));
 	let error = $state('');
 
 	async function toggle() {
 		if (!bookmark) return;
 		const target = archive;
-		const loaded = members;
-		const id = bookmark.id;
-		const key = pendingKey(target, id);
-		if (pending.has(key)) return;
-		const member = !membersOf(target, loaded).includes(id);
-		setMember(target, id, member);
-		pending.add(key);
 		error = '';
 		try {
-			await setCategoryMember(id, target, member);
-			// 书库上方的“收藏”按钮显示本数，改完重新取一次。取不到时书签已经改好，只是本数旧。
-			categories = await listCategories(fetch).catch((cause) => {
-				console.warn('刷新分类本数失败', cause);
-				return categories;
-			});
+			const list = await toggleMember(target, bookmark.id, members);
+			if (list) categories = list;
 		} catch (cause) {
-			// 回滚按书记，换了书或者按钮已经销毁也照样撤销；提示只给还显示着这本书的按钮。
-			setMember(target, id, !member);
 			if (archive === target) error = cause instanceof ApiError ? cause.message : '网络错误';
-		} finally {
-			pending.delete(key);
 		}
 	}
 </script>
