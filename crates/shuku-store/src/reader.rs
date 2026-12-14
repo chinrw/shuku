@@ -174,6 +174,15 @@ impl Reader {
 
     /// 一次读出搜索快照需要的全部数据，全部来自同一个只读快照。
     pub fn library(&self) -> Result<Library> {
+        self.library_with_series(|_, _, _, _| {})
+    }
+
+    /// 读出搜索快照并在同一只读事务里遍历属于有效系列的成员 `(series_id, series_name, path, title)`，
+    /// 不在 [`LibraryArchive`] 中常驻路径字符串。
+    pub fn library_with_series(
+        &self,
+        mut on_series_member: impl FnMut(i64, &str, &str, &str),
+    ) -> Result<Library> {
         ReadTx::run(&self.connection, |tx| {
             let mut tag_ids = Vec::new();
             let mut max_tag_id = -1i64;
@@ -204,13 +213,22 @@ impl Reader {
             let positions = build_tag_positions(&tag_ids, max_tag_id);
             let names = read_series_names(tx)?;
             let sql = "SELECT id, title, page_count, quick_hash, is_new, date_added, source_url,
-                              series_id, volume, image_revision FROM archive WHERE missing = 0 ORDER BY id";
+                              series_id, volume, image_revision,
+                              CASE WHEN series_id IS NOT NULL THEN path END
+                       FROM archive WHERE missing = 0 ORDER BY id";
             let mut archives = query_vec(tx, sql, [], |r| {
+                let title: String = r.get(1)?;
                 let series = r.get::<_, Option<i64>>(7)?;
                 let volume = r.get::<_, Option<f64>>(8)?.unwrap_or(0.0);
+                let active = series.and_then(|id| names.get(&id).map(|name| (id, name.as_str())));
+                if let Some((sid, name)) = active
+                    && let Some(path) = r.get::<_, Option<String>>(10)?
+                {
+                    on_series_member(sid, name, &path, &title);
+                }
                 Ok(LibraryArchive {
                     id: r.get(0)?,
-                    title: r.get(1)?,
+                    title,
                     page_count: r.get(2)?,
                     quick_hash: r.get(3)?,
                     image_revision: r.get(9)?,
@@ -218,9 +236,7 @@ impl Reader {
                     date_added: r.get(5)?,
                     source_url: r.get(6)?,
                     tags: Vec::new(),
-                    series: series
-                        .filter(|id| names.contains_key(id))
-                        .map(|id| (id, volume)),
+                    series: active.map(|(id, _)| (id, volume)),
                 })
             })?;
             let series = group_series(names, &archives);

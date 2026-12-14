@@ -16,6 +16,7 @@
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter, resumePage } from '#lib/progress.ts';
 	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
+	import { finishedSeriesEntryLabel, nextSeriesEntryLabel } from '#lib/series.ts';
 	import { MOTIONS, settings, WEBTOON_WIDTH } from '#lib/settings.svelte.ts';
 	import {
 		buildSpreads, originalDimensions, pageHalf, turnPage, withPageOrientation, type PageDimensions
@@ -1226,10 +1227,10 @@
 						/>
 						<a class="btn sm" href="/a/{book.id}">相关作品</a>
 						{#if book.series}
-							<a class="btn sm" href="/s/{book.series.id}">{book.series.name}的全部卷</a>
+							<a class="btn sm" href="/s/{book.series.id}">查看目录</a>
 						{/if}
 						{#if nextVolume !== null}
-							<a class="btn sm" href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
+							<a class="btn sm" href="/a/{nextVolume}/read" data-sveltekit-reload>{nextSeriesEntryLabel(book.series?.unit)}</a>
 						{/if}
 						<a class="btn sm" href={downloadUrl(book.id)} download>下载</a>
 						{#if offline}<a class="btn sm" href={offline}>保存到离线书架</a>{/if}
@@ -1276,8 +1277,8 @@
 	<!-- 滚动模式没有“再翻一页”，滚到最后一页就提示。 -->
 	{#if nextVolume !== null && (finishedVolume || (mode === 'scroll' && current === pages.length - 1))}
 		<p class="next-volume" role="status">
-			这一卷读完了
-			<a class="btn primary" href="/a/{nextVolume}/read" data-sveltekit-reload>下一卷</a>
+			{finishedSeriesEntryLabel(book.series?.unit)}
+			<a class="btn primary" href="/a/{nextVolume}/read" data-sveltekit-reload>{nextSeriesEntryLabel(book.series?.unit)}</a>
 			{#if finishedVolume}
 				<button class="bar-button" onclick={() => (finishedVolume = false)} aria-label="关闭">
 					<Icon name="close" />

@@ -52,13 +52,19 @@ struct Listing {
     tags: Vec<LibraryTag>,
     archives: Vec<LibraryArchive>,
     series: Vec<Series>,
+    series_units: Vec<Option<crate::series::SeriesUnit>>,
     namespaces: Vec<NamespaceCount>,
     used_tags: usize,
     marked_new: usize,
 }
 
 impl Listing {
-    fn new(tags: Vec<LibraryTag>, archives: Vec<LibraryArchive>, series: Vec<Series>) -> Self {
+    fn new(
+        tags: Vec<LibraryTag>,
+        archives: Vec<LibraryArchive>,
+        series: Vec<Series>,
+        series_units: Vec<Option<crate::series::SeriesUnit>>,
+    ) -> Self {
         let mut uses = vec![0_usize; tags.len()];
         let mut marked_new = 0;
         for archive in &archives {
@@ -87,6 +93,7 @@ impl Listing {
             tags,
             archives,
             series,
+            series_units,
             namespaces,
             used_tags,
             marked_new,
@@ -120,10 +127,64 @@ struct ProgressShard {
 pub(crate) struct ProgressSets {
     shards: Vec<Arc<ProgressShard>>,
     recent: Vec<(i64, i64)>,
+    /// 按系列归并后的最近阅读榜（前 `LIST_LIMIT` 个不同作品或单本），存 `(client_time, archive_id, series_id)`。
+    /// 构建时先全量按系列归并再截断；增量更新只需在该有界列表内查同系列，未上榜系列的旧值必不大于末位。
+    recent_grouped: Vec<(i64, i64, Option<i64>)>,
     pub(crate) new_count: usize,
     // 只跟踪这一组快照的进度访问量，跨 HTTP 阻塞线程和写队列计数。
     #[cfg(test)]
     visits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn push_top<T: Ord>(heap: &mut BinaryHeap<Reverse<T>>, item: T) {
+    let entry = Reverse(item);
+    if heap.len() < crate::api::LIST_LIMIT {
+        heap.push(entry);
+    } else if let Some(mut oldest) = heap.peek_mut()
+        && entry < *oldest
+    {
+        *oldest = entry;
+    }
+}
+
+fn promote_recent(list: &mut Vec<(i64, i64)>, old_key: Option<(i64, i64)>, key: (i64, i64)) {
+    if let Some(previous) = old_key {
+        if previous == key {
+            return;
+        }
+        if let Ok(at) = list.binary_search_by(|k| previous.cmp(k)) {
+            list.remove(at);
+        }
+    }
+    let at = list.partition_point(|k| *k > key);
+    if at < crate::api::LIST_LIMIT {
+        list.insert(at, key);
+        list.truncate(crate::api::LIST_LIMIT);
+    }
+}
+
+fn promote_grouped(
+    list: &mut Vec<(i64, i64, Option<i64>)>,
+    id: i64,
+    series: Option<i64>,
+    time: i64,
+) {
+    let key = (time, id);
+    let existing = match series {
+        Some(sid) => list.iter().position(|e| e.2 == Some(sid)),
+        None => list.iter().position(|e| e.2.is_none() && e.1 == id),
+    };
+    if let Some(at) = existing {
+        if key <= (list[at].0, list[at].1) {
+            return;
+        }
+        list.remove(at);
+    }
+    let at = list.partition_point(|e| (e.0, e.1) > key);
+    if at < crate::api::LIST_LIMIT {
+        list.insert(at, (time, id, series));
+        list.truncate(crate::api::LIST_LIMIT);
+    }
 }
 
 impl ProgressSets {
@@ -131,19 +192,28 @@ impl ProgressSets {
         let mut sets = Self {
             shards: vec![Arc::default(); SHARDS],
             recent: Vec::new(),
+            recent_grouped: Vec::new(),
             new_count: listing.marked_new,
             #[cfg(test)]
             visits: Arc::default(),
         };
         let mut recent = BinaryHeap::new();
+        let mut recent_grouped = BinaryHeap::new();
+        let mut series_latest: HashMap<i64, (i64, i64)> = HashMap::new();
         let mut add = |archive: &LibraryArchive, progress: Progress| {
-            let key = Reverse((progress.client_time, archive.id));
-            if recent.len() < crate::api::LIST_LIMIT {
-                recent.push(key);
-            } else if let Some(mut oldest) = recent.peek_mut()
-                && key < *oldest
-            {
-                *oldest = key;
+            let key = (progress.client_time, archive.id);
+            push_top(&mut recent, key);
+            if let Some((sid, _)) = archive.series {
+                series_latest
+                    .entry(sid)
+                    .and_modify(|best| {
+                        if key > *best {
+                            *best = key;
+                        }
+                    })
+                    .or_insert(key);
+            } else {
+                push_top(&mut recent_grouped, (key, None));
             }
             sets.insert(archive, progress);
         };
@@ -161,10 +231,18 @@ impl ProgressSets {
                 }
             }
         }
+        for (sid, key) in series_latest {
+            push_top(&mut recent_grouped, (key, Some(sid)));
+        }
         sets.recent = recent
             .into_sorted_vec()
             .into_iter()
             .map(|Reverse(key)| key)
+            .collect();
+        sets.recent_grouped = recent_grouped
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(((time, id), sid))| (time, id, sid))
             .collect();
         sets
     }
@@ -239,24 +317,16 @@ impl ProgressSets {
     }
 
     // 翻页只接受更晚的时间，手动标记保留原时间。榜内的书只可能前移，榜外只需比较尾项。
-    fn promote(&mut self, id: i64, old: Option<&Progress>, time: i64) {
-        let key = (time, id);
-        if let Some(previous) = old {
-            if previous.client_time == time {
-                return;
-            }
-            if let Ok(at) = self
-                .recent
-                .binary_search_by(|k| (previous.client_time, id).cmp(k))
-            {
-                self.recent.remove(at);
-            }
-        }
-        let at = self.recent.partition_point(|k| *k > key);
-        if at < crate::api::LIST_LIMIT {
-            self.recent.insert(at, key);
-            self.recent.truncate(crate::api::LIST_LIMIT);
-        }
+    fn promote(&mut self, archive: &LibraryArchive, old: Option<&Progress>, time: i64) {
+        let id = archive.id;
+        let old_key = old.map(|previous| (previous.client_time, id));
+        promote_recent(&mut self.recent, old_key, (time, id));
+        promote_grouped(
+            &mut self.recent_grouped,
+            id,
+            archive.series.map(|(sid, _)| sid),
+            time,
+        );
     }
 }
 
@@ -264,6 +334,7 @@ pub(crate) struct Item<'a> {
     pub(crate) archive: &'a LibraryArchive,
     pub(crate) progress: Option<&'a Progress>,
     pub(crate) series: Option<&'a Series>,
+    pub(crate) series_unit: Option<crate::series::SeriesUnit>,
     tags: &'a [LibraryTag],
 }
 
@@ -273,6 +344,17 @@ impl Item<'_> {
             .tags
             .iter()
             .map(|&pos| &self.tags[pos as usize].tag)
+    }
+
+    /// 沿用系列页续读规则：最近一本已读完且停在末页时切到系列下一本，否则返回 `None`（留在原书原页）。
+    pub(crate) fn series_resume_id(&self) -> Option<i64> {
+        let series = self.series?;
+        let progress = self.progress?;
+        if !progress.finished || progress.page.saturating_add(1) < self.archive.page_count {
+            return None;
+        }
+        let pos = series.volumes.iter().position(|&v| v == self.archive.id)?;
+        series.volumes.get(pos + 1).copied()
     }
 }
 
@@ -384,10 +466,23 @@ fn compute_category_counts(
 impl Snapshot {
     pub(crate) fn load(reader: &Reader, db_stamp: crate::db::DbStamp) -> Result<Self> {
         let start = Instant::now();
-        let library = reader.library()?;
+        let mut unit_folds: HashMap<i64, crate::series::SeriesUnitFold> = HashMap::new();
+        let library = reader.library_with_series(|sid, name, path, title| {
+            unit_folds.entry(sid).or_default().push(name, path, title);
+        })?;
         let read_ms = start.elapsed().as_millis();
         let index = Arc::new(library.build_index()?);
-        let listing = Arc::new(Listing::new(library.tags, library.archives, library.series));
+        let series_units: Vec<_> = library
+            .series
+            .iter()
+            .map(|s| unit_folds.get(&s.id).copied().and_then(|f| f.finish()))
+            .collect();
+        let listing = Arc::new(Listing::new(
+            library.tags,
+            library.archives,
+            library.series,
+            series_units,
+        ));
         let progress = Arc::new(ProgressSets::build(library.progress, &listing));
         let categories = Arc::new(library.categories);
         let (counts, read_categories) = compute_category_counts(&index, &progress, &categories);
@@ -437,8 +532,14 @@ impl Snapshot {
         Some((patch, self.progress.get(patch.id)?))
     }
 
-    // 只有一本书变化时，分类本数没变就意味着分类成员也没变。最近阅读只看顺序，不比较时间。
+    // 只有一本书变化时，分类本数没变就意味着分类成员也没变。最近阅读看顺序和系列续读目标。
     fn patch_to(&self, next: &Self, id: i64) -> Option<ReadingPatch> {
+        let resume_id = |snap: &Self| {
+            snap.listing
+                .archive(id)
+                .filter(|a| a.series.is_some())
+                .and_then(|_| snap.item(id)?.series_resume_id())
+        };
         if self.progress.new_count != next.progress.new_count
             || self.category_counts != next.category_counts
             || self
@@ -447,6 +548,12 @@ impl Snapshot {
                 .iter()
                 .map(|p| p.1)
                 .ne(next.progress.recent.iter().map(|p| p.1))
+            || self.progress.recent_grouped.iter().map(|p| p.1).ne(next
+                .progress
+                .recent_grouped
+                .iter()
+                .map(|p| p.1))
+            || resume_id(self) != resume_id(next)
         {
             return None;
         }
@@ -470,7 +577,7 @@ impl Snapshot {
             let time = progress.client_time;
             let read = progress.page.saturating_add(1);
             let old = sets.insert(archive, progress);
-            sets.promote(id, old.as_ref(), time);
+            sets.promote(archive, old.as_ref(), time);
             if !self.read_categories.is_empty() {
                 let before = old.map_or(0, |p| p.page.saturating_add(1));
                 if before != read {
@@ -532,32 +639,54 @@ impl Snapshot {
             .count()
     }
 
-    pub(crate) fn recently_read(&self, limit: usize) -> Vec<Item<'_>> {
-        self.progress
-            .recent
-            .iter()
-            .take(limit)
-            .filter_map(|&(_, id)| self.item(id))
-            .collect()
+    pub(crate) fn recently_read(&self, limit: usize, collapse_series: bool) -> Vec<Item<'_>> {
+        if collapse_series {
+            self.progress
+                .recent_grouped
+                .iter()
+                .take(limit)
+                .filter_map(|&(_, id, _)| self.item(id))
+                .collect()
+        } else {
+            self.progress
+                .recent
+                .iter()
+                .take(limit)
+                .filter_map(|&(_, id)| self.item(id))
+                .collect()
+        }
     }
 
     pub(crate) fn item(&self, id: i64) -> Option<Item<'_>> {
         let archive = self.listing.archive(id)?;
+        let (series, series_unit) = match archive.series.and_then(|(s, _)| self.series_with_unit(s))
+        {
+            Some((s, unit)) => (Some(s), unit),
+            None => (None, None),
+        };
         Some(Item {
             archive,
             progress: self.progress.get(id),
-            series: archive.series.and_then(|(s, _)| self.series(s)),
+            series,
+            series_unit,
             tags: &self.listing.tags,
         })
     }
 
-    pub(crate) fn series(&self, id: i64) -> Option<&Series> {
+    pub(crate) fn series_unit(&self, id: i64) -> Option<crate::series::SeriesUnit> {
+        self.series_with_unit(id).and_then(|(_, unit)| unit)
+    }
+
+    pub(crate) fn series_with_unit(
+        &self,
+        id: i64,
+    ) -> Option<(&Series, Option<crate::series::SeriesUnit>)> {
         let pos = self
             .listing
             .series
             .binary_search_by_key(&id, |s| s.id)
             .ok()?;
-        Some(&self.listing.series[pos])
+        Some((&self.listing.series[pos], self.listing.series_units[pos]))
     }
 }
 
@@ -709,6 +838,7 @@ impl App {
         let progress = ProgressSets::build(raw, &cur.listing);
         let next = cur.with_parts(Arc::new(progress), cur.categories.clone());
         let changed = next.progress.recent != cur.progress.recent
+            || next.progress.recent_grouped != cur.progress.recent_grouped
             || next.progress.new_count != cur.progress.new_count
             || next.category_counts != cur.category_counts
             || next
@@ -786,7 +916,7 @@ mod tests {
              INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
              SELECT n*n,n||'.cbz','书','',1,1,'q',4,n,1 FROM books;
              INSERT INTO series(id,name,key) VALUES (1,'两卷','volumes');
-             UPDATE archive SET series_id=1,volume=id WHERE id>510*510;
+             UPDATE archive SET series_id=1,volume=id WHERE id>=509*509;
              INSERT INTO progress(archive_id,page,client_time,updated_at)
              SELECT id,0,id,1 FROM archive WHERE id<>1;
              INSERT INTO category(name,search,pinned) VALUES ('读到第二页','read:>=2',0);
@@ -819,6 +949,7 @@ mod tests {
         for (uri, limit) in [
             ("/api/search?sort=date&limit=100&group=series", 100),
             ("/api/recent?limit=20", 20),
+            ("/api/recent?limit=20&group=series", 20),
         ] {
             assert_eq!(get(uri)["items"].as_array().unwrap().len(), limit);
             check(uri, 4 * limit);
@@ -839,7 +970,7 @@ mod tests {
         assert!(result.blocking_recv().unwrap().unwrap().accepted);
         let after = app.snapshot();
         assert_eq!(after.progress.new_count, 0);
-        assert_eq!(after.recently_read(1)[0].archive.id, 1);
+        assert_eq!(after.recently_read(1, false)[0].archive.id, 1);
         assert_eq!(after.category_counts(), [1]);
         check("单本翻页", 16);
         assert!(Arc::ptr_eq(&before.index, &after.index));

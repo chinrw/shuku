@@ -2,10 +2,10 @@
 	import { afterNavigate } from '$app/navigation';
 	import { untrack } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
-	import { nextVolume } from '#lib/series.ts';
+	import { nextVolume, seriesEntryLabel, seriesUnitWord } from '#lib/series.ts';
 	import { effectiveProgress, settleFinished } from '#lib/finished.svelte.ts';
 
-	// 系列页：一部作品的各卷按卷号排列，“继续阅读”打开接下来该读的那一卷。
+	// 系列页：一部作品的全部归档按序号排列，“继续阅读”打开接下来该读的那一本。
 	let { data } = $props();
 	let volumes = $derived(
 		data.series.items.map((item) => {
@@ -15,16 +15,13 @@
 	);
 	let resume = $derived(nextVolume(volumes));
 	let finished = $derived(volumes.filter((item) => item.progress?.finished).length);
+	let unit = $derived(seriesUnitWord(data.series.unit));
 	$effect.pre(() => {
 		const fetchedAt = data.fetchedAt;
 		untrack(() => settleFinished(fetchedAt));
 	});
 
-	// 标题去掉前面的系列名：“作品 第1卷”显示成“第1卷”，按话分的“作品 032”显示成“032”。
-	function label(item: (typeof volumes)[number]) {
-		const prefix = `${data.series.name} `;
-		return item.title.startsWith(prefix) ? item.title.slice(prefix.length) : item.title;
-	}
+	const label = (item: (typeof volumes)[number]) => seriesEntryLabel(data.series.name, item.title);
 
 	// 从书库点进来时用浏览器返回，书库的滚动位置才会恢复。
 	let fromLibrary = false;
@@ -46,7 +43,7 @@
 <main>
 	<header>
 		<h1>{data.series.name}</h1>
-		<p class="meta">共 {volumes.length} 卷{#if finished}，读完 {finished} 卷{/if}</p>
+		<p class="meta">共 {volumes.length} {unit}{#if finished}，读完 {finished} {unit}{/if}</p>
 		{#if resume}
 			<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{resume.id}/read">
 				{resume.progress ? '继续阅读' : '开始阅读'} · {label(resume)}

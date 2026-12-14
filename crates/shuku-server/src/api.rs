@@ -218,6 +218,20 @@ struct SearchParams {
 }
 
 #[derive(Default, Deserialize)]
+struct RecentParams {
+    limit: Option<usize>,
+    group: Option<String>,
+}
+
+fn parse_group(group: Option<&str>) -> Result<bool> {
+    match group {
+        None | Some("") => Ok(false),
+        Some("series") => Ok(true),
+        Some(g) => Err(Error::bad_request(format!("不支持的 group：{g}"))),
+    }
+}
+
+#[derive(Default, Deserialize)]
 struct ScopeParams {
     #[serde(default)]
     q: String,
@@ -256,11 +270,7 @@ async fn search(
     }
     let (sort, reverse) = parse_sort(p.sort.as_deref(), p.order.as_deref())?;
     let filters = parse_filters(&p.filter)?;
-    let collapse_series = match p.group.as_deref() {
-        None | Some("") => false,
-        Some("series") => true,
-        Some(g) => return Err(Error::bad_request(format!("不支持的 group：{g}"))),
-    };
+    let collapse_series = parse_group(p.group.as_deref())?;
     app.blocking(move |app| {
         let snap = app.snapshot();
         let (mut query, degraded) = build_query(&snap, &p.q, p.category, &filters, &tags)?;
@@ -327,15 +337,35 @@ async fn random(
 
 async fn recent(
     State(app): State<App>,
-    ValidQuery(p): ValidQuery<ScopeParams>,
+    ValidQuery(p): ValidQuery<RecentParams>,
 ) -> Result<Json<Value>> {
     let limit = list_limit(p.limit, 20)?;
+    let collapse_series = parse_group(p.group.as_deref())?;
     app.blocking(move |app| {
         let snap = app.snapshot();
         let items: Vec<_> = snap
-            .recently_read(limit)
+            .recently_read(limit, collapse_series)
             .iter()
-            .map(|i| list_item(&snap, i))
+            .map(|item| {
+                let mut view = list_item(&snap, item);
+                if collapse_series
+                    && let Some(next_id) = item.series_resume_id()
+                    && let Some(next) = snap.item(next_id)
+                {
+                    view.resume = Some(ResumeView {
+                        id: next.archive.id,
+                        title: next.archive.title.clone(),
+                        page_count: next.archive.page_count,
+                        progress: progress_view(next.progress),
+                        cover_url: crate::images::cover_url(
+                            next.archive.id,
+                            &next.archive.quick_hash,
+                            next.archive.image_revision,
+                        ),
+                    });
+                }
+                view
+            })
             .collect();
         Ok(Json(
             json!({ "items": items, "reading_revision": snap.reading_revision }),
@@ -527,6 +557,16 @@ struct SeriesSummary {
     name: String,
     volume: VolumeNumber,
     volumes: usize,
+    unit: Option<crate::series::SeriesUnit>,
+}
+
+#[derive(Serialize)]
+struct ResumeView {
+    id: i64,
+    title: String,
+    page_count: u32,
+    progress: Option<ProgressView>,
+    cover_url: String,
 }
 
 #[derive(Serialize)]
@@ -542,6 +582,8 @@ struct ListItem {
     date_added: i64,
     source_url: Option<String>,
     series: Option<SeriesSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<ResumeView>,
 }
 
 fn list_items(snap: &crate::snapshot::Snapshot, ids: &[i64]) -> Vec<ListItem> {
@@ -583,19 +625,21 @@ fn list_item(snap: &crate::snapshot::Snapshot, item: &crate::snapshot::Item<'_>)
                 name: s.name.clone(),
                 volume: VolumeNumber(vol),
                 volumes: s.volumes.len(),
+                unit: item.series_unit,
             }),
+        resume: None,
     }
 }
 
 async fn series(State(app): State<App>, ValidPath(id): ValidPath<i64>) -> Result<Json<Value>> {
     app.blocking(move |app| {
         let snap = app.snapshot();
-        let s = snap.series(id).ok_or_else(|| Error::Http {
+        let (s, unit) = snap.series_with_unit(id).ok_or_else(|| Error::Http {
             status: StatusCode::NOT_FOUND,
             message: format!("系列 {id} 不存在"),
         })?;
         Ok(Json(
-            json!({"id": s.id, "name": s.name, "items": list_items(&snap, &s.volumes)}),
+            json!({"id": s.id, "name": s.name, "unit": unit, "items": list_items(&snap, &s.volumes)}),
         ))
     })
     .await
@@ -677,13 +721,20 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
     let reader = app.reader()?;
     let archive = require_archive(&reader, id)?;
     let categories = reader.archive_categories(id)?;
+    let snap = app.snapshot();
     let series = reader.archive_series(id)?.map(|s| {
         let pos = s.volumes.iter().position(|&v| v == id);
         let at = |d: isize| {
             pos.and_then(|p| p.checked_add_signed(d))
                 .and_then(|p| s.volumes.get(p))
         };
-        json!({"id": s.id, "name": s.name, "previous": at(-1), "next": at(1)})
+        json!({
+            "id": s.id,
+            "name": s.name,
+            "previous": at(-1),
+            "next": at(1),
+            "unit": snap.series_unit(s.id),
+        })
     });
     let resolved = app.source_file(&archive);
     let (source, _) = resolved

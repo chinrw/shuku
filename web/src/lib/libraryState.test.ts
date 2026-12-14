@@ -6,8 +6,10 @@ import { clearLibraryCache, getLibraryShell, updateCachedCategories } from './li
 import { forgetMembers, membersOf, pending } from './membership.svelte';
 import { forAllAsync } from './prop.test-util';
 import { savedTagStore } from './savedTags.svelte';
+import { settings } from './settings.svelte';
 
 afterEach(() => {
+	settings().groupSeries = true;
 	clearLibraryCache();
 	forgetMembers();
 	vi.unstubAllGlobals();
@@ -54,6 +56,31 @@ it('uses one search per page and only loads the shell and recent reads on entry'
 	expect(requests).toEqual(['/api/search']);
 });
 
+it('follows groupSeries for both /api/search and /api/recent requests', async () => {
+	const seen: string[] = [];
+	const fetch = async (path: string) => {
+		seen.push(path);
+		if (path === '/api/categories') return Response.json({ categories: [], new_count: 0 });
+		if (path === '/api/saved-tags') return Response.json({ tags: [] });
+		if (path === '/api/info') return Response.json({ name: '书库' });
+		if (path.startsWith('/api/recent')) return Response.json({ items: [] });
+		return Response.json({ items: [], total: 0 });
+	};
+	const visit = () =>
+		load({ fetch, url: new URL('http://shuku.local/') } as Parameters<typeof load>[0]);
+
+	settings().groupSeries = true;
+	await expect(visit()).resolves.toMatchObject({ group: 'series', recentGroup: 'series' });
+	expect(seen).toContain('/api/recent?group=series');
+
+	seen.length = 0;
+	settings().groupSeries = false;
+	clearLibraryCache();
+	await expect(visit()).resolves.toMatchObject({ group: null, recentGroup: null });
+	expect(seen).toContain('/api/recent');
+	expect(seen).not.toContain('/api/recent?group=series');
+});
+
 it('property: simultaneous loads cannot restore an older shell or saved tags', async () => {
 	await forAllAsync(
 		'library-response-order',
@@ -93,7 +120,7 @@ it.each([
 		if (path === '/api/categories') return Response.json({ categories: [], new_count: 3, reading_revision: counts });
 		if (path === '/api/saved-tags') return Response.json({ tags: [] });
 		if (path === '/api/info') return Response.json({ name: '书库' });
-		if (path === '/api/recent') return Response.json({ items: [], reading_revision: recent });
+		if (path.startsWith('/api/recent')) return Response.json({ items: [], reading_revision: recent });
 		return Response.json({ items: [], total: 0, reading_revision: search });
 	};
 	const data = await load({ fetch, url: new URL('http://shuku.local/') } as Parameters<typeof load>[0]);
