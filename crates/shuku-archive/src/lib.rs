@@ -10,8 +10,8 @@ pub use fingerprint::{
     page_set_signature, quick_hash, quick_hash_file, verified_page_set, verified_page_set_serial,
 };
 pub use folder::{
-    FolderInspection, Identity, folder_content_hash, folder_quick_hash, identity, inspect_folder,
-    list_folder_pages_with_broken, unix_seconds,
+    FolderInspection, FolderProbes, Identity, folder_content_hash, folder_quick_hash, identity,
+    inspect_folder, list_folder_pages_with_broken, unix_seconds,
 };
 
 use std::{

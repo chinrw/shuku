@@ -81,9 +81,10 @@ impl App {
         let walk = walkdir::WalkDir::new(content)
             .into_iter()
             .filter_entry(|e| e.depth() == 0 || !skipped_entry(&settings, e));
+        let probes = &self.0.image_cache.folders;
         for entry in walk {
             match entry {
-                Ok(entry) if entry.file_type().is_file() => match classify(&entry) {
+                Ok(entry) if entry.file_type().is_file() => match classify(&entry, probes) {
                     Ok(Kind::Archive) => files.push(entry.into_path()),
                     Ok(Kind::Image) if entry.depth() > 1 => {
                         if let Some(parent) = entry.path().parent() {
@@ -439,7 +440,10 @@ enum Kind {
     Other,
 }
 
-fn classify(entry: &walkdir::DirEntry) -> shuku_archive::Result<Kind> {
+fn classify(
+    entry: &walkdir::DirEntry,
+    probes: &shuku_archive::FolderProbes,
+) -> shuku_archive::Result<Kind> {
     let Some(name) = entry.file_name().to_str() else {
         return Ok(Kind::Other);
     };
@@ -452,7 +456,7 @@ fn classify(entry: &walkdir::DirEntry) -> shuku_archive::Result<Kind> {
     if !shuku_archive::is_image(name) {
         return Ok(Kind::Other);
     }
-    match shuku_archive::has_zip_magic(entry.path()) {
+    match probes.scan_zip_magic(entry.path()) {
         Ok(true) => Ok(Kind::Archive),
         Ok(false) => Ok(if name.starts_with('.') {
             Kind::Other

@@ -60,15 +60,104 @@ fn open_image(path: &Path) -> Result<(File, fs::Metadata)> {
 
 fn open_non_zip(path: &Path, buf: &mut [u8]) -> Result<Option<(File, fs::Metadata, usize)>> {
     let (mut file, meta) = open_image(path)?;
+    let Some(n) = read_non_zip_head(path, &mut file, &meta, buf)? else {
+        return Ok(None);
+    };
+    Ok(Some((file, meta, n)))
+}
+
+fn read_non_zip_head(
+    path: &Path,
+    file: &mut File,
+    meta: &fs::Metadata,
+    buf: &mut [u8],
+) -> Result<Option<usize>> {
     let want = meta.len().min(buf.len() as u64) as usize;
-    let n = read_up_to(&mut file, &mut buf[..want])?;
+    let n = read_up_to(file, &mut buf[..want])?;
     if n >= 4 && is_zip_magic(&buf[..4]) {
         return Ok(None);
     }
     if n != want {
         return Err(corrupt(path.display().to_string(), "图片大小与清单不符"));
     }
-    Ok(Some((file, meta, n)))
+    Ok(Some(n))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+    size: u64,
+}
+
+/// 只复用图片扩展名下的 ZIP 魔数判断，不缓存目录摘要或文件句柄。
+/// 不支持 Unix 文件标识的平台仍逐次读头。
+pub struct FolderProbes {
+    #[cfg(unix)]
+    entries: std::sync::Mutex<hashlink::LruCache<FileStamp, bool>>,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for FolderProbes {
+    fn default() -> Self {
+        Self {
+            #[cfg(unix)]
+            entries: std::sync::Mutex::new(hashlink::LruCache::new(65536)),
+            #[cfg(test)]
+            reads: Default::default(),
+        }
+    }
+}
+
+impl FolderProbes {
+    fn probe(&self, path: &Path, reuse: bool) -> Result<Option<fs::Metadata>> {
+        let (mut file, meta) = open_image(path)?;
+        #[cfg(unix)]
+        let key = {
+            use std::os::unix::fs::MetadataExt;
+            FileStamp {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: (meta.ctime(), meta.ctime_nsec()),
+                mtime: (meta.mtime(), meta.mtime_nsec()),
+                size: meta.len(),
+            }
+        };
+        #[cfg(unix)]
+        let entries = || {
+            self.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        #[cfg(unix)]
+        if reuse && let Some(&is_page) = entries().get(&key) {
+            return Ok(is_page.then_some(meta));
+        }
+        #[cfg(not(unix))]
+        let _ = reuse;
+        // 锁外读盘：冷文件的四字节读取可能触发整个文件系统记录的回源。
+        #[cfg(test)]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let is_page = read_non_zip_head(path, &mut file, &meta, &mut [0; 4])?.is_some();
+        #[cfg(unix)]
+        entries().insert(key, is_page);
+        Ok(is_page.then_some(meta))
+    }
+
+    /// 扫描时始终重新读头，同时为翻页验源预热。
+    pub fn scan_zip_magic(&self, path: &Path) -> Result<bool> {
+        Ok(self.probe(path, false)?.is_none())
+    }
+
+    /// 每次仍按现有目录成员和各页元数据核算原有摘要。
+    pub fn identity(&self, path: &Path) -> Result<Identity> {
+        identity_with(path, |p| self.probe(p, true))
+    }
 }
 
 fn unix_nanos(t: SystemTime) -> i128 {
@@ -90,7 +179,15 @@ fn feed_name(h: &mut blake3::Hasher, name: &str) {
 }
 
 pub fn identity(path: impl AsRef<Path>) -> Result<Identity> {
-    let path = path.as_ref();
+    identity_with(path.as_ref(), |p| {
+        Ok(open_non_zip(p, &mut [0; 4])?.map(|(_, meta, _)| meta))
+    })
+}
+
+fn identity_with(
+    path: &Path,
+    mut probe: impl FnMut(&Path) -> Result<Option<fs::Metadata>>,
+) -> Result<Identity> {
     let meta = fs::metadata(path)?;
     let own = meta.modified()?;
     if !meta.is_dir() {
@@ -101,13 +198,13 @@ pub fn identity(path: impl AsRef<Path>) -> Result<Identity> {
         });
     }
     let (mut size, mut newest, mut h) = (0, own, blake3::Hasher::new());
-    let (mut child, mut magic) = (path.to_path_buf(), [0_u8; 4]);
+    let mut child = path.to_path_buf();
     h.update(&unix_nanos(own).to_le_bytes());
     for name in candidate_names(path)? {
         child.push(&name);
-        let opened = open_non_zip(&child, &mut magic)?;
+        let opened = probe(&child)?;
         child.pop();
-        let Some((_, meta, _)) = opened else {
+        let Some(meta) = opened else {
             continue;
         };
         let m = meta.modified()?;
@@ -265,4 +362,43 @@ pub(crate) fn read_folder_page(dir: &Path, page: &Page) -> Result<Vec<u8>> {
         return Err(corrupt(name, "图片大小与清单不符"));
     }
     Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn repeated_verification_reads_only_new_or_changed_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path();
+        let probes = FolderProbes::default();
+        for i in 0..191 {
+            let page = book.join(format!("{i}.png"));
+            fs::write(&page, b"page").unwrap();
+            assert!(!probes.scan_zip_magic(&page).unwrap());
+        }
+        let disguised = book.join("cover.jpg");
+        fs::write(&disguised, b"PK\x03\x04").unwrap();
+        assert!(probes.scan_zip_magic(&disguised).unwrap());
+        let before = identity(book).unwrap();
+        for _ in 0..3 {
+            assert_eq!(probes.identity(book).unwrap(), before);
+        }
+        assert_eq!(probes.reads.load(Ordering::Relaxed), 192);
+
+        // 大小和 mtime 都没变，但换了 inode，不能沿用旧魔数。
+        let replacement = book.join("tmp");
+        fs::write(&replacement, b"page").unwrap();
+        File::open(&replacement)
+            .unwrap()
+            .set_modified(disguised.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        fs::rename(replacement, disguised).unwrap();
+        let after = probes.identity(book).unwrap();
+        assert_eq!(after.size, before.size + 4);
+        assert_eq!(after, identity(book).unwrap());
+        assert_eq!(probes.reads.load(Ordering::Relaxed), 193);
+    }
 }

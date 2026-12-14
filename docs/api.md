@@ -365,6 +365,8 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 这些图片接口都带 `ETag` 和 `Cache-Control: public, max-age=31536000, immutable`，受保护图片将 `public` 换成 `private`。验源通过后，匹配的 `If-None-Match` 返回 304。
 
+服务端准备图片响应耗时达到 1 秒时，控制台日志会记录归档 ID、请求类型（页号从 0 开始）、排队时间 `queue_ms`、查库与验源时间 `lookup_verify_ms`、取图与转码时间 `image_ms`。这些时间不含网络传输和客户端解码。
+
 ## 下载原文件
 
 `GET /api/archives/{id}/file`
