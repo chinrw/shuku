@@ -3,12 +3,17 @@
 	import FinishedBadge from './FinishedBadge.svelte';
 	import { effectiveProgress } from './finished.svelte';
 	import Icon from './Icon.svelte';
+	import { seriesEntryLabel } from './series';
 	import { ago } from './time';
 
 	// 点封面直接继续读。链接不带页码，阅读器自己读详情接口，避免在途的上报被旧链接盖过。
-	// 和书库的卡片一样：点封面接着读，点标题打开详情抽屉（ondetail）。
-	let { items, ondetail }: { items: ArchiveItem[]; ondetail: (item: ArchiveItem) => void } =
-		$props();
+	// 单本和书库卡片一样：点封面接着读，点标题打开详情抽屉（ondetail）。
+	// 按系列合并时：以作品名为主入口，点封面按系列续读规则接着读，点标题进入系列页。
+	let {
+		items,
+		grouped = false,
+		ondetail
+	}: { items: ArchiveItem[]; grouped?: boolean; ondetail: (item: ArchiveItem) => void } = $props();
 	const now = Date.now();
 
 	// 和 LRR 一样是横向轮播：触屏直接滑，电脑上两侧有按钮，每次翻过大半屏。
@@ -43,22 +48,65 @@
 		<Icon name="chevron-left" />
 	</button>
 	<div class="strip-row strip" bind:this={strip} onscroll={measure}>
-		{#each items as item (item.id)}
-			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
-			{@const page = progress?.page ?? 0}
+		{#each items as item (grouped && item.series ? `s:${item.series.id}` : item.id)}
+			{@const series = grouped ? item.series : null}
+			{@const latestProgress = effectiveProgress(item.id, item.progress, item.page_count)}
+			{@const target = series && item.resume ? item.resume : item}
+			{@const advancing = series !== null && item.resume !== undefined && item.resume.id !== item.id}
+			{@const targetProgress = advancing
+				? effectiveProgress(target.id, target.progress, target.page_count)
+				: latestProgress}
+			{@const readTime =
+				latestProgress && targetProgress
+					? Math.max(latestProgress.client_time, targetProgress.client_time)
+					: (latestProgress?.client_time ?? targetProgress?.client_time)}
+			{@const page = targetProgress?.page ?? 0}
+			{@const targetLabel = series ? seriesEntryLabel(series.name, target.title) : null}
+			{@const subLabel = series && targetLabel && targetLabel !== series.name ? targetLabel : null}
+			{@const showFinished = series
+				? !advancing &&
+					Boolean(
+						targetProgress?.finished &&
+							target.page_count > 0 &&
+							targetProgress.page + 1 >= target.page_count
+					)
+				: Boolean(latestProgress?.finished)}
 			<div class="book">
-				<a class="cover-box" data-sveltekit-preload-data="off" href="/a/{item.id}/read" aria-label="接着读 {item.title}">
-					<img src={item.cover_url} alt="" loading="lazy" />
-					{#if progress?.finished}<FinishedBadge />{/if}
-					{#if item.page_count > 0}
-						<span class="cover-progress" style:width="{((page + 1) / item.page_count) * 100}%"></span>
+				<a
+					class="cover-box"
+					data-sveltekit-preload-data="off"
+					href="/a/{target.id}/read"
+					aria-label="接着读 {series ? (subLabel ? `${series.name} ${subLabel}` : series.name) : item.title}"
+				>
+					<img src={target.cover_url} alt="" loading="lazy" />
+					{#if showFinished}<FinishedBadge />{/if}
+					{#if target.page_count > 0 && (!series || targetProgress)}
+						<span class="cover-progress" style:width="{((page + 1) / target.page_count) * 100}%"></span>
 					{/if}
 				</a>
-				<button class="btn-reset title clamp-2" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
-				<span class="meta">
-					{page + 1}/{item.page_count}
-					{#if progress}· {ago(progress.client_time, now)}{/if}
-				</span>
+				{#if series}
+					<a class="title clamp-2" href="/s/{series.id}" title={series.name}>{series.name}</a>
+					{#if advancing && !targetProgress}
+						<span class="meta trunc" title={target.title}>{subLabel ? `接着 ${subLabel}` : '接着读'}</span>
+						{#if readTime !== undefined}
+							<span class="meta">{ago(readTime, now)}</span>
+						{/if}
+					{:else}
+						{#if subLabel}
+							<span class="meta trunc" title={target.title}>{subLabel}</span>
+						{/if}
+						<span class="meta">
+							{page + 1}/{target.page_count}
+							{#if readTime !== undefined}· {ago(readTime, now)}{/if}
+						</span>
+					{/if}
+				{:else}
+					<button class="btn-reset title clamp-2" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
+					<span class="meta">
+						{page + 1}/{item.page_count}
+						{#if latestProgress}· {ago(latestProgress.client_time, now)}{/if}
+					</span>
+				{/if}
 			</div>
 		{/each}
 	</div>
@@ -127,6 +175,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.25rem;
+		min-width: 0;
 		scroll-snap-align: start;
 		text-decoration: none;
 		font-size: 0.78rem;
@@ -135,6 +184,7 @@
 
 	.title {
 		text-align: left;
+		text-decoration: none;
 	}
 
 	.meta {

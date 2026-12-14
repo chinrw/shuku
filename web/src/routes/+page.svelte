@@ -28,6 +28,7 @@
 	import { PAGE_SIZES, pageCount, type PageSize } from '#lib/pages.ts';
 	import Pager from '#lib/Pager.svelte';
 	import RecentRow from '#lib/RecentRow.svelte';
+	import { formatSeriesCount } from '#lib/series.ts';
 	import SaveSearch from '#lib/SaveSearch.svelte';
 	import { settings } from '#lib/settings.svelte.ts';
 	import TagLine from '#lib/TagLine.svelte';
@@ -57,7 +58,9 @@
 		return watchReading(readingRevision, ({ id, progress, filters_changed }) => {
 			// 进度条件可能让整本书进出结果，不能只改可见的卡片。
 			if (/read:/i.test(q) || (filters_changed && filters.some((f) => f !== 'untagged'))) return false;
-			if (findBook(id) || drawer?.id === id) rememberProgress(id, progress);
+			if (findBook(id) || data.recent.some((item) => item.resume?.id === id) || drawer?.id === id) {
+				rememberProgress(id, progress);
+			}
 			return true;
 		}, () => {
 			clearLibraryCache();
@@ -419,6 +422,7 @@
 	function toggleSeries() {
 		prefs.groupSeries = !prefs.groupSeries;
 		prefs.save();
+		clearLibraryCache();
 		refreshAll();
 	}
 
@@ -648,16 +652,16 @@
 
 {#if data.queryError}
 	<p class="status error">{data.queryError}</p>
-{:else if data.result && (hiddenFilter || data.result.degraded || (!selecting && items.some((item) => item.series)))}
+{:else if data.result && (hiddenFilter || data.result.degraded || (!selecting && (items.some((item) => item.series) || data.recent.some((item) => item.series))))}
 	<p class="status">
 		{#if hiddenFilter && data.filter}
 			<a class="link" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}">筛选：{hiddenFilter} ×</a>
 		{/if}
 		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多 ·</span>{/if}
-		<!-- 批量操作时始终展开各卷，不能切回合并。 -->
-		{#if !selecting && items.some((item) => item.series)}
+		<!-- 批量操作时始终展开全部归档，不能切回合并。 -->
+		{#if !selecting && (items.some((item) => item.series) || data.recent.some((item) => item.series))}
 			<button class="btn-reset link" onclick={toggleSeries}
-				>{data.group ? '系列已合并，展开各卷' : '按系列合并'}</button
+				>{data.group ? '系列已合并，展开全部' : '按系列合并'}</button
 			>
 		{/if}
 	</p>
@@ -769,7 +773,7 @@
 {/if}
 
 {#if data.recent.length > 0}
-	<RecentRow items={data.recent} ondetail={openDrawer} />
+	<RecentRow items={data.recent} grouped={data.recentGroup === 'series'} ondetail={openDrawer} />
 {/if}
 
 {#if batchMessage}
@@ -857,7 +861,7 @@
 					<img src={item.cover_url} alt="" loading="lazy" />
 					{#if item.is_new && !progress}<span class="badge new">新</span>{/if}
 					{#if !series && progress?.finished}<FinishedBadge />{/if}
-					<span class="badge pages">{series ? `${series.volumes} 卷` : `${item.page_count}P`}</span>
+					<span class="badge pages">{series ? formatSeriesCount(series.volumes, series.unit) : `${item.page_count}P`}</span>
 					{#if !series && progress && item.page_count > 0}
 						<div
 							class="cover-progress"
@@ -913,7 +917,7 @@
 						<span class="chip chip-pill trunc {namespaceClass(tag.namespace)}">{tag.text}</span>
 					{/each}
 				</div>
-				<span class="pages tabular">{series ? `${series.volumes} 卷` : `${item.page_count} 页`}</span>
+				<span class="pages tabular">{series ? formatSeriesCount(series.volumes, series.unit) : `${item.page_count} 页`}</span>
 				<span class="added tabular">{formatDate(item.date_added)}</span>
 				<span class="reading tabular">
 					{#if !series}

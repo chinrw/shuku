@@ -17,6 +17,7 @@
 	import PageGrid from '#lib/PageGrid.svelte';
 	import { relatedQueries } from '#lib/related.ts';
 	import RelatedRow from '#lib/RelatedRow.svelte';
+	import { nextSeriesEntryLabel } from '#lib/series.ts';
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 
@@ -136,7 +137,7 @@
 					<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">开始阅读</a>
 				{/if}
 				{#if book.series?.next != null}
-					<a class="btn" data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">下一卷</a>
+					<a class="btn" data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">{nextSeriesEntryLabel(book.series.unit)}</a>
 				{/if}
 				<a class="btn" href={downloadUrl(book.id)} download>下载</a>
 				{#if offline}<a class="btn" href={offline}>保存到离线书架</a>{/if}

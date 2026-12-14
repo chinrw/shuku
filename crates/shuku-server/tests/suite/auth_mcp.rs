@@ -238,6 +238,10 @@ async fn mcp_protocol_tools_cookie_and_batches() {
         mc.ok("search", v!({"category": cat, "limit": 10})).await["total"],
         1
     );
+    assert_eq!(
+        mc.ok("recent", v!({"group": "series"})).await["items"],
+        v!([])
+    );
     mc.env
         .ds(&format!("/api/categories/{cat}"), S::NO_CONTENT)
         .await;
