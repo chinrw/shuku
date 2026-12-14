@@ -15,6 +15,7 @@ use std::{
     io::Write,
     path::Path,
     sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 const WIDTHS: [u32; 4] = [720, 1080, 1440, 2160];
@@ -39,9 +40,10 @@ struct Flight {
     ready: Condvar,
 }
 
-/// 图片转码热路径的单飞去重表，避免同一缩放键被并发重复解码。
 #[derive(Default)]
 pub(crate) struct ImageCache {
+    pub(crate) folders: shuku_archive::FolderProbes,
+    // 避免同一缩放键被并发重复解码。
     flights: Mutex<HashMap<String, Arc<Flight>>>,
 }
 
@@ -114,8 +116,7 @@ pub(crate) async fn page(
     if p.w.is_some_and(|w| !WIDTHS.contains(&w)) {
         return Err(Error::bad_request("w 只能是 720、1080、1440 或 2160"));
     }
-    app.blocking(move |app| respond(&app, id, Which::Page(n), p, headers))
-        .await
+    serve(app, id, Which::Page(n), p, headers).await
 }
 
 pub(crate) async fn thumbnail(
@@ -124,8 +125,7 @@ pub(crate) async fn thumbnail(
     ValidQuery(p): ValidQuery<ImageParams>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    app.blocking(move |app| respond(&app, id, Which::Cover, p, headers))
-        .await
+    serve(app, id, Which::Cover, p, headers).await
 }
 
 pub(crate) async fn page_thumbnail(
@@ -134,15 +134,44 @@ pub(crate) async fn page_thumbnail(
     ValidQuery(p): ValidQuery<ImageParams>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    app.blocking(move |app| respond(&app, id, Which::Thumbnail(n), p, headers))
-        .await
+    serve(app, id, Which::Thumbnail(n), p, headers).await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Which {
     Page(usize),
     Thumbnail(usize),
     Cover,
+}
+
+async fn serve(
+    app: App,
+    id: i64,
+    which: Which,
+    params: ImageParams,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let queued = Instant::now();
+    app.blocking(move |app| {
+        let started = Instant::now();
+        let mut verified = None;
+        let response = respond(&app, id, which, params, headers, &mut verified);
+        let done = Instant::now();
+        if done.duration_since(queued) >= Duration::from_secs(1) {
+            // 只统计响应就绪前的时间，不含发往客户端的网络传输。
+            let split = verified.unwrap_or(done);
+            tracing::warn!(
+                id,
+                ?which,
+                queue_ms = (started - queued).as_millis(),
+                lookup_verify_ms = (split - started).as_millis(),
+                image_ms = (done - split).as_millis(),
+                "图片响应准备缓慢"
+            );
+        }
+        response
+    })
+    .await
 }
 
 type VerifiedZip = Option<(Option<fs::File>, i64)>;
@@ -155,10 +184,15 @@ fn verify_source(
     mtime: i64,
 ) -> Result<VerifiedZip> {
     if page.data_offset == 0 {
-        let id = shuku_archive::identity(path).map_err(|e| match e {
-            shuku_archive::Error::Io(io) => file_error(io),
-            other => other.into(),
-        })?;
+        let id = app
+            .0
+            .image_cache
+            .folders
+            .identity(path)
+            .map_err(|e| match e {
+                shuku_archive::Error::Io(io) => file_error(io),
+                other => other.into(),
+            })?;
         if id.size != archive.metadata.file_size || id.modified != mtime {
             return Err(changed_file());
         }
@@ -219,6 +253,7 @@ fn respond(
     which: Which,
     params: ImageParams,
     headers: HeaderMap,
+    verified_at: &mut Option<Instant>,
 ) -> Result<Response> {
     let thumbnail = !matches!(which, Which::Page(_));
     let (archive, pages) = app
@@ -237,6 +272,7 @@ fn respond(
     let (source, mtime) = app.source_file(&archive)?;
     let path = app.0.config.content_dir.join(source);
     let mut verified = verify_source(app, &archive, &page, &path, mtime)?;
+    *verified_at = Some(Instant::now());
     if page.width == 0 {
         return Err(broken_page());
     }

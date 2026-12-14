@@ -70,6 +70,29 @@ async fn every_archive_image_format_has_original_and_jpeg_variants() {
 }
 
 #[tokio::test]
+async fn folder_images_still_check_other_pages_before_cache_hits_and_304() {
+    let f = Fixture::new();
+    let png = Fixture::png_bytes(30, 40);
+    f.folder("book", &[("1.png", &png), ("2.png", &png)]);
+    let e = f.boot_scan().await;
+    let pages = e.pages(e.id("book")).await;
+    let url = pages["pages"][0]["url"].as_str().unwrap();
+    let thumb = pages["pages"][0]["thumbnail_url"].as_str().unwrap();
+    let cached = e.gs(thumb, S::OK).await;
+    check_inm(&e, thumb, &cached, S::NOT_MODIFIED).await;
+    assert_eq!(e.gs(url, S::OK).await.bytes, png);
+
+    // 只改第二页的修改时间，目录本身和第一页不变。
+    File::open(e.p("book/2.png"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(123))
+        .unwrap();
+    e.gs(url, S::CONFLICT).await;
+    e.gs(thumb, S::CONFLICT).await;
+    check_inm(&e, thumb, &cached, S::CONFLICT).await;
+}
+
+#[tokio::test]
 async fn originals_resizing_singleflight_cache_and_conditional_requests() {
     let f = Fixture::new();
     let original = f.archive("book.cbz", 1600, 2400);
