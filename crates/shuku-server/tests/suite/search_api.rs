@@ -91,7 +91,7 @@ async fn progress_and_finished_contracts() {
         .await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn committed_progress_is_immediate_and_the_timer_still_reconciles() {
     let (e, ids) = Env::scanned(&["book.cbz"]).await;
     let index = e.app.index();
@@ -102,6 +102,8 @@ async fn committed_progress_is_immediate_and_the_timer_still_reconciles() {
     assert_eq!(e.search("filter=finished").await["total"], 1);
     // 模拟另一个写连接更正进度，等原上报触发的后台校准，不手动 refresh。
     e.store().write_progress(ids[0], 0, 2000).unwrap();
+    // 写队列有独立线程。等更正落库后再让虚拟时间快进，否则校准可能在更正前就跑完。
+    tokio::time::pause();
     let started = tokio::time::Instant::now();
     loop {
         let p = e.search("").await["items"][0]["progress"].clone();
