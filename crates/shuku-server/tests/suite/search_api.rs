@@ -177,6 +177,7 @@ async fn incremental_read_sets_match_a_fresh_snapshot_after_each_batch() {
     async fn view(e: &Env) -> Value {
         let counts = e.j("/api/categories").await;
         let recent = e.j("/api/recent?limit=100").await;
+        let recent_grouped = e.j("/api/recent?limit=100&group=series").await;
         let mut sets = Vec::new();
         for filter in ["new", "unread", "reading", "finished", "unfinished"] {
             sets.push(e.ids(&format!("filter={filter}&limit=200")).await);
@@ -185,20 +186,31 @@ async fn incremental_read_sets_match_a_fresh_snapshot_after_each_batch() {
             counts["new_count"],
             counts["categories"],
             recent["items"],
+            recent_grouped["items"],
             sets
         ])
     }
     let e = Env::new().await;
     let mut rng = prop::Rng::from_env();
-    // 同分片、时间相同、缺失、榜外首次标记，以及不改变页码的反复取消和恢复。
+    // 同分片、时间相同、缺失、多话系列、榜外首次标记，以及不改变页码的反复取消和恢复。
     let mut sql = String::from("BEGIN;");
+    for s in 1..=8 {
+        sql.push_str(&format!(
+            "INSERT INTO series(id,name,key) VALUES({s},'系列{s}','s{s}');"
+        ));
+    }
     let mut ids = Vec::new();
     for i in 0..160 {
         let id = i * 256 + 1;
         ids.push(id);
+        let (sid, vol) = if i < 64 {
+            (format!("{}", i / 8 + 1), format!("{}", i % 8 + 1))
+        } else {
+            ("NULL".into(), "NULL".into())
+        };
         sql.push_str(&format!(
-            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,missing)
-             VALUES({id},'{id}.cbz','book','',1,1,'q',{},1,{},{});",
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,missing,series_id,volume)
+             VALUES({id},'{id}.cbz','book','',1,1,'q',{},1,{},{},{sid},{vol});",
             2+i%2, rng.bool(), i%17==0
         ));
         if i < 120 {
@@ -455,6 +467,7 @@ async fn recent_categories_webtoons_and_allowed_hosts() {
         "/api/recent?limit=0",
         "/api/recent?limit=101",
         "/api/recent?limit=x",
+        "/api/recent?group=bad",
     ] {
         e.gs(u, S::BAD_REQUEST).await;
     }
@@ -685,4 +698,151 @@ async fn sorts_and_random_endpoint() {
     assert_eq!(e.book(any).await["id"], any);
     e.gs("/api/random?q=artist:nobody", S::NOT_FOUND).await;
     e.gs("/api/random?filter=bogus", S::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn recent_group_series_dedups_before_truncation_and_follows_resume_rules() {
+    // 1) 单部作品读过 110 话（超过 LIST_LIMIT=100），再早读过 5 本单本；按系列合并绝不能先截断再去重。
+    let e = Env::new().await;
+    let mut sql =
+        String::from("BEGIN; INSERT INTO series(id,name,key) VALUES (1,'长篇连载','长篇连载');");
+    for ch in 1..=110 {
+        sql.push_str(&format!(
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,series_id,volume)
+             VALUES({ch},'长篇连载/第{ch:03}话','长篇连载 第{ch:03}话','',1,1,'q',3,1,0,1,{ch});
+             INSERT INTO progress(archive_id,page,client_time,updated_at,finished)
+             VALUES({ch},1,{},1,0);",
+            1000 + ch
+        ));
+    }
+    for solo in 1..=5 {
+        let id = 200 + solo;
+        sql.push_str(&format!(
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+             VALUES({id},'单本{solo}.cbz','单本{solo}','',1,1,'q',3,1,0);
+             INSERT INTO progress(archive_id,page,client_time,updated_at,finished)
+             VALUES({id},1,{},1,0);",
+            solo * 100
+        ));
+    }
+    sql.push_str("COMMIT;");
+    e.sql_batch(&sql);
+    e.refresh().await;
+
+    let raw = e.j("/api/recent?limit=20").await;
+    assert_eq!(arr(&raw, "items").len(), 20);
+    assert_eq!(raw["items"][0]["id"], 110);
+    assert_eq!(raw["items"][19]["id"], 91);
+
+    let grouped = e.j("/api/recent?limit=20&group=series").await;
+    assert_eq!(item_ids(&grouped), [110, 205, 204, 203, 202, 201]);
+    chk!(grouped["items"][0]; "series.name" => "长篇连载", "series.unit" => "chapter");
+    assert!(grouped["items"][0].get("resume").is_none());
+
+    // 2) 还原 11 话作品续读规则及跨话 reading_changes 同步。
+    let f = Fixture::new();
+    for n in 1..=11 {
+        f.archive_with_pages(&format!("新作品/第{n:02}话.cbz"), 3);
+    }
+    f.archive_with_pages("独立同人.cbz", 3);
+    let e2 = f.boot_scan().await;
+    let ch = |n: usize| e2.id(&format!("新作品/第{n:02}话.cbz"));
+    let solo = e2.id("独立同人.cbz");
+
+    // 读完第 1/2 话，第 3 话看到第 2 页（下标 1，未读完）；此前读过独立同人。
+    e2.put(
+        &format!("/api/archives/{solo}/progress"),
+        v!({"page": 1, "client_time": 500}),
+    )
+    .await;
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(1)),
+        v!({"page": 2, "client_time": 1000}),
+    )
+    .await;
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(2)),
+        v!({"page": 2, "client_time": 2000}),
+    )
+    .await;
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(3)),
+        v!({"page": 0, "client_time": 3000}),
+    )
+    .await;
+
+    let g = e2.j("/api/recent?group=series").await;
+    assert_eq!(item_ids(&g), [ch(3), solo]);
+    chk!(g["items"][0]; "series.name" => "新作品", "series.unit" => "chapter", "progress.page" => 0);
+    assert!(g["items"][0].get("resume").is_none());
+    assert_eq!(
+        item_ids(&e2.j("/api/recent").await),
+        [ch(3), ch(2), ch(1), solo]
+    );
+
+    // 第 3 话翻到第 2 页（仍未读完）：单本补丁，不触发整表重载。
+    let rev = g["reading_revision"].as_i64().unwrap();
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(3)),
+        v!({"page": 1, "client_time": 3001}),
+    )
+    .await;
+    let p1 = e2.j(&format!("/api/reading/changes?since={rev}")).await;
+    chk!(p1; "patch.id" => (ch(3)), "patch.progress.page" => 1);
+    let rev = p1["reading_revision"].as_i64().unwrap();
+
+    // 第 3 话翻到末页（读完）：resume 切到第 4 话，reading_changes 必须发 patch: null 触发刷新！
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(3)),
+        v!({"page": 2, "client_time": 3002}),
+    )
+    .await;
+    let p2 = e2.j(&format!("/api/reading/changes?since={rev}")).await;
+    assert_eq!(p2["patch"], Value::Null);
+    let g2 = e2.j("/api/recent?group=series").await;
+    assert_eq!(item_ids(&g2), [ch(3), solo]);
+    chk!(g2["items"][0]; "resume.id" => (ch(4)), "resume.title" => "新作品 第04话", "resume.progress" => null);
+
+    // 末页手动取消读完：留在第 3 话，不跳过。
+    let rev = g2["reading_revision"].as_i64().unwrap();
+    e2.put(
+        &format!("/api/archives/{}/finished", ch(3)),
+        v!({"finished": false}),
+    )
+    .await;
+    assert_eq!(
+        e2.j(&format!("/api/reading/changes?since={rev}")).await["patch"],
+        Value::Null
+    );
+    assert!(
+        e2.j("/api/recent?group=series").await["items"][0]
+            .get("resume")
+            .is_none()
+    );
+
+    // 重新标读完恢复到第 4 话，再重读第 1 话前页：最近阅读切回第 1 话原页且不跳过。
+    e2.put(
+        &format!("/api/archives/{}/finished", ch(3)),
+        v!({"finished": true}),
+    )
+    .await;
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(1)),
+        v!({"page": 0, "client_time": 4000}),
+    )
+    .await;
+    let g3 = e2.j("/api/recent?group=series").await;
+    assert_eq!(item_ids(&g3), [ch(1), solo]);
+    chk!(g3["items"][0]; "progress.page" => 0, "progress.finished" => true);
+    assert!(g3["items"][0].get("resume").is_none());
+
+    // 读完最后一话（第 11 话）：无下一话，留在第 11 话。
+    e2.put(
+        &format!("/api/archives/{}/progress", ch(11)),
+        v!({"page": 2, "client_time": 5000}),
+    )
+    .await;
+    let g4 = e2.j("/api/recent?group=series").await;
+    assert_eq!(item_ids(&g4), [ch(11), solo]);
+    assert!(g4["items"][0].get("resume").is_none());
 }

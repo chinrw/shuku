@@ -431,13 +431,13 @@ async fn series_grouping_navigation_decimals_and_missing_volumes() {
     let items = arr(&grouped, "items");
     assert_eq!(items[0]["series"], Value::Null);
     let juliet = &items[3]["series"];
-    chk!(juliet; "name" => "朱丽叶", "volume" => 1, "volumes" => 3);
+    chk!(juliet; "name" => "朱丽叶", "volume" => 1, "volumes" => 3, "unit" => "volume");
     assert_eq!(
         e.titles("group=series&q=%E7%AC%AC2%E5%8D%B7").await,
         ["术士 第2卷", "朱丽叶 第2卷"]
     );
     let series = e.j(&format!("/api/series/{}", juliet["id"])).await;
-    assert_eq!(series["name"], "朱丽叶");
+    chk!(series; "name" => "朱丽叶", "unit" => "volume");
     assert_eq!(
         item_titles(&series),
         ["朱丽叶 第1卷", "朱丽叶 第2卷", "朱丽叶 第10卷"]
@@ -446,7 +446,7 @@ async fn series_grouping_navigation_decimals_and_missing_volumes() {
         .iter()
         .map(|i| i["id"].as_i64().unwrap())
         .collect();
-    chk!(e.book(vols[1]).await; "series.previous" => (vols[0]), "series.next" => (vols[2]));
+    chk!(e.book(vols[1]).await; "series.previous" => (vols[0]), "series.next" => (vols[2]), "series.unit" => "volume");
     assert_eq!(e.book(vols[2]).await["series"]["next"], Value::Null);
     assert_eq!(
         e.book(items[0]["id"].as_i64().unwrap()).await["series"],
@@ -460,7 +460,7 @@ async fn series_grouping_navigation_decimals_and_missing_volumes() {
     e.rm("作品/02.zip");
     e.scan().await;
     let first = sg(&e).await["items"][0].clone();
-    assert_eq!(first["series"]["volumes"], 2);
+    chk!(first; "series.volumes" => 2, "series.unit" => null);
     let vols = e.j(&format!("/api/series/{}", first["series"]["id"])).await;
     assert_eq!(item_titles(&vols), ["作品 01", "作品 03"]);
     let fid = first["id"].as_i64().unwrap();
@@ -502,7 +502,7 @@ async fn series_grouping_navigation_decimals_and_missing_volumes() {
     let grouped = sg(&e).await;
     assert_eq!(grouped["total"], 1);
     let first = &grouped["items"][0]["series"];
-    assert_eq!(first["volume"], json!(1));
+    chk!(first; "volume" => 1, "unit" => "chapter");
     let exp = [
         "影之实力者 第01話",
         "影之实力者 第10話_試看",
@@ -511,9 +511,88 @@ async fn series_grouping_navigation_decimals_and_missing_volumes() {
         "影之实力者 番外",
         "影之实力者 番外1",
     ];
-    assert_eq!(e.s_titles(&first["id"]).await, exp);
+    let ch_series = e.j(&format!("/api/series/{}", first["id"])).await;
+    assert_eq!(ch_series["unit"], "chapter");
+    assert_eq!(item_titles(&ch_series), exp);
     let vol = &e.search("q=10.2").await["items"][0]["series"]["volume"];
     assert_eq!(*vol, json!(10.2));
+}
+
+#[tokio::test]
+async fn series_units_for_chapters_unnumbered_mixed_and_preexisting_db() {
+    let f = Fixture::new();
+    let png = Fixture::png_bytes(4, 6);
+    for n in 1..=11 {
+        f.folder(&format!("新作品/第{n:02}话"), &[("001.png", &png)]);
+    }
+    for n in 1..=3 {
+        f.folder(&format!("姐姐作品/{n:04}_1.姐姐{n}"), &[("001.png", &png)]);
+    }
+    for name in ["VOL_1", "VOL_2", "第15话", "第16话"] {
+        f.folder(&format!("混排作品/{name}"), &[("001.png", &png)]);
+    }
+    let e = f.boot().await;
+    e.set("scan", json!({"series_from_top_dir": true})).await;
+    e.scan().await;
+
+    let grouped = sg(&e).await;
+    assert_eq!(grouped["total"], 3);
+    let by_name = |name: &str| {
+        arr(&grouped, "items")
+            .iter()
+            .find(|i| i["series"]["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let chapters = by_name("新作品");
+    let unnumbered = by_name("姐姐作品");
+    let mixed = by_name("混排作品");
+    chk!(chapters; "series.volumes" => 11, "series.unit" => "chapter");
+    chk!(unnumbered; "series.volumes" => 3, "series.unit" => null);
+    chk!(mixed; "series.volumes" => 4, "series.unit" => null);
+    assert_eq!(
+        e.j(&format!("/api/series/{}", chapters["series"]["id"]))
+            .await["unit"],
+        "chapter"
+    );
+    assert_eq!(
+        e.j(&format!("/api/series/{}", unnumbered["series"]["id"]))
+            .await["unit"],
+        Value::Null
+    );
+    assert_eq!(
+        e.book(chapters["id"].as_i64().unwrap()).await["series"]["unit"],
+        "chapter"
+    );
+    assert_eq!(
+        e.book(unnumbered["id"].as_i64().unwrap()).await["series"]["unit"],
+        Value::Null
+    );
+
+    // 模拟已入库旧库（未重扫，直接按既有 SQLite 行加载快照），应直接区分话、卷和未知项。
+    let pre = Env::new().await;
+    pre.sql_batch(
+        "BEGIN;
+         INSERT INTO series(id,name,key) VALUES
+           (10,'老话作','老话作'),
+           (11,'老卷作','老卷作'),
+           (12,'老杂作','老杂作');
+         INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,series_id,volume) VALUES
+           (1,'老话作/第01话','老话作 第01话','',1,1,'q',2,1,0,10,1),
+           (2,'老话作/第02话','老话作 第02话','',1,1,'q',2,1,0,10,2),
+           (3,'老卷作/VOL_1','老卷作 第1卷','',1,1,'q',2,1,0,11,1),
+           (4,'老卷作/VOL_2','老卷作 第2卷','',1,1,'q',2,1,0,11,2),
+           (5,'老杂作/0001_1.姐姐1','老杂作 0001_1.姐姐1','',1,1,'q',2,1,0,12,20000),
+           (6,'老杂作/0002_2.姐姐2','老杂作 0002_2.姐姐2','',1,1,'q',2,1,0,12,20000);
+         COMMIT;",
+    );
+    let pre = restarted(pre).await;
+    assert_eq!(pre.j("/api/series/10").await["unit"], "chapter");
+    assert_eq!(pre.j("/api/series/11").await["unit"], "volume");
+    assert_eq!(pre.j("/api/series/12").await["unit"], Value::Null);
+    assert_eq!(pre.book(1).await["series"]["unit"], "chapter");
+    assert_eq!(pre.book(3).await["series"]["unit"], "volume");
+    assert_eq!(pre.book(5).await["series"]["unit"], Value::Null);
 }
 
 #[tokio::test]
@@ -669,7 +748,7 @@ async fn series_comicinfo_and_lrr_precedence() {
     }
     let e = boot_ci(f).await;
     let grouped = sg(&e).await;
-    chk!(grouped; "total" => 1, "items.0.series.name" => "Some Work");
+    chk!(grouped; "total" => 1, "items.0.series.name" => "Some Work", "items.0.series.unit" => null);
     assert_eq!(
         e.s_titles(&grouped["items"][0]["series"]["id"]).await,
         ["two", "one"]

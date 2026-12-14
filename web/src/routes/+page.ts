@@ -59,6 +59,8 @@ export const load: PageLoad = async ({ fetch, url }) => {
 		...(prefs.hideFinished ? (['unfinished'] as const) : [])
 	];
 	const group: 'series' | null = prefs.groupSeries && !prefs.ungroupForBatch ? 'series' : null;
+	// 批量操作只展开下方书库列表，最近阅读仍遵循用户的系列分组开关。
+	const recentGroup: 'series' | null = prefs.groupSeries ? 'series' : null;
 	// 停留在书库内翻页/筛选/搜索且前次全部壳层请求与主搜索均成功时才复用/写入缓存；跨路由进入或降级结果不缓存。
 	const fromPathname = typeof location === 'undefined' ? '/' : location.pathname;
 	const cached = getLibraryShell(fromPathname);
@@ -100,11 +102,24 @@ export const load: PageLoad = async ({ fetch, url }) => {
 	const reading =
 		q || tags.length > 0 || category !== null || filter !== null || page > 1
 			? null
-			: recent(fetch).catch((error) => {
+			: recent(fetch, undefined, recentGroup).catch((error) => {
 					console.warn('加载最近阅读失败', error);
 					return null;
 				});
-	const base = { q, sort, order, category, filter, filters, tags, page, pageSize, group, fetchedAt };
+	const base = {
+		q,
+		sort,
+		order,
+		category,
+		filter,
+		filters,
+		tags,
+		page,
+		pageSize,
+		group,
+		recentGroup,
+		fetchedAt
+	};
 	try {
 		// 几个请求互不依赖，并行发出；语句写错或分类不存在时搜索返回 400。
 		const [result, shell, recentItems] = await Promise.all([

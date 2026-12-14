@@ -13,10 +13,10 @@ const EXTRA_OFFSET: f64 = 10_000.0;
 const UNNUMBERED: f64 = 2.0 * EXTRA_OFFSET;
 
 static BARE_VOLUME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:(?:vol(?:ume)?[\s._-]*|v|第\s*)0*(\d{1,4})\s*[卷巻册冊]?|0*(\d{1,4})\s*[卷巻册冊])$").unwrap()
+    Regex::new(r"(?i)^(?:(?:vol(?:ume)?[\s._-]*|v)0*(\d{1,4})\s*[卷巻册冊]?|(?:第\s*)?0*(\d{1,4})\s*[卷巻册冊])$").unwrap()
 });
 static BARE_NUMBER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^0*(\d{1,4})(?:\s*[-~～]\s*\d{1,4})?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:第\s*)?0*(\d{1,4})(?:\s*[-~～]\s*\d{1,4})?$").unwrap());
 static CHAPTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:第\s*0*(\d{1,4}(?:\.\d{1,3})?)\s*[话話回].*|(?:0*(\d{1,4}(?:\.\d{1,3})?)\s*[话話]|ch(?:apter)?[\s._-]*0*(\d{1,4}(?:\.\d{1,3})?))(?:[\s._\-(（\[【].*)?)$").unwrap()
 });
@@ -26,6 +26,101 @@ static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
 static NAMED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(.*?\S)[\s._-]*(?:vol(?:ume)?[\s._-]*0*(\d{1,4})|[\s._-]v0*(\d{2,4})|第\s*0*(\d{1,4})\s*[卷巻册冊])$").unwrap()
 });
+
+/// 系列在界面和 API 上展示的计量单位；无明确依据或卷话混杂时为 `None`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SeriesUnit {
+    Volume,
+    Chapter,
+}
+
+/// 折叠系列各可见成员的单位信号：番外不抢占主单位；任一成员无依据或卷话混杂则退回未知。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeriesUnitFold {
+    #[default]
+    Empty,
+    Volume,
+    Chapter,
+    Mixed,
+}
+
+impl SeriesUnitFold {
+    pub(crate) fn push(&mut self, series_name: &str, path: &str, title: &str) {
+        if *self == Self::Mixed {
+            return;
+        }
+        let next = match classify_member(path, title, series_name) {
+            Some(Some(SeriesUnit::Volume)) => Self::Volume,
+            Some(Some(SeriesUnit::Chapter)) => Self::Chapter,
+            Some(None) => return,
+            None => Self::Mixed,
+        };
+        *self = match (*self, next) {
+            (Self::Empty, u) => u,
+            (a, b) if a == b => a,
+            _ => Self::Mixed,
+        };
+    }
+
+    pub(crate) fn finish(self) -> Option<SeriesUnit> {
+        match self {
+            Self::Volume => Some(SeriesUnit::Volume),
+            Self::Chapter => Some(SeriesUnit::Chapter),
+            Self::Empty | Self::Mixed => None,
+        }
+    }
+}
+
+fn path_leaf(path: &str) -> &str {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    // 只剥归档或图片扩展名，不把散图文件夹名里的 `.01`、`.2話`、`.姐姐1` 当扩展名裁掉。
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && (ext.eq_ignore_ascii_case("zip")
+            || ext.eq_ignore_ascii_case("cbz")
+            || shuku_archive::is_image(name))
+    {
+        return stem.trim();
+    }
+    name.trim()
+}
+
+fn strip_series_prefix<'a>(text: &'a str, series_name: &str) -> &'a str {
+    let text = text.trim();
+    let series = series_name.trim();
+    if series.is_empty() {
+        return text;
+    }
+    if let Some(rest) = text.strip_prefix(series) {
+        let trimmed = rest.trim_start_matches([' ', '\t', '.', '_', '-', '·', '・', ':', '：']);
+        if rest.is_empty() || rest.len() != trimmed.len() {
+            return trimmed;
+        }
+    }
+    text
+}
+
+fn classify_label(raw: &str, series_name: &str) -> Option<Option<SeriesUnit>> {
+    let label = strip_series_prefix(raw, series_name);
+    if label.is_empty() {
+        return None;
+    }
+    match number(label) {
+        Some(Number::Volume(_) | Number::Named(_, _)) => Some(Some(SeriesUnit::Volume)),
+        Some(Number::Chapter(_)) => Some(Some(SeriesUnit::Chapter)),
+        Some(Number::Extra(_)) => Some(None),
+        Some(Number::Bare(_)) | None => None,
+    }
+}
+
+/// 复用系列编号解析器，优先按路径末段判断归档是卷、话还是番外，无依据时回看剥去系列名后的标题。
+fn classify_member(path: &str, title: &str, series_name: &str) -> Option<Option<SeriesUnit>> {
+    classify_label(path_leaf(path), series_name).or_else(|| classify_label(title, series_name))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Volume {
@@ -89,6 +184,8 @@ impl SeriesMove {
 
 enum Number<'a> {
     Volume(u32),
+    Chapter(f64),
+    Extra(f64),
     Bare(f64),
     Named(&'a str, u32),
 }
@@ -112,10 +209,10 @@ fn number(name: &str) -> Option<Number<'_>> {
         return Some(Number::Bare(c[1].parse().ok()?));
     }
     if let Some(c) = CHAPTER.captures(name) {
-        return Some(Number::Bare(first_number(&c, 1)?));
+        return Some(Number::Chapter(first_number(&c, 1)?));
     }
     if let Some(c) = EXTRA.captures(name) {
-        return Some(Number::Bare(
+        return Some(Number::Extra(
             EXTRA_OFFSET + first_number(&c, 1).unwrap_or(0.0),
         ));
     }
@@ -207,7 +304,9 @@ pub(crate) fn detect(relative: &str, name: &str, by_top_dir: bool) -> Option<Vol
     };
     match number(name) {
         Some(Number::Volume(n)) => Some(volume(n.into(), Some(format!("{series} 第{n}卷")))),
-        Some(Number::Bare(pos)) => Some(volume(pos, Some(format!("{series} {name}")))),
+        Some(Number::Bare(pos) | Number::Chapter(pos) | Number::Extra(pos)) => {
+            Some(volume(pos, Some(format!("{series} {name}"))))
+        }
         Some(Number::Named(_, n)) if by_top_dir => Some(volume(n.into(), None)),
         Some(Number::Named(named, n)) => Some(Volume {
             key: format!("{key}/{named}"),
@@ -226,7 +325,9 @@ pub(crate) fn detect(relative: &str, name: &str, by_top_dir: bool) -> Option<Vol
 
 #[cfg(test)]
 mod tests {
-    use super::{EXTRA_OFFSET, UNNUMBERED, Volume, detect};
+    use super::{
+        EXTRA_OFFSET, SeriesUnit, SeriesUnitFold, UNNUMBERED, Volume, classify_member, detect,
+    };
 
     fn vol(
         key: &str,
@@ -415,5 +516,149 @@ mod tests {
         );
         assert_eq!(detect("单本", "单本", true), None);
         assert_eq!(detect("单本.zip", "单本", true), None);
+        assert_eq!(
+            detect("作品/第01.zip", "第01", false),
+            vol("作品", "作品", 1.0, Some("作品 第01".into()), false)
+        );
+    }
+
+    #[test]
+    fn classifies_volumes_chapters_extras_and_unknowns_accurately() {
+        let vol_u = Some(Some(SeriesUnit::Volume));
+        let ch_u = Some(Some(SeriesUnit::Chapter));
+        let extra_u = Some(None);
+        for (path, title, series, expected) in [
+            ("漫画/朱丽叶/VOL_1", "朱丽叶 第1卷", "朱丽叶", vol_u),
+            ("漫画/朱丽叶/Vol.01.cbz", "朱丽叶 第1卷", "朱丽叶", vol_u),
+            ("漫画/朱丽叶/v03.zip", "朱丽叶 第3卷", "朱丽叶", vol_u),
+            ("漫画/朱丽叶/第1卷.zip", "朱丽叶 第1卷", "朱丽叶", vol_u),
+            ("漫画/朱丽叶/第 02 巻", "朱丽叶 第2卷", "朱丽叶", vol_u),
+            ("漫画/朱丽叶/3册.cbz", "朱丽叶 第3卷", "朱丽叶", vol_u),
+            ("散本/08/术士 第2卷.zip", "术士 第2卷", "术士", vol_u),
+            ("en/Berserk v01.cbz", "Berserk v01", "Berserk", vol_u),
+            (
+                "同人/[作者] Story Vol.2.zip",
+                "[作者] Story Vol.2",
+                "[作者] Story",
+                vol_u,
+            ),
+            (
+                "作品/[作者] 作品 第3卷.zip",
+                "[作者] 作品 第3卷",
+                "作品",
+                vol_u,
+            ),
+            ("作品/01.zip", "作品 第1卷", "作品", vol_u),
+            ("新作品/第01话", "新作品 第01话", "新作品", ch_u),
+            (
+                "影之实力者/第10.2話.zip",
+                "影之实力者 第10.2話",
+                "影之实力者",
+                ch_u,
+            ),
+            (
+                "影之实力者/第3回.zip",
+                "影之实力者 第3回",
+                "影之实力者",
+                ch_u,
+            ),
+            ("影之实力者/12話.zip", "影之实力者 12話", "影之实力者", ch_u),
+            (
+                "影之实力者/第26話_試看",
+                "影之实力者 第26話_試看",
+                "影之实力者",
+                ch_u,
+            ),
+            ("影之实力者/Ch.5.cbz", "影之实力者 Ch.5", "影之实力者", ch_u),
+            ("作品/第1卷/第01話", "作品 第01話", "作品", ch_u),
+            ("作品/01.zip", "作品 第01话", "作品", ch_u),
+            (
+                "学园默示录/番外1.zip",
+                "学园默示录 番外1",
+                "学园默示录",
+                extra_u,
+            ),
+            (
+                "学园默示录/特典.zip",
+                "学园默示录 特典",
+                "学园默示录",
+                extra_u,
+            ),
+            (
+                "学园默示录/Extra 4.zip",
+                "学园默示录 Extra 4",
+                "学园默示录",
+                extra_u,
+            ),
+            ("结界女王/032", "结界女王 032", "结界女王", None),
+            ("作品/001-005.zip", "作品 001-005", "作品", None),
+            ("作品/第01.zip", "作品 第01", "作品", None),
+            ("姐姐/0001_1.姐姐1", "姐姐 0001_1.姐姐1", "姐姐", None),
+            ("夫妇以上/EPUB", "夫妇以上 EPUB", "夫妇以上", None),
+            ("a/one.zip", "one", "Some Work", None),
+            ("本子/[作者] 作品 v2.zip", "[作者] 作品 v2", "本子", None),
+            (
+                "本子/[日月ネコ] 作品 (コミックグレープ Vol.67) [無修正].zip",
+                "[日月ネコ] 作品 (コミックグレープ Vol.67) [無修正]",
+                "本子",
+                None,
+            ),
+            (
+                "100话后就会死的鳄鱼/01.zip",
+                "100话后就会死的鳄鱼 01",
+                "100话后就会死的鳄鱼",
+                None,
+            ),
+            ("作品/Chainsaw 3.zip", "Chainsaw 3", "作品", None),
+            ("作品/12話目.zip", "作品 12話目", "作品", None),
+        ] {
+            assert_eq!(
+                classify_member(path, title, series),
+                expected,
+                "path={path}, title={title}"
+            );
+        }
+
+        // 纯话 + 番外 -> Chapter
+        let mut ch = SeriesUnitFold::default();
+        for n in 1..=11 {
+            let p = format!("新作品/第{n:02}话");
+            let t = format!("新作品 第{n:02}话");
+            ch.push("新作品", &p, &t);
+        }
+        ch.push("新作品", "新作品/番外1", "新作品 番外1");
+        assert_eq!(ch.finish(), Some(SeriesUnit::Chapter));
+
+        // 纯卷 + 番外 -> Volume
+        let mut vol_c = SeriesUnitFold::default();
+        for n in 1..=3 {
+            vol_c.push(
+                "朱丽叶",
+                &format!("朱丽叶/VOL_{n}"),
+                &format!("朱丽叶 第{n}卷"),
+            );
+        }
+        vol_c.push("朱丽叶", "朱丽叶/特典", "朱丽叶 特典");
+        assert_eq!(vol_c.finish(), Some(SeriesUnit::Volume));
+
+        // 卷话混杂 -> None
+        let mut mixed = SeriesUnitFold::default();
+        mixed.push("混排", "混排/VOL_1", "混排 第1卷");
+        mixed.push("混排", "混排/VOL_2", "混排 第2卷");
+        mixed.push("混排", "混排/第15话", "混排 第15话");
+        assert_eq!(mixed.finish(), None);
+
+        // 卷 + 未知项 -> None（不靠多数阈值硬猜）
+        let mut with_unknown = SeriesUnitFold::default();
+        with_unknown.push("作品", "作品/VOL_1.zip", "作品 第1卷");
+        with_unknown.push("作品", "作品/VOL_2.zip", "作品 第2卷");
+        with_unknown.push("作品", "作品/特装版.zip", "作品 特装版");
+        assert_eq!(with_unknown.finish(), None);
+
+        // 仅有番外 -> None
+        let mut extras_only = SeriesUnitFold::default();
+        extras_only.push("作品", "作品/番外1.zip", "作品 番外1");
+        extras_only.push("作品", "作品/特典.zip", "作品 特典");
+        assert_eq!(extras_only.finish(), None);
     }
 }

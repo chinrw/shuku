@@ -24,6 +24,7 @@ describe('route', () => {
 		for (const path of [
 			'/api/search?q=&sort=date',
 			'/api/recent',
+			'/api/recent?group=series',
 			'/api/categories',
 			'/api/saved-tags',
 			'/api/series/2',

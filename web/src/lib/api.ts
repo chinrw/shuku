@@ -13,6 +13,17 @@ export interface Progress {
 /** 合并连续翻页时，保留其间到过末页的时刻。 */
 export type ProgressReport = Omit<Progress, 'finished'> & { last_page_time?: number };
 
+export type SeriesUnit = 'volume' | 'chapter';
+
+/** 最近阅读按系列合并时，最新一本已读完且有下一本时给出的续读目标。 */
+export interface ResumeTarget {
+	id: number;
+	title: string;
+	page_count: number;
+	progress: Progress | null;
+	cover_url: string;
+}
+
 export interface ArchiveItem {
 	id: number;
 	title: string;
@@ -26,22 +37,27 @@ export interface ArchiveItem {
 	tags: TagGroup[];
 	/** 这本书所在的静态分类的 ID，书签按钮用。 */
 	categories: number[];
-	/** 所属系列，只有一卷的系列不算。 */
+	/** 所属系列，只有一本的系列不算。 */
 	series: SeriesRef | null;
+	/** 按系列合并的最近阅读中，需要切到下一本续读时的目标归档。 */
+	resume?: ResumeTarget;
 }
 
 export interface SeriesRef {
 	id: number;
 	name: string;
 	volume: number;
-	/** 系列一共几卷。 */
+	/** 系列一共几本。 */
 	volumes: number;
+	/** 明确为按卷或按话时给出，无依据或混杂时为 null。 */
+	unit?: SeriesUnit | null;
 }
 
-/** 系列页：各卷按卷号排列。 */
+/** 系列页：各归档按序号排列。 */
 export interface Series {
 	id: number;
 	name: string;
+	unit?: SeriesUnit | null;
 	items: ArchiveItem[];
 }
 
@@ -61,8 +77,14 @@ export interface TagGroup {
 }
 
 export interface ArchiveDetail extends Omit<ArchiveItem, 'series'> {
-	/** 所属系列和前后两卷的 ID，阅读器读完一卷时接着打开下一卷。 */
-	series: { id: number; name: string; previous: number | null; next: number | null } | null;
+	/** 所属系列和前后两本的 ID，阅读器读完一本时接着打开下一本。 */
+	series: {
+		id: number;
+		name: string;
+		previous: number | null;
+		next: number | null;
+		unit?: SeriesUnit | null;
+	} | null;
 	summary: string;
 	file_size: number;
 	/** 相对内容目录的路径。 */
@@ -327,9 +349,13 @@ export async function setFinished(id: number, finished: boolean): Promise<Progre
 const limitQuery = (limit?: number) =>
 	limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`;
 
-/** 最近读过的归档，按翻页时间从新到旧。 */
-export function recent(fetch: Fetch, limit?: number) {
-	return request<{ items: ArchiveItem[]; reading_revision?: number }>(fetch, `/api/recent${limitQuery(limit)}`);
+/** 最近读过的归档，按翻页时间从新到旧；`group: 'series'` 时按系列合并为作品入口。 */
+export function recent(fetch: Fetch, limit?: number, group?: 'series' | null) {
+	const query = new URLSearchParams();
+	if (limit !== undefined) query.set('limit', String(limit));
+	if (group != null) query.set('group', group);
+	const suffix = query.size ? `?${query}` : '';
+	return request<{ items: ArchiveItem[]; reading_revision?: number }>(fetch, `/api/recent${suffix}`);
 }
 
 /** 按标签和这本最相似的书，最相似的在前；不含同一系列的其他卷。 */

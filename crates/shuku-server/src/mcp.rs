@@ -143,9 +143,9 @@ macro_rules! tools {
 tools! {
     "search" true "搜索书库，返回一页结果（标题、页数、标签、进度）。next_after 不为空时把它作为 after 取下一页。" => [SEARCH_F, SEARCH_EXTRA] => Dispatch::Get("/api/search");
     "get_archive" true "一本书的详情：标题、简介、标签、来源、所在分类、阅读进度。" => [ID_F] => Dispatch::GetId("/api/archives");
-    "get_series" true "一个系列的各卷，按卷号排列。" => [ID_F] => Dispatch::GetId("/api/series");
+    "get_series" true "一个系列的全部归档，按序号排列。" => [ID_F] => Dispatch::GetId("/api/series");
     "random_archive" true "在搜索条件范围里随机挑一本，返回它的 ID。" => [SEARCH_F] => Dispatch::Get("/api/random");
-    "recent" true "最近读过的书，新的在前。" => [LIM100_F] => Dispatch::Get("/api/recent");
+    "recent" true "最近读过的书，新的在前。" => [LIM100_F, &[("group", Prop::GroupSeries, false)]] => Dispatch::Get("/api/recent");
     "suggest_tags" true "以给定前缀开头的标签和用到它们的本数，用来查一个标签在书库里的写法。" => [&[("prefix", Prop::Str, true)], LIM100_F] => Dispatch::Get("/api/tags");
     "tag_facets" true "搜索结果里出现最多的标签。" => [SEARCH_F, LIM100_F] => Dispatch::Get("/api/facets");
     "list_categories" true "全部分类和各自的本数。dynamic 为真的分类由搜索语句决定成员，不能手动加减。" => [] => Dispatch::Get("/api/categories");
@@ -186,7 +186,7 @@ fn prop_json(prop: Prop) -> Value {
         Prop::Lim(max) => json!({ "type": "integer", "minimum": 1, "maximum": max }),
         Prop::Enum(v) => json!({ "type": "string", "enum": v }),
         Prop::GroupSeries => {
-            json!({ "type": "string", "enum": ["series"], "description": "每个系列只列一卷" })
+            json!({ "type": "string", "enum": ["series"], "description": "按系列合并，每个系列只列一项" })
         }
         Prop::SearchObj => json!({ "type": "object", "properties": fields_map(&[SEARCH_F]).0 }),
         Prop::FoundObj => json!({ "type": "object", "properties": fields_map(&[FOUND_F]).0 }),
