@@ -103,7 +103,7 @@ fn a_checkpoint_blocked_by_another_checkpointer_is_not_complete() {
     let ckpt = std::thread::spawn({
         let path = path.clone();
         move || {
-            let conn = open_connection(&path).unwrap();
+            let mut conn = open_connection(&path).unwrap();
             conn.busy_handler(Some(hold_checkpoint_lock)).unwrap();
             conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get::<_, i64>(0))
                 .unwrap()

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use shuku_index::ArchiveRecord;
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 
 /// 扫描只需文件身份，不加载标签、进度和页面清单。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,12 +355,11 @@ pub enum CompressionMethod {
 }
 
 impl ToSql for CompressionMethod {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
+    fn to_sql(&self, target: Assign<'_>) -> rusqlite::Result<()> {
+        target.assign_transient_text(match self {
             Self::Stored => "stored",
             Self::Deflate => "deflate",
-        }
-        .into())
+        })
     }
 }
 
