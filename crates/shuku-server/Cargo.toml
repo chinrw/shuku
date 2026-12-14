@@ -18,7 +18,7 @@ blake3 = "1"
 bytemuck = "1"
 clap = { version = "4", features = ["derive", "env"] }
 fast_image_resize = { version = "6", features = ["image"] }
-getrandom = "0.3"
+getrandom = "0.4"
 httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 libc = "0.2"
