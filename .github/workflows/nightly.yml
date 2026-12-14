@@ -35,7 +35,7 @@ jobs:
       SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
       BUILD_URL: ${{ github.event.workflow_run.html_url }}
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
@@ -43,7 +43,7 @@ jobs:
           merge-multiple: true
           path: bundles
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release
           path: server
