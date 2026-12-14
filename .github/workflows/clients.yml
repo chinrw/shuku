@@ -41,9 +41,9 @@ env:
   SHUKU_CLIENT_CHANNEL: ${{ inputs.release_tag && 'stable' || 'nightly' }}
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
-  TAURI_CLI: "@tauri-apps/cli@2.13.0"
-  TAURI_CLI_VERSION: "2.13.0"
-  TAURI_CLI_LINUX_SHA256: b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a
+  TAURI_CLI: "@tauri-apps/cli@2.13.1"
+  TAURI_CLI_VERSION: "2.13.1"
+  TAURI_CLI_LINUX_SHA256: a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245
 
 jobs:
   test:
