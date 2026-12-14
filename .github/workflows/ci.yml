@@ -30,7 +30,7 @@ jobs:
       web: ${{ steps.paths.outputs.web }}
       query: ${{ steps.paths.outputs.query }}
       package: ${{ steps.paths.outputs.package }}
-      clients: ${{ steps.paths.outputs.clients }}
+      client_base: ${{ steps.paths.outputs.client_base }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,6 +40,10 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          # 机器人补交哈希或版本号后的检查直接跑在分支上，没有 PR 事件的 base.sha。
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_NAME" == dependabot/* ]]; then
+            BASE=origin/main
+          fi
           rust=false web=false query=false package=false clients=false
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
             rust=true web=true package=true clients=true
@@ -60,7 +64,10 @@ jobs:
               esac
             done < "$RUNNER_TEMP/paths"
           fi
-          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\nclients=%s\n' "$rust" "$web" "$query" "$package" "$clients" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\n' "$rust" "$web" "$query" "$package" >> "$GITHUB_OUTPUT"
+          if [[ "$clients" == true && "$GITHUB_EVENT_NAME" != push && -n "$BASE" ]]; then
+            echo "client_base=$BASE" >> "$GITHUB_OUTPUT"
+          fi
 
   rust:
     needs: changes
@@ -136,8 +143,10 @@ jobs:
 
   clients:
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.clients == 'true'
+    if: needs.changes.outputs.client_base != ''
     uses: ./.github/workflows/clients.yml
+    with:
+      base: ${{ needs.changes.outputs.client_base }}
 
   # main 要求每个 PR 都有 ready。纯文档改动不启动构建，但失败或取消的作业不能算通过。
   ready:

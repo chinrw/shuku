@@ -1,0 +1,54 @@
+version: 2
+# 错开各生态的更新，减少 main 要求分支保持最新时的重复构建。
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule: { interval: weekly, day: monday, time: "05:00", timezone: "Asia/Shanghai" }
+    allow: [{ dependency-type: all }]
+    groups:
+      rust-patch:
+        update-types: [patch]
+      rust-minor:
+        update-types: [minor]
+
+  - package-ecosystem: npm
+    directory: "/web"
+    schedule: { interval: weekly, day: tuesday, time: "05:00", timezone: "Asia/Shanghai" }
+    groups:
+      web-patch:
+        update-types: [patch]
+      web-minor:
+        update-types: [minor]
+
+  - package-ecosystem: cargo
+    directory: "/app/src-tauri"
+    schedule: { interval: weekly, day: wednesday, time: "05:00", timezone: "Asia/Shanghai" }
+    allow: [{ dependency-type: all }]
+    groups:
+      client-patch:
+        update-types: [patch]
+      client-minor:
+        update-types: [minor]
+
+  - package-ecosystem: gradle
+    directory: "/app/src-tauri/gen/android"
+    schedule: { interval: weekly, day: thursday, time: "05:00", timezone: "Asia/Shanghai" }
+    groups:
+      android-patch:
+        update-types: [patch]
+      android-minor:
+        update-types: [minor]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule: { interval: weekly, day: friday, time: "05:00", timezone: "Asia/Shanghai" }
+    groups:
+      actions-patch:
+        update-types: [patch]
+      actions-minor:
+        update-types: [minor]
+
+  # Nixpkgs 跟踪提交而非语义版本，不自动合并。
+  - package-ecosystem: nix
+    directory: "/"
+    schedule: { interval: weekly, day: saturday, time: "05:00", timezone: "Asia/Shanghai" }
