@@ -1,29 +1,93 @@
 name: Dependabot auto-merge
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
 
 permissions: {}
 
 jobs:
-  patch:
+  prepare:
     if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      patch: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' && steps.metadata.outputs.package-ecosystem != 'nix' }}
+      files: ${{ steps.sync.outputs.files }}
+    steps:
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        id: metadata
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only "$BASE...HEAD" > "$RUNNER_TEMP/paths"
+          if grep -Exq 'web/pnpm-lock\.yaml|flake\.lock' "$RUNNER_TEMP/paths"; then echo "web=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -q '^app/src-tauri/' "$RUNNER_TEMP/paths"; then echo "client=true" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: steps.paths.outputs.web == 'true'
+        with:
+          github_access_token: ${{ github.token }}
+
+      - id: sync
+        env:
+          WEB: ${{ steps.paths.outputs.web }}
+          CLIENT: ${{ steps.paths.outputs.client }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$WEB" == true ]]; then python3 -B .github/scripts/sync-deps.py web; fi
+          if [[ "$CLIENT" == true ]]; then python3 -B .github/scripts/sync-deps.py client "$BASE"; fi
+          git diff --name-only -- nix/package.nix app/src-tauri/tauri.conf.json |
+            while read -r path; do
+              jq -n --arg path "$path" --rawfile data "$path" '{path: $path, contents: ($data | @base64)}'
+            done | jq -rsc '"files=\(.)"' >> "$GITHUB_OUTPUT"
+
+  update:
+    needs: prepare
+    if: needs.prepare.outputs.files != '[]' || needs.prepare.outputs.patch == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      # 这里只读取 Dependabot 的更新信息，不检出或运行 PR 的代码。
-      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        id: metadata
-        with:
-          github-token: ${{ github.token }}
-
-      - if: steps.metadata.outputs.update-type == 'version-update:semver-patch'
+      # 写权限的任务不检出 PR；分支有新提交时由 expectedHeadOid 拒绝旧结果。
+      - if: needs.prepare.outputs.files != '[]'
         env:
-          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref }}
+          FILES: ${{ needs.prepare.outputs.files }}
+        run: |
+          jq -n --argjson files "$FILES" '{
+            query: "mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}",
+            variables: {input: {
+              branch: {repositoryNameWithOwner: env.GH_REPO, branchName: env.BRANCH},
+              expectedHeadOid: env.HEAD_SHA,
+              message: {headline: "build: sync dependency metadata",
+                        body: "Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"},
+              fileChanges: {additions: $files}
+            }}
+          }' > "$RUNNER_TEMP/commit.json"
+          sha=$(gh api graphql --input "$RUNNER_TEMP/commit.json" --jq '.data.createCommitOnBranch.commit.oid')
+          echo "HEAD_SHA=$sha" >> "$GITHUB_ENV"
+          # GITHUB_TOKEN 的写入不会自动运行无需审批的 PR 检查。
+          gh workflow run ci.yml --ref "$BRANCH"
+
+      - if: needs.prepare.outputs.patch == 'true'
+        env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
