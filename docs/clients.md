@@ -84,6 +84,8 @@ node --test '../test/*.test.js'
 
 ### CI 和发布
 
+Dependabot 每周分别检查客户端 Cargo 和 Android Gradle 依赖。依赖 PR 改到 `app/src-tauri/` 时，工作流会根据目标分支的版本号补升一次补丁版本，已经升过就不再改。补交后在新提交上重新运行 CI，仍检查版本递增和各平台构建。只有补丁更新会申请自动合并，其他更新需要人工合并。
+
 `.github/workflows/clients.yml` 在 `app/` 或客户端工作流有变化时检查 Linux 桌面端能编译和链接，为 Windows、macOS 和 Android 构建安装包。PR 检查调用同一工作流，不传发布签名密钥。推到 main 后也会构建，产物在那次运行的 Artifacts 里，保留 14 天。main 上成功的推送构建和手动运行的 Clients 还会把同一批安装包与该提交的 Linux 服务端一起发布到 Nightly，不需要等到晚上或重新编译。推送正式版 `v*` 标签时 `release.yml` 带着下载标签调用它，把安装包和 `SHA256SUMS` 附加到 Release 上。
 
 发布新版客户端时，只需在 `app/src-tauri/tauri.conf.json` 把 `version` 升为下一个三段版本，例如 `0.1.3`。Stable 和 Nightly 发布同一版本时使用相同的构建号。Android 的 versionName 显示三段版本，versionCode 和 macOS 发布包的 CFBundleVersion 按 `主版本 × 1,000,000 + 次版本 × 1,000 + 补丁版本 + 1` 生成。其中次版本与补丁版本各占三位。偏移量 1 让 `0.1.3` 对应 1004，可以覆盖原先构建号为 1003 的版本。

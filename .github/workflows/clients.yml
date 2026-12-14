@@ -11,6 +11,9 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      base:
+        description: "校验客户端版本号所用的目标分支或提交"
+        type: string
       release_tag:
         description: "正式版下载所在的 v* 标签，独立 main 构建发到 nightly"
         type: string
@@ -58,7 +61,7 @@ jobs:
       - name: Check client release identity
         id: version
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
         run: |
           update_version=$(python3 app/release.py --base "$BASE" --print-update-version)
           echo "update_version=$update_version" >> "$GITHUB_OUTPUT"
