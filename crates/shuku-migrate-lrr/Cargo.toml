@@ -15,5 +15,5 @@ shuku-store = { path = "../shuku-store" }
 thiserror.workspace = true
 
 [dev-dependencies]
-rusqlite = "0.38"
+rusqlite = "0.44"
 tempfile = "3"
