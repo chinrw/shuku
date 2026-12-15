@@ -1,51 +1,53 @@
-# 存储与搜索
+# Storage and search
 
-## 选型和基准
+## Selection and benchmarks
 
-选择 SQLite 加内存位图索引的依据是在 30 万本合成数据上对 SQLite、PostgreSQL、Redis、DuckDB、Tantivy 和位图索引的实测：位图索引 16 个典型查询的第一页最慢 2.7 ms，中位数约 0.01 ms，计数几乎为零；PostgreSQL（int[] + GIN）中位数 1.1 ms 但最慢 301 ms，SQLite 最慢 441 ms。数据库的最慢情况都来自“两个大标签交集为空”（例如日语 ∩ 中文）：规划器假设标签互相独立，标签相关时会选错执行策略。位图索引先算出确切交集再决定排序方式，所以不受影响。
+Choosing SQLite plus an in-memory bitmap index came from benchmarking SQLite, PostgreSQL, Redis, DuckDB, Tantivy, and a custom bitmap index on a 300,000-book synthetic library. Across 16 representative queries, the bitmap index served the first page in at most 2.7 ms (median ~0.01 ms) with negligible counting cost. PostgreSQL (`int[]` + GIN) had a 1.1 ms median but 301 ms worst case, and SQLite hit 441 ms. Both databases hit their worst case on empty intersections of two large tags (such as Japanese ∩ Chinese), because query planners assume tag independence and pick poor plans for correlated tags. The bitmap index computes the exact intersection before sorting, avoiding that failure mode.
 
-2026-10 在与部署环境同款的机器上（数据目录在 NVMe 的 btrfs 上）又比较了存储层，决定继续用 SQLite。测试用 30 万本、约 1200 万页的合成书库，比较了 SQLite、PostgreSQL 17、redb、LMDB（heed）、RocksDB 和 fjall。嵌入式 KV 的写入和并发读快 5 到 10 倍，LMDB 最快，但 SQLite 在 Shuku 用到的地方已经够快：启动时读出全部记录 0.9 到 3.4 s，单本详情约 8 µs。换 KV 要手工维护唯一约束、反查表、级联删除和编码版本。PostgreSQL 每条查询有约 130 µs 的往返开销，几乎每项都最慢，库也有 2 GiB。以后在客户端嵌离线库时再单独评估。
+In October 2026 we compared storage engines on hardware matching the deployment host (data directory on NVMe btrfs) using a 300,000-book, ~12M-page synthetic dataset: SQLite, PostgreSQL 17, redb, LMDB (`heed`), RocksDB, and fjall. Embedded KV stores were 5–10x faster on writes and concurrent reads, with LMDB fastest, but SQLite was already fast enough on Shuku's workload (0.9–3.4 s startup load, ~8 µs single-book detail) without hand-maintaining unique constraints, secondary indexes, cascading deletes, and encoding versions. PostgreSQL added ~130 µs per round-trip, was slowest on almost every check, and took 2 GiB on disk. Embedded KV remains open for client-side offline storage later.
 
-同一次测试里实测有效的改动已经实现（2026-10-31）：
+Changes validated in that benchmark were implemented on 2026-10-31 and refined since:
 
-- 每个连接开 `mmap_size` 和 64 MiB 的 `cache_size`。bundled 的 SQLite 把 mmap 限制在 0x7fff0000 字节，库远小于这个值。只关 `SQLITE_CONFIG_MEMSTATUS` 测过，没有效果，没做。
-- 页面清单每本存成一个 postcard 编码的 BLOB（`page_list` 表，迁移 003），替代每页一行的 `page` 表。页面清单只会整本读写，不需要按页查询。改 `Page` 的字段要加迁移重写旧数据。
-- 服务端只有一个写连接（`Store`），读走只读连接池（`ReaderPool`），读不再被写挡住。只读连接只接受已经迁移到当前版本的库，迁移只由 `Store::open` 做。
-- 进度上报和指纹补算进写队列：空闲后的第一条立即提交，之后到达的每秒合并成一个事务，每条请求各占一个保存点，单条出错只影响自己；SQLite 自己回滚了整个事务时整批失败。进度上报在事务提交后才回复。扫描每 64 个文件一个事务。服务端关掉自动 checkpoint，写队列线程在 2 秒没有写入后做 PASSIVE checkpoint，一直有写入时最多隔 30 秒做一次。迁移工具保留自动 checkpoint。
-- 索引、列表元数据和可见书目的阅读进度放在同一个 `ArcSwap` 快照里，搜索结果页不查库。翻页、手动标记和批量标记都在 SQLite 成功提交后、回复前发布增量。同一事务同一本书只应用最后一次成功写入的值。在途搜索继续使用旧快照。
-- 后台仍把 10 秒内的通知合并校准一次。只有进度变化时，复用列表与索引，在发布锁外从 SQLite 重算进度和统计。若基准快照已被替换，丢掉旧结果、安排下次校准；校准一致不通知客户端。标签、扫描等书目变化需要整体重建。扫描结束时仅在书库或数据库版本有变化时重建，纯查询事务不推进写代数。
+- Every connection sets `mmap_size` (capped at `0x7fff0000` by bundled SQLite, well above a 300k-book database) and a 64 MiB `cache_size`. Disabling `SQLITE_CONFIG_MEMSTATUS` alone showed no gain and was skipped.
+- Each archive's page list is stored as one postcard-encoded BLOB (`page_list`, migration `003`) instead of one row per page. Page lists are always read and written whole; changing `Page` fields requires a migration to rewrite existing blobs.
+- The server keeps one write connection (`Store`) and serves reads from a read-only pool (`ReaderPool`) of 16 cache-line-aligned (64-byte) slots, with a global `LIFECYCLE` mutex serializing connection open/close outside slot locks. Multi-statement `Reader` queries run inside `ReadTx::run` on a single WAL snapshot. Read-only connections accept only the current schema version; migrations run only in `Store::open`.
+- Reading progress reports and hash backfills go through a bounded write queue (channel capacity 1,024; in-flight commit batch capped at 1,024). The first item after idle commits immediately; subsequent arrivals batch once per second, with each item in its own savepoint so one error does not fail neighbors unless SQLite aborts the outer transaction. Progress endpoints reply only after commit. Scanning commits 64 files per transaction. The server disables automatic WAL checkpoints and runs a `PASSIVE` checkpoint on the writer thread after 2 s idle or at most every 30 s under sustained writes; `shuku-migrate-lrr` keeps auto-checkpointing.
+- The index (built zero-copy via `Index::build_from_dense`), listing metadata, series units, categories/counts, and visible reading progress live in one `ArcSwap` snapshot so search pages never hit SQLite. Page turns, manual finished toggles, and batch finished updates publish incremental snapshots after SQLite commits and before replying, applying only the last successful write per book in a transaction while in-flight searches keep using the previous snapshot.
+- Background reconciliation coalesces notifications over 10 s. For progress-only changes, it reuses the listing and index and recomputes progress and counts from SQLite outside the publish lock. If the base snapshot changed meanwhile, the stale result is discarded and reconciliation is rescheduled; if the recomputed state matches, the snapshot swaps quietly without notifying clients. Tag, scan, and other listing changes trigger a full rebuild. Scan completion rebuilds only if the library or `DbStamp` changed: `DbStamp` pairs an internal `write_gen` counter with a persistent read-only `observer` connection querying `PRAGMA data_version` to catch external writers without opening/closing raw DB files (preserving POSIX locks), and pure-query write transactions do not increment `write_gen`.
 
-改动后用 `nix develop -c cargo run --release -p shuku-store --example storage -- <空目录>` 在同一台机器上重测 30 万本：导入 33 s，库 544 MiB；启动时读出快照 0.34 s（冷启动 0.76 s），建索引 0.55 s；快照的列表部分约 126 MiB，索引约 83 MiB。详情 p50 约 10 µs，页面清单约 2.6 µs。8 个读线程每秒打开（详情加页面清单）约 45 万次；另有一个线程持续单本写入时读仍有每秒约 7 万次、p99 0.5 ms，单本写入 p99 从 20 到 30 ms 降到 0.75 ms。读写延迟的最大值偶尔有几十毫秒的离群点；测试盘同时被其他容器使用，离群点没有单独排查。
+Re-testing 300,000 books on the same host with `nix develop -c cargo run --release -p shuku-store --example storage -- <empty-dir>` measured: 33 s import, 544 MiB database; 0.34 s warm snapshot read (0.76 s cold) and 0.55 s index build; ~126 MiB listing memory and ~83 MiB index memory; ~10 µs p50 detail read and ~2.6 µs p50 page-list read. Eight reader threads reached ~450k opens/s (detail + page list); with one concurrent single-book writer, reads stayed at ~70k/s (0.5 ms p99) and single-book write p99 dropped from 20–30 ms to 0.75 ms. Occasional tens-of-milliseconds tail outliers occurred on a shared disk and were not isolated. The `storage` example also reports zero-copy `build_dense_s` alongside `build_s`, plus `stats_ms`, `unhashed_count_us`, `missing_hash_batch_us`, and `broken_archives_us`.
 
-## 数据库约定
+## Database conventions
 
-- 归档主键用 `INTEGER PRIMARY KEY AUTOINCREMENT`（64 位），删除后编号不复用；URL 和客户端缓存都用它。`shuku-index` 内部另有一套稠密 u32 编号，不对外暴露。
-- 标签单独成表，命名空间和值分开存，另存小写的完整名用于唯一约束。归档与标签的关系表用 `WITHOUT ROWID`，主键 `(tag_id, archive_id)`，另建 `(archive_id, tag_id)` 索引。
-- `date_added`、来源 URL 等每本书唯一的值不存成标签，作为归档表的列。LRR 把它们存成标签，30 万本会因此多出约 60 万个标签。
-- SQLite 侧只为单本读写和构建索引建常规索引，不为复杂搜索做优化；搜索全部走 `shuku-index`。
-- 使用 rusqlite。普通 Cargo 构建和 musl 发布开启 `bundled`，Nix 包链接 Nixpkgs 提供的 SQLite，并在构建时运行存储层测试。单本详情和页面清单直接读库。搜索里的阅读进度随提交生效；标签等书目编辑仍可能落后约 10 秒加一次重建。
+- Archive IDs use `INTEGER PRIMARY KEY AUTOINCREMENT` (64-bit) so deleted IDs are never reused; URLs and client caches depend on this. `shuku-index` uses dense internal `u32` doc IDs that are never exposed.
+- Tags live in their own table with separate `namespace` and `value` columns plus a lowercase `full_name` unique key. `archive_tag` is `WITHOUT ROWID` with primary key `(tag_id, archive_id)` and secondary index `(archive_id, tag_id)`.
+- Per-book scalar attributes such as `date_added` and `source_url` are columns on `archive` rather than tags (storing them as tags like LRR adds ~600k extra tags at 300k books).
+- SQLite holds only standard indexes needed for single-book reads/writes and snapshot loading; all search queries go through `shuku-index`.
+- Shuku uses `rusqlite`: Cargo and musl release builds enable `bundled`, while the Nix package links Nixpkgs SQLite and runs `shuku-store` tests at build time. Single-book detail and page lists read SQLite directly; reading progress in search updates on commit, while tag and listing edits can trail by up to ~10 s plus one rebuild.
 
-迁移 018 兼容两种 v17：早期版本缺队列版本号和序列表，升级时补齐；已有版本号的库原样保留。两种库都修正越界进度、清理没有任何引用的标签，并为合辑成员和旧书号重定向补 `archive_id` 索引。队列和候选按来源翻页时按 `(provider, archive_id)` 定位，跨来源翻页仍走原主键。
+Schema evolution after migration `003` (`page_list`) covers: `004` `lrr_pending` staging, `005` `category` `AUTOINCREMENT` IDs and `category_archive` index, `006` `broken_pages`, `007` `setting` table, `008`/`010` metadata queue and candidates, `009` series tables, `011` device tokens, `012` `progress.finished`, `013` `missing` flag, `014` multi-copy paths and `archive_redirect`, `015` `page_fingerprint` and invalidation trigger, `016` `rescan_required`, and `017` performance indexes and queue versioning.
 
-## 搜索语义
+Migration `018` reconciles both variants of schema 17: early v17 databases lacked `metadata_queue.version` and `metadata_queue_seq` and get them added on upgrade, while newer v17 databases keep their existing versions and sequence untouched. Both paths add `metadata_queue.manual`, add `image_revision` columns on `archive` and `archive_redirect`, clamp out-of-range progress rows, drop any orphan `tag` rows, remove a duplicate category index if present, and add `archive_id` indexes on `archive_redirect` and `tankoubon_archive` plus `(provider, archive_id)` on `metadata_candidate`. Queue and candidate pagination uses `(provider, archive_id)` when filtered by provider and the primary key when listing across providers.
 
-- 标签名和标题都按小写匹配。条件有精确标签、标签前缀、标签名子串、标题子串四种；包含条件取交集，排除条件取差集，没有包含条件时匹配全部。另有按归档 ID（分类成员）、页数比较、新书标记和“没有标签”几种条件，后三种的数据在构建索引时存好。阅读进度不在索引里，`read:` 条件和阅读状态筛选由服务端按快照里的进度换成归档 ID 列表；没读过的书满足条件时改成排除不满足条件的有进度归档。
-- 进度和阅读状态集合按书籍 ID 分成 256 片，写入只复制改到的分片。全量构建从带新书标记的总数扣掉已有进度的书，用堆分别保留未合并的最近阅读前 100 本，以及先按系列全量归并再截断的最近阅读前 100 个作品/单本。翻页只移动这一本的排名，并在有界合并榜内按系列更新；首次阅读才扣新书数。含 `read:` 的分类只检查跨过条件边界的书，再和分类的其他条件求交。首页不用再遍历全部进度或为新书数单独发起搜索。
-- 只在命中全集时复用同一索引上算出的系列代表卷。部分命中必须先过滤再折叠，否则只命中第二卷的作品会被漏掉。小分类遇到宽泛的标签前缀或子串时，可改成逐本查看是否有匹配标签，避免合并全库的大量位图。
-- 标题子串在连续的小写标题缓冲上配合 n-gram 倒排索引（非 ASCII 字符 1/2-gram 与 ASCII 2/3-gram）先缩小候选集，再对候选或唯一枢轴做精确字节校验；1–2 字节纯 ASCII 查询退回连续缓冲 `memmem` 扫描，不使用 FTS5，两个汉字的检索词同样精确可用。
-- 排序有标题自然序、最新加入、页数和按命名空间（例如作者）四种，前三种构建时预先算好排列，命名空间的排列第一次用到时再算并缓存在索引里；`reverse` 倒过来遍历同一个排列。结果稠密时沿排列遍历，稀疏时按名次部分排序。
-- 分页用游标：`after` 是上一页最后一本的归档 ID。游标指向已不存在的归档时返回 `UnknownCursor`。
-- 标签统计（`facets`）返回结果里出现最多的 N 个标签，同数时按标签名排。结果小于全部的 1/16 时逐本累加每本的标签，否则按标签从大到小求交集并提前停止，所以索引另存一张每本归档的标签表。
-- 相似作品把这本书每个标签的位图按 ln(全部本数 / 标签本数) 加权累加，取总分最高的几本，同分按标题自然序；超过全部 1/10 且多于 100 本的标签不计，这样也限制了要累加的位图大小。同系列的其他卷不列，别的系列只留得分最高的一卷。30 万本的合成数据上取 12 本中位数约 0.2 ms，最慢约 0.7 ms。
-- 索引构建后不可变。数据变化后由服务端重建，并用 `ArcSwap` 换入新快照。
-- 合成基准：`nix develop -c cargo run --release -p shuku-index --example synthetic` 生成 30 万本、约 7.7 万个标签的书库，输出构建耗时、索引内存和各类查询的耗时，包括带系列的首页和小分类内的标签筛选。2026-10 在开发机上构建约 0.6 s、索引约 81 MiB，第一页加总数最慢的查询约 2 ms。
+## Search semantics
 
-## 日常回归检查
+- Tag names and titles match in lowercase. Text terms are exact tag, tag prefix, tag substring, and title substring. Include terms intersect, exclude terms subtract, and an empty include list matches everything. Archive-ID lists (category members), page-count comparisons, `new`, and `untagged` are also evaluated in the index (the last three stored at build time). Reading progress is not inside `shuku-index`; the server translates `read:` conditions and reading-status filters from the snapshot's progress sets into archive-ID lists, inverting into an exclusion list whenever unread books satisfy the predicate.
+- Progress rows and reading-status ID lists are sharded into 256 slices by archive ID so commits copy only touched shards. Full builds subtract read books from the marked-new total and maintain two bounded top-100 heaps: ungrouped recent reads (`recent`) and series-grouped recent reads (`recent_grouped`, merged across all series before truncation). Page turns move only that book in both bounded lists; only a book's first progress decrements `new_count`. Dynamic categories containing `read:` check only books that cross a predicate boundary and intersect them with the category's remaining terms. Home page requests neither scan all progress rows nor run a separate search for `new_count`.
+- Series collapse reuses a cached full-library representative bitmap (`OnceLock`) when `evaluate` matches every book (`|M| == |U|`). Partial matches must filter before collapsing so works matching only on a later entry are not dropped. When a small category mask meets a broad tag prefix or substring (`mask.len() <= 1,024` and `mask.len() * 4 < candidates`), the index scans each masked book's tags directly instead of unioning thousands of tag bitmaps.
+- Title substring search uses a contiguous `\n`-delimited lowercase title buffer backed by an n-gram inverted index of non-ASCII 1-grams/2-grams and ASCII 3-grams (no ASCII 2-gram index), together with duplicate-pivot bitmaps (`dup_non_ascii` and `dup_ascii2`). For queries of 3 or more characters where every internal pivot occurs at most once in a candidate title, the unique-pivot check skips `memmem` verification and verifies only the `suspect` subset (and mixed-script queries) with exact byte matching. One- and two-byte pure-ASCII queries fall back to contiguous-buffer `memmem` scanning. Shuku does not use FTS5, and two-character CJK queries are exact.
+- Sort orders are natural title, newest added, page count, and `ns:<namespace>` (such as artist). The first three permutations are built upfront; namespace permutations are computed on first use and cached until snapshot rebuild. `reverse` walks the same permutation backward. Dense result sets walk the permutation; sparse sets partially sort by rank.
+- Pagination uses an archive-ID cursor (`after`), returning `UnknownCursor` if the referenced ID no longer exists.
+- Tag facets (`facets`) return the top N tags ordered by `(count DESC, name ASC)`. When the matched set is under 1/16 of the library, facets accumulate per-document tag lists; otherwise they intersect tag bitmaps in descending size order with early stopping.
+- Similar archives (`similar`) accumulate `ln(total / tag_len)` weights across a book's tags and return the highest-scoring books, breaking ties by natural title order. Tags covering every archive (`len == total`) or more than 1/10 of the library with over 100 books are skipped, bounding bitmap work. Other entries from the same series are excluded, and other series keep only their highest-scoring member (breaking ties by volume rank then title). On the 300k-book synthetic dataset, fetching 12 similar books takes ~0.2 ms median and ~0.7 ms max.
+- The index is immutable after construction; updates swap in a new `ArcSwap` snapshot. Formal proofs and edge cases for store, index, and snapshot consistency are tracked in [invariants.md](invariants.md).
+- Synthetic benchmark: `nix develop -c cargo run --release -p shuku-index --example synthetic` generates 300,000 books and ~77k active tags and reports build time, memory, and query latencies including the series-collapsed home page and small-category tag filters. In October 2026 on the dev machine, build took ~0.6 s, index memory was ~81 MiB, and the slowest first-page-plus-total query took ~2 ms.
 
-以下检查随 `nix develop -c cargo test --workspace --locked` 执行，也能在仓库根目录单独复跑：
+## Routine regression checks
 
-- `nix develop -c cargo test --locked -p shuku-index --test web_query`：用开发环境自带的 Node 运行真实网页标签点击、补全函数，把 3,264 个结果交给 Rust 解析器，检查保留字、转义和数字边界不会改变原意。不需要安装网页依赖。
-- `nix develop -c cargo test --locked -p shuku-index --lib grouped_pages_and_small_categories`：全库翻页不应重新遍历系列；小分类内的宽泛前缀和子串搜索不应合并全库的标签倒排表。
-- `nix develop -c cargo test --locked -p shuku-server --lib home_and_page_turn`：访问真实的首页接口并经写队列提交翻页，统计进度访问量，检查索引、书目和未改分片的复用。
+These tests run as part of `nix develop -c cargo test --workspace --locked` and can also be run individually from the repository root:
 
-计数只在测试构建中启用。日常检查限制工作量，不按共享运行器上的毫秒数判失败。改动算法时，仍可用上面的合成基准比较实际耗时和内存。
+- `nix develop -c cargo test --locked -p shuku-index --test web_query`: runs the real web tag-click and completion functions with the dev shell's Node.js and passes all 3,264 generated expressions to the Rust query parser, verifying reserved words, escaping, and numeric boundaries preserve exact tag meaning without needing web `node_modules`.
+- `nix develop -c cargo test --locked -p shuku-index --lib grouped_pages_and_small_categories`: verifies full-library pagination does not re-collapse series and broad prefix/substring searches inside small categories do not union library-wide tag bitmaps.
+- `nix develop -c cargo test --locked -p shuku-server --lib home_and_page_turn`: exercises the real home endpoints and commits a page turn through the write queue, checking progress-visit budgets and reuse of the index, listing, and untouched progress shards.
+
+Counters are compiled only in test builds. Routine checks bound work performed rather than wall-clock milliseconds on shared runners; use the synthetic benchmarks above when comparing runtime and memory across algorithm changes.

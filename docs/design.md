@@ -1,52 +1,56 @@
-# 服务端设计决策
+# Server design decisions
 
-每个书库实例只管理一个内容目录。需要分别管理普通漫画和同人志时，运行两个实例，各自配置元数据来源。Shuku 接收 LRR 的迁移数据，但不保留它的归档 ID，也不兼容它的 HTTP API 或 Perl 插件。
+Each Shuku instance manages one content directory. To manage serialized manga and doujinshi separately, run two instances with independent metadata settings. Shuku imports LANraragi (LRR) migration data, but does not preserve LRR archive IDs and does not aim for compatibility with LRR's HTTP API or Perl plugins.
 
-## 归档与扫描
+## Archives and scanning
 
-- 原始归档文件始终不改动，也不重新打包；唯一的写操作是用户在详情页删除一本书时删掉它的文件。所有派生数据（缩略图、解压缓存、图片变体）放在服务自己的数据目录里，与内容目录分开。
-- zip 是主路径：入库时解析一次中央目录，记录每个图片条目的偏移、压缩方式和大小，读一页只做一次定位读取。不压缩存储的条目直接按文件区间返回，deflate 条目解压后返回。
-- 页面排序用自然序；忽略 `__MACOSX/`、`Thumbs.db`、`.DS_Store` 和以 `._` 开头的 AppleDouble 文件。
-- 直接包含图片文件的子目录也是一本书（用户的书库里约 1200 个，LRR 不读）：页面清单格式和 ZIP 相同，条目名是文件名、偏移为 0；大小取其中图片的总和，`mtime` 列存的是文件夹本身的修改时间和每张图的文件名、大小、修改时间（纳秒）的 64 位摘要，只用来判断变化（`shuku_archive::identity`），新书的加入时间另取最新的修改时间；改成图片扩展名的 ZIP 按魔数当单独的归档，不算页面；快速指纹由每张图的文件名加 ZIP 同样算法的快速指纹合成；完整指纹依次读每张图。
-- 散图书在翻页、取缩略图或返回 304 前仍会核对整本书的目录摘要。Unix 上扫描时记下每个文件是否为 ZIP，翻页时按设备、inode、ctime、mtime 和大小复用这个判断，避免反复读取整卷的文件头。每个实例最多保留 65,536 条；未命中就重新读头，不缓存文件句柄。扫描和删除仍直接读盘核验。
-- 固实 7z、RAR、tar 系列和 PDF 不在 M1 范围内。以后实现时，固实包在后台从块头流式解压、边解边写进磁盘缓存，非固实的按条目直接读。
-- 入库时用 imagesize 只读图片头部，记录每页的宽和高。
+- Original archive files are never modified or repacked; the only write to the content directory is removing source files when a user deletes a book with its file from the detail page. All derived data (thumbnails, decompression caches, resized image variants) lives in the server's own data directory, separate from the content directory.
+- ZIP is the primary path: scanning parses the central directory once and stores each image entry's data offset, compression method, and size. Reading a page takes a single positioned read. Stored entries return the file range directly; Deflate entries decompress on read.
+- Pages sort in natural order, ignoring `__MACOSX/`, `Thumbs.db`, `.DS_Store`, and AppleDouble (`._*`) entries.
+- A subdirectory directly containing image files also counts as a book (about 1,200 in the target library; LRR ignores them). Its page list uses the same format as ZIP, with filenames as entry names and offset `0`. Size is the sum of its images. The `mtime` column stores a 64-bit digest of the folder's modification time plus every image's filename, size, and nanosecond mtime for change detection (`shuku_archive::identity`), while `date_added` uses the newest mtime. A ZIP renamed with an image extension is detected by magic bytes as its own archive rather than a folder page. The quick hash combines each image's filename with the same quick-hash algorithm used for ZIPs, and the full hash reads each image in order.
+- Folder books still re-verify the full directory digest before serving a page, thumbnail, or `304`. On Unix, scanning records whether each image-extension file has ZIP magic, and image requests reuse that result keyed by `(dev, ino, ctime, mtime, size)` (`shuku_archive::FolderProbes`) instead of re-reading every page's file header. Each instance keeps up to 65,536 entries; cache misses probe disk directly and no file descriptors are cached. Scanning and file deletion always read disk directly.
+- Solid 7z, RAR, tar archives, and PDF are not supported yet. When added, solid archives will stream from block headers into a disk cache in the background while non-solid archives read entries directly.
+- Scanning probes only image headers via `imagesize` to record per-page width and height.
 
-扫描用快速指纹认回路径消失的归档，保留原来的 ID、人工元数据和进度；已经算过完整指纹的旧记录还要核对整文件 BLAKE3。多个 ZIP 只有完整指纹相同才共用一个 ID，额外路径独立保存修改时间，页面清单和阅读进度共用。合并不改磁盘文件，旧 ID 的阅读链接转到保留的 ID。快速指纹取文件大小及首尾各 64 KiB，整文件 BLAKE3 在后台补算。两者都不是主键。[入库前查重](api.md#入库前查重)另用页面 SHA-256 比较重新打包的书。每本只索引排序后所有页摘要的组合签名，保留相同页的数量。这种命中不参与自动合并。
+Scanning re-associates moved archives by quick hash, keeping the original ID, manual metadata, and progress; if a record already has a full hash, scanning verifies full-file BLAKE3 before matching. Multiple ZIPs share one archive ID only when their full BLAKE3 hashes match; extra paths track their own modification times while sharing the page list and reading progress. Merging leaves files untouched on disk and redirects old IDs to the kept ID. The quick hash covers file size plus the first and last 64 KiB, and the background hash task computes full-file BLAKE3 and pre-import page SHA-256 signatures together in one pass per unhashed archive (parallelizing large Unix ZIPs up to 8 threads, with a 32-archive `rayon` backfill for older archives that already have `content_hash` but no `page_fingerprint`). Neither hash is a primary key. Pre-import duplicate checks (see [api.md](api.md)) compare sorted per-page SHA-256 digests so repacked books match while retaining duplicate page multiplicity; those matches never trigger automatic merging.
 
-快速指纹无法区分首尾相同、只改中段的文件。图片 URL、ETag 和磁盘缓存键共用快速指纹和持久化代次，第 0 代沿用原 URL。对同一 ID 重写页面清单时，只有完整指纹非空且一致、快速指纹和清单字节也一致才复用原代次；其余在同一事务内递增。即使 A 换成 B、再换成采样与 A 相同的 A′，也不会命中 A 的缓存。副本合并时记录旧书和目标的代次，只有仍能核实映射时才重定向旧图片，旧书号的详情和清单跳转不受此限制。
+A quick hash cannot distinguish two equal-length files that differ only in the middle. Image URLs, ETags, and disk cache keys combine the quick hash with a persistent `image_revision` counter (revision 0 preserves the legacy URL shape). When rewriting an existing archive's page list, revision stays unchanged only if `content_hash` is non-empty and matches, `quick_hash` matches, and serialized `page_list` bytes match; otherwise it increments in the same transaction. Replacing file A with B and later with an equal-sample A′ cannot hit A's cached images. Copy merging records both old and target revisions on `archive_redirect`: old image URLs redirect (rewriting `?v=`) only while the mapping can still be verified against the target's current revision, whereas old-ID detail and page-list redirects are unconditional.
 
-个别页读不出尺寸时保留该页，宽高记为 0，并计入坏页数；ZIP 结构损坏时才整本失败。JPEG 标记段之间有杂字节时，跳过这些字节再读一次。监视器只触发扫描和指纹补算，不另写一套入库逻辑。文件消失不自动删记录：只删记录和连原文件一起删是两种操作，条件见 [API 的编辑和删除](api.md#编辑和删除)。
+Pages with unreadable dimensions are kept with `0×0` and counted in `broken_pages`. Structural ZIP corruption, encrypted entries, unsupported compression methods (anything other than Stored or Deflate), or single pages exceeding 256 MiB (`MAX_PAGE_SIZE`) fail the whole archive. When JPEG markers contain stray bytes between segments, the prober skips them and retries once. The file watcher only triggers the standard scan and hash pipeline instead of implementing separate ingestion logic. Missing files never auto-delete records; deleting only the database record versus deleting source files are distinct operations (see [api.md](api.md)).
 
-LRR 迁移可以先于扫描。按路径暂存的元数据在新书入库的同一个事务里套用。系列识别的优先级和路径示例见[系列和卷](server.md#系列和卷)。数据库中的 `volume` 是排序位置：话数允许小数，番外排在正篇后面，索引只需要系列内名次。
+LRR migration can run before scanning, staging unmatched paths in `lrr_pending` so they apply in the same transaction when scanning imports the file. Series detection rules and examples live in [Series and volumes](server.md#series-and-volumes). The database `volume` column is a sort key: chapters allow decimals, extras sort after main entries, and the search index only needs relative rank within each series.
 
-## 写接口与设置
+## Authentication, write endpoints, and settings
 
-网页端和 MCP 走同一套 API。MCP 工具把调用方的令牌带到进程内 HTTP 路由，不绕开认证或校验，也不提供删除文件的工具。新增工具时维护 `crates/shuku-server/src/mcp.rs` 的 `TOOLS`。阅读进度按客户端翻页时间而非请求抵达时间比较，以免离线设备补传时覆盖新进度。
+Device tokens have the form `shuku_` followed by 64 hex characters and are stored only as BLAKE3 digests in SQLite (`device_token`). `/mcp` always requires a token; `/api` requires one only when `require_token` is enabled (exempting `/api/info`, `/api/auth`, and `/api/auth/session`). Browser login sets an `HttpOnly`, `SameSite=Strict` cookie named `shuku_token_<port>` (400-day `Max-Age`) so multiple instances on one host do not overwrite each other's session.
 
-归档编辑的校验在 `ArchiveEdit::validate`。单本经 `App::edit_archive` 写入；扫描批次已持有事务，先校验再 `apply`。替换或移除标签后，只有归档和 Tankoubon 都不再引用它时才删除标签记录。
+Two lightweight HTTP guardrails protect LAN deployments even when `require_token` is off: `Host` validation returns `421` unless the host is an IP address, `localhost`, `*.localhost`, a single-label hostname, or listed in `allowed_hosts` (mitigating DNS rebinding); and `same_origin` middleware rejects cross-site non-safe requests (`POST`, `PUT`, `PATCH`, `DELETE`) on mutating API, admin, auth, and MCP routes when `Sec-Fetch-Site` is neither `same-origin` nor `none` or when `Origin` disagrees with `Host`.
 
-扫描和服务设置在 `setting` 表中分组保存，用带 `#[serde(default)]` 的结构读取，旧库缺少新增字段不需要迁移。`--settings` 只覆盖文件里写了的字段，经 `update_settings` 走和控制台相同的校验。
+The web client and MCP share one API. MCP tools forward the caller's token into the in-process HTTP router so authentication and validation cannot diverge, and MCP exposes no file-deletion tool. Adding a tool updates `tools!` in `crates/shuku-server/src/mcp.rs`. Reading progress compares client turn timestamps rather than server arrival time so delayed offline reports do not overwrite newer reads.
 
-## 内置元数据来源
+Archive edits validate through `ArchiveEdit::validate`. Single-book edits run via `App::edit_archive`; scan batches already hold a transaction, validate first, and call `apply`. Replacing or removing tags deletes a `tag` row only when neither `archive_tag` nor `tankoubon_tag` references it.
 
-不兼容 LRR 的 Perl 插件。常用的几个改成内置功能，放在 `shuku-metadata`，不做插件机制。每个元数据来源都是可选的，默认关着，不用的不需要配置：
+Scan and server settings are stored as grouped JSON documents in the `setting` table and deserialized with `#[serde(default)]` so adding fields needs no schema migration. `--settings` overrides only fields present in the file and runs through `update_settings` with the same validation as the admin console. Lock ordering, transaction atomicity, and cache-consistency proofs are recorded in [invariants.md](invariants.md).
 
-- 文件名解析（LRR 的 Filename Parsing）、ComicInfo.xml、E-Hentai/ExHentai 元数据，以及 ETagCN。ETagCN 不只是翻译：它和 E-Hentai 插件做同样的查找，再用 EhTagTranslation 的 `db.text.json` 把结果译成中文。Shuku 把它拆成 E-Hentai 查找加一个翻译开关。用过 ETagCN 的 LRR 书库迁移过来后标签已经是中文（`女性:`、`语言:`），所以翻译后的结果照样存成中文标签，和迁移来的数据一致，不在显示时再译。
-- Bangumi 和 AniList 给按卷出版的普通漫画用，按系列查（`series::series_query`：`series:` 标签、扫描认出的系列名、去掉卷号的标题，依次取第一个有的），不给标题，加作者、出版社或类型、标签和简介。同人志和普通漫画各跑一个实例，各自开关来源，不做按目录启用。
-- 各来源的输入完全不同（文件名、归档里的一个文件、网络），没有共用的 trait，服务端按 `metadata::Provider` 分派。联网只经过 `http::Http`，测试换成假的。
-- 和 LRR 一样只加标签、不删；标题按“替换标题”设置决定；来源地址和简介只在书还没有时写入，在写入的事务里判断。写入都经过 `edit::ArchiveEdit`，写不进的标签（带逗号、换行）先丢掉。
-- 只对扫描新加入的书自动运行，从 LRR 迁移来的（套用了 `lrr_pending`）和移动了位置的不运行。文件名和 ComicInfo 在扫描的批次事务里写入，每批从写连接读一次当前的标题替换开关；在线来源放进 `metadata_queue` 表（按书和来源），HTTP 服务里的后台任务逐本查，每个来源一个后台任务、各自限速（E-Hentai 4 秒、Bangumi 1 秒、AniList 2 秒），IP 被封、cookie 或令牌无效、网络不通时只暂停那个来源，那本书留在队列里。队列里的书不管自动运行开没开都会查。导入 LRR 或合并副本时，带有 LRR 身份的归档只保留明确手动入队的任务。被取消的在途请求不能凭旧版本出队或写入。
-- 在线来源打开 `review` 时结果存进 `metadata_candidate`（每本每个来源一条），由人或 agent 改写后批准写入或拒绝。这是给 agent 介入（例如翻译）留的口子，MCP 包的就是 `/api/metadata/*` 这几个接口。
-- 设置存在 `setting` 表的 `metadata` 键里，E-Hentai 的 cookie 和 Bangumi 的令牌也在里面；设置接口只返回它们有没有设置，不返回值。
-- 文件名正则用 Rust 的 regex 语法，LRR 的默认正则要把字符类里的 `[` 转义才能用（见 `filename::DEFAULT_REGEX`）。
+## Built-in metadata sources
 
-以后需要下载器、更多站点或包装 gallery-dl 的子进程协议时再定接口。
+Shuku does not run LRR Perl plugins. Common sources are built into `shuku-metadata` with no plugin host. Every source is optional and off by default:
 
-## 后续范围
+- Filename parsing (replacing LRR's Filename Parsing), `ComicInfo.xml`, E-Hentai/ExHentai metadata, and ETagCN. ETagCN is not just translation: it runs the same E-Hentai lookup and translates the result with EhTagTranslation's `db.text.json`. Shuku splits that into E-Hentai lookup plus a translation toggle. Libraries migrated from LRR with ETagCN already have Chinese tags (`女性:`, `语言:`), so translated results are stored directly as Chinese tags rather than translated at display time.
+- Bangumi and AniList target serialized manga and query by series (`series::series_query`: first non-empty among the `series:` tag, detected series name, or volume-stripped title). They do not replace titles and instead add artists, publishers or genres, tags, and summaries. Doujinshi and manga run as separate instances with their own enabled sources rather than per-directory rules.
+- Because inputs differ completely (filename, archive file, HTTP), sources do not share a trait; the server dispatches on `metadata::Provider`. All network calls go through `http::Http`, which tests replace with a fake.
+- Following LRR, metadata sources only add tags and never delete existing ones. Title replacement follows `replace_title`; `source_url` and `summary` are written only if empty at commit time. All writes go through `edit::ArchiveEdit`, dropping invalid tags (such as those containing commas or newlines) beforehand.
+- Automatic metadata runs only for newly scanned books, skipping LRR-migrated books (applied from `lrr_pending`) and moved books. Filename and ComicInfo run inside the scan batch transaction, re-reading `replace_title` from the write connection on each batch. Online sources enqueue into `metadata_queue` (keyed by archive and provider, with a monotonic `version` and `manual` flag). One background worker per provider drains its queue with independent rate limits (E-Hentai 4 s, Bangumi 1 s, AniList 2 s). IP bans, invalid cookies/tokens, or network errors pause only that provider while leaving the book queued. Queued books are processed regardless of whether auto-run stays enabled. Importing LRR data or merging copies involving an LRR archive cancels automatic tasks and retains only explicit manual requests; canceled in-flight jobs cannot dequeue or write under stale versions.
+- Enabling `review` on an online source saves results into `metadata_candidate` (at most one per archive and provider) so a user or agent can edit and approve or reject them. MCP wraps `/api/metadata/*` for this workflow (such as agent-assisted translation).
+- Settings live under the `metadata` key in `setting`, including E-Hentai cookies and the Bangumi token; the settings API reports only whether they are set, never their values.
+- Filename parsing uses Rust regex syntax; LRR's default regex needs `[` escaped inside character classes (see `filename::DEFAULT_REGEX`).
 
-[M1 后端计划](plan/m1-backend.md)记录存储、归档、查询、服务端和迁移工具的验收标准。M2 的范围包括管理功能、Tankoubon 和给通用阅读器用的 OPDS（含 PSE）；这个分期不是待办清单。OpenAPI 等接口稳定后再加，现阶段接口契约见 [HTTP API](api.md)。
+Interfaces for downloaders, additional sites, or wrapping `gallery-dl` as a subprocess are left for when they are needed.
 
-M3 的切换方案是让 Shuku 和 LRR 暂时共读内容目录，各写各的数据。下线 LRR 前逐本对比页面清单，并比较常用查询的结果和耗时。容量规划还需要真实书库的总大小、标签分布和页数；[现有存储与搜索基准](storage.md)用的是合成数据。
+## Future scope
 
-桌面和 Android 应用的在线书库均加载服务端网页。Android 的离线书架和阅读页是本机 Kotlin Activity：从已有页面清单逐页下载到应用私有目录，整卷完成后才可见；远程网页只交接书号，不直接调用原生读写接口。未将整个在线书库重写为原生界面。
+Admin features, metadata pipelines, authentication, and copy management are already implemented. Unimplemented areas remain Tankoubon API/UI support and OPDS (including PSE) for generic readers. OpenAPI specs will wait until the HTTP contract settles; the current contract is documented in [api.md](api.md).
+
+Cutting over from LRR is planned as a coexistence period where Shuku and LRR read the same content directory while keeping separate data directories. Before retiring LRR, compare page lists book-by-book and benchmark common queries. Capacity planning still needs real library size, tag distribution, and page-count numbers; the current benchmarks in [storage.md](storage.md) use synthetic data.
+
+Desktop and Android clients both render the server web UI for online browsing. Android's offline shelf and reader are native Kotlin Activities that download pages from the existing page list into app-private storage and expose a volume only once complete; the remote web page only hands off archive IDs and never calls native storage APIs directly. The online library is not rewritten as native UI.
