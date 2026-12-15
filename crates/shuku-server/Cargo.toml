@@ -48,3 +48,6 @@ image = { version = "0.25", default-features = false, features = ["avif"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zune-core = "0.5"
 zune-jpegxl = "0.5"
+
+[lints]
+workspace = true
