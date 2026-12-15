@@ -2,60 +2,76 @@
 
 [English](README.md) | 简体中文
 
-Shuku（拼音“书库”）是一个自托管的漫画书库服务：把一个目录里的漫画归档扫描入库，在浏览器里浏览、搜索和阅读，并记住每本书读到哪一页。它面向几十万本规模的个人书库，按卷出版的漫画和同人志都可以放在同一个库里。
+Shuku（拼音“书库”）是一个自托管的漫画与同人志书库服务：指向你的收藏目录，即可按标题或标签搜索、在浏览器或客户端阅读，并在设备间同步阅读进度。它面向几十万本规模的个人书库。按卷出版的漫画和同人志可以放在同一个库里，也可以运行多个实例，各自配置元数据来源与系列归组规则。
 
-使用前需要准备：
-
-- 一台 Linux 机器，用 Nix 从源码运行、在 NixOS 上用 flake 里的模块，或者下载 Releases 里静态链接的 x86_64 二进制。
-- 一个存放漫画的内容目录，支持 ZIP、CBZ 和直接放图片的子目录。目录可以只读挂载；只有明确选择连原文件一起删除时，Shuku 才会删除文件。
-- 一个独立的数据目录，用来存数据库和图片缓存。
-
-[Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)：[Linux x86_64 服务端（静态二进制及网页端）](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)。客户端：[Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows 安装包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS 通用 DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)。
-
-## 能做什么
-
-- 扫描内容目录，记录每本书的页面清单和每页的宽高。读一页只做一次定位读取，大图可以按屏幕宽度缩小后再发给浏览器。
-- 网页端在手机、平板和电脑上都能用：书库、搜索、详情页和阅读器。阅读器支持翻页和纵向滚动两种模式，翻页方向可以切换成从右到左或从左到右，横屏时可以双页并排。
-- 搜索按标签、标题、页数和阅读状态组合筛选。30 万本的书库里，搜索结果的第一页一般在几毫秒内返回。
-- 分类：把书加进自己建的分类。从 LRR 导入的动态分类按它的搜索语句筛选。
-- 阅读进度保存在服务端，换一台设备可以从上次的页继续读。离线设备补传的旧进度不会覆盖更新的进度。
-- 控制台（`/admin`）显示书库状态、扫描问题和日志，可以手动触发重新扫描等任务。
-- 默认监视内容目录并在变化后触发扫描。网络挂载收不到变更通知时，可以设置定时扫描。
-- 可以要求网页端和 API 使用设备令牌；HTTPS 接入方式见[服务端手册](docs/server.md)。
-- 桌面（Linux、Windows、macOS）和 Android 客户端可以保存、切换服务器。Android 还能把一卷存到本机，断网重启也能读，见[客户端手册](docs/clients.md)。
+网页端与客户端界面目前仅提供简体中文。
 
 ## 快速开始
 
+在 Linux 上，你可以直接下载预编译包、用 Nix 从源码构建（支持 `x86_64-linux` 和 `aarch64-linux`），或在 NixOS 上使用 [NixOS 模块](docs/zh-CN/nixos.md)。正式版发布在 [GitHub Releases](https://github.com/chinrw/shuku/releases)，开发版发布在 [Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)，两者均附带 `SHA256SUMS` 校验文件：
+
+- 服务端（Linux x86_64 静态二进制与网页端）：[Nightly 压缩包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)
+- 客户端：[Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows 安装包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS 通用 DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)
+- Release 不提供 Linux 桌面安装包。Linux 上可直接用浏览器访问，或通过 `nix develop .#app` 从源码构建桌面客户端。
+
+漫画和 Shuku 自身的数据须放在独立目录中。内容目录存放 ZIP、CBZ 归档或直接放图片的子目录，可以只读挂载：只有明确选择连原文件一起删除时，Shuku 才会删除原文件。数据目录存放 SQLite 数据库和图片缓存。
+
+使用 Nix 时，可以一步打包服务端和网页端：
+
 ```bash
-# 首次扫描
+nix build .#default
+./result/bin/shuku --content-dir /path/to/comics --data-dir /path/to/shuku-data
+```
+
+从源码目录直接运行时，先构建网页端，再启动服务。提前单独执行 `scan` 是可选的，启动服务时本身也会自动触发后台扫描：
+
+```bash
+(cd web && nix develop -c pnpm install && nix develop -c pnpm build)
+
 nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 
-# 启动服务，默认监听 0.0.0.0:3002
 nix develop -c cargo run -p shuku-server --bin shuku -- \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-网页端需要先构建：在 `web/` 下运行 `nix develop -c pnpm install` 和 `nix develop -c pnpm build`，服务端默认从 `web/build` 读取。完整的参数、发布包的用法和扫描规则见 [docs/server.md](docs/server.md)，HTTP 接口见 [docs/api.md](docs/api.md)。
+在服务端本机打开 [http://localhost:3002](http://localhost:3002)。Shuku 默认监听 `0.0.0.0:3002`，从 `web/build` 读取网页端（Nix 包已自动内置网页端）。在 NixOS 上，`services.shuku.instances.<名字>` 会为每个书库创建独立的 systemd 服务，见 [NixOS 模块](docs/zh-CN/nixos.md)。
 
-NixOS 上可以用 flake 里的模块，`services.shuku.instances.<名字>` 每项是一个服务，包里带着网页端，见 [docs/nixos.md](docs/nixos.md)。
+## 浏览、搜索与阅读
 
-## 元数据
+- 组合标题、标签、页数、阅读状态和收藏标签筛选书库，并按共有标签推荐相似作品。在 30 万本书的库中，搜索结果第一页通常在几毫秒内返回。
+- 把书整理进静态分类，或直接把当前搜索语句保存为动态分类（动态书架）；从 LANraragi 导入的动态分类同样按搜索语句筛选。
+- 按文件夹路径、文件名或 `ComicInfo.xml` 自动把多卷或多话作品归为系列。书库默认按系列折叠为单张卡片，最近阅读按系列归并，读完一卷或一话后会提示进入下一卷。
+- 网页端适配手机、平板和电脑，支持翻页（从右到左或从左到右，横屏双页并排）和纵向滚动模式，支持自动识别条漫、竖屏自动拆跨页以及多套明暗主题。
+- 跨设备实时同步阅读进度。另一台设备翻页或标记读完后，打开着的书库页会即时更新；离线设备补传的旧进度不会覆盖更新的进度。
+- 通过 HTTPS（例如 `tailscale serve`）可将网页端安装为 PWA，离线缓存读过的页面、缩略图和书库接口结果。
+- 使用 Windows、macOS、Android 以及源码构建的 Linux 客户端保存并切换多台服务器。客户端支持 Stable 与 Nightly 渠道的签名应用内更新，Android 客户端还可以把整卷下载到本机离线阅读，断网重启后仍可打开。见[客户端手册](docs/zh-CN/clients.md)。
 
-标签、简介和分类可以从 LANraragi 导入。也可以在控制台启用文件名解析、ComicInfo.xml，或从 Bangumi、AniList、E-Hentai 获取元数据。各来源默认关闭，按需要开启。
+## 书库维护与接口
 
-## 从 LANraragi 迁移
+Shuku 默认监视内容目录并在文件变化后触发扫描，也支持为不推送变更事件的网络挂载配置定时扫描。扫描时记录每本书的页面清单和图片宽高（支持 JPEG、PNG、GIF、WebP、AVIF、JXL 和 BMP），读一页只需一次定位读取，大图可按屏幕宽度缩小后再发给浏览器。归档格式支持 ZIP、CBZ 和散图文件夹，不支持 7z、RAR、tar 和 PDF。
 
-Shuku 最初是为了取代 LANraragi（LRR）而写的。迁移工具 `shuku-migrate-lrr` 从 LRR 的 Redis 导入标题、标签、简介、加入时间、来源、分类、Tankoubon 和阅读进度，可以在扫描前后反复运行。两个服务可以读同一个内容目录、并行运行，确认没有问题后再下线 LRR。用法见 [docs/server.md](docs/server.md#从-lrr-导入元数据)。
+控制台（`/admin`）显示书库状态、扫描问题、日志与后台任务。文件消失后记录会留在库里并列在问题页，直到手动清理。你可以在网页端单本或批量编辑标题、简介、来源和标签，核对并合并逐字节相同的重复副本，或通过 `POST /api/archives/check-duplicate` 在不上传文件的情况下做入库前页面级查重。
+
+网页端和 HTTP API 可按需开启设备令牌认证。服务端还在 `/mcp` 提供 Streamable HTTP 协议的 MCP 接口（强制要求令牌），供 agent 搜索书库、编辑元数据、管理分类以及审核在线来源抓回的候选元数据。
+
+## 元数据与从 LANraragi 迁移
+
+内置元数据来源默认关闭，可在 `/admin` 按需启用：文件名解析、`ComicInfo.xml`、Bangumi、AniList 以及 E-Hentai/ExHentai（可选配合 EhTagTranslation 将标签译为中文）。在线来源支持开启候选审核队列，查到的结果先暂存，由人工或 MCP agent 修改、翻译并批准后再写入书库。
+
+Shuku 最初是为了取代 LANraragi（LRR）而写的。迁移工具 `shuku-migrate-lrr` 从 LRR 的 Redis 导入标题、标签、简介、加入时间、来源、分类、Tankoubon 和阅读进度，可在扫描前后反复运行。两个服务可以共读同一个内容目录并行运行，确认无误后再下线 LRR。用法见[迁移说明](docs/zh-CN/server.md#从-lanraragi-迁移)。
 
 Shuku 不兼容 LRR 的 HTTP API 和 Perl 插件，也不保留 LRR 的归档 ID。
 
-## 限制
+## 文档
 
-- 归档格式支持 ZIP 和 CBZ，不支持 7z、RAR、tar 和 PDF。
-- 文件删除后记录仍留在库里，控制台的问题页会列出它们。
-
-开发约定和已经定下的设计决策见 [AGENTS.md](AGENTS.md)。
+| 文档 | 内容 |
+| --- | --- |
+| [服务端手册](docs/zh-CN/server.md) | 启动参数、扫描与系列规则、设备令牌、HTTPS/PWA、元数据、LRR 迁移与发布包 |
+| [HTTP API 与 MCP](docs/zh-CN/api.md) | REST 接口、搜索语法、入库前查重、阅读进度实时同步与 MCP 工具 |
+| [NixOS 模块](docs/zh-CN/nixos.md) | Flake 输出、多实例服务选项、声明式控制台设置与构建检查 |
+| [桌面和 Android 客户端](docs/zh-CN/clients.md) | 安装包、应用内更新、服务器切换、Android 离线书架与源码构建 |
+| [开发约定（英文）](AGENTS.md) | 贡献约定、部署威胁模型、验证命令与内部工程文档（[设计](docs/design.md)、[存储](docs/storage.md)、[网页端](docs/web.md)、[不变量](docs/invariants.md)，均为英文） |
 
 ## 许可
 

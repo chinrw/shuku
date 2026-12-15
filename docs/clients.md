@@ -1,102 +1,116 @@
-# 桌面和 Android 客户端
+# Desktop and Android clients
 
-客户端把 Shuku 的网页端装成一个独立的应用，在一个地方管理几台 Shuku 服务器（例如同人志和普通漫画各一个实例），各自的设备令牌存在这台设备上，不用每次在浏览器里输地址和登录。支持 Linux、Windows、macOS 和 Android（arm64）。
+English | [简体中文](zh-CN/clients.md)
 
-使用前需要：
+The Shuku client wraps the server's web UI in a standalone app so you can manage multiple Shuku instances in one place (for example, separate servers for doujinshi and serialized manga) and keep each server's device token stored on the device instead of typing URLs and signing in through a browser. It supports Linux, Windows, macOS, and Android (`arm64`, Android 7.0+ / `minSdk 24`, `targetSdk 37`).
 
-- 一台已经在运行的 Shuku 服务器，版本要有 `/api/info` 接口。
-- 如果服务器在控制台打开了“网页端也需要令牌”，在控制台“设置 › 网络与安全 › 设备令牌”里给这台设备新建一个令牌，或者在服务器上运行 `shuku token create 设备名`。
+The launcher and Android offline shelf UI are currently Simplified Chinese only.
 
-## 安装
+Before you start, you need:
 
-[Nightly 开发版](https://github.com/chinrw/shuku/releases/tag/nightly)随 main 上的客户端成功构建更新，下载链接固定。需要正式版时，到 [Releases](https://github.com/chinrw/shuku/releases) 选择带客户端附件的 `vX.Y.Z`；`v0.1.0` 只有服务器。
+- A running Shuku server with the `/api/info` endpoint.
+- If the server enables "Require token for web UI" (`网页端也需要令牌`), create a device token in the console under Settings › Network & security › Device tokens (`设置 › 网络与安全 › 设备令牌`), or run `shuku token create <device-name>` on the server (see the [server guide](server.md)).
 
-| 平台 | 文件 |
+## Installation
+
+[Nightly builds](https://github.com/chinrw/shuku/releases/tag/nightly) update on every successful client build from `main` using fixed download URLs. For formal releases, pick a `vX.Y.Z` tag with client assets on [Releases](https://github.com/chinrw/shuku/releases); `v0.1.0` shipped the server only.
+
+| Platform | File |
 | --- | --- |
-| Linux | 用浏览器访问服务器，或按下文从源码构建桌面端。Release 不提供 Linux 桌面安装包。 |
-| Windows | [下载 Windows x64 安装包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) |
-| macOS | [下载通用 DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)，Intel 和 Apple Silicon 通用 |
-| Android | [下载 arm64 APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) |
+| Linux | Open the server in a browser, or build the desktop app from source below. Releases do not include Linux desktop packages. |
+| Windows | [Download Windows x64 installer](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) |
+| macOS | [Download universal DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg), for Intel and Apple Silicon |
+| Android | [Download arm64 APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) |
 
-安装包没有经过 Apple 和微软的代码签名。macOS 第一次打开时在 Finder 里右键选“打开”，或者运行 `xattr -cr /Applications/Shuku.app`；Windows 的 SmartScreen 提示里选“仍要运行”。
+The installers are not signed with Apple Developer or Microsoft Authenticode certificates. On macOS, right-click the app in Finder and choose Open on first launch, or run `xattr -cr /Applications/Shuku.app`. On Windows, choose "Run anyway" in the SmartScreen prompt.
 
-`SHA256SUMS` 里是这些文件的校验值。
+Checksums for all release files are listed in `SHA256SUMS`.
 
-## 更新客户端
+## Updating the client
 
-第一次使用应用内更新，需要手动安装一次带更新入口的客户端。安装后可在自带的服务器列表页选择 **Stable（稳定版）** 或 **Nightly（开发版）**，也可以点“检查更新”。默认使用安装包的来源；改选后记在这台设备。启动时只在后台检查，不弹窗，不从阅读器跳走。
+To use in-app updates for the first time, install a client release that includes the updater manually. Once installed, choose **Stable** or **Nightly** and click "Check for updates" (`检查更新`) in the built-in launcher (the update section appears on both the server list and the initial "Add server" screen). The channel defaults to the build's origin channel and stays saved on the device. Startup checks run silently in the background with no popups and never interrupt the reader.
 
-更新提示显示客户端版本，例如 `0.1.3`。切换渠道后，只有该渠道提供更高的版本才会提示更新。
+The update prompt shows the three-part client version (for example, `0.1.6`). After switching channels, an update is offered only when the selected channel publishes a higher version.
 
-点“下载并安装更新”后，Windows 和 macOS 通过 Tauri Updater 校验版本绑定的签名，成功后才替换客户端。Android 打开所选渠道的 APK 下载地址，由用户在系统安装器中确认覆盖安装。两个渠道使用同一个 Android 包名、固定证书和递增的 versionCode，不必为了切换渠道先卸载。与固定证书不同的旧调试包不支持直接覆盖。
+When you click "Download and install update" (`下载并安装更新`), Windows and macOS verify the version-bound signature through Tauri Updater before replacing and restarting the app. Android opens the selected channel's APK URL so you can confirm the in-place upgrade in the system installer. Both channels share the same Android package ID (`io.github.chinrw.shuku`), fixed release certificate, and monotonic `versionCode`, so switching channels does not require uninstalling first. Older debug-signed APKs with a different certificate cannot be upgraded in place.
 
-Linux 官方 Release 仍然只提供服务端。自行分发的 AppImage 只有在所选渠道清单提供匹配架构的签名包时才能应用内更新；`.deb` 由包管理器更新。
+Official Linux Releases still ship the server only. Self-distributed AppImages can update in-app only when the selected channel manifest includes a matching signed package for that architecture; `.deb` installs update through the package manager.
 
-## 添加和切换服务器
+## Adding and switching servers
 
-第一次打开时是“添加服务器”页：
+First launch opens the "Add server" (`添加服务器`) form:
 
-1. 填浏览器里打开 Shuku 用的那个地址，例如 `http://192.168.1.10:3002` 或 Tailscale 的 `https://nas.example.ts.net`。不写协议时按 `http`。离开输入框后客户端会读服务器信息，显示版本、本数和要不要令牌。
-2. Android 17 及以上首次连接局域网书库时，请允许 Shuku 访问附近设备。授权后会重试刚才的地址；如果系统不再弹框，可在系统设置的 Shuku 应用权限里开启。能直接连通的公网服务器不需要这个授权。
-3. 服务器要求令牌时填上设备令牌。
-4. 名字默认取服务器在控制台设置的书库名，只在这台设备上用。
+1. Enter the address you use in a browser, such as `http://192.168.1.10:3002` or a Tailscale URL like `https://nas.example.ts.net`. Omitting the scheme defaults to `http`. Leaving the field probes `/api/info` and shows the server version, archive count, and whether a token is required.
+2. On Android 17 (`targetSdk 37`) and newer, allow nearby-device / local network access when connecting to a LAN library for the first time. Granting permission retries the address automatically; if the system stops prompting, turn it on in Android app permissions for Shuku. Directly reachable public servers do not require this permission.
+3. Enter the device token if the server requires one.
+4. The display name defaults to the library name configured in the server's console and is stored locally on this device only.
 
-保存后直接打开那个服务器的网页端。在书库页点左上角的书库名回到服务器列表，可以切换到别的服务器、添加新的，或者点“编辑”修改地址、令牌、名字和删除。切回一个服务器时回到上次离开时的页面。
+Saving opens that server's web UI directly. Click the library name at the top left of the library page to return to the server list, where you can switch servers, add another, or tap Edit (`编辑`) to change the address, token, or name, or remove the server. Switching back to a server resumes the page you left open.
 
-下次启动时，如果上次用的服务器在线，客户端直接打开它；不在线时停在服务器列表上，列表里显示每台服务器在不在线。
+On later launches, if the last used server is online, the client opens it automatically. If it is offline, the client stays on the server list and shows the online status of each server.
 
-令牌被吊销后，打开服务器时会停在网页端的登录页。在控制台新建一个令牌，回到列表里“编辑”这台服务器换上新令牌。
+If a device token is revoked, opening that server stops at the web `/login` page (which also provides a link back to the server list). Create a new token in the console, then edit that server entry to replace it.
 
-## Android 离线书架
+## Android offline shelf
 
-Android 客户端和服务器网页都更新后，打开一本书的详情或阅读器详情面板，点“保存到离线书架”，在客户端确认“下载到本机”。书库要求认证时，用的是这台服务器在客户端保存的设备令牌。CBZ、ZIP 和散图书都能下载；局域网 HTTP 不需要 Service Worker。下载期间保持页面打开，全部页面下载成功才会出现在本地书架。
+Once both the Android client and server web UI are up to date, open a book's library detail drawer, detail page (`/a/[id]`), or reader detail panel, tap `保存到离线书架`, and confirm `下载到本机` in the launcher. Protected libraries use the device token saved for that server in the launcher. CBZ, ZIP, and loose-image folder archives all download over plain LAN HTTP without needing a Service Worker. Keep the download screen open until every page finishes: leaving the download screen or backgrounding the app cancels an incomplete download (`onStop`), and a book appears on the offline shelf only after all pages succeed.
 
-断网重启 App 后，在服务器列表页点“打开离线书架”。阅读器直接打开本机的页面，记住本机最后读到的位置，不向服务器补传进度。可以切换从左到右或从右到左；手机竖屏时实际横向的图按半页看，转正后是竖页的图整张看。不同服务器的同号书分开保存；移除离线卷只清理本机副本，不动服务器归档。离线书架不自动更新卷内容，需要重下时先移除再下载。
+After restarting the app offline, tap `打开离线书架` in the launcher. The native reader loads local pages directly and remembers your local reading position and direction without syncing progress back to the server. You can switch between right-to-left and left-to-right; in portrait orientation, actual landscape spreads split into half pages while EXIF-rotated upright portrait pages stay whole. Books with the same archive ID from different servers are stored separately. Removing an offline volume deletes only the local files and local reading position, leaving the server archive untouched. Offline copies do not auto-update; remove and re-download to refresh one.
 
-离线阅读器按静态画页显示，动图不播放动画。JXL 和 AVIF 下载为服务器生成的 JPEG，以便旧版 Android 也能读；这份离线副本不等于原归档备份。
+The offline reader displays static images and does not play animations. JXL and AVIF pages are downloaded as server-generated JPEG so older Android versions can decode them, which means an offline copy is not a raw backup of the original archive.
 
-## 限制
+## Limitations
 
-- 桌面客户端仍使用服务器提供的书库和阅读器，没有 Android 的本地离线书架。
-- 在网页端用新窗口打开的链接（来源网址等）交给系统浏览器。
-- 还没有扫描控制台二维码添加服务器的功能。
-- Android 版在 CI 上构建，还没有在真机上完整测过。
+- Desktop clients use the server's web library and reader and do not have Android's local offline shelf.
+- Links that open in a new window (such as source URLs) are passed to the system browser on desktop (`on_new_window`, `http`/`https` only). Android does not support that callback, so those links open inside the current WebView and you return with the Back button.
+- Scanning a console QR code to add a server is not implemented yet.
+- Android builds are compiled and JVM unit-tested (`OfflineLibraryTest.kt`) in CI, while instrumented tests (`OfflinePageTest.kt`) do not run in CI and full real-device testing is still pending.
 
-## 开发和构建
+## Development and building
 
-客户端的代码在 `app/`：`app/ui` 是服务器列表页（不需要构建的 HTML、CSS 和 JavaScript），`app/src-tauri` 是 Tauri 2 的外壳，`app/src-tauri/gen/android` 是 Android 工程。外壳是独立的 Cargo workspace，服务端的 `cargo test` 和 clippy 不编译它。
+Client code lives under `app/`: `app/ui` is the launcher page (plain HTML, CSS, and JavaScript with no build step), `app/src-tauri` is the Tauri 2 shell (`app/src-tauri/Cargo.toml` is a standalone Cargo workspace, excluded from root `cargo test` and `clippy`), `app/src-tauri/gen/android` is the Android project, `app/release.py` checks release versions and generates update manifests, and `app/test/` holds Node and Python tests.
 
-在 Linux 上用 flake 里的 `app` 开发环境编译和运行桌面版：
+On Linux, use the `app` devShell from `flake.nix` to build, run, and test locally:
 
 ```bash
 cd app/src-tauri
 nix develop ../..#app -c cargo tauri dev
 nix develop ../..#app -c cargo clippy --all-targets -- -D warnings
-node --test '../test/*.test.js'
+nix develop ../..#app -c cargo test
+nix develop ../..#app -c node --test '../test/*.test.js'
+python3 -B ../test/release_manifest.py
 ```
 
-外壳的工作方式：
+When an Android SDK and JDK 17 are available (as in CI), run the Android JVM unit tests:
 
-- 窗口先打开 `app/ui/index.html`。服务器和令牌存在这个页面的 localStorage 里，服务器的页面是别的源，读不到它们。
-- 打开服务器时整个窗口跳到服务器的地址。有令牌时先到 `/login?next=<上次的路径>#token=<令牌>`，网页端的登录页从片段里取出令牌登录，片段不会发给服务器，也不进服务器日志。
-- 外壳在每个页面加载前放一个 `window.shukuApp = { home }`。网页端看到它，就把书库页左上角的书库名改成指向 `home?from=<当前地址>` 的链接，列表页用 `from` 记下每台服务器上次的页面（见 `web/src/lib/nativeApp.ts`）。
-- Android 的发布版允许明文 HTTP，局域网里的服务器用 http 直连。
+```bash
+cd app/src-tauri/gen/android
+./gradlew :app:testArm64DebugUnitTest
+```
 
-### CI 和发布
+How the shell works:
 
-Dependabot 每周分别检查客户端 Cargo 和 Android Gradle 依赖。依赖 PR 改到 `app/src-tauri/` 时，工作流会根据目标分支的版本号补升一次补丁版本，已经升过就不再改。补交后在新提交上重新运行 CI，仍检查版本递增和各平台构建。只有补丁更新会申请自动合并，其他更新需要人工合并。
+- The window opens `app/ui/index.html` first. Saved servers, device tokens, and the update channel preference are stored in that local origin's `localStorage`, which remote server origins cannot read.
+- Tauri 2 capabilities (`app/src-tauri/capabilities/{launcher,android-lan,android-offline}.json` and `app/src-tauri/build.rs`) scope every native IPC command (updates, Android LAN permission, Android offline shelf) to the local launcher origin on window `main`. Remote library pages cannot call native commands.
+- Opening a server navigates the window to that server's origin. If the server has a token, navigation goes to `/login?next=<last-path>#token=<token>&_shuku_server=<id>` so the token stays in the URL fragment, never reaches the server, and stays out of server logs; `/login` accepts `#token=` only when `window.shukuApp` is present. Opening any server appends `_shuku_server=<id>` to the fragment to keep same-origin server profiles isolated, and Android also adds `_shuku_open=<timestamp>` to the query string to bypass stale cached entry HTML from older servers (stripped on return).
+- Before every page loads, the initialization script (`app/src-tauri/src/lib.rs`) extracts `_shuku_server` (falling back to `history.state.__shukuServer` and `sessionStorage['shuku.serverId']`), wraps `history.pushState` and `history.replaceState` to preserve it across SPA navigation, appends `?server=<id>` to `home`, and defines `window.shukuApp = Object.freeze({ home, android, offline })`. The web UI (`web/src/lib/nativeApp.ts`, see [web.md](web.md)) uses this to turn the top-left library name into a `home?server=<id>&from=<current-url>` link, render the server-list link and accept `#token=` on `/login`, and show Android `保存到离线书架` links (`offlineBookHref`) when `android && offline` are true.
+- Both Android release builds (`AndroidManifest.xml`, `build.gradle.kts`) and macOS builds (`app/src-tauri/Info.plist` with `NSAllowsArbitraryLoads: true`) allow cleartext HTTP so LAN servers (including non-IP, non-`.local` hostnames such as `nas.lan`) connect directly.
 
-`.github/workflows/clients.yml` 在 `app/` 或客户端工作流有变化时检查 Linux 桌面端能编译和链接，为 Windows、macOS 和 Android 构建安装包。PR 检查调用同一工作流，不传发布签名密钥。推到 main 后也会构建，产物在那次运行的 Artifacts 里，保留 14 天。main 上成功的推送构建和手动运行的 Clients 还会把同一批安装包与该提交的 Linux 服务端一起发布到 Nightly，不需要等到晚上或重新编译。推送正式版 `v*` 标签时 `release.yml` 带着下载标签调用它，把安装包和 `SHA256SUMS` 附加到 Release 上。
+### CI and releases
 
-发布新版客户端时，只需在 `app/src-tauri/tauri.conf.json` 把 `version` 升为下一个三段版本，例如 `0.1.3`。Stable 和 Nightly 发布同一版本时使用相同的构建号。Android 的 versionName 显示三段版本，versionCode 和 macOS 发布包的 CFBundleVersion 按 `主版本 × 1,000,000 + 次版本 × 1,000 + 补丁版本 + 1` 生成。其中次版本与补丁版本各占三位。偏移量 1 让 `0.1.3` 对应 1004，可以覆盖原先构建号为 1003 的版本。
+Dependabot checks client Cargo and Android Gradle dependencies weekly (`.github/workflows/dependabot.yml`). When a dependency PR touches `app/src-tauri/`, the workflow bumps the patch version once against the target branch if it has not already been bumped, then re-runs CI on the new commit to verify version progression and platform builds. Only semver patch updates enable auto-merge; minor and major updates merge manually.
 
-两个渠道各随 Release 附带 `client-update.json`。Stable 使用最新正式 Release 的附件，Nightly 使用 `nightly` 的固定下载地址。为兼容旧版更新器，清单及桌面更新签名使用自动生成的完整版本（例如 `0.1.3+1004`）。清单还列出构建号、渠道、APK 地址及各桌面架构的签名和更新包地址。macOS 用户首次手动安装用 DMG，应用内更新用签名的 `.app.tar.gz`。
+`.github/workflows/clients.yml` runs whenever `app/**` or `.github/workflows/clients.yml` changes. It checks that the Linux desktop app compiles and links (`--no-bundle`) and builds installers for Windows, macOS, and Android. PR checks call the same workflow without release signing secrets. Pushes to `main` keep artifacts for 14 days, and successful `main` push builds or manual `Clients` runs trigger `nightly.yml` to publish those installers alongside that commit's Linux server archive to the `nightly` release without rebuilding. Pushing a formal `vX.Y.Z` tag runs `release.yml`, which calls `clients.yml` with the tag and attaches the installers and `SHA256SUMS` to the release.
 
-发布 Android 客户端时必须沿用仓库已有的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`。CI 用 `apksigner` 校验证书，用 `aapt` 校验包名和版本后才发布。无发布凭据的 PR 只验证构建，不发布调试签名 APK。
+Any PR or push that modifies `app/ui` or `app/src-tauri` (including manual PRs) must bump `version` in `app/src-tauri/tauri.conf.json` to the next three-part version (for example, `0.1.6`); `app/release.py --base` fails CI if the version was not increased. Stable and Nightly use the same build number for a given version. Android's `versionName` displays the three-part version, while Android `versionCode` and macOS `CFBundleVersion` are computed as `major * 1,000,000 + minor * 1,000 + patch + 1` (three digits each for minor and patch). The `+ 1` offset makes `0.1.3` map to `1004` so it upgrades an earlier build `1003`.
 
-桌面两个渠道共用一把 **Tauri updater 签名密钥**，不使用 Android keystore。CI 从仓库变量 `TAURI_UPDATER_PUBLIC_KEY` 读取 Tauri 生成的 `.pub` 文件内容，构建时内置到 `plugins.updater.pubkey`，不是安装时从远端取公钥；私钥和密码分别存在仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，另行离线备份。不要为新版本重新生成密钥，否则已安装的客户端无法验签。这个签名不代替 Apple 公证或 Windows Authenticode。
+Both channels publish `client-update.json` alongside their release assets: Stable uses the latest formal release, and Nightly uses the fixed `nightly` URL. For compatibility with older updaters, the manifest `version` and desktop update signatures use the generated `X.Y.Z+build` string (for example, `0.1.6+1007`). The manifest lists the build number, channel, Android APK URL, and per-architecture desktop updater URLs and signatures. First-time macOS installs use the `.dmg`; in-app updates use the signed `.app.tar.gz`.
 
-在持有现有桌面密钥的机器上配置一次即可。以下两条命令从文件读取，不需要把密钥粘贴到命令行或聊天中：
+Android releases must keep using the repository's existing `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. Before publishing, CI checks the signing certificate SHA-256 digest with `apksigner` and validates `application-id`, `version-code`, `version-name`, and the `android.permission.ACCESS_LOCAL_NETWORK` permission with `apkanalyzer`. PRs without release secrets only validate the build and never publish debug-signed APKs.
+
+Both desktop channels share one Tauri updater signing key (separate from the Android keystore). CI reads the Tauri `.pub` file contents from repository variable `TAURI_UPDATER_PUBLIC_KEY` and embeds it into `plugins.updater.pubkey` at build time rather than fetching a public key at install time. The private key and password live in repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` and should be backed up offline. Do not regenerate this key for a new release, or installed clients will fail signature verification. This signature does not replace Apple notarization or Windows Authenticode.
+
+Configure the desktop updater key once from a machine that holds the existing keypair (reading from files rather than pasting secrets into the shell):
 
 ```sh
 updater_key='/path/to/shuku-updater.key'
@@ -104,4 +118,4 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY --repo chinrw/shuku < "$updater_key"
 gh variable set TAURI_UPDATER_PUBLIC_KEY --repo chinrw/shuku < "$updater_key.pub"
 ```
 
-如果私钥有密码，用 `gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --repo chinrw/shuku` 在隐藏提示中输入密码。CI 发布清单前会用同一公钥校验每个桌面更新包。没有密钥的提交检查不发布。
+If the private key has a passphrase, run `gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --repo chinrw/shuku` and enter it at the hidden prompt. Before publishing `client-update.json`, CI verifies every desktop update payload against the embedded public key using `minisign`. Commits without signing secrets run checks only and do not publish.
