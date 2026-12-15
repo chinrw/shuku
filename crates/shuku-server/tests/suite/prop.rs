@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared property-test RNG helpers may not all be used"
+)]
 
 /// 零依赖确定性伪随机生成器（SplitMix64）与轻量性质测试驱动。
 #[derive(Clone, Debug)]
