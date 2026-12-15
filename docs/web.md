@@ -1,41 +1,82 @@
-# 网页端交互约定
+# Web UI conventions
 
-桌面、手机浏览器和 Tauri 外壳用的是同一份网页。改动某种输入方式或布局时，需要保留其他设备的操作路径；Tauri 外壳与网页的约定见[客户端文档](clients.md)。
+Desktop browsers, mobile browsers, and the desktop/Android Tauri shells all run the same SvelteKit single-page app (`ssr = false`, built with `@sveltejs/adapter-static` and `index.html` fallback; `web/vite.config.ts` proxies `/api` to `http://localhost:3002` during development). When changing an input method or layout, keep the interaction paths for other devices intact. See [clients.md](clients.md) for the Tauri shell contract.
 
-## 书库与阅读状态
+The web UI is currently hardcoded in Simplified Chinese (`<html lang="zh-CN">`), with no i18n framework or locale switcher. Tag table headers capitalize raw English namespace names (such as `Date Added` and `Artist`).
 
-- 书库卡片和最近阅读用相同的入口约定：单本点封面接着读、点标题打开详情抽屉；打开系列合并时，最近阅读同样按作品合并为一张卡，主标题只显示作品名、点标题进入系列页，点封面沿用系列续读规则（未读完回原话原页，读完且停在末页时接着下一本，读完最后一本留在末本）。切换“系列已合并，展开全部 / 按系列合并”时书库与最近阅读同步切换。系列角标、系列页计数及阅读器翻篇提示按 `series.unit` 区分“卷”“话”与中性“本”，阅读器详情面板统一用“查看目录”进入系列页。书库网格卡片封面下方显示两行标签，鼠标悬停弹出完整标签浮层；点按标签行在宽屏弹出定位浮层，在窄屏从底部滑出标签面板。抽屉、底部标签面板、阅读器详情面板和阅读设置用浅层路由加入历史记录，返回手势先关面板，不离开书库或阅读器。
-- 书库在电脑上占窗口宽度的 90%，居中、不设最大宽度；网格卡片最小 200px。列表在桌面排成表格，手机上同一条记录排成三行。上下都有页码；每页 50、100 或 200 本，默认 100，更改后回到第一页。排序和每页本数记在设备上，但链接要带排序，只有地址里没有时才用设备偏好。
-- 筛选行显示新书、用户分类和收藏的标签，不用全库热门标签替代。收藏标签跨设备共享，多选时精确匹配并取交集。静态分类 Favorites 或“收藏”用书签按钮快捷切换；LRR 的 DuplicateArchives 放在控制台问题页。旧链接里的阅读状态筛选仍然有效。
-- 手机上分类和收藏标签较多时，“全部筛选”可以展开其余选项。选中的条件和最多两个置顶分类不用展开就能点；桌面仍显示全部。
-- 搜索后点“存为书架”，书架会按搜索框里已提交的表达式自动收录匹配的书。当前分类、点选的标签、阅读状态开关和排序不随表达式一起保存。书架保存在服务端，换设备也能打开。
-- “新书”指带新书标记且还没有进度。开始阅读只写进度，不清标记，以免触发全库快照重建。“读完”表示曾到达最后一页，重读前页不清除。手动标记时保留已有页码；没有进度才记为最后一页。单本和批量都能取消标记。单本标记用写入返回的完整进度同步卡片、抽屉和系列续读入口。
-- 可见的书库页从当前列表的版本等待阅读进度变化，其他设备或标签页翻页也会更新。通常只改对应卡片的进度；榜单换序、计数变化、筛选结果可能变化或漏过多个版本时才重取列表。25 秒没变化只续订，不重取列表。隐藏、断网或离开书库时取消等待，回到前台或恢复联网后补齐。阅读器不跟着其他设备自动跳页。
+## Routes and navigation
 
-## 阅读器
+- `/` is the main library (grid and list views, search, facets, Recent Reads, batch bar, detail drawer, and tag popover/sheet).
+- `/s/[id]` is the series page. It lists volumes or chapters in order, counts completed entries by the `finished` flag rather than page index, and computes the resume target with `nextVolume()` (`web/src/lib/series.ts`).
+- `/a/[id]` is the full archive detail page. It shows duplicate file paths (`book.files`), inline metadata editing (`ArchiveEditor.svelte`, sending diff-only `PATCH` requests; `?edit` opens it directly), manual metadata lookup (`MetadataFetcher.svelte` for filename, ComicInfo, E-Hentai, Bangumi, and AniList, with an optional direct URL override), file deletion (`DeleteBook.svelte`, with checkbox confirmation, read-only `deletable` handling, multi-file path selection, and missing-record removal), page thumbnails, and related/similar rows (`RelatedRow.svelte`).
+- `/a/[id]/read` is the reader. It supports `?page=`, `?half=2`, and `?panel=detail`.
+- `/login` handles device-token login. `safeNext()` (`web/src/lib/url.ts`) restricts post-login redirects to same-origin paths. Native `#token=` handoff is accepted only when `window.shukuApp` is present, and the fragment is stripped immediately via `replaceState`.
+- `/admin/*` holds the six console sections: Overview (`/admin`), Tasks (`/admin/tasks`, including scan, hashing, E-Hentai/Bangumi/AniList metadata queues, snapshot rebuild, and cache clearing), Issues (`/admin/issues`), Tags (`/admin/tags`), Logs (`/admin/logs`), and Settings (`/admin/settings`, split into five hash-routed tabs: `#scan`, `#metadata`, `#display`, `#access`, `#about`).
+- The library detail drawer, narrow-screen bottom tag sheet, reader detail panel, and reader settings panel push shallow history entries (`PageState` in `web/src/app.d.ts`) so a back gesture or browser Back closes the panel instead of leaving the library or reader.
 
-- 从书库、详情和系列点封面续读时，在打开阅读器时取服务端进度，而不是用鼠标悬停预加载的旧页码。翻页停顿一秒后上报，离开阅读器立即发送，不等回执再返回书库。同一标签页立刻重开同一本时，若在途上报比查询结果新，先按它定位，不重复上报。明确点“从头”或指定页码的链接始终优先。
-- 竖屏翻页时，横向跨页图默认从中线分开，依阅读方向先右后左或先左后右。横竖以浏览器实际显示的图片为准：横着存放但显示时转正的竖页不会拆开，旧书不需要重扫。阅读设置里的“竖屏拆跨页”可以关闭；横屏和滚动模式显示整图。页码和跨设备进度仍按原图计算。
+## Library and reading state
 
-- 整页模式会把小图放大到占满可用空间。适应宽度时，滚轮、空格或 PageDown 先滚完当前屏再翻页。一次滚轮动作最多翻一页，包括触控板惯性；可在阅读设置关闭滚轮翻页。手机和平板的单指滑动可翻页，两指缩放或已放大时不翻。
-- 桌面整页模式支持 Ctrl 加滚轮或键盘缩放，最高 8 倍。放大后可以平移，点两侧不翻页，翻页后复位。旋转时工具栏随页面一起转。全屏时收起工具栏、背景全黑；不支持网页全屏的 iPhone Safari 只收起工具栏。
-- 电脑默认取原图，避免整页缩小后再放大时模糊。触屏设备按显示宽度和像素比取 1440 或 2160 档，放大该页后换原图，也可设为总用原图。大图解码前用缩略图垫底，放大换原图时保留已显示的缩小图。
-- 翻页模式等当前屏加载完，依次预取下一屏、下两屏和上一屏，翻走时取消。下一屏下载后顺便解码，不阻塞下一张下载；超过 1200 万像素的原图不预解码。
-- 条漫按页面高宽比的中位数判断（至少 2），可在控制台关闭自动判断，或在阅读器按本覆盖。条漫连续纵向滚动，横屏默认居中、宽 800px，可调到 480–1200px，竖屏占满宽度。空格或 PageDown 滚一屏并留少量重叠，工具栏箭头按图片跳转。初次定位与显式跳页产生的滚动事件不再按屏幕中线改写进度；用户实际滚动后才按中线判断当前页。
-- 详情面板的操作和推荐固定，只有页面缩略图区域单独滚动，打开时定位到当前页。窄于 600px 时分成“页面、信息、相似”三页，“页面”页上方保留首末页跳转。桌面和触屏工具栏都保留首末页按钮（窄屏时单页翻页箭头让位），方向与面板一致。
+- Standalone books use the same entry rule in the main library and Recent Reads: click or tap the cover to resume reading, and click or tap the title to open the detail drawer.
+- When series grouping is enabled (`groupSeries: true` by default), grouped series cards behave differently in the two areas: in the main library grid and list, both cover and title open the series page (`/s/{id}`); in Recent Reads (`web/src/lib/RecentRow.svelte`), the main title shows only the series name and opens `/s/{id}`, while the cover resumes directly under the series rule (stay on the latest entry if unfinished or re-reading an earlier page, advance to the next entry when finished at its last page, or stay on the last entry if the series is complete).
+- Switching `系列已合并，展开全部` / `按系列合并` toggles the main library and Recent Reads together. Series badges, series counts, and reader end-of-entry prompts follow `series.unit` (`volume` -> `卷`, `chapter` -> `话`, otherwise neutral `本`). The reader detail panel always links to `/s/{id}` as `查看目录`.
+- On desktop (`>= 1024px`), the library is centered at 90% of the window width with no fixed maximum width, and grid cards are at least `200px` wide (`155px` below `1024px`). List view renders as a table at `>= 900px` and stacks each entry into three rows on narrower screens.
+- Grid cards show two lines of tags below the cover. Hovering with a mouse opens the full tag popover; clicking or tapping the tag line opens an anchored popover on wide screens (`>= 600px`) and a bottom tag sheet on narrow screens (`< 600px`).
+- Pagers appear above and below the list. Page size can be 50, 100, or 200 (default 100); changing it resets to page 1. Sort field, sort direction, and page size are saved on the device, while URLs always include `sort` so shared links keep their order and device preferences apply only when `sort` is omitted.
+- The search bar debounces tag autocomplete by `120ms` (`suggestTags`) and falls back to matching after the last space so space-separated LRR queries convert into comma-separated terms (`web/src/lib/query.ts`). The toolbar also provides Random (`随机一本`, `/api/random`), batch mode, and the grid/list toggle.
+- The facet row shows New (`新书`), user categories, and saved tags instead of global top tags. Saved tags are shared across devices, and selecting multiple saved tags matches their exact intersection. Inline facet editing (`编辑`) deletes categories and pins or unpins tags with autocomplete. The `隐藏读完的` device toggle adds the `unfinished` filter. Static categories named `Favorites` or `收藏` get a quick bookmark toggle; LRR's `DuplicateArchives` category stays out of library facets and appears under `/admin/issues`. Legacy URL filters (`f=unread|reading|finished|untagged`) still work and display a dismissible chip.
+- On phones (`<= 599px`), when categories plus saved tags exceed three items, `全部筛选` collapses the rest while keeping active selections and up to two pinned categories immediately clickable. Desktop always shows all facets.
+- After submitting a search, `存为书架` (`web/src/lib/SaveSearch.svelte`) saves the submitted query expression on the server as a dynamic shelf (optionally pinned). Active category, selected facet tags, reading-state switches, and sort order are not saved with the expression.
+- Entering batch mode (`web/src/lib/BatchBar.svelte`) temporarily ungroups the main library list (`ungroupForBatch`, while Recent Reads keeps the user's grouping preference) so users can pick individual books or all matching search results to add/remove tags, add/remove static categories, or mark/unmark finished. Tag edits wait roughly 10 seconds for the search index rebuild (`SNAPSHOT_DELAY = 11_000`), while finished-state and category edits take effect immediately on reload.
+- "New" means `is_new` is set and the book has no progress yet. Starting to read writes progress without clearing `is_new`, avoiding a full snapshot rebuild. "Finished" means the reader reached the last page at least once and stays set when re-reading earlier pages. Manual marking keeps any existing page number and only defaults to the last page when no progress exists. Both single-book and batch operations can clear the finished flag. Single-book marking applies the full `Progress` returned by the server (`web/src/lib/finished.svelte.ts`) across cards, the drawer, and series resume links.
+- Navigating within `/` reuses an in-memory shell cache (`web/src/lib/libraryCache.ts`, 30-second TTL) guarded by load generations (`beginLibraryLoad`, `advanceLibraryRevision`) so stale cross-route or post-logout loads cannot overwrite current state. Concurrent category-membership changes coalesce count refreshes into a single in-flight `GET /api/categories` (`web/src/lib/categoryActions.ts`).
+- Visible library pages subscribe to `/api/reading/changes?since=<reading_revision>` (`web/src/lib/readingChanges.ts`) so page turns on other devices or tabs appear live. Single-book patches update matching cards in place; rank shifts, count changes, filter-membership changes, or skipped revisions trigger a list reload. A 25-second idle timeout (`204`) re-subscribes without reloading. Subscriptions cancel when the tab is hidden, offline, or leaves `/`, and catch up when returning to the foreground or reconnecting. The reader never jumps pages in response to remote updates.
 
-## 设置、主题与离线缓存
+## Reader
 
-- 新增控制台设置时，复用 `web/src/routes/admin/settings/` 的 `Setting`、`Check` 和 `CardHead`。说明放进 `help`，按需在该行展开。设备偏好留在浏览器，共用的书库设置写服务端。
-- 配色集中在 `web/src/lib/themes.ts`。组件用主题变量，填色按钮的文字用 `--on-accent`；启动时先套用保存的主题，避免首屏闪色。动画仅限面板滑入和相邻两屏翻页，统一走 `motion.ts` 并尊重减少动态效果设置。跳页、条漫和连续滚动不用翻页动画。
-- 局域网 HTTP 没有 Service Worker，图片必须能单靠 HTTP 缓存正确复用。HTTPS 下新增接口时，在 `web/src/service-worker/routes.ts` 决定是否离线缓存。控制台、登录、下载、MCP 和写接口不缓存；退出登录或收到 401 时清理接口和图片缓存。缓存策略和离线时的限制见[装到主屏幕和离线阅读](server.md#装到主屏幕和离线阅读)。
+- Resume links from the library, detail drawer/page, related rows, and series page disable hover preloading (`data-sveltekit-preload-data="off"`) so opening the reader fetches live server progress instead of a stale preloaded page. Explicit `从头` (`?page=0`) or page-number links always take precedence.
+- `ProgressReporter` (`web/src/lib/progress.ts`) debounces page turns for 1 second, keeps `last_page_time` across coalesced turns, and flushes immediately with `keepalive: true` on `beforeNavigate`, `visibilitychange` (hidden), and unmount without waiting for the response before returning to the library. If the same tab immediately reopens the same book while an earlier `PUT` is still in flight, `resumePage()` positions the reader from the newer in-flight report without sending a duplicate request.
+- Landscape two-page mode (`prefs.spread`, `web/src/lib/spreads.ts`) pairs adjacent portrait pages while keeping page 0 (the cover) and wide spreads (`width > height`) on their own screen.
+- In portrait paged mode, wide spreads split down the center by default, ordered right-to-left or left-to-right to match reading direction. Orientation is judged from the image as rendered by the browser (`naturalWidth` and `naturalHeight`), so portrait pages stored sideways with EXIF rotation stay whole and old archives do not need rescanning. Users can turn off `竖屏拆跨页` in reader settings; landscape and scroll modes always show full images. Page numbers and cross-device progress remain indexed by original page.
+- Fit-screen scales small images up to fill available space. In fit-width mode, wheel scrolling, Space, and PageDown scroll to the end of the current spread before turning. `WheelTurner` (`web/src/lib/wheelTurn.ts`) turns at most one page per continuous scroll gesture (including trackpad inertia) and can be turned off in reader settings. On phones and tablets, single-finger horizontal swipes turn pages unless pinching or zoomed in.
+- Desktop zoom (`Ctrl`+wheel or `+`/`=`/`-`/`0`) is enabled only on non-touch devices in paged fit-screen mode (`!touchDevice && mode === 'paged' && !fitWidth`), up to 8x (`web/src/lib/zoom.ts`). While zoomed, drag, wheel, or Up/Down arrows pan, side clicks do not turn pages, and turning pages or resizing resets zoom.
+- The 90° rotation button appears only on touch devices (`pointer: coarse`) in paged mode (or while already rotated), and rotates the entire reader including its toolbar and panels. Fullscreen hides the toolbar over a black background and toggles a bottom scrubber bar on center tap; on iPhone Safari without Fullscreen API support, it hides only the toolbar.
+- Desktop defaults to original images so zooming a fit-screen page stays sharp. Touch devices request `1440` or `2160` server-scaled JPEG variants based on display width and device pixel ratio, upgrading a page to the original when zoomed (or always using originals in settings). Thumbnails sit behind the image until decoded, and upgrading to the original keeps the scaled image visible underneath. If the browser cannot decode the original (such as JXL or AVIF on older browsers), `fallback()` tries server JPEG tiers (`2160`, `1440`, `1080`, `720`).
+- In paged mode, once the current spread finishes loading, the reader prefetches surrounding spreads and cancels pending requests on turn. At original quality it prefetches `+1`, `+2`, and `-1` sequentially with one worker; in touch variant mode (`variants`) it prefetches `+1`, `+2`, `+3`, and `-1`, and runs two concurrent workers when every queued image is a scaled variant. The next spread (`+1`) runs `image.decode()` asynchronously without blocking later downloads, skipping pre-decode whenever the downloaded image has `naturalWidth * naturalHeight > 12_000_000` (covering originals, tall scaled strips, and pass-through animations).
+- Webtoon detection checks whether the median page height-to-width ratio is at least 2 (`crates/shuku-server/src/webtoon.rs`). Automatic detection can be disabled in console settings or overridden per book in reader settings. Webtoons use continuous vertical scrolling, centered at `800px` in landscape (adjustable from `480px` to `1200px` in `40px` steps) and full width in portrait; non-webtoon continuous scroll caps column width at `960px`. Both scroll modes virtualize `<img>` mounting around the viewport (`SCROLL_BUFFER = 4` plus a `150%` `IntersectionObserver` margin, `web/src/lib/scroll.ts`). Space and PageDown scroll 90% of a viewport height (leaving 10% overlap), and toolbar arrows jump by image. Initial positioning and explicit page jumps do not trigger middle-line progress updates (`ScrollPosition`); progress updates only after actual user scrolling.
+- Reaching the end of a series entry displays a prompt to open the next entry (`下一卷`, `下一话`, or `下一本`).
+- In the reader detail panel, actions and recommendations stay fixed while only the page thumbnail grid scrolls, centering on the current page when opened. At reader container widths `<= 599px` (`@container reader`), the panel splits into three tabs (`页面`, `信息`, `相似`) with first/last page buttons above the `页面` tab (rotating a phone 90° widens the container past `600px` and restores the combined view). Both desktop and touch toolbars keep first/last page buttons oriented to match reading direction; at container widths `<= 520px`, single-step arrows hide, and at `<= 365px`, the title hides.
+- On Android clients where `window.shukuApp.offline` is true, the library drawer, `/a/[id]`, and reader detail panel expose a `保存到离线书架` link (`offlineBookHref` in `web/src/lib/nativeApp.ts`).
 
-### 浏览器回归
+## Settings, themes, and offline cache
 
-在 Linux x86_64 上运行 `nix build .#checks.x86_64-linux.reading --no-link -L`。CI 复用一次打包服务和一次 Chromium 启动，在临时书库中检查：
+- When adding console settings, reuse `Setting`, `Check`, and `CardHead` in `web/src/routes/admin/settings/`. Put explanations in `help` so they expand inline on demand via `Help.svelte`. Device preferences stay in `localStorage` (`web/src/lib/settings.svelte.ts`); shared library settings are stored on the server.
+- All color palettes live in `web/src/lib/themes.ts` (11 built-in themes, with `system` mode pairing separate dark and light selections). Components use CSS theme variables and `--on-accent` for text on accent-filled buttons. An inline script in `web/src/app.html` applies the saved theme before hydration to avoid a first-paint flash.
+- Animations are limited to panel slides, backdrop scrim fades, and adjacent-spread page turns, all handled in `web/src/lib/motion.ts`. The `滑动动画` setting offers `跟随系统` (honors `prefers-reduced-motion: reduce`), `开` (always animate), and `关` (disable). Page jumps, webtoons, and continuous scroll never play turn animations.
+- LAN HTTP has no Service Worker, so images must reuse HTTP caching on their own. Under HTTPS (and `localhost`, outside dev mode), `web/src/routes/+layout.svelte` registers `/service-worker.js` and runs `warmUp()` (`web/src/lib/warmup.ts`) on initial `controllerchange` to re-fetch GET API calls that ran before Service Worker takeover without calling `refreshAll()`.
+- Decide offline caching behavior for new endpoints in `web/src/service-worker/routes.ts`. Only eight read endpoints (`/api/search`, `/api/recent`, `/api/categories`, `/api/saved-tags`, `/api/series/:id`, `/api/archives/:id`, `/api/archives/:id/pages`, `/api/archives/:id/similar`) plus `?v=`-versioned page images and thumbnails are cached. Console routes, `/api/auth*`, `/api/info`, `/api/tags`, `/api/reading/changes`, downloads, `/mcp`, and other write endpoints are never cached.
+- `PUT /api/archives/:id/progress` and `PUT /api/archives/:id/finished` are intercepted by the Service Worker (`progress` route): they remain network-only, and on `200 OK` merge the server-confirmed progress back into cached `/api/archives/:id` detail JSON by `client_time` (serializing `PUT /finished` per archive).
+- `BoundedCache` (`web/src/service-worker/bounded.ts`) stores entry sizes on cache keys via the internal `x-shuku-cache-bytes` header, rejects `Vary: *` and entries larger than 25% of cache budget, evicts only what is needed before `cache.put` (with bounded quota retries), and defers FIFO trimming to 90% until after the write succeeds.
+- On logout or `401`, offline API and image caches (`pages-v1`, `thumbnails-v1`, `api-v1`) must be cleared. Whenever an active Service Worker exists (including after Shift-Reload when `navigator.serviceWorker.controller` is `null` but `registration.active` is present), page code (`web/src/lib/auth.ts`) notifies the worker over `MessageChannel` with `'forget'` and never calls `caches.delete` directly, so it cannot desynchronize `BoundedCache`'s in-memory index across tabs. The Service Worker persists a `shuku-purge-pending` marker cache so an interrupted purge blocks stale cache reads and retries on restart. Offline fallback API responses carry `x-shuku-offline: 1` so `web/src/lib/api.ts` skips category reconciliation against stale cached details.
+- See [Home screen and offline reading](server.md#home-screen-and-offline-reading) for PWA installation, cache size caps, and offline limits.
 
-- 打开条漫不写进度，滚动后立即返回书库，其他上下文能同步；连续翻页不重取搜索、最近阅读和分类。页面立即消费响应后，仍能断网读回缓存。
-- 触摸搜索建议时，松手产生的点击不能落到下层控件。普通卡片与最近阅读的标题打开同一本书，关闭抽屉后焦点回到原入口。
-- 在 320、390、430 像素宽度下搭配明暗配色和普通、放大字号，检查长书名、搜索、筛选、排序及阅读器首末页等控件。用实际边界与中心点命中判断遮挡和裁切，不逐像素比较截图。
-- 只让删除丢失记录后的第一次列表请求失败。界面应明确区分删除成功和刷新失败，手动重试不再提交删除。
-- 手机分话系列回归：验证分话（`11 话`、`共 11 话，读完 3 话`）、无明确单位目录（`本`）与真卷（`卷`）显示；验证最近阅读按作品合并、标题进系列页、封面按系列续读规则续读到第 04 话与原页、跨话实时同步、阅读器“查看目录 / 下一话”，以及分组开关切换。
+## Verification
+
+In `web/`, run the TypeScript and unit checks in the Nix flake shell:
+
+```sh
+nix develop -c pnpm check
+nix develop -c pnpm test
+nix develop -c pnpm build
+```
+
+`pnpm check` runs `svelte-kit sync`, `svelte-check` (using TypeScript 7.1 RC and `@sveltejs/ts-content-mapper`), and `tsc --noEmit -p src/service-worker`. `pnpm test` runs Vitest (`src/**/*.test.ts`).
+
+### Browser regression tests
+
+On Linux `x86_64`, run `nix build .#checks.x86_64-linux.reading --no-link -L`. CI reuses one packaged server and one headless Chromium launch against temporary libraries (`nix/reading.mjs`, `nix/layout.mjs`, `nix/interactions.mjs`) to verify:
+
+- Opening a webtoon writes no progress; scrolling and returning to the library syncs other browser contexts immediately; continuous page turns do not refetch search, recent reads, or categories; responses consumed immediately remain readable offline from Service Worker cache.
+- Tapping touch search suggestions does not let the release click fall through to controls underneath. Standard cards and Recent Reads titles open the same book, and closing the drawer restores focus to the originating entry.
+- At 320, 390, and 430 px widths across light/dark themes and normal/enlarged font sizes, long titles, search, facets, sorting, and reader first/last page controls are checked for clipping and overlap using bounding boxes and center hit-testing rather than pixel diffs.
+- When only the first list reload after deleting a missing record fails, the UI distinguishes deletion success from refresh failure, and manual retry does not re-submit the delete request.
+- Mobile chapter-based series regression checks chapter badges (`11 话`, `共 11 话，读完 3 话`), neutral directories (`本`), and volume units (`卷`); grouped Recent Reads (title to series page, cover resuming chapter 04 at its saved page), cross-chapter live sync, reader `查看目录` / `下一话`, and the grouping switch.
