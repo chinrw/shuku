@@ -2,23 +2,32 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Shuku is a self-hosted library for manga and doujinshi. Point it at your collection, search by title or tag, and read in your browser. Shuku remembers your page when you switch devices. It is designed for personal collections with hundreds of thousands of volumes.
+Shuku is a self-hosted manga and doujinshi library. Point it at your collection, search by title or tag, read in a browser or client app, and keep your page in sync across devices. It is built for personal libraries with hundreds of thousands of volumes. Serialized manga and doujinshi can live in one library, or you can run separate instances with their own metadata sources and series grouping rules.
+
+The web interface and client apps are currently in Simplified Chinese only.
 
 ## Getting started
 
-Run Shuku on Linux using the [nightly x86_64 server bundle](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz) (static binary and web interface), build it from source with Nix, or use the [NixOS module](docs/nixos.md). The module includes the web interface and runs a separate service for each entry in `services.shuku.instances`.
+Run Shuku on Linux from a prebuilt package, build it from source with Nix (`x86_64-linux` and `aarch64-linux`), or deploy it with the [NixOS module](docs/nixos.md). Stable builds are published on [GitHub Releases](https://github.com/chinrw/shuku/releases) and development builds under [nightly releases](https://github.com/chinrw/shuku/releases/tag/nightly), both with a `SHA256SUMS` file:
 
-Keep your comics and Shuku's data in separate directories. The **content directory** holds ZIP and CBZ archives or folders of images. You can mount it read-only: Shuku only deletes an original file if you explicitly choose to delete it along with its library entry. The **data directory** holds the database and image cache.
+- Server (Linux x86_64 static binaries and web interface): [nightly tarball](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)
+- Clients: [Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows installer](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS universal DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)
+- Releases do not include a Linux desktop installer. On Linux, open Shuku in a browser or build the desktop client from source with `nix develop .#app`.
 
-To run from a source checkout, build the web interface first:
+Keep your comics and Shuku's own data in separate directories. The content directory holds ZIP and CBZ archives or folders of images, and can be mounted read-only: Shuku only deletes an original file when you explicitly choose to delete it along with its entry. The data directory holds the SQLite database and image cache.
+
+With Nix, you can build the server binaries and web interface together in one step:
+
+```bash
+nix build .#default
+./result/bin/shuku --content-dir /path/to/comics --data-dir /path/to/shuku-data
+```
+
+To run directly from a source checkout, build the web interface first, then run the server. Running `scan` beforehand is optional; starting the server also runs a background scan automatically:
 
 ```bash
 (cd web && nix develop -c pnpm install && nix develop -c pnpm build)
-```
 
-Then scan your collection and start the server:
-
-```bash
 nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 
@@ -26,35 +35,43 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Open [localhost:3002](http://localhost:3002) on the server machine. By default, Shuku listens on `0.0.0.0:3002` and serves the web interface from `web/build`. The [server guide](docs/server.md) (in Chinese) covers release binaries, command-line options, scan rules, device tokens for the web interface and API, and HTTPS setup. See the [HTTP API reference](docs/api.md) for endpoints.
+Open [http://localhost:3002](http://localhost:3002) on the server machine. By default, Shuku listens on `0.0.0.0:3002` and serves the web interface from `web/build` (the Nix package bundles the web interface automatically). On NixOS, `services.shuku.instances.<name>` runs a separate systemd service for each library; see the [NixOS module guide](docs/nixos.md).
 
 ## Finding and reading books
 
-- Combine title and tag searches with page-count and reading-status filters. In a library of 300,000 books, Shuku typically returns the first page of results in a few milliseconds.
-- Organize books into categories. Dynamic categories imported from LANraragi show books that match their saved query.
-- Read on a phone, tablet, or computer. Scroll vertically or read page by page, from right to left or left to right. In landscape, you can view two pages side by side.
-- Pick up where you left off on another device. An older reading position synced from an offline device won't overwrite a newer one.
-- The desktop (Linux, Windows, macOS) and Android clients let you save and switch between servers. On Android, download a volume to keep reading offline, even after restarting the app. See the [client guide](docs/clients.md).
+- Combine title and tag searches with page-count, reading-status, and saved-tag filters, and browse similar books ranked by shared tags. In a library of 300,000 books, the first page of results typically returns in a few milliseconds.
+- Organize books into static categories, or save any search query directly as a dynamic category (dynamic shelf). Dynamic categories imported from LANraragi work the same way.
+- Group multi-volume and multi-chapter works into series from folder paths, filenames, or `ComicInfo.xml`. The library collapses each series into a single card, recent reads group by series, and the reader offers the next volume or chapter when you finish one.
+- Read on a phone, tablet, or computer in page-by-page (right-to-left or left-to-right, two pages side by side in landscape) or vertical scroll mode. Shuku detects webtoons automatically, splits wide spreads in portrait view, and includes multiple light and dark themes.
+- Sync reading progress across devices in real time. Open library pages update when another device turns a page or marks a book finished, and an older position sent later from an offline device will not overwrite a newer one.
+- Install the web interface as a PWA over HTTPS (for example via `tailscale serve`) to cache viewed pages, thumbnails, and library responses for offline reading.
+- Save and switch between multiple servers using the Windows, macOS, Android, and source-built Linux clients. Clients check for signed in-app updates on either the Stable or Nightly channel, and the Android app downloads full volumes for offline reading even after restarting. See the [client guide](docs/clients.md).
 
-[Nightly client downloads](https://github.com/chinrw/shuku/releases/tag/nightly): [Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows installer](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS universal DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg).
+## Library maintenance and API
 
-## Library maintenance
+Shuku watches the content directory for changes by default and supports scheduled scans for network mounts that do not report filesystem events. During a scan, it records each book's page list and image dimensions (JPEG, PNG, GIF, WebP, AVIF, JXL, and BMP), so reading a page takes one seek read and large images can be resized to fit the screen before sending them to the browser. Supported archive formats are ZIP, CBZ, and folders of images; 7z, RAR, tar, and PDF are not supported.
 
-Shuku watches the content directory for changes by default. For network mounts that don't report changes, schedule a periodic scan instead. The admin console at `/admin` shows library status, scan problems, and logs, and lets you start a rescan. If a file goes missing, its entry stays in the library and appears in the console's list of problems.
+The admin console at `/admin` shows library status, scan issues, logs, and task controls. Missing files keep their entries and appear in the issues list until you remove them. You can edit titles, summaries, sources, and tags on single books or in bulk, review and merge byte-identical duplicate copies, or check for page-level duplicates before import via `POST /api/archives/check-duplicate` without uploading files.
 
-During a scan, Shuku indexes each book's pages and their dimensions. The server can then read a page directly from the archive and resize it to fit the screen before sending it to the browser. ZIP and CBZ are the supported archive formats; 7z, RAR, tar, and PDF are not supported.
+Per-device tokens are optional for the web interface and HTTP API. Shuku also exposes a Streamable HTTP MCP server at `/mcp` (always token-protected) so agents can search the library, edit metadata, manage categories, and review fetched metadata candidates.
 
 ## Metadata and LANraragi migration
 
-Shuku can read metadata from filenames and ComicInfo.xml, or look it up on Bangumi, AniList, and E-Hentai. These sources are off by default; enable the ones you want in the admin console.
+Built-in metadata sources are off by default and configured in `/admin`: filename parsing, `ComicInfo.xml`, Bangumi, AniList, and E-Hentai/ExHentai (with optional EhTagTranslation Chinese tag translation). Online sources can place results in a candidate review queue so a person or an MCP agent can edit, translate, and approve changes before writing them to the library.
 
-Shuku began as a replacement for LANraragi (LRR). The `shuku-migrate-lrr` tool imports titles, tags, descriptions, dates added, sources, categories, Tankoubon groupings, and reading progress from LRR's Redis database. You can repeat the import before or after scanning. Both servers can read the same content directory, so you can check the new library before retiring LRR. See the [migration instructions](docs/server.md#从-lrr-导入元数据).
+Shuku began as a replacement for LANraragi (LRR). The `shuku-migrate-lrr` tool imports titles, tags, descriptions, dates added, sources, categories, Tankoubon groupings, and reading progress from LRR's Redis database. You can repeat the import before or after scanning, and both servers can read the same content directory while you check the new library. See the [migration instructions](docs/server.md#migrating-from-lanraragi).
 
 Shuku does not implement LRR's HTTP API, run its Perl plugins, or preserve its archive IDs.
 
-## Development
+## Documentation
 
-[AGENTS.md](AGENTS.md) lists development conventions and links to design decisions and technical guides (in Chinese).
+| Document | Covers |
+| --- | --- |
+| [Server guide](docs/server.md) | CLI options, scan and series rules, device tokens, HTTPS/PWA, metadata, LRR migration, release bundles |
+| [HTTP API and MCP](docs/api.md) | REST endpoints, search syntax, preflight duplicate check, real-time reading sync, MCP tools |
+| [NixOS module](docs/nixos.md) | Flake outputs, multi-instance service options, declarative console settings, package and VM checks |
+| [Desktop and Android clients](docs/clients.md) | Installers, in-app updates, server switching, Android offline shelf, building from source |
+| [Development guide](AGENTS.md) | Contributor conventions, threat model, test commands, and links to internal docs ([design](docs/design.md), [storage](docs/storage.md), [web](docs/web.md), [invariants](docs/invariants.md)) |
 
 ## License
 
