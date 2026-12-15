@@ -3,9 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -52,7 +49,7 @@ jobs:
             git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
             while IFS= read -r -d '' path; do
               case "$path" in
-                *.md|docs/*) ;;
+                *.md|docs/*|.github/scripts/check-docs-links.py) ;;
                 app/*|.github/workflows/clients.yml) clients=true ;;
                 web/src/lib/query.ts) web=true query=true package=true ;;
                 # 网页端和索引解析器共用同一组固定样例。
@@ -68,6 +65,15 @@ jobs:
           if [[ "$clients" == true && "$GITHUB_EVENT_NAME" != push && -n "$BASE" ]]; then
             echo "client_base=$BASE" >> "$GITHUB_OUTPUT"
           fi
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check documentation links
+        run: python3 -B .github/scripts/check-docs-links.py
 
   rust:
     needs: changes
@@ -148,21 +154,23 @@ jobs:
     with:
       base: ${{ needs.changes.outputs.client_base }}
 
-  # main 要求每个 PR 都有 ready。纯文档改动不启动构建，但失败或取消的作业不能算通过。
+  # main 要求每个 PR 都有 ready。纯文档改动只跑文档链接校验，但失败或取消的作业不能算通过。
   ready:
     if: always()
-    needs: [changes, rust, web, package, clients]
+    needs: [changes, docs, rust, web, package, clients]
     runs-on: ubuntu-latest
     steps:
       - name: Check results
         env:
           CHANGES: ${{ needs.changes.result }}
+          DOCS: ${{ needs.docs.result }}
           RUST: ${{ needs.rust.result }}
           WEB: ${{ needs.web.result }}
           PACKAGE: ${{ needs.package.result }}
           CLIENTS: ${{ needs.clients.result }}
         run: |
           test "$CHANGES" = success
+          test "$DOCS" = success
           for result in "$RUST" "$WEB" "$PACKAGE" "$CLIENTS"; do
             [[ "$result" = success || "$result" = skipped ]] || exit 1
           done
