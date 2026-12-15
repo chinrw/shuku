@@ -729,6 +729,7 @@ mod tests {
     #[tokio::test]
     async fn unsearchable_folder_book_is_not_marked_missing_on_walkdir_child_error() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `libc::geteuid` has no preconditions and always succeeds.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }

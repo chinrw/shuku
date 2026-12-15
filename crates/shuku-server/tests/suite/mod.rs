@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration test helpers may not all be used"
+)]
 
 macro_rules! chk {
     ($v:expr; $($k:literal => $e:tt),+ $(,)?) => {{
