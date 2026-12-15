@@ -1,620 +1,712 @@
-# Shuku 不变量与回归验证
-
-本文按编号记录设计约束、论证和反例。原审计的 77 个条目及末尾的 Phase 3 表以 `9ff2e41` 为历史基线。旧条目里的“已证”是当时的代码审阅结论，文件行号也以当时的版本为准，不是机器证明或对后续版本的保证。复核发现，部分论证遗漏了升级初态、调用路径或浏览器调度，不能据此认为没有反例。
-
-复跑入口：
-
-- 存储、归档、索引与 HTTP：`nix develop -c cargo test --workspace --locked`。索引和服务端的部分属性测试支持用 `SHUKU_PROP_SEED` 变换样本。
-- 前端算法、响应交错和缓存模型：在 `web/` 执行 `nix develop -c pnpm test`。
-- 生产网页、Chromium 与真实服务：[浏览器回归](web.md#浏览器回归)。这项检查覆盖实际消费响应体的时机，不能用先等待后台写入完成的桩替代。
-
----
-
-## 一、`crates/shuku-store`（SQLite WAL、迁移、事务、副本与连接池）
-
-### `INV-S1` 跨表路径互斥
-- **形式化陈述**：设 $P_{\text{pri}} = \{\text{path} \mid \text{archive}\}$，$P_{\text{copy}} = \{\text{path} \mid \text{archive\_copy}\}$。任意已提交事务后恒满足 $P_{\text{pri}} \cap P_{\text{copy}} = \emptyset$。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：
-  1. `crates/shuku-store/src/migrations/014_archive_copies.sql:19-30` 建立三条 `BEFORE` 触发器：`archive_copy_path_insert`、`archive_primary_path_insert`、`archive_primary_path_update`，分别拦截向 `archive_copy` 插入主路径以及向 `archive` 插入/更新为副本路径。
-  2. 两表路径转移均按“先释后占”排序：`Writer::set_primary_file`（`crates/shuku-store/src/copies.rs:94-108`）先 `remove_copy(id, path)?` 再 `UPDATE archive SET path=?2`；`Writer::merge_copy`（`copies.rs:175-182`）先 `delete_archive(other)?` 再 `record_copy(keep, &source.metadata.path, ...)`；`UPDATE archive_copy SET archive_id=?1`（`copies.rs:151`）不改 `path` 列。全仓无 `UPDATE archive_copy SET path=...`。由归纳法，$P_{\text{pri}} \cap P_{\text{copy}} = \emptyset$ 恒成立。
-
-### `INV-S2` SQLite 自回滚时的批量保存点原子性
-- **形式化陈述**：设外层处于 `Store::write` 事务 $T$ 中，执行序列 $\text{savepoint}(w_1), \dots, \text{savepoint}(w_k)$。若 SQLite 因 I/O 错误或磁盘满自行回滚 $T$（即 $\text{is\_autocommit}() = \text{true}$），则后续任意步骤必立即返回 `Err(Error::TransactionAborted)`，且不存在事务外自动提交的残留写入。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`Store::write`（`crates/shuku-store/src/store.rs:42-61`）以 `TransactionBehavior::Immediate` 开启事务；`Writer::savepoint`（`store.rs:147-170`）在执行 `SAVEPOINT step` 前（151 行）及 `work(self)` 返回后（154 行）均调用 `require_transaction()` 检测 `self.connection.is_autocommit()`。一旦隐式回滚即返 `Err(Error::TransactionAborted)` 阻止 autocommit 写入；外层 `?` 触发 `rusqlite::Transaction` Drop 回滚整批。Phase 2 新增的事务内 `tag_cache` 在 `savepoint` 回滚（160 行）、`rename_tag`（362 行）及 `prune_tags` 删行后（757-759 行）均清空，不引入陈旧 ID 映射。
-
-### `INV-S3` 标签表无孤立引用
-- **形式化陈述**：契约（`docs/design.md:24`）要求 $\forall t \in \text{tag}.\ (\exists a.(t,a) \in \text{archive\_tag}) \lor (\exists k.(k,t) \in \text{tankoubon\_tag})$。
-- **基线判定**：`反例违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. `Writer::import_lrr_tankoubon`（`crates/shuku-store/src/store.rs:474-497`）改由公共 `replace_entity_tags`（`store.rs:670-700`）替换 `tankoubon_tag`，先查旧标签 ID 集，替换后计算差集 `removed` 并调用 `prune_tags`（697 行）。
-  2. 归纳检验全部删改标签引用的写入入口：`set_archive_tags`（660-668 行 → `replace_entity_tags` → `prune_tags`）、`import_lrr_tankoubon`（479-485 行 → `replace_entity_tags` → `prune_tags`）、`remove_tags`（310-326 行 → `prune_tags`）、`delete_archive`（366-373 行 → 预查后 `prune_tags`）、`rename_tag`（329-364 行合并时迁移 `archive_tag` 与 `tankoubon_tag` 并删旧 `tag`）、`merge_copy`（`copies.rs:133-167` 迁移后 `delete_archive`）。全 crate 无直接 `DELETE FROM tankoubon`。`prune_tags`（`store.rs:744-761`）在两引用表均 `NOT EXISTS` 时删 `tag` 行，故无孤立标签。
-  3. 上述论证只说明操作保持不变量。旧库可能留有历史合辑换标签产生的孤立记录；迁移 018 对两张引用表同时检查，先恢复合法初态。
-
-### `INV-S4` 多语句只读方法的单 WAL 快照一致性
-- **形式化陈述**：任意公开 `Reader` 方法内执行的所有 SQL 语句应共享同一个已提交 WAL 读快照 $\sigma$，不出现跨语句读写交错偏移（read skew）。
-- **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. `crates/shuku-store/src/reader.rs:28-50` 引入 `ReadTx::run`，执行 `BEGIN` 并配 `Drop` 守卫在错误/展开时 `ROLLBACK`，正常路径 `COMMIT`。
-  2. 逐一核查全部公开 `Reader` 方法：所有多语句方法——`archive`（`reader.rs:133-135`）、`archive_with_pages`（141-146 行）、`library`（176-266 行）、`archive_series`（273-292 行，已修复）、`categories`（294-296 行，已修复）、`missing_archives`（333-351 行）、`broken_archives`（353-386 行，已修复）、`duplicates`（389-437 行，已修复）、`lookup_page_fingerprint`（`page_fingerprint.rs:19-39`）——均包裹在 `ReadTx::run` 内；`stats`（`reader.rs:309-331`）收拢为单条 SQL 聚合查询；其余 `Reader` 方法（含 `data_version` 102-106 行、`copies.rs`、`metadata.rs`、`page_fingerprint.rs`）均为单条 SQL 语句。所有方法均执行于单一 WAL 读快照。
-
-### `INV-S5` `duplicates` 排除空指纹与计数一致
-- **形式化陈述**：设 `(total, groups) = reader.duplicates(limit)`。所有参与分组的文件必满足 `content_hash IS NOT NULL`，且 `total <= limit` 时 `groups.len() == total`。
-- **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **等价性**：对非 NULL 指纹 h，设 m 为持有 h 的主归档数，c 为其副本数。原查询展开路径后判断 m+c>1。按主归档分组时 m≥1，因此条件等价于 m>1 或 m=1 且唯一主 ID 有副本。只有 m>1 时才需要合并。计数与明细在同一读事务中使用这个条件。`suite/queries.rs` 用展开的路径模型对照两种语义和分组顺序。
-
-### `INV-S6` 进度页码有效范围
-- **形式化陈述**：$\forall (a, p) \in \text{progress}.\ 0 \le p.\text{page} < a.\text{page\_count}$，且读取端计算 `p.page + 1` 永不溢出 `u32`。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：遍历全部写入 `progress` 的路径及旧库迁移：
-  1. `Writer::write_progress` / `write_lrr_progress` / `write_progress_inner`（`crates/shuku-store/src/store.rs:621-679`）：先查 `page_count`，若 `page_count == 0` 直接返回 `Ok(false)` 不插行；否则钳制 `page = page.min(page_count - 1)`，故 $0 \le \text{page} < \text{page\_count} \le \text{u32::MAX}$ 且 `page + 1` 永不溢出。`apply_lrr_pending`（554 行）与 `shuku-migrate-lrr`（`lib.rs:217`）均经此入口。
-  2. `Writer::set_finished`（`store.rs:682-700`）：`finished == true` 且 `page_count == 0` 直接返回 `Ok(())` 不插行；否则写 `page_count - 1`；`finished == false` 仅更新已有合法行。
-  3. `Writer::save_archive`（`store.rs:259-267`）：更新已有归档时，若 `pages.is_empty()` 删除其 `progress` 行，否则将 `page > pages.len() - 1` 的进度钳制到末页并标 `finished = 1`。
-  4. 不能从完整文件相同推出扫描清单相同。来源有 3 页、停在第 2 页（从 0 计）时，直接合并到只有 2 页的目标就会越界。`Writer::merge_copy` 在目标为空时不带入进度，否则先取 `min(page, target.page_count - 1)`，越界时补记读完，再按时间选择页码并合并读完标记。
-  5. 两种 v17 的初态不同。迁移 018 统一清理空书的进度，将负数修为 0、越界修到末页；已在范围内的进度不改。`suite/schema.rs` 从两种 v17 建库，`suite/properties.rs` 对照不同页数、页码与时间。
-
-### `INV-S7` `ReaderPool` 与全局 `LIFECYCLE` 锁无死锁
-- **形式化陈述**：`ReaderPool` 槽锁与 `crate::LIFECYCLE` 互斥锁不存在循环等待。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：Phase 2 将 `ReaderPool` 重构为 16 个 64 字节对齐分片槽 `slots: [Slot; 16]`（`crates/shuku-store/src/pool.rs:18-35`）：
-  1. `ReaderPool::get`（`pool.rs:46-66`）：仅用非阻塞 `Slot::try_lock()` 轮询单槽，每次取走 `Option<Reader>` 后守卫在 `if` 块尾即刻释放（绝不嵌套持两把槽锁，也不在锁内析构 `Reader`）；全部未命中后在**零槽锁**状态下调 `Reader::open` 获取 `LIFECYCLE`（`reader.rs:78`）。
-  2. `PooledReader::drop`（`pool.rs:82-98`）：先 `self.reader.take()` 移出至 `leftover`，仅用非阻塞 `try_lock()` 寻找空槽放入（覆写 `None` 绝不触发 `Reader::drop`），全部槽锁释放后第 97 行 `drop(leftover)` 才触发 `Reader::drop` 获取 `LIFECYCLE`（`reader.rs:21`）。
-  3. 任意线程永不同时持有两把槽锁，亦永不同时持有槽锁与 `LIFECYCLE`，死锁不可达。
-
-### `INV-S8` 页面指纹自动失效与条件写保护
-- **形式化陈述**：归档 `content_hash` 或 `page_count` 变更后旧 `page_fingerprint` 自动置 `NULL`；并发后台补算无法把旧文件版本的指纹写入已更新的归档行。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`migrations/015_page_fingerprint.sql:4-9` 触发器未改动；`Writer::record_page_fingerprint`（`crates/shuku-store/src/page_fingerprint.rs:43-65`）维持 7 条件原子 CAS（`id, path, mtime, content_hash, page_count, missing=0, page_fingerprint IS NULL`）。
-
----
-
-## 二、`crates/shuku-index`（内存位图索引、自然序、查询解析与推荐）
-
-### `INV-I1` 自然序排序键数值单调性
-- **形式化陈述**：对任意只在一处连续 ASCII 数字串上不同的两字符串 $s_1, s_2$（对应任意非负整数 $n_1, n_2 \in \mathbb{N}$），必满足 $n_1 < n_2 \implies \text{natural\_key}(s_1) < \text{natural\_key}(s_2)$ 且 $n_1 = n_2 \implies \text{natural\_key}(s_1) = \text{natural\_key}(s_2)$。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-index/src/natural.rs:14-69`（`push_natural_key` + `push_digits`）：
-  1. 非 ASCII 路径整串调 `title.to_lowercase()`（20 行），与 `scan_text()` 保持上下文大小写折叠一致（含希腊词尾 `Σ -> ς`）。
-  2. 对每段连续 ASCII 数字，先剥离全部前导 `'0'` 得有效串 `sig`（全零映为 `"0"`，61-64 行），先输出哨兵 `'0'`（65 行）使所有数字段相对非数字字符统一按 `'0'` 比较。
-  3. 当 `sig.len() <= 20` 时左补 `'0'` 至 20 位（字节 ∈ `'0'..='9'`，66-68 行）；当 `sig.len() > 20` 时输出 `':'`（`0x3A > 0x39 = '9'`）+ 20 位补零长度 + `sig`（70-83 行）。
-  4. 由此：小于 $10^{20}$ 者恒排在 $\ge 10^{20}$ 之前；同属 $\le 20$ 位按固定宽度字典序等价于数值序；同属 $> 20$ 位先按位数长短再按同长无前导零字典序，对任意长度整数（`< 10^20` 位数）严格单调保序且无前导零歧义。
-
-### `INV-I2` 连续标题缓冲与 n-gram 标题倒排精确等价（无跨界误匹配与无下标越界）
-- **形式化陈述**：对任意非空查询词 `needle`，`Index::title_index.search(&scan_text(needle), ...)` 返回的文档集合严格等于 $\{d \mid \text{scan\_text}(\text{title}_d)\text{.contains}(\text{scan\_text}(\text{needle}))\}$，且绝不下溢 panic。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：Phase 2 将标题搜索升级为 `TitleIndex`（`crates/shuku-index/src/ngram.rs:272-310,730-764,768-1127`）；Phase 3 修复非 ASCII 逐字小写回归（`ngram.rs:828-830` 改用整串 `raw.to_lowercase()`），Round 2–3 改为分片内直写内联 `ChunkPosting::{One, Small, Bitmap}` 降低构建峰值内存与稀疏分配并保持位图完全等价：
-  1. **归一化一致与哨兵隔离**：每条标题经与 `scan_text()` 完全相同的 `to_lowercase()` + `\n -> ' '` 写入 `titles` 并追加 `b'\n'` 哨兵（`ngram.rs:818-836`），`title_start` 严格递增且 `title_start[0] = 0`。
-  2. **1/2/3-gram 与 `linear_scan` 精确性**：单字符非 ASCII 查 `gram_char1`、双字符含非 ASCII 查 `gram_char2`、三字符纯 ASCII 查 `gram_ascii3`（因 UTF-8 多字节均 $\ge \text{0x80}$，三连续 ASCII 字节必为三连续 ASCII 字符）；1–2 字符纯 ASCII 走 `linear_scan`（`ngram.rs:1097-1127`），其指数搜索满足不变式 `title_start[doc] <= hit < title_start[hi]`，`partition_point >= 1` 永不下溢，且 `\n` 哨兵阻止跨标题匹配。
-  3. **唯一枢轴定理（$\ge 3$ 字符长串，`ngram.rs:1033-1087`）**：
-     - 若 `all_non_ascii_pivots == true`：所有内部枢轴 $c_1, \dots, c_{m-2}$ 均为非 ASCII 且所有相邻 2-gram $(c_k, c_{k+1})$ 均在交集 `candidates` 中。对任意 $T \in \text{candidates} \setminus \text{suspect}$，每个内部枢轴 $c_j$ 在 $T$ 中至多出现一次（因重复出现者已记入 `dup_non_ascii`）。由 $(c_0, c_1)$ 命中位置 $i$ 对 $j = 1 \dots m-2$ 归纳：$T[i+j] = c_j$ 且 $c_j$ 在 $T$ 中唯一，故 $(c_j, c_{j+1})$ 必落在 $i+j$ 处从而 $T[i+j+1] = c_{j+1}$，证得 $T$ 必含 `needle`；凡 `suspect` 均经 `verify_subset`（`ngram.rs:1089-1095`, `memmem`）精确复核。
-     - 若 `needle.is_ascii()`（$m \ge 4$）：所有相邻 3-gram 交叠的内部 2 字节枢轴 `bytes[1..m-1].windows(2)` 若在 $T$ 中唯一（不在 `dup_ascii2`），同理归纳必含 `needle`；其余混合串全部经 `verify_subset`（`memmem`）精确校验。
-  4. **掩码下推一致性**：`lib.rs:628-654,688-691` 与 `ngram.rs:994-1127` 所有分支均对 `mask` 取交，结果与暴力扫描 100% 代数等价。
-
-### `INV-I3` `facets` 稀疏与稠密双路径代数等价性
-- **形式化陈述**：对任意合法索引、`matches: &RoaringBitmap` 与 `limit`，`top_tags_per_doc(matches, limit).into_sorted() == top_tags_by_size(matches, limit).into_sorted()`，且输出严格按 `(count DESC, tag_name ASC)` 排列。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`crates/shuku-index/src/lib.rs:459-480,524-557,1024-1032,1176-1234`。`TagIndex` 按 `sorted_names` 严格升序编号，`tags_by_size` 稳定排序按 `Reverse(tag_docs[t].len())` 非增排列；结合 `INV-I4` 已强制 `ids.len() <= u32::MAX`，`top_tags_per_doc` 中 `counts: Vec<u32>` 永不溢出；`top_tags_by_size` 在严格不等式 `docs.len() < weakest` 处剪枝安全无损。两路径严格等价（并验证 `build_from_dense` 过滤 0 归档标签与 `Index::build` 100% 同构，`lib.rs:315-359`）。
-
-### `INV-I4` 索引容量上界 `u32::MAX` 防回绕
-- **形式化陈述**：若 `Index::build` 或 `Index::build_from_dense` 返回 `Ok(index)`，则内部 `doc` 编号、排序表长度、哨兵与位图区间均不发生 `usize as u32` 截断回绕。
-- **基线判定**：`反例违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-index/src/lib.rs:26,280,317,333,926,1157-1159` 定义 `MAX_ENTRIES = u32::MAX as usize`（$2^{32}-1$），`check_capacity` 拒绝任何 `len > MAX_ENTRIES` 的归档集与标签集。由此：① `n as u32` 不回绕，`0..n as u32` 含精确 `n` 项（最大编号 `u32::MAX - 1`）；② `all_docs.insert_range(0..n as u32)` 无回绕；③ `counts[tag]: u32` 最大为 `u32::MAX` 不溢出；④ `TagIndex::suggest` 中 `last_rank = u32::MAX`、`MinRmq` 哨兵 `u32::MAX` 及 `namespace_order` 缺失哨兵 `u32::MAX` 均严格大于全部有效编号/名次（$\le \text{u32::MAX} - 1$），永不冲突。
-
-### `INV-I5` 系列代表卷与推荐的排序条件
-
-折叠从命中的卷中取卷号最小者，同卷号按标题自然序。推荐先比较相似得分，**同分且同卷号**才用相同的标题规则。反例：目标标签为 x、y；同卷号的 A 只有 x，Z 兼有 x、y。折叠可选 A，推荐却应选 Z。
-
-`Index::evaluate` 产生全集 U 的子集 M。当 |M|=|U| 时 M=U，故可按索引缓存一次全集的代表卷。否则必须在 M 内选卷。对于小分类，逐本检查是否存在满足前缀或子串的标签，等价于先合并所有满足条件的标签倒排表，再与 M 相交。`suite/random.rs` 用朴素实现对照包含、排除和分页。
-
-### `INV-I6` 合法标签在搜索解析器中的可搜索性
-- **形式化陈述**：对任意经 `edit::parse_tag` 合法写入且不含逗号/控制字符的带命名空间标签 $t = \text{ns}:\text{val}$，必存在搜索字符串 $q$ 使 `parse_query(q)` 成功产出 `Term::Tag(t)`。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-index/src/parser.rs:148-208,212-310`。`numeric_condition(pieces, quoted)` 直接接收带 `escaped` 标记的 `Piece` 切片：
-  1. 第 161-163 行若 `namespace` 或 `value` 任一字符带 `escaped == true`，立即返回 `Numeric::No`。
-  2. 第 174-180 行对非 `pages`/`read` 命名空间，仅在 `!quoted && operator.is_some() && integer` 时返 `Numeric::Unsupported`（`artist:=LOVE`、`"other:<3"`、`"artist:=LOVE"`、`other:\<3$`、`pages:\>20$`、`pages:\20$`、`read:\0$` 均返回 `Numeric::No`）。
-  3. **构造性证明**：对任意合法 $t = \text{ns}:\text{val}$，构造 $q = \text{concat}(\{\text{'\\'} + c \mid c \in t\}) + \text{"\$"}$。`parse_query` 不在转义字符处切分/开引号，`decode` 赋予 $t$ 全部字符 `escaped = true`、`$` 为 `escaped = false`；`numeric_condition` 命中 161 行返 `Numeric::No`；通配符检测均要求 `!escaped` 故全假；270 行按 `piece.ch == ':'` 认出 `namespaced = true`，299-300 行产出精确 `Term::Tag(t)`。
-- **跨端约束**：存在可用表达式不等于实际生成了它。原页面生成的 `"read:0"` 会被解释成未读条件。`tagTerm` 在拼出完整标签后按大小写不敏感的方式识别数值命名空间，转义首字母。两端共用 `tag-terms.tsv` 固定样例；[跨层测试](storage.md#日常回归检查)还把网页生成的表达式直接交给 Rust，要求解析结果只包含原标签，不附带阅读条件或降级匹配。裸标签链接用精确筛选，不改变手输裸词的子串语义。
-
-### `INV-I7` `Query::limit == 0` 的游标契约
-- **形式化陈述**：按 `shuku-index/src/lib.rs:104-105` 显式文档契约，`Query::limit == 0` 表示仅统计 `total`，在校验非法 `after` 游标后返回 `ids: []`、精确 `total` 与 `next_after: None`。
-- **基线判定**：`反例违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-index/src/lib.rs:410-426` 先校验 `query.after`（非法游标仍返 `Err(UnknownCursor)`），计算 `matches` 与可选 `collapse_series` 得精确 `total`，随后第 420 行对 `query.limit == 0 || total == 0` 直接短路返回空 `ids`、精确 `total` 与 `next_after: None`，跳过排序与命名空间索引构建，与公开文档契约完全一致。
-
----
-
-## 三、`crates/shuku-archive`（ZIP、目录书、自然序、指纹与只读保证）
-
-### `INV-A1` 页面排序 `page_order` 构成严格全序且与枚举顺序无关
-- **形式化陈述**：`page_order` 满足非自反性、反对称性、传递性与完全性；对任意页面集合 $S$，排序结果唯一，不依赖文件系统 `readdir` 或 ZIP 中央目录次序。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`crates/shuku-archive/src/lib.rs:346-387`。Phase 2 增加 ASCII 快速路径 `natural_cmp(..., fold: true)`：对全 ASCII 串逐字节 `to_ascii_lowercase()` 与 `to_lowercase()` 完全等价（且数字 `'0'..='9'` 不受影响）；非 ASCII 路径回退 `to_lowercase()`。令牌全序 $\Sigma_{<'0'} < \mathbb{N} < \Sigma_{>'9'}$ 加原串字节序 `a.cmp(b)` 破平局构成严格全序。
-
-### `INV-A2` 归档解析只读保证与目录书路径遍历/符号链接防护
-- **形式化陈述**：`shuku-archive` 不修改内容目录内任何文件；`read_folder_page(dir, page)` 绝不读取 `dir` 之外的文件或跟随符号链接。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：全 crate 无写/删系统调用；`folder.rs:32-46`（`candidate_entries`）用 `e.file_type()?.is_file()`（不跟随符号链接）；`folder.rs:48-58`（`open_image`）以 Unix `O_NOFOLLOW` 打开并检 `file.metadata()?.is_file()`；`folder.rs:248-268`（`read_folder_page`）校验单段 `Component::Normal(p)` 且 `p == name.as_str()`。（注记不变：`identity(path)` 第 94 行 `fs::metadata` 会跟随归档根目录自身符号链接。）
-
-### `INV-A3` 单页读取与尺寸探测内存受 `MAX_PAGE_SIZE` 上界约束（探测恒 $O(1)$）
-- **形式化陈述**：任意恶意构造的 ZIP 中央目录声明大小或压缩炸弹，单页解压分配不超过 `MAX_PAGE_SIZE = 256 MiB`（`+1` 哨兵字节），且扫描尺寸探测与 Deflate JPEG 杂字节回退保持 $O(1)$ 有界内存。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`validate_zip_entry`（`lib.rs:165`）、`pick_named`（`lib.rs:189-202`，仅当 `wanted.is_ascii() && base.is_ascii()` 走 ASCII 快路径，否则回退 `to_lowercase()` 兼容 `Key.xml`）、`read_named_by_index`（204-215 行）、`read_zip_page`（300-317 行）、`scan_folder`（`folder.rs:144`）、`hash_folder_full`（`folder.rs:223`）、`read_folder_page`（`folder.rs:252-266`）均拒收 `size > MAX_PAGE_SIZE` 或以 `.take(size.saturating_add(1))` 截断；`DeflateHeaderReader`（`crates/shuku-archive/src/header.rs:5,56-130`）将前缀缓存封顶于 `PREFIX_CAP = 16 KiB` 并以定长 4 KiB 滑窗 `win` 推进，遇 JPEG 回退时若 `stream_pos <= prefix.len()` 关闭缓存回放前缀后定长流式扫描，若已超 `16 KiB` 返回 `NeedJpegRescan` 由 `inspect_zip_file`（`lib.rs:262-266`）调用 `probe_deflate_jpeg`（`header.rs:109-113`）走定长 4 KiB 流式扫描，对 256 MiB 坏 JPEG 亦恒为 $O(1)$ 内存；`hash_stream`（`fingerprint.rs:90-120`）以 64 KiB 复用缓冲流式计算（单本至多 8 线程；外层已并发的批量补算通过 `verified_page_set_serial` 顺序计算，避免线程嵌套爆炸）。
-
-### `INV-A4` 坏页宽高 `0` 判定一致性（含跨块边界防短读）
-- **形式化陈述**：任意扫描产出的 `Page` 应满足 `width == 0 ⇔ height == 0 ⇔ 在 broken 列表中`，且合法图片头跨越 4 KiB 解压/缓冲边界时不得因短读被误判为坏页。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-archive/src/lib.rs:117-142` 的 `valid_size` 强制 `(Ok(w), Ok(h)) if w > 0 && h > 0`，`jpeg::size`（`jpeg.rs:48`）同样强制 `w > 0 && h > 0`。`DeflateHeaderReader::read`（`header.rs:115-130`）与 `FullBufReader::read`（`header.rs:8-34`，接入 `lib.rs:132` `probe_seekable` 覆盖 Stored ZIP 与文件夹书 `folder.rs:157`）均循环调用 `fill_buf()` 补足调用方缓冲直至填满或 EOF，彻底消除偏移 4095 处 JXL `jxlc` 盒头短读误判；`inspect_zip_file`（`lib.rs:262-275`）与 `scan_folder`（`folder.rs:157-176`）在 `Ok((w, h))` 时写入双正宽高、在 `Err(reason)` 时保留 `(0, 0)` 并加入 `broken`，故 `width == 0 ⇔ height == 0 ⇔ ∈ broken` 严格成立。
-
-### `INV-A5` 页面指纹 CRC32 完整性校验与查重覆盖率契约权衡
-- **形式化陈述**：`verified_page_set` / `fingerprint_zip_file` 对 ZIP 每页实施完整性校验（拒绝 Stored 位翻转与 CRC32 损坏条目），防止损坏字节写入 `page_fingerprint` 导致 `check-duplicate` 误报 `no_duplicate`。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`契约权衡（已验证设计边界）`
-- **契约核验与证明**：
-  - 经 Phase 3 核对原仓库 `commit cc43caeb`（对应集成测试现位于 `crates/shuku-server/tests/suite/copies_preflight.rs:321-337`）与协调者裁定（#44/#45），`verified_page_set` 强制校验 ZIP CRC32 属于**有意设计的安全契约**：Stored 条目无 Deflate 校验和，CRC32 是拦截静默位翻转的唯一屏障；若忽略 CRC32 登记坏字节的 `page_fingerprint`，入库前查重将对磁盘损坏书误报 `no_duplicate`（漏重）。
-  - **实现验证**：`crates/shuku-archive/src/fingerprint.rs:90-165,196-317` 在 `hash_zip_verified` 中提取每页 `e.crc32()`（217 行），在单遍并行流（`SliceAt` + `std::thread::scope` / `verified_page_set_serial` 顺序路径，供 `crates/shuku-server/src/preflight.rs:195` 避免 `rayon` 嵌套派发线程）中通过 `flate2::Crc` 同步校验 `crc.sum() != expected_crc`（161-163 行），并用 `TrackIo<R>`（122-159 行）区分底层真实磁盘 `Error::Io` 与纯 Deflate 压缩流损坏（`!d.get_ref().io_err` 明确映为 `Error::CorruptEntry`，满足 `is_format_error() == true`，使 `hash.rs` 退回保留整文件 BLAKE3 指纹而不登记坏页指纹）。
-  - **显式设计边界**：书库中若存在单本 CRC32 或 Deflate 流损坏（哪怕图片头完整、扫描可入库）的 ZIP，该书 `page_fingerprint` 将保持 `NULL`（`pending_archives >= 1`），`POST /api/archives/check-duplicate` 会保守返回 `status: "unknown", coverage.reason: "pending_fingerprints"` 直至用户修复或移除该损坏文件。
-
-### `INV-A6` 跨 crate 时间戳与并发截断哈希一致性
-- **形式化陈述**：① 凡 `shuku_archive::identity` 成功读取的文件时间戳，服务端扫描/哈希/副本核对与下载均应接受且无 panic；② `folder_content_hash` 不得在文件并发截断或增长时返回无效摘要。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. `crates/shuku-archive/src/folder.rs:74-85` 导出 `unix_seconds(SystemTime) -> i64`，经 `i128::div_euclid(1_000_000_000)` 向下取整并支持 1970 年前负时间戳；`shuku-server` 已删除旧 `scan::unix_seconds`，`scan.rs:505,529,544,574,615`、`hash.rs:132`、`copies.rs:462`、`images.rs:147` 全线统一调用 `shuku_archive::unix_seconds`（仅 `copies.rs:406` `#[cfg(not(unix))]` 非 Unix 回退仍用 `duration_since(UNIX_EPOCH)`）；`copies.rs:22-115` + `download.rs:18-124` 统一单一 FD 打开并异步流式传输，仅当 `mtime >= UNIX_EPOCH` 时格式化 `Last-Modified`（避免 `httpdate 1.0.3` 负时间戳 panic）并完整支持 1970 年前文件 GET/HEAD/Range/强 ETag `If-Range`。
-  2. `folder.rs:60-72,211-246`（`open_non_zip` + `hash_folder_full`，被 `folder_content_hash`/`verified_page_set`/`verified_page_set_serial`/`fingerprint_folder` 共用）与 `fingerprint.rs:90-120`（`hash_stream`）使用 `.take(size.saturating_add(1))` 并严格校验 `len == size`，并发截断与并发增长均返回 `Err(Error::CorruptEntry)`。
-
----
-
-## 四、`crates/shuku-server` 核心（写队列、快照、扫描、副本、认证、缓存、MCP）
-
-### `INV-V1` 服务端全局同步锁层次无死锁
-- **形式化陈述**：服务端所有同步/异步互斥锁的嵌套获取关系图无有向环。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：Phase 3 全量扫描 `crates/shuku-server/src/` 所有 `.lock(` / `lock(` / `.write(` 调用，捕获并修复了 `approve_candidate` 曾引入的 `database.store → metadata.settings` 逆向边（`metadata/mod.rs:363-379` 改为写事务内直读 `writer.setting` 零锁查询）。当前全仓完整锁边集为：
-  - `hash_lock → {scan_lock, tasks, database.store}`（`hash.rs:39-60`, `copies.rs:282`, `preflight.rs:165`）；
-  - `scan_lock → {snapshots.refresh, tasks, settings, metadata.settings, database.store, database.observer}`（`scan.rs`, `copies.rs`, `edit.rs`）；
-  - `watcher → settings → database.store`（`watch.rs:62-84`, `settings.rs:265-270`）；
-  - `auth.settings → database.store`（`auth.rs:179-180`）；`metadata.settings → database.store`（`metadata/mod.rs:310-355`）；
-  - `database.store → {database.wal, ReaderPool.slots, LIFECYCLE}`；`snapshots.refresh → {database.store, database.observer, ReaderPool.slots, LIFECYCLE}`。进度写入先取发布锁再开事务；其他写入先退出写事务再刷快照。校准不持有读连接等待发布锁，长轮询不持有发布锁、读连接或旧快照。
-  - 全部叶锁（锁内不获取其他锁）：`database.observer`（`db.rs:49,81-92` 仅执行 `PRAGMA data_version`）、`tasks`、`cache_usage`、`stats_cache`、`auth.touched`、`logs::BUFFER`、`metadata.network.status`、`metadata.network.translations`、`image_cache.flights`、`Flight.done`（`images.rs:47-77` 中与 `flights` 分离持有）、`watch.new_dirs`、`watch.watcher_inner`、`HashQueue.state`、`Index.by_namespace`、`ReaderPool.slots`、`LIFECYCLE`；
-  - 异步锁 `metadata.network.next`（`metadata/network.rs:156-209`）仅在锁内读取 `metadata.settings`，而 `save_metadata_settings` 永不获取 `next`。
-  - 拓扑序严格无环（DAG），全局无死锁。
-
-### `INV-V2` 写队列内存容量有界（通道 `1024` + 在途提交批 `1024` = 上限 `2048`）
-- **形式化陈述**：写队列已接纳、尚未提交的请求总数有严格内存上界 `2 * QUEUE_CAPACITY = 2048`（其中有界通道 `sync_channel(1024)` 最多 1024 条 + 写线程当前正在 `pending`/`commit` 批次最多 1024 条；不含阻塞在 `SyncSender::send` 上的调用者），绝不无界积压。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/db.rs:17,167,178-212`（`spawn_writer` + `run_writer`）。通道容量固定为 `QUEUE_CAPACITY = 1024`；写线程 `while pending.len() < QUEUE_CAPACITY`（195-200 行）最多汲取 1024 条进入单批，且第 202 行一旦 `pending.len() >= QUEUE_CAPACITY` 立即触发 `commit` 清空 `pending`。因此任意时刻写线程内待提交批次 $\le 1024$、通道缓冲内 $\le 1024$，已接纳未提交请求总量恒 $\le 2048$，通道满时 `SyncSender::send` 触发背压阻塞。
-
-### `INV-V3` `HashQueue` 无锁双检不丢失唤醒
-- **形式化陈述**：任意时刻调用 `HashQueue::request(&app)`，必存在一次在该调用之后启动并完成扫描待算列表的 `app.hash_contents()`。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/watch.rs:238-271` 将 `(running, again)` 合并至单把 `Mutex<(bool, bool)>`。任意 `request()` 持锁置 `again = true`：若 `running == false` 则置 `true` 并 spawn worker 消费；若 `running == true`，正在运行的 worker 退出前必须重新获锁并观测 `again == false`，在互斥锁总序下必先见 `again == true` 并启动新一轮 `app.hash_contents().await`（`app.blocking` 将阻塞线程 panic 转为 `Err(Error::Join)` 不终止 tokio 任务）。彻底杜绝 Dekker StoreLoad 重排。
-
-### `INV-V4` 移动已有归档不触发 `lrr_pending` 覆盖人工元数据
-- **形式化陈述**：按指纹认回的已存在归档保留原 ID 与人工元数据，仅真正新入库的归档套用 `lrr_pending`。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/scan.rs:235-236,305-307`。移动旧书命中 `moved = Some(A)` 时 `previous = prior.or(moved) = Some(A)`、`id = Some(A.id)`；第 306 行改为 `let from_lrr = id.is_none() && writer.apply_lrr_pending(saved, &path)?;`，仅真正新归档（`id.is_none()`）认领 `lrr_pending`。
-
-### `INV-V5` 失踪状态在扫描、详情与删除记录三处一致（含权限错误防误删）
-- **形式化陈述**：$\forall a.\ \text{scan 标 } a.\text{missing}=1 \implies \text{detail\_json}(a).\text{missing}=\text{true} \land \text{delete\_missing}([a]) = [\text{Deleted}]$（内容目录非空且无扫描进行时）；且目录/文件权限不可读或 `WalkDir` 读取子项失败等非 `NotFound` I/O 错误绝不将仍在磁盘上的归档标为 `missing=1` 或允许删除记录。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. 空/无有效图目录书与权限保护：`crates/shuku-server/src/files.rs:156-192` 的 `path_missing` 对目录逐项校验 `is_file() && !name.starts_with('.') && is_image(name)`，仅当 `has_zip_magic(entry.path())` 返回 `Ok(true)` 或 `Err(NotFound)` 时跳过，`Ok(false)` 判在场，**其余 I/O 错误（如 `chmod 000` 权限拒绝）一律返回 `Err(e)`**；`edit::delete_missing`（`edit.rs:135-141`）仅在 `matches!(files::path_missing(...), Ok(true))` 时允许删除，遇 `Err` 返回 `Deletion::FilePresent`（409）。对应地，`scan::classify`（`scan.rs:440-465`）返回 `Result<Kind>`，`scan_locked`（`scan.rs:86-127,137-139`）在单文件读错（94-109 行）以及 `WalkDir` 子项报错（112-124 行，如不可搜索目录/`DT_UNKNOWN`）时均将条目自身与非根目录父目录同步记入 `unreadable`/`unreadable_folders` 跳过失踪标记，确保在场不可读归档既不被标 `missing=1` 也不被误删。
-  2. 多副本详情判定：`api.rs:643-657` 将 `missing` 改为 `(archive.missing && (archive.copies.is_empty() || resolved.is_err())) || matches!(files::path_missing(&path), Ok(true))`，主路径被覆盖致 `source_file` 返回冲突错误时准确报 `"missing": true`。
-
-### `INV-V6` 系列自动识别产出非空合法系列名
-- **形式化陈述**：`series::detect` 返回 `Some(v)` 时必满足 `!v.series.trim().is_empty()`（目录名自身非纯空白前提下）。
-- **基线判定**：`反例违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/series.rs:122-125,197`。`detect` 先 `let name = name.trim()` 保证首字符非空白；`number()` 对 `NAMED` 第 1 组执行 `trim_end_matches([' ', '.', '_', '-'])` 后用 `(!series.is_empty()).then_some(...)` 过滤。若非空则首字符必仍在且非空白，故 `!series.trim().is_empty()` 恒成立。
-
-### `INV-V7` 0 页空 ZIP 与文件夹书分类无歧义
-- **形式化陈述**：合法入库的 0 页 ZIP（`PK\x05\x06`）在副本合并与跳过路径判断中仍被识别为 ZIP 文件而非文件夹书。
-- **基线判定**：`反例违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`scan.rs:577` 对所有 ZIP（含 0 页 ZIP）写入 `copy_stamp = Some(...)`；`copies.rs:333-342` 在 `pages.first()` 为 `None` 时仅当 `book.copy_stamp.is_none() && path.is_dir()` 才判为目录书；`scan.rs:140-151` 的 `record_excluded` 优先检 `symlink_metadata().is_file()`、次检 `entry.copy_stamp.is_some()`、末按 `first().is_none_or(|p| p.data_offset > 0)` 判 ZIP，均正确归类 0 页空 ZIP。
-
-### `INV-V8` 扫描/哈希后台任务互斥与 `tasks.*.running` 状态机一致
-- **形式化陈述**：任意时刻 `tasks.hash.running == false` 蕴含既无正在运行也无排队等待 `hash_lock` 的哈希任务；`tasks.scan.running == true` 时任务面板不暴露上次旧结果。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. `crates/shuku-server/src/admin.rs:41-51,180-188`：`TaskRun::claim()` 与 `ScanTask::claim()` 重置 `started_at`/`finished_at`/`report`/`error`/`total`/`processed`/`issues`，等待 `scan_lock` 期间绝不暴露旧扫描结果。
-  2. `admin.rs:86-111,539-549` + `hash.rs:29-62`：所有哈希入口统一经 `hash_contents_blocking(claimed)` 维护 `HashTask.pending` 计数；`HashTask::claim()` 原子将 `pending` 置为 `1` 且 `running = true`，`start_hash` 调用 `hash_contents_claimed()`（`claimed = true` 不双增）；后台/启动/`HashQueue` 调用 `hash_contents()`（`claimed = false`）进入即 `pending += 1; running = true`；所有退出路径（正常、失败、`FailOnUnwind` panic）均通过 `finish`/`fail` 递减 `pending` 并设 `running = self.pending > 0`。锁间与 spawn 窗口均彻底关闭。
-
-### `INV-V9` `same_origin` CSRF 与 `Host` 防 DNS Rebinding 契约
-- **形式化陈述**：① `Sec-Fetch-Site ∉ {same-origin, none}` **或** `Origin` 主机与 `Host` 不一致（忽略大小写与默认端口）均返回 403，合法同源不误拒；② `host_allowed` 拒绝带点公网域名与畸形方括号，`allowed_hosts` 校验与匹配口径一致；③ 启用 `require_token` 在并发吊销时不会锁死无令牌状态。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. `admin.rs:329-363`：`same_origin` 使用逻辑或 `||` 同时校验 `Sec-Fetch-Site` 与 `origin_matches_host`；后者仅放行 `http`/`https`，剥离对应默认端口 `:80`/`:443` 并忽略 ASCII 大小写比对。
-  2. `hosts.rs:34-78`：`strip_port` 要求 `[...]` 必须为合法 `Ipv6Addr` 且尾部为空或 `:<digits>`，拒绝 `[notdot].evil.com` 等畸形格式；`settings.rs:156-198` 对 `allowed_hosts` 拒绝控制符/空白/`/`/`:`/`*`/`[`/`]` 并按 `trim_end_matches('.').eq_ignore_ascii_case` 去重。
-  3. `auth.rs:178-197`：`set_auth_settings` 在 `self.write(...)`（SQLite `BEGIN IMMEDIATE` 串行写事务）内通过 `self.reader()?.device_token_by_hash(hash)?` 复核当前令牌存在性（即使跨进程 `shuku token revoke` 亦受 `BEGIN IMMEDIATE` 串行隔离），失败回滚不置 `require_token = true`。
-
-### `INV-V10` 图片缩放上限、JPEG 尺寸边界与磁盘缓存无竞态
-- **形式化陈述**：① 磁盘缓存读写与 `DELETE /api/admin/cache` 无竞态；② 任意通过 `MAX_PIXELS` 的有效图片缩略图/缩放返回 200（不得 500），超限返回 422；③ 坏页与变更文件不因前置短路误返 304。
-- **基线判定**：`部分成立 + 边界违背`（`P0`） ｜ **验收状态**：`部分修复（留存上游解码边界）`
-- **证明与留存边界**：
-  - **全部基线 P0 与 Phase 3 回归已证修复**：
-    1. 磁盘缓存原子性：`images.rs:321-325` 同目录 `NamedTempFile` + `persist` 与 `admin.rs:365-384,556-573` 并发无竞态；`ImageCache::enter_flight` + `FlightGuard`（`images.rs:27-77,282-327`）去重并发转码且无死锁/活锁（并经同步单测 `concurrent_cold_resize_transcodes_exactly_once` 精确验证冷并发只转码 1 次）；`resize` 改为按需构造 `Resizer::new()`（346 行）消除线程常驻大内存。
-    2. 长条漫 JPEG 500 根除：`images.rs:336-355`（`resize`）当缩放高度 `h > u16::MAX` 时等比钳制 `h = 65535` 并重算 `w = (sw * h / sh).max(1)`（`sw * sh <= 64M` 保证无 `u32` 溢出），`JpegEncoder` 恒成功返 200。
-    3. 304 排序与目录/副本变更检测：`images.rs:215-256` 先验源（目录书经移除不安全缓存后每次完整核对 `shuku_archive::identity`，`images.rs:134-142`；单/多副本 ZIP 复用句柄并读前后复验 `file_stamp`，`144-191`）、再检 `page.width == 0`（422）与 `MAX_PIXELS`（422），最后才处理 `If-None-Match`（304）。（按 `AGENTS.md:7-11` 私网威胁模型，受保护图片经 `auth.rs:270-279` 保留 `private, max-age=31536000, immutable`。）
-    4. JXL 与常见格式预解码像素检查：`decode.rs:16-35` 在 `from_decoder` 前先查 `decoder.dimensions()` 并执行 `check_pixels(..., MAX_PIXELS)`。
-  - **留存上游库边界**：`decode.rs:37-57` 因 `avif_decode::Decoder` 仅提供 `to_image()` 无预解码尺寸查询接口，对伪造小容器头的恶意 AVIF 只能在解码后由 `check_pixels`（40 行）返回 422（前置内存上限依赖扫描期 `imagesize` 与 `MAX_PAGE_SIZE`）。
-- **缓存版本**：校验当前文件与数据库一致，不能证明磁盘里已有的 JPEG 是从这个版本生成的。等长改写首尾采样以外的字节后，原图虽已更新，旧 ETag 仍可能得到 304。`save_archive` 将图片代次和清单一同提交，只有非空完整指纹、快速指纹和清单均一致才沿用代次。旧 ID 的重定向同时校验原版本和目标代次。见 `suite/images.rs` 的多次换版、重启与合并链测试。
-
-### `INV-V11` 原文件下载单 FD 校验、强 `ETag` 与 `Range`/`If-Range` 流式语义
-- **形式化陈述**：在副本校验阶段即以单一 FD 完成打开与验证，并基于同一 FD 流式传输（无二次按路径打开 TOCTOU、不整文件读内存）；支持强 `ETag` 与 `If-Range` 精确匹配（防同秒替换拼接，拒弱 `W/`）；带合法 `If-Range` 命中且 `Range` 越界或为多段 `Range` 时统一返回 `416`；`If-Range` 不匹配时返回完整 `200`；1970 年前文件安全下载不 panic；RFC 9110 §8.8.2.2 弱 `Last-Modified` 兼容边界明确。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`部分修复（留存既有测试兼容边界）`
-- **证明与留存边界**：
-  - **已证修复**：`crates/shuku-server/src/copies.rs:14-115`（`App::open_download_file`）以 `O_NOFOLLOW` 打开并在单一 FD 上完成文件类型、大小、`file_stamp` 与多副本 `content_hash_file` 复验（回 `seek(0)` 移交同一 `File` 句柄，校验不符试下一副本或返 `409`）；`crates/shuku-server/src/download.rs:15-248` 复用该 FD 的 `metadata()` 签发强 `ETag`（127-143 行，BLAKE3 绑定 `quick_hash` + `len` + `file_stamp` + Unix `dev/ino/mtime/mtime_nsec`），在 `200`/`206`/`304` 上返回 `ETag`，支持 `If-None-Match` 与 `If-Range` 强 `ETag` 精确匹配（287-300 行 `same_version` 按 RFC 9110 §13.1.5 拒弱 `W/`），通过 `tokio::fs::File::from_std` + `seek` + `take(len)` + `AsyncReadBody::with_capacity(..., 64 KiB)` 异步流式响应；仅当 `mtime >= UNIX_EPOCH` 时输出 `Last-Modified`（1970 年前文件跳过日期头且仍支持强 `ETag` 续传）；`evaluate_range` + `parse_byte_range`（180-248 行）对越界、多 `Range` 头或含 `,` 多段统一返回 `416`。
-  - **留存兼容边界**：`download.rs:298-299`（`same_version` 的 HTTP-date 分支）仍对客户端未用 `ETag` 而显式发 `If-Range: <Last-Modified>` 的请求按 1 秒精度判等，以兼容既有测试 `crates/shuku-server/tests/suite/images.rs:266-271`（同秒建文件后立即发 `If-Range: <Last-Modified>` 断言返 `206`）；现代客户端使用返回的强 `ETag` 续传则完全无同秒拼接风险。
-
-### `INV-V12` `ArcSwap` 快照刷新线性化、SQLite 锁安全与列表/详情契约一致
-- **形式化陈述**：① 任意 SQLite 提交（含外部 `Store` 写入后触发扫描）的快照刷新单调不倒退、不丢变更且绝不裸 `open/close` 数据库文件破坏 POSIX 锁；② 缺失归档不出现在搜索、分类计数、最近阅读、近 7 日阅读统计、系列与推荐；③ `ArchiveItem` 与 `Archive` 详情的 `categories` 顺序、非 ASCII 标签大小写与收藏标签标准化一致（含旧格式标签删除与去重）。
-- **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：
-  1. `Snapshots::write_progress` 用 `snapshots.refresh` 串行化进度提交和快照发布。事务失败不交换快照；成功后按归并后的 ID 保留最后一次成功写入的值，先发布不可变快照，再通知等待读者和回复请求。后台校准从 SQLite 重新计算，重新取锁后仅当基准 `Arc` 仍相同时才能发布，否则重排校准。扫描仍通过 `DbStamp` 的写代数和常驻只读连接的 `PRAGMA data_version` 感知外部写入。`storage_bytes()` 仅用 `stat(2)`，不裸开关主库和 `-shm`，跨连接写锁测试见 `db.rs`。
-  2. 缺失排除与标签/分类一致：`ProgressSets::build` 和增量发布都只接纳可见归档，`Snapshot::read_since` 直接遍历可见进度；`list_item`（`api.rs:520-526`）对 `categories` 升序排列与 `detail_json` 对齐；`shuku-store/src/models.rs:282-304`（`Tag::write_full_name`）与 `saved_tags.rs:66-121` 对非 ASCII 完整 `"ns:val"` 一次性 `.to_lowercase()` 保持希腊词尾 `Σ` 折叠一致，`apply_change`（66-86 行）按规范化键匹配增删与去重旧格式标签并保留顺序，且 `valid_tag` 按 `split_tag` 判值非空（不再误拒 `"title:Re:"`）。
-- **最近阅读与新书数**：V 为可见书、N 为带新书标记的书、P 为有进度的书。每个可见 ID 至多扣减一次，所以 `new_count = |V∩N| − |V∩N∩P|`。按 (client_time, id) 从大到小排列，堆未满时插入，满时只用更大的键替掉最小键。对处理记录数归纳，堆始终保留已见可见进度的前 100 本或全部不足 100 本的记录。故对任意合法 limit 取前缀与全排序一致。
-- **增量保持上述结果**：首次进度只扣一次新书数。翻页只接受更大的时间，手动标记不降低已有时间，因此只需删除该书的旧键，按新键插入前 100 并截尾，其他书的相对顺序不变。每个含 `read:` 的分类只对通过其余条件、且阅读条件从假变真或从真变假的归档分别加一或减一。`incremental_read_sets_match_a_fresh_snapshot_after_each_batch` 用随机批次对照从库重建的结果。
-
-### `INV-V13` MCP 工具路由、安全边界与 JSON-RPC 参数契约
-- **形式化陈述**：① 所有工具带调用方凭据走进程内 HTTP 路由且不暴露删文件工具；② 输出截断不破坏 UTF-8；③ 非法工具参数（含空 `provider`）返回 JSON-RPC `-32602`，批量数组受上限约束。
-- **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/mcp.rs:19,143-166,261-270,351-380,402-406,510-517`。声明式 `tools!` 表 22 个工具无任何删文件工具，全部经 `call_api` 携带原凭据转发至缓存 `api_router()`；`cand()` 第 266 行显式拒空 `p.is_empty()` 返 `-32602`；批量 JSON-RPC 上限 `MAX_BATCH = 64`（超限返 `-32600`）；截断按 `is_char_boundary` 向前对齐保证有效 UTF-8。
-
-### `INV-V14` 监视器对 `scan_hidden` 变更立即生效
-- **形式化陈述**：控制台切换 `scan_hidden` 后，隐藏子目录立即纳入或移出文件监视（`docs/api.md:585`）。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/watch.rs:48-51,61-84` 与 `admin.rs:519-529`。`ContentWatcher` 记录建表时的 `scan_hidden`，`write_scan_settings` 更新设置后即调 `sync_watcher()`；当 `(true, Some(hidden)) if hidden != scan.scan_hidden` 时立即丢弃旧监视器并重建执行 `watch_tree(..., scan_hidden)`，无需等待其他目录事件。
-- **等待期间的新目录**：先取待注册目录，再等待扫描权，可能把等待中创建的目录计入已处理事件却从未注册。现在先领取扫描、读取事件计数，再取目录。回调先入队后发布计数，已计入的目录会被这一轮取走；更晚发布的事件仍会触发下一轮。假设文件系统允许注册且持续投递事件。
-
-### `INV-V15` `delete_with_file` 删书防越界与文件夹原子暂存
-- **形式化陈述**：`remove_book` 永不删除规范化 `content_dir` 之外的文件；文件夹书仅删页面清单中的图片，中途挪动失败时恢复全部已移页面，且持 `scan_lock` 执行。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`edit.rs:188-251` 以 `try_lock` 持有 `scan_lock`；`files.rs:22-135` 规范化 `parent` 并检 `parent.starts_with(content.canonicalize()?)`，文件夹书校验单层 `page_name` 后移入 `.shuku-deleting`，失败调用 `restore` 逐一复原，全部移完后才删暂存目录。
-
-- **存活硬链接**：删除一个链接会改变其余链接的 ctime。仅对同一设备与 inode 的存活路径重新核验完整内容；更新时限定归档、路径和原标识，不重新插入已删除路径。普通独立副本不需要额外读取。
-
----
-
-## 五、`crates/shuku-metadata` 与 `crates/shuku-server/src/metadata`
-
-### 1. 合并优先级、TOCTOU 与候选批准（`INV-M1`–`INV-M5`）
-
-#### `INV-M1` 元数据标签只增不删
-- **形式化陈述**：对任意元数据写入路径，产出的 `ArchiveEdit` 恒满足 `tags = TagEdit::Merge { add, remove: [] }`。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：全部路径唯一经 `edit_from`（`crates/shuku-server/src/metadata/mod.rs:478-488`）构造 `ArchiveEdit`，`remove` 硬编码 `Vec::new()`。
-
-#### `INV-M2` `summary` / `source_url` 仅在缺失时写入与事务内 TOCTOU 保护
-- **形式化陈述**：设写事务提交时刻 DB 中归档状态为 $A$，则本次写入编辑 $e$ 满足 $(\text{trim}(A.\text{source\_url}) \neq \text{""} \Rightarrow e.\text{source\_url} = \text{None}) \land (\text{trim}(A.\text{summary}) \neq \text{""} \Rightarrow e.\text{summary} = \text{None})$，且 `add` 先去重再校验。
-- **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/metadata/mod.rs:363-398`（`apply_in` + `changes_for`）。写事务内重读 `writer.archive(id)?`；`has_source` 判 `is_some_and(|u| !u.trim().is_empty())` 使空白来源视作缺失；第 390-396 行先按 `full_name()` 去重 `add`，第 397 行再调用 `edit.validate()?`。
-
-#### `INV-M3` `replace_title` 与 `review` 设置的并发一致性
-- **形式化陈述**：当写入发生时刻系统设置 $S.\text{replace\_title} = \text{false}$ 时，自动或候选批准流程不得覆盖归档标题；在冷却/联网期间打开 `review = true` 不得绕过候选直接写入归档。
-- **反例与修复**：只检查联网和候选批准不能涵盖本地自动扫描。扫描第 64 本提交后关闭替换标题，下一批若继续用启动时的配置，第 65 本仍会被改名。现在扫描在每批写事务内读取开关，`write_metadata` 也在写事务内取得配置，联网结果按提交时的审核设置和版本出队。读取走写连接，不在写锁内再取设置锁。已在前一阶段丢弃的标题不会因重新开启而凭空恢复。
-
-#### `INV-M4` 候选单次原子批准与唯一性
-- **形式化陈述**：对任意 `(id, p)`，`metadata_candidate` 最多存 1 行；并发两次 `approve(id, p)` 至多一次成功，且 `apply_in` 失败时候选不丢失。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`shuku-store/src/metadata.rs:148-192` 主键 + `ON CONFLICT DO UPDATE` + `DELETE ... RETURNING`；`metadata/routes.rs:46-65` 在单次 `self.write` 事务内原子取出并调 `apply_in`。
-
-#### `INV-M5` `proposal` 清洗保证产物可通过 `ArchiveEdit::validate`
-- **形式化陈述**：$\forall m, r.\ \text{edit\_from}(\text{proposal}(m, r), \text{hs}, \text{hsu}).\text{validate}() = \text{Ok}(())$，不因单字段脏数据整本丢弃有效元数据，也不存入无法批准的候选。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/metadata/mod.rs:435-488`（`proposal`）逐项对齐 `edit.rs:41-77`（`ArchiveEdit::validate`）：① `title` 去首尾空白、拒空与控制字符、按 `TITLE_LIMIT` 截断后再 trim 判非空；② `source_url` 去首尾空白、拒空/空白/控制字符且 $\le \text{SOURCE\_LIMIT}$；③ `summary` 截断至 `SUMMARY_LIMIT = 10_000 <= 20_000`；④ `tags` 逐条 trim 后经 `valid_tags` 过滤、按 `full_name()` 去重并截断至 $\le \text{BATCH\_LIMIT} = 1000$。同时 `queue.rs:81` 落盘候选前再次显式 `validate()?`。
-
-### 2. 在线队列、暂停/恢复、限速与分页状态机（`INV-Q1`–`INV-Q6`）
-
-#### `INV-Q1` 暂停后调用 `resume_metadata` 或保存设置必唤醒 Worker
-- **形式化陈述**：设来源 $p$ 运行状态为 $(\text{paused}_p, \text{generation}_p)$。若在 $t_0$ 调用 `resume_metadata(p)` 或 `save_metadata_settings`，且 $t_0$ 之后未启动新失败请求，则队列非空时 $p$ 最终进入 $\text{paused}_p = \text{None}$ 并继续消费。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/metadata/network.rs:70-78` 与 `queue.rs:23-33,47-73,120-136`。`resume_metadata` 在 `status` 锁内单调递增 `s.generation`、置 `s.paused = None` 并随后 `wake.notify_one()`；`process_queued` 在发起联网前捕获 `generation`（70-73 行），出错时仅在 `s.generation == generation` 时才写入 `s.paused`（127-129 行）。旧在途请求失败永不覆盖新代次恢复；`tokio::sync::Notify` 留存 1 permit 确保 `metadata_worker:51-53` 必醒并见 `paused == None`。
-
-#### `INV-Q2` 入队提交后不丢失唤醒
-- **形式化陈述**：对任意 `add_to_queue` 或扫描提交 `INSERT INTO metadata_queue` 后队列非空且 `paused == None` 的来源，Worker 不会永久阻塞在 `queue.rs:60`。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`metadata/routes.rs:274-292` 与 `scan.rs:350-352` 均在 SQLite 写事务提交后调用 `metadata_queued()` → `wake.notify_one()`。
-
-#### `INV-Q3` 写入/存候选与出队的原子性、版本隔离及队列唯一性
-- **形式化陈述**：① `(archive_id, provider)` 在 `metadata_queue` 中唯一；② 单次处理结果写入与出队原子提交，`DELETE /api/metadata/queue` 清空（即使随后立即重新入队或经副本合并转移同一归档）后旧在途任务绝不消费新条目或写入旧结果。
-- **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **约束**：复合主键保证一书一来源至多一条任务。新入队递增版本，手动重复请求只将现有任务标为手动。`take_metadata_job` 按 ID、来源、版本执行 DELETE RETURNING；无匹配则不写。出队、写候选或应用元数据同一事务提交。迁移 018 对缺少序列表的早期 v17 补齐版本设施，不重置已有序列。
-
-#### `INV-Q4` 上游限速冷却时间下界
-- **形式化陈述**：同一在线来源 $p$ 连续两次对外查找间隔 $\ge \text{cooldown}(p, \text{throttled})$，且手动请求中途取消不得绕过冷却。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`部分修复（留存架构边界）`
-- **证明与留存边界**：
-  - **已证修复（Future 取消防绕过）**：`crates/shuku-server/src/metadata/network.rs:33-43,156-209` 引入 `CooldownGuard<'a>` RAII 守卫，在 `sleep_until` 结束后、发起网络请求前持有 `MutexGuard`；无论正常返回、报错还是 Axum 取消 drop Future，析构均写入 `*self.next = Some(Instant::now() + cooldown(...))` 后才释放互斥锁。
-  - **留存架构边界**：因 `shuku-metadata` 零异步运行时依赖（`Cargo.toml` 无非测试 `tokio`），限速粒度在 `shuku-server` 的单次 `lookup` 层级：`ehentai.rs:137-156` 单次查找内部仍连续发最多 3 次搜索 GET + 1 次 `api.php` POST，且当搜索页设 `slow_down = true` 后 `api.php` 报非 `Throttled` 错误时，错误早返会丢失 `slow_down` 致下轮冷却取 4s 而非 40s。
-
-#### `INV-Q5` 致命上游错误暂停队列而非清空队列
-- **形式化陈述**：IP 封禁、cookie/令牌失效、上游 5xx/空页、网络故障或翻译库不可读时，必触发 `stops_queue == true` 暂停该来源并保留当前书在队列中。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`部分修复（主 P0 已修复 + 留存上游 HTML 启发式边界）`
-- **证明与留存边界**：
-  - **基线 P0 主反例已彻底关闭**：
-    1. `crates/shuku-metadata/src/ehentai.rs:238-247,270-297`（`gallery_metadata`）：空响应返 `Error::EmptyPage`；非 JSON 文本走 `ban_or_throttle` 识别 `Banned`/`Throttled`；合法 JSON 仅对顶层 `value["error"]` 与条目 `entry["error"]` 调 `check_api_error`，合法画廊标题含相关字样零误报。
-    2. `crates/shuku-server/src/metadata/network.rs:232-283`（`translations`）：全部文件系统与解析错误（含 `modified()`、`file_stamp()`）统一经 `.map_err(|e| unavailable(&e))` 映为 `Error::Config`，由 `queue.rs:156` 触发 `stops_queue == true`。
-  - **留存上游启发式边界**：`ehentai.rs:249-268`（`parse_search`）按上游 HTML 约定对整页原始 HTML 匹配封禁/限速字样（受既有单测 `ehentai.rs:522` 约束），若归档标题本身恰含 `"Your IP address has been..."` 或 `"You are opening..."` 且被搜索页回显，仍可能误报暂停或每 40s 重试；另 `anilist`/`bangumi` 遇 HTTP 200 空体返 `Error::Api` 不暂停。
-
-#### `INV-Q6` 队列与候选键集分页全序、无重无漏与 `more` 精确性
-- **形式化陈述**：固定表状态下，按 `(after, after_provider)` 迭代满足严格递增序 `(archive_id, provider)`，无重复遗漏且 `more ⇔ 存在剩余行`。
-- **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`部分修复（分页主反例已修复 + 留存跨请求计数边界）`
-- **证明与留存边界**：
-  - **分页主反例已证修复**：`crates/shuku-server/src/metadata/routes.rs:219-228` 将空 `after_provider=""` 经 `.filter(|p| !p.is_empty()).unwrap_or("\u{10ffff}")` 归一为哨兵上界，彻底消除 `?after=42&after_provider=` 死循环，单页内键集顺序与 `more` 严格精确。
-  - **留存次要边界**：因 `shuku-store::ReadTx` 为 crate 私有，`routes.rs:135-138,238-243,329-339` 中 `counts` 与 `items` / 逐条 `reader.archive` 分属相邻只读查询，高并发写入期间总数与当前页条目可有短暂快照偏移。
-
-### 3. 解析安全、URL/SSRF/凭据与翻译库重载（`INV-P1`–`INV-P5`）
-
-#### `INV-P1` UTF-8 切片无 Panic、XML 防实体膨胀与 SSRF 隔离
-- **形式化陈述**：所有字符串字节切片必位于有效 UTF-8 边界；XML 解析拒绝 DTD 且受 1 MiB 限制；用户输入 URL 绝不触发任意主机请求或凭据外泄；响应体与凭据头受限。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：重构后无回归，且基线 4 项次要注记已全部补齐：
-  - 全 crate 5 处切片均位于 ASCII 字节或单调字符边界（`lib.rs:185-221` 单遍 `unescape_html` 限定前 11 字节窗口定位 ASCII `b';'`，消除无分号大串 `&` 的 $O(N^2)$ 退化且零 UTF-8 边界风险、`anilist.rs:191-206`、`filename.rs:128-131,159-164`、`series.rs:30-66` 归纳单调不相交区间）。
-  - `lib.rs:164-182` 统一白名单 `parse_host_url`；`ehentai.rs:169-176` 用 `url.host_str() == Some(EX)` 判站点（修复 `?ref=exhentai.org`）；`ehentai.rs:70-72` `Cookies::is_set` 已 `.trim()`；`metadata/mod.rs:331-353` 拒绝 cookie/token 含控制字符；`http.rs:9,50-63` 流式强限 `MAX_BODY_BYTES = 8 MiB`；`comicinfo.rs:27` 默认拒绝 DTD，`metadata/mod.rs:33,405-421` 限 1 MiB 且不跟随符号链接。
-
-#### `INV-P2` ComicInfo `<Web>` 与 `filename` 解析产出合法字段
-- **形式化陈述**：符合 ComicInfo v2.0 规范的多链接 `<Web>` 与常见同人志文件名解析结果应满足 `ArchiveEdit::validate` 且不将编号辅助分组错当标签。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`部分修复（基线反例已修 + 独立调用边界）`
-- **证明与留存边界**：
-  - **全部基线反例已证修复**：`comicinfo.rs:15,56-120` 按逗号与空白拆分 `<Web>` 并校验控制字符与 2000 字上限，合并 `LanguageISO` 逗号拆分，全标签校验控制符/逗号/冒号/500 字与 1000 条上限；`filename.rs:58-108,131` 按逗号拆 `event`/`group`、剥末尾数字正确归位 `title2`/`tail2`、支持 `trailing_tags=true` 下纯 `{...}` 并排序去重；且服务端全路径经 `proposal()`（`INV-M5`）保证最终 `ArchiveEdit::validate` 必过。
-  - **留存独立库调用边界**：不经 `proposal()` 直接调用 `FilenameParser::parse` 时，对含 `\n`/`\t` 的 Linux 文件名未自滤控制字符与长度上限，且默认正则对纯空白输入返回 `Some(Metadata::default())`。
-
-#### `INV-P3` E-Hentai HTML 反转义与 AniList/Bangumi 空串和 JSON `null` 容错
-- **形式化陈述**：上游合法响应中带空白实体、空字符串回退字段或可选 JSON `null` 字段不得导致 400 校验失败、作者丢失或整条解析中断。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`ehentai.rs:314-322` 先单遍 `unescape_html`（`lib.rs:199` 将 `&nbsp;` 映为空格）再 `.trim()`，空白 `title_jpn` 回退 `title`；`ehentai.rs`、`anilist.rs:89-185`、`bangumi.rs:82-174` 全部改为基于 `serde_json::Value` 辅助函数（`lib.rs:113-134`）解析，完整容忍任意可选字段为 JSON `null`；`anilist.rs:120-132,147-156,174-177` 与 `bangumi.rs` 均用 `non_empty` 跳过空白串回退（`siteUrl` 亦拒含空白并回退默认链接）；`translate.rs:41-95` 对加载与查询键统一 `.trim()`。
-
-#### `INV-P4` `series::series_query` 正确剥离括号与末尾卷号（且严格 $O(N)$）
-- **形式化陈述**：对含嵌套括号或括号在末尾数字卷号之后的书名，`series_query` 应以线性时间正确提取干净的系列名。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-metadata/src/series.rs:10-83`。第 10-18 行用 `.filter(...).map(trim)...find(|s| !s.is_empty())` 跳过空白 `series:` 标签；第 31-72 行 `strip_brackets` 用分类型索引栈 `by_kind: [Vec<usize>; 4]` $O(1)$ 定位最近同类左括号并 `stack.drain(pos..)` 同步弹出，每个括号至多入栈/出栈各 1 次（严格 $O(N)$，消除不配对括号 $O(N^2)$ 退化，处理任意嵌套与错配 `[Circle (Artist)]`/`【组（译）】` 零残留）；第 24-26,74-83 行在去卷号前后均执行 `clean_separators`，准确剥离 `"Frieren 01 (Digital)"` 等末尾数字卷号。
-
-#### `INV-P5` 翻译数据库 `db.text.json` 替换后下次查找自动重载
-- **形式化陈述**：替换 `data_dir/db.text.json`（包括 NixOS 符号链接切代与同秒覆盖）后，下一次查找必须加载新文件。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-server/src/metadata/network.rs:52-67,232-283`。先 `std::fs::canonicalize(&path)` 解析符号链接最终目标，并以 `TranslationKey { canonical, len, modified, stamp (ctime_ns), dev, ino }` 键控缓存；NixOS 切代变更 `canonical`/`ino`、原地覆写或 `cp -p` 变更 `stamp`/`len`/`ino`，下次查找必不命中旧缓存而立即重载。
-
----
-
-## 六、`crates/shuku-migrate-lrr`（LRR 迁移幂等性、映射与并发安全）
-
-### `INV-L1` 导入资料与自动任务隔离
-
-只禁止把带 LRR 资料的归档自动并走还不够。已导入的主书接收一个新副本时，副本队列可能把自动任务带回来。导入资料时取消该书的自动任务；合并任一侧带有 LRR 身份时，取消目标自动任务且只转移明确的手动请求。转移新任务分配新版本，旧 ID 的回执无法提交。用户主动运行和批准候选不受此限制。
-
-v17 队列没有记录请求来源。已在 LRR 书上排队、无法确认来源的结果只能成为候选，不能直接改写。首次导入前已经归并的路径仍指向同一主书，迁移不尝试还原之前的独立记录，也不删除已有候选。
-
-### `INV-L2` 路径剥离归一化、防穿越与 `lrr_pending`/直写等价性
-- **形式化陈述**：合法前缀下路径应产出规范化相对路径（无前导 `/`、`.`、`..`、`//`）；目录外路径归入 `unmatched`；先迁移后扫描与先扫描后迁移在分类/Tankoubon 归属、位置及进度（含历史曾到达末页的 `finished = true`）上等价。
-- **构造**：拒绝空白根目录；剥离路径前缀后忽略空段和点，遇到双点就弹出上一段，不能越过根。按 LRR ID 排序后用规范路径分组，元数据取最后一条，进度取最大的 (时间, 页码)，另存历史最高页。每个分类或合辑按成员顺序处理，同路径在组内只加入一次，保留首次位置。
-- **事务边界**：只在事务外准备与数据库无关的分组。路径匹配、分类和合辑写入、清除与重建暂存都在同一写事务中。已匹配书由分组导入写入成员关系，未匹配书由扫描认领时写入；两者使用同一套进度规则。差分用例见 `shuku-migrate-lrr/tests/migrate.rs`。
-
-### `INV-L3` 进度与时间戳解析无算术溢出 / Panic
-- **形式化陈述**：对 Redis 中任意 `progress`、`lastreadtime` 字节串，`progress()` 仅返回 `Ok` 或 `Err(InvalidField)`，绝不 panic 或整数回绕。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-migrate-lrr/src/lib.rs:421-435`。`page == 0` 返 `Ok(None)`；非零时以 `page.checked_sub(1).and_then(|z| u32::try_from(z).ok())` 覆盖 `i64::MIN`、负数及 $> 2^{32}$；时间戳以 `seconds.checked_mul(1000)` 检查溢出，全部非法值返回 `Err(Error::InvalidField)`，零 panic 零回绕。
-
-### `INV-L4` Redis 键扫描去重、类型安全与 Tankoubon 保序
-- **形式化陈述**：扫描容忍 Redis rehash 重复键、非目标类型键与在线并发删除，并保持 Tankoubon 成员相对次序。
-- **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`部分修复（基线可修反例已修 + 留存解码兼容边界）`
-- **证明与留存边界**：
-  - **基线可修缺陷已全部修复**：`redis_source.rs:37-64` 对 `SCAN` 排序去重，并经 `ignore_wrongtype` 捕获 `WRONGTYPE` 返回空集合；`lib.rs:297,319,352` 跳过空结果（同时容忍 `SCAN` 后并发删键不污染 `unmatched`）；`lib.rs:316,350` 改用 `SET_*`/`TANK_*` 任意长度后缀；`lib.rs:324-333` 将空/缺失静态 `archives` 视作空数组；`lib.rs:121,172,381` 按 `f64::total_cmp` 与 1-based 全局位置严格保序。
-  - **留存设计边界**：`decode()`（`lib.rs:485-495`）有意复刻 LRR `redis_decode`，在纯 Latin-1 且字节恰合法 UTF-8 串（如 `"Ã©" -> "é"`）上非单射；另同库若混有非 UTF-8 字段名的外部 hash 键，反序列化 `HashMap<String, Vec<u8>>` 仍报 `RedisError`。
-
-### `INV-L5` 标签、`date_added` 与 `source` 解析符合 Shuku 契约
-- **形式化陈述**：按 `docs/api.md:274-275`，标签冒号两侧去空白、值非空、不含控制字符且 $\le 500$ 字，`source_url` 不含空白、非空且 $\le 2000$ 字，合法 `date_added` 不误报错。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`crates/shuku-migrate-lrr/src/lib.rs:375-378,402-416,450-466`。`parse_tag` 对冒号两侧 `.trim()` 并过滤空值及含 `char::is_control` 的命名空间/值；`within_tag_limit` 限制写入归档与 Tankoubon 的标签 $\le 500$ 字；`date_added` 解析已 trim 值；`source` 仅在 `!tag.value.chars().any(char::is_whitespace) && tag.value.chars().count() <= 2000` 时写入 `source_url`，无效或空 `source:` 既不写 `Some("")`/含空白 URL 也不遮蔽后续合法 `source:`。
-
-### `INV-L6` 反复运行迁移的幂等收敛与数据不丢失边界
-- **形式化陈述**：以 LRR 当前快照重跑 `migrate`，Shuku 中 LRR 源分类/Tankoubon 与归档元数据应幂等收敛至 LRR 现状且不丢 Shuku 进度。
-- **基线判定**：`部分成立 + 边界违背`（`P1`） ｜ **验收状态**：`部分修复（受限外部 shuku-store 公开 API 边界）`
-- **证明与客观 API 边界**：
-  - **已证部分**：归档路径未变时反复运行严格幂等，单事务提交失败全量回滚，保留 Shuku 已有更新进度与 `finished`，多副本经 `import_lrr_archive_from(id, archive, Some(item.path))`（`lib.rs:216`）精确取匹配路径 mtime。
-  - **客观外部 API 边界（已于 `lib.rs:7-8` 显式说明）**：因 `shuku-store` 公开接口中 `Category` 不暴露 `lrr_id`、`Reader`/`Writer` 不暴露 `tankoubon` 查询/删除接口且无 `find_by_lrr_id`（`ScanEntry`/`LibraryArchive` 均不含 `lrr_id`），① LRR 删除某分类/Tankoubon 后重跑不会自动删废弃项；② 归档在 Shuku 内移动路径后重跑仍仅按 `find_by_path` 匹配，不会按 `lrr_id` 跨路径认回。
-
----
-
-## 七、`web/src/service-worker`、`web/src/lib` 与 `app/`
-
-### 1. Service Worker 缓存与离线一致性（`INV-SW-1`–`INV-SW-6`）
-
-#### `INV-SW-1` 有界缓存单条 $\le 0.25B$、稳态总量 $\le B$ 与新项保留
-- **形式化陈述**：令 $B = \min(\text{max}, \text{quota}\cdot f) \ge 0$。任意成功 `#write` 后稳态缓存 $C$ 满足 $\forall e \in C.\ \text{size}(e) \le 0.25B$ 且 $\sum_{e\in C} \text{size}(e) \le B$，缓存头与解码正文长度一致、内存索引与 Cache Storage 严格同步，且磁盘配额耗尽时受限淘汰严格不超过 `maxEvictBytes` 以保护已有离线缓存。
-- **反例**：配额下降后旧条目可能超过新上限。写入失败时，如果只计算重试删掉的字节，预算 100、初始 10×10、写入 8 的例子可删掉 40，超过本次限额 25。
-- **约束**：重建索引或预算下降时先清理不符合新预算的旧存量。每次写入预删和配额重试共用 `max(2s, B/4)` 的淘汰预算，s 是新响应的解码大小。写入成功后才补足 FIFO 裁剪。若加入下一项后预删前缀超过限额，先前腾出的空间必小于 s，而下一项单独就大于 s，因此可把前缀留到成功后再删。替换项本身不作为牺牲项。
-- **冷启动**：Cache Storage 的请求键可带解码后的长度，不作为网络请求发送。无标记的旧键、替换和 Vary 冲突仍可从响应读取大小。正文有编码时按解码后的大小记账。测试见 `bounded.test.ts`。
-
-#### `INV-SW-2` 登出 / 401 离线缓存清理完备性（限定 SW 缓存范围，跨 SW 空闲重启）
-- **形式化陈述**：`DELETE /api/auth/session` 返回 2xx 或任意 API 返回 401 向页面返回后，服务端原始 `204`/`401` 响应不被本地清理异常吞掉，且即使清理失败并经历 SW 空闲重启，任意后续请求均不得命中旧会话的 Service Worker 离线 Cache Storage（`pages-v1` / `thumbnails-v1` / `api-v1`）与页面内存 `libraryCache`。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`部分修复（SW 离线缓存已证 + 留存私网 HTTP 缓存契约边界）`
-- **证明与威胁模型边界**：
-  - **SW 离线缓存与内存壳层清理已证**：`web/src/service-worker/index.ts:32-34,85-185,200-222,303-395`、`bounded.ts:29-32,91-103`、`web/src/lib/auth.ts:24-84,115-125`、`web/src/lib/libraryCache.ts:43-47`。
-    1. 登出或 401 时先切换代次、清空在途集合和手动队列，再串行清理三个缓存。旧代次不能写入新会话，清理异常也不能吞掉服务端已返回的响应。
-    2. **持久化待清理标记跨 SW 空闲重启**：`runPurge` 在清理三份 `OFFLINE_CACHES` 前先写入持久化标记缓存 `PURGE_PENDING = 'shuku-purge-pending'`（33-34 行已加入 `KEPT` 防止 `activate` 误删，103-110,141 行），仅当三份缓存全部清理成功且 `target === generation` 时才删除该标记并更新 `cleanedGeneration = target`（142-145 行）；冷启动及每次 `ensureClean()` 前先调 `checkBootPurge()`（117-135,174-185 行，读取失败 fail-closed 返 `false`），命中标记立即推进 `generation` 屏蔽旧缓存并自动重试清盘直至彻底删除标记，覆盖 `cacheFirst`/`networkFirst`/`store`/`saveApiRead`/`sendProgress` 全路径。
-    3. **活跃 Worker 独占清理与 `hadController` 防竞态**：`auth.ts:115-125` 在发出 `DELETE /api/auth/session` **之前**捕获 `hadController = Boolean(navigator.serviceWorker?.controller)`，只要发出时未受控（即便在途被 `clients.claim()` 接管）返回后必调 `await forgetOfflineData()`；`forgetOfflineData`（67-84 行）同步清 `libraryCache`，存在活跃 SW（`controller` 或 `reg.active`）时经 `notifyWorker(worker, 1500)` 委托其独占清理绝不页面侧越权 `caches.delete` 破坏 `#sizes`，仅无活跃 SW 时直删并返回 `'direct'`。
-  - **显式威胁模型契约边界（见 `AGENTS.md:7-11`）**：Shuku 面向个人自用设备与受控私网，非公网多租户共用浏览器；为保障局域网 HTTP 与移动端零往返读图体验，服务端对带 `?v=` 的受保护图片与缩略图有意保留 `Cache-Control: private, max-age=31536000, immutable`（`images.rs:235-238`, `auth.rs:270-279`），SW `cacheFirst`（`index.ts:325`）亦保留 `fetch(event.request)` 不强制 `no-cache` 回源重验。因此本不变量的清理保证**严格限定于 Service Worker 离线 Cache Storage 与内存壳层缓存，不覆盖同一个人浏览器中未清空的 HTTP 磁盘缓存**。
-
-#### `INV-SW-3` `sendProgress` 与 `saveApiRead` 并发交错单调性（单客户端范围）
-- **消费时序**：页面可以在后台缓存操作完成前读取响应。可存储的响应必须在交给页面前同步 clone，不能先等待清理再 clone。测试要先消费响应体，再等后台任务，另用 Chromium 实际断网回放。
-- **进度合并**：同书的手动请求串行。普通翻页只以更大的 client_time 推进，手动确认可覆盖同一时间戳。新鲜详情的空进度、0 页、删除和换版不能从旧详情恢复页码。同版本且两份进度都有效时，先发但晚到的 GET 只能贡献更新的进度，不回填旧元数据。写入结果还要通过页数和代次检查。
-- **协议边界**：发起顺序不能证明数据库提交顺序。不同设备同一时间戳的手动更改没有服务端修订号，无法靠客户端时钟完全排序。
-
-#### `INV-SW-4` Service Worker 路由分类安全白名单
-- **形式化陈述**：跨域、写接口（除登出/进度拦截）、`/api/admin/*`、`/api/auth*`、`/api/info`、`/api/archives/*/file`、`/mcp*` 永不被缓存；不同 `v`/`w` 参数图片键互不冲突。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`web/src/service-worker/routes.ts:35-56` 正向白名单与 `index.ts:301-329` 完整 URL 键均无回归。
-
-#### `INV-SW-5` 404/410 删除不复活与 `manualWrites` 代次隔离
-- **形式化陈述**：某 URL 的 `GET` 返回 404/410 后，早先在途 `GET` 不得将其写回缓存；`forget()` 后旧会话排队的手动标记写请求不得发送到新会话。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **处理顺序**：收到 404/410 时，同址在途读写全部标为丢弃，然后在缓存写队列中删除。观察到删除后重新发出的 GET 才可重建。即使一个较早请求的 404 晚到，也以删除为先；这可能需要再读一次，但不能复活被删除的书。排队的手动请求在发送前复查会话代次。
-
-#### `INV-SW-6` `warmUp` 路由过滤与观察器生命周期
-- **形式化陈述**：`warmUp` 仅补取接管前且属 `'api'` 路由的请求，且不无限泄漏观察器或集合内存。
-- **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`web/src/lib/warmup.ts:9-48` 与 `web/src/routes/+layout.svelte:31-35` 保持 `fetch` + `startTime < before` + `route === 'api'` 过滤，默认 `windowMs = 30_000` 到期或调用返回的 `stop()` 均幂等执行 `clearTimeout`、`observer?.disconnect()` 并清空 `fetched` Set。
-
-### 2. Android 离线书架与客户端路由（`INV-OFF-1`–`INV-OFF-4`）
-
-#### `INV-OFF-1` 原子暂存发布与半成品不可见性
-- **形式化陈述**：$\forall d \in \text{OfflineLibrary.books}()$，$d$ 必含全部 `0..pageCount-1` 已校验字节数的页面与完整 `book.json`；并发双下载、取消或进程强杀绝不暴露半成品。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`OfflineLibrary.kt:32-39,63-66,118-158,176-237` 隐藏 `.download-<UUID>` 暂存、MIME/精确字节校验、`synchronized(publication)` 锁内原子 `renameTo` 与启动清理均无回归。
-
-#### `INV-OFF-2` 跨服务器归档 ID 隔离、路径遍历防护与令牌隔离
-- **形式化陈述**：不同 `(serverId, origin)` 的同号归档互不冲突；任意输入或服务端响应不得造成路径遍历或令牌外泄；经旧 ID 重定向下载或对同一规范 ID 并发下载收敛至唯一规范目录。
-- **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`部分修复（安全重定向与旧 ID 清理已证 + 留存新 ID 直下并存及进度未迁移边界）`
-- **证明与留存边界**：
-  - **已证部分**：`OfflineLibrary.kt:25-30,90-166,246-290`（`.github/workflows/clients.yml:229` 已接入 `./gradlew :app:testArm64DebugUnitTest`，需由 GitHub Actions `android` 任务实跑验证）。① 仅 `GET /api/archives/{id}` 详情请求允许跟随最多 2 跳 307/308（271-279 行），`isSafeArchiveRedirect`（246-253 行）严格校验同源（协议/主机/端口）、无 `userInfo`/`query`/`fragment` 且路径匹配 `^/api/archives/[1-9][0-9]*$`，页面清单与图片下载仍严格禁重定向（`archiveBase = null`）；② `download()` 先联网解析 `canonicalId > 0`（108-110 行），不再在联网前提前返回本地旧目录，而是在 `synchronized(publication)` 锁内检查 `target = directory(key, canonicalId)`：复用已有 `target` 时严格按序先 `checkCancelled()`、再 `val existing = readBook(target)` 验证规范清单完好可读、最后才在 `canonicalId != archiveId` 时调用 `trashAlias(destination)`（112-119 行，避免规范卷损坏或取消时误删旧副本），新卷发布完成同理（144-155 行）；③ `serverKey`/`directory`/`pageUrl`/`app/src-tauri/src/lib.rs:118-160` ACL 无回归。
-  - **显式留存边界**：① 上述去重仅覆盖**经旧 ID 重定向下载**与**对同一规范 ID 的并发下载**；若此前已按旧 ID（如 `5`）下载至本机，服务端合并至 `99` 后用户直接从新 ID `99` 的详情页发起下载，因服务端 `GET /api/archives/99` 不返回历史旧别名 ID 列表，本机可能同时保留 `5` 与 `99` 两份目录；② `trashAlias(destination)` 清理旧别名目录时，不会将 `OfflineActivity.kt:216,287-296` 保存在 `SharedPreferences` 中旧键 `"$key:$archiveId:*"` 的本地阅读进度自动迁移或清除。
-
-#### `INV-OFF-3` 离线阅读器页界、采样终止、防除零与移除清理（进程存活路径）
-- **形式化陈述**：$0 \le \text{pageIndex} < \text{book.pageCount}$；`sample(w,h)` 必终止无溢出；`onDraw` 永不除零；在进程存活路径下，移除离线卷后本地阅读进度随之清除。
-- **基线判定**：`部分成立 + 边界违背`（`P2`） ｜ **验收状态**：`部分修复（进程存活路径已证 + 留存强杀非跨崩溃原子边界）`
-- **证明与留存边界**：
-  - **进程存活路径已证**：`OfflineLibrary.kt:75-88` 的 `remove(book, onRemoved)` 在 `synchronized(publication)` 内完成 `renameTo(trash)`（或目录已不存在）后立即、先于 `deleteRecursively()` 回调 `onRemoved()`；`OfflineActivity.kt:293-296,338-342` 先同步重置 `atShelf = true; currentBook = null` 并在回调中调用 `clearPosition(book)`（同步更新 `SharedPreferences` 内存视图并异步提交落盘），绕过 UI `generation` 取消门控与递归删盘异常；页界、采样终止与防除零（`OfflinePageView.kt:27-36,117-130`）无回归。
-  - **留存崩溃边界**：`dir.renameTo(trash)` 与 `SharedPreferences.Editor.apply()`（异步磁盘刷写）之间无跨崩溃原子事务；若进程在两者之间被系统 `SIGKILL` 强杀，重启后 `.remove-*` 会被 `init` 清理而磁盘 `SharedPreferences` 仍可能残留旧阅读键。
-
-#### `INV-OFF-4` 客户端多服务器同源记录页面级精确归属
-- **形式化陈述**：允许保存多台同源服务器时，从当前打开或经历史后退回到的服务器 $S$ 返回列表或发起离线下载应绑定回 $S$（`S.id` 与 `S.token`）；当显式绑定的服务器已删除或改址时必须拒绝归属，绝不回退使用同源兄弟记录的 `lastUrl` 或令牌。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`部分修复（页面上下文与严格绑定已证 + 留存同源 sessionStorage/Cookie 边界）`
-- **证明与留存边界**：
-  - **页面级上下文与严格绑定已证**：`app/ui/servers.js:26-123`、`app/ui/app.js:54-60,243-254,300-325`、`app/src-tauri/src/lib.rs:20-40`、`web/src/lib/nativeApp.ts:5-22`。`open(server)` 通过 `bindServerContext` 将 `_shuku_server=<id>` 附于 `#fragment`（不进 query 不泄露令牌）；Tauri 初始化脚本提取 `sid` 并写入 `history.state.__shukuServer`（包裹 `pushState`/`replaceState` 透传 SPA 路由）与 `sessionStorage` 兜底，剥离 `#_shuku_server` 后将 `window.shukuApp.home` 冻结为 `HOME?server=<id>`；`nativeApp.ts` 以 `new URL(home)` 拼入 `?from=`；启动器 `start()`（`app.js:249`）与 `setupOffline()`（`app.js:300`）在存在显式 `serverHint` 时向 `rememberPage`/`findServerByOrigin` 传入 `strict = true`（`servers.js:86-89,113-116`），一旦该 `serverId` 缺失或 `server.url !== origin` 立即返回 `null` 拒绝归属，绝不回退到同源另一条服务器记录。
-  - **留存同源边界**：无 `history.state` 的非 SPA 硬刷新回退读取同源共享的 `sessionStorage['shuku.serverId']`（正常单窗口仅 `/login` 跳转后立即使用）；此外同源多令牌记录在单 WebView 下本质共享源级会话 Cookie。
-
-### 3. Web 客户端路由、认证、进度与状态一致性（`INV-WEB-1`–`INV-WEB-6`）
-
-#### `INV-WEB-1` 登录页 `next` 重定向同源安全
-- **形式化陈述**：$\forall u.\ \text{new URL}(\text{target}(u), u.\text{origin}).\text{origin} = u.\text{origin}$。
-- **基线判定**：`反例违背`（`P0`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`web/src/lib/url.ts:15-30`（`safeNext`）+ `web/src/routes/login/+page.svelte:20-22,42` + `web/src/app.html`（无 `<base>`）。先拒空、非 `/` 开头、C0/DEL 控制符（`\t/\n/\r/\x00-\x1f/\x7f`）及 `//`/`/\`（16-17 行）；校 `base` 为非 `null` 源 `http:`/`https:`；经 WHATWG `new URL(next, base)` 验同源，拼规范化 `clean = pathname + search + hash` 复检前缀（拦 `/..//evil.com`）并二次 `new URL(clean, base).origin === base.origin` 复验，任一不符回退 `'/'`。
-
-#### `INV-WEB-2` 令牌 `#fragment` 交接与外链协议白名单
-- **形式化陈述**：令牌仅置 `#token=...` 片段不发往服务端/Referrer；登录页挂载即擦除历史片段；普通浏览器忽略 `#token=...`；外链仅允许 `http:`/`https:`。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`app/ui/servers.js:132-144`、`web/src/lib/nativeApp.ts:28-30`、`routes/login/+page.svelte:27-30`、`url.ts:5-9`、`tags.ts:29-32` 均无回归。（原 Android 单 WebView 边界注记不变。）
-
-#### `INV-WEB-3` `ProgressReporter` 严格单调时间戳、末页确认与不毒化重试
-- **形式化陈述**：每次发出上报必满足 `last_page_time === undefined || last_page_time <= client_time`，同毫秒连续翻页满足服务端严格 `client_time > existing` 契约，且仅在服务端 `accepted` 时清除待补报末页，单次失败不毒化后续上报。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`web/src/lib/progress.ts:13-67`。维护 `#lastTime = -Infinity`，`turn()`（30-37 行）以 `Math.max(now, this.#lastTime + 1)` 严格单调递增，归纳恒有 `#lastPageTime <= #lastTime === #pending.client_time` 且同毫秒连翻不被服务端 `store.rs:667` 拒收；`flush()`（40-57 行）仅在 `result?.accepted && this.#lastPageTime === visit` 时清除 `#lastPageTime`（49 行），被拒或失败后自动保留待补报末页。
-- **上报来源**：初始定位可能使另一页处于屏幕中央。例如 390×844 视口、400×350 封面和 400×1600 正文，不能只因打开书就上报末页。滚动阅读器跟踪定位锚点，显式跳页独立记账，视口中线只用于实际滚动后的页码判断。见 `scroll.test.ts` 和 `nix/reading.mjs`。
-
-#### `INV-WEB-4` 前端纯算法与参数安全不变量
-- **形式化陈述**：`spreads`、`pages`、`zoom`、`wheelTurn`、`libraryUrl`、`logBuffer`、`parseId` 与 `settings` 持久化均满足各自数学与边界安全不变量。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：全部纯算法无回归，且基线 2 处小边界已修：`web/src/lib/load.ts:4-8` `parseId` 严校 `/^\d+$/` 且 `Number.isSafeInteger(id) && id > 0`；`web/src/lib/settings.svelte.ts:50-105,147-155` `save()` 包裹 `try/catch` 防 `QuotaExceededError` 并通过 `parseSettings` 清洗全字段。
-
-#### `INV-WEB-5` 搜索补全引号识别与标签排序严格弱序
-- **形式化陈述**：① `lastWord` 仅在词条不含未转义引号时按空格切分；② `tagLine` 排序比较器满足严格弱序（相等键返回 `0`）。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`已修复转证（严格已证）`
-- **证明**：`web/src/lib/query.ts:51-59` 用逐字符追踪 `escaped` 奇偶态的 `hasUnescapedQuote` 替换正则，正确处理 `'\\\\"foo bar'`；第 89 行 `completeWord` 补写孤立尾反斜杠为 `\\` 防转义新逗号；`web/src/lib/tags.ts:85-89` 比较器返回 `ka < kb ? -1 : ka > kb ? 1 : 0`，满足严格弱序并保持无命名空间与 `"other"` 组稳定顺序。
-
-#### `INV-WEB-6` 乐观读完、分类成员、收藏标签、壳层缓存与系列续读一致性
-- **形式化陈述**：① 连续切换读完标记后 UI 最终与服务端一致；② 新鲜详情不被过时本地成员覆写遮蔽，且离线旧缓存或写前在途旧详情不得撤销已确认改动；③ `savedTags.ensure()` 不因并发写失败永久锁死空列表；④ 首页壳层缓存不缓存降级值、跨路由/超短 TTL/登出均递增代次阻断旧响应回填；⑤ `nextVolume` 兼顾读完状态与“重读前页留在当前卷”契约。
-- **回执顺序**：单本标记和真实翻页统一读取确认进度；标记在途时若收到更新的翻页结果，旧标记不能再独立回填。批量接口没有逐本进度，已有页码不动，无进度时仅临时按末页展示。第 50/100 页手动标读完与重读前页在协议上不可区分，所以只有确实停在末页且已读完才跳下一卷。
-- **跨设备进度**：版本随快照一起读取。查询版本不齐时重取；等待端先订阅再比较，关闭和切换页面会取消等待。只有紧邻的单本变化且榜单与计数不变才可应用补丁，查询条件可能改变成员时仍需重取。重开同一本时仅把更新的在途页码用于初始定位，不冒充回执，也不触发上报。
-- **分类和收藏**：单个归档和分类的改动互斥，全局分类计数只允许一次刷新在途，写入时若已有刷新则补取最新结果。成员标记用版本区分提交前后的 GET。只有当前导航代次能回填书库缓存和收藏标签；请求部分失败不缓存降级结果。见 `libraryState.test.ts`、`finished.test.ts` 和 `invariants.test.ts`。
-
-### 4. 客户端更新验证与发布管线（`INV-UPD-1`–`INV-UPD-3`）
-
-#### `INV-UPD-1` 版本号到 Android `versionCode` 的无溢出保序单射
-- **形式化陈述**：对三段版本 $(M, m, p)$，$\text{build}(M,m,p) = 10^6 M + 10^3 m + p + 1 \in [1, 2.1\times 10^9]$，且 $v_1 <_{\text{semver}} v_2 \iff \text{build}(v_1) < \text{build}(v_2)$。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`app/release.py:17-28,35-46` 抽出严格 ASCII 无前导零 `SEMVER_CORE`，保序单射与 `check_version` 无回归且更严格（`app/src-tauri/tauri.conf.json` 已随改动升版至 `0.1.5`，产出 `0.1.5+1006`）。
-
-#### `INV-UPD-2` 渠道切换防降级与桌面无 TOCTOU 验签
-- **形式化陈述**：任意渠道切换不提示或安装非严格更新版本；桌面安装仅对同一份已校验清单经内置公钥验签。
-- **基线判定**：`已证明` ｜ **验收状态**：`已证明（基线成立，无回归）`
-- **证明**：`app/src-tauri/src/updates.rs:96-98,225-268` 与 `app/ui/updates.js:31-79` 均无回归。
-
-#### `INV-UPD-3` 发布脚本与客户端更新器的清单/URL 校验契约一致
-- **形式化陈述**：`release.py` 产出的合法 Stable 清单必被 `updates.rs` 接受，签名版本绑定解析无前缀失配且拒绝重复字段，且 `Channel::asset` 拒绝异常 URL 组件。
-- **基线判定**：`反例违背`（`P1`） ｜ **验收状态**：`部分修复（基线 3 处 P1 全修 + 留存 P2 极值理论边界）`
-- **证明与留存边界**：
-  - **基线 3 处 P1 全部关闭**：① `app/release.py:17,53` 用 `SEMVER_CORE` 拒绝前导零与非 ASCII 数字；② `release.py:61-65` 剥离 `'trusted comment: '` 前缀后收集全部 `version:` 前缀字段并要求 `versions == [f'version:{version}']`（拒绝缺失、不匹配及重复 `version:` 字段）；③ `app/src-tauri/src/updates.rs:36-44,74-94,181-186` `Channel::asset` 拒绝 `username`/`password`/`query`/`fragment`，`expected_build` 强制无 pre-release、`minor/patch < 1000` 且 `build == M*10^6 + m*10^3 + p + 1`。
-  - **留存 P2 理论极值边界**：`release.py:53` 未限制 Stable `tag` 各段 $\le 2^{64}-1$（人工传入 $> u64::\text{MAX}$ tag 会被 `semver::Version::parse` 拒收）；`updates.rs:68` `.parse::<u32>()` 接受前导零构建号 `+001004`（`release.py` 本身不产出）。
-
----
-
-## 八、历史记录：Phase 3 验收追踪总表（9ff2e41）
-
-下表仅保留当时的判定，不能作为当前版本的通过率。特别是 S6、I5、M3、L1、SW-1 和 SW-3，后续复核发现了新的反例或缺失前提，以上文修订为准。
-
-| 编号 | 简述 | 基线判定 | 原严重度 | Phase 3 验收状态 |
+# Shuku invariants and regression checks
+
+The original 77-item audit and the historical summary at the end use commit `9ff2e41` as a baseline; the invariant entries also incorporate later changes on `main` (including `FolderProbes`, series-grouped recent reads, and migration 018). The proofs are code-review arguments rather than machine-checked proofs. Later audits have caught missed upgrade states, alternate call paths, and browser scheduling subtleties, so each proof remains tied to the code paths it inspects.
+
+How to re-run the checks:
+
+- Storage, archive reading, search index, and HTTP API: `nix develop -c cargo test --workspace --locked`. Property tests in `shuku-index` and `shuku-server` accept `SHUKU_PROP_SEED` to vary generated inputs.
+- Frontend algorithms, response interleaving, and cache model: `nix develop -c pnpm test` inside `web/`.
+- Production web bundle, Chromium, and live server: [browser regression tests](web.md#browser-regression-tests). This suite exercises real response-body consumption timing and cannot be replaced by stubs that wait for background writes first.
+
+## Core storage (`crates/shuku-store`)
+
+### `INV-S1` Disjoint primary and copy paths
+
+Let $P_{\text{pri}} = \{\text{path} \mid \text{archive}\}$ and $P_{\text{copy}} = \{\text{path} \mid \text{archive\_copy}\}$. After every committed transaction, $P_{\text{pri}} \cap P_{\text{copy}} = \emptyset$.
+
+1. `crates/shuku-store/src/migrations/014_archive_copies.sql` installs three `BEFORE` triggers (`archive_copy_path_insert`, `archive_primary_path_insert`, and `archive_primary_path_update`) that reject inserting a primary path into `archive_copy` or inserting/updating a copy path into `archive`.
+2. Every path transfer between the two tables releases the old table before writing the new one. `Writer::set_primary_file` (`crates/shuku-store/src/copies.rs`) calls `remove_copy(id, path)?` before `UPDATE archive SET path = ?2`. `Writer::merge_copy` calls `delete_archive(other)?` before `record_copy(keep, &source.metadata.path, ...)`. Reassigning copies via `UPDATE archive_copy SET archive_id = ?1` leaves `path` untouched, and no query in the crate updates `archive_copy.path`. By induction over transactions, $P_{\text{pri}} \cap P_{\text{copy}} = \emptyset$ holds.
+
+### `INV-S2` Savepoint batch atomicity under SQLite implicit rollback
+
+Inside a `Store::write` transaction $T$ running a sequence $\text{savepoint}(w_1), \dots, \text{savepoint}(w_k)$, if SQLite implicitly rolls back $T$ (for example on an I/O error or full disk, setting `is_autocommit() == true`), every subsequent step returns `Err(Error::TransactionAborted)` immediately and no write commits outside $T$.
+
+`Store::write` (`crates/shuku-store/src/store.rs`) opens transactions with `TransactionBehavior::Immediate`. `Writer::savepoint` calls `require_transaction()` (which checks `self.connection.is_autocommit()`) both before issuing `SAVEPOINT step` and right after `work(self)` returns. Any implicit rollback triggers `Err(Error::TransactionAborted)` before autocommit writes can occur, and propagating the error drops the outer `rusqlite::Transaction` to roll back the batch. The transaction-local `tag_cache` is cleared whenever `savepoint` rolls back, in `rename_tag`, and after deleting rows in `prune_tags`, so stale tag IDs cannot leak into later steps.
+
+### `INV-S3` No orphaned rows in the tag table
+
+As specified in the tag-pruning rule in [design.md](design.md#authentication-write-endpoints-and-settings), every tag row must be referenced by at least one archive or Tankoubon: $\forall t \in \text{tag}.\ (\exists a.(t,a) \in \text{archive\_tag}) \lor (\exists k.(k,t) \in \text{tankoubon\_tag})$.
+
+1. `Writer::import_lrr_tankoubon` and `Writer::set_archive_tags` (`crates/shuku-store/src/store.rs`) both delegate to `replace_entity_tags`, which records the previous tag IDs, replaces the join rows, computes the removed difference, and passes those IDs to `prune_tags`.
+2. Every other write path that drops tag references calls `prune_tags` or removes the superseded tag directly: `remove_tags`, `delete_archive` (collects tag IDs before deleting the archive), `rename_tag` (migrates both `archive_tag` and `tankoubon_tag` before deleting the old tag row), and `merge_copy` in `crates/shuku-store/src/copies.rs` (migrates tags before calling `delete_archive`). No query in `shuku-store` executes `DELETE FROM tankoubon` directly. `prune_tags` deletes a row from `tag` only when `NOT EXISTS` holds on both `archive_tag` and `tankoubon_tag`.
+3. Those operations preserve the invariant from a valid state. Older databases could still contain orphaned tags left by earlier Tankoubon tag replacements, so migration 018 sweeps `tag` against both join tables to establish the invariant on upgrade.
+
+### `INV-S4` Single WAL snapshot across multi-statement read methods
+
+All SQL statements executed inside any public `Reader` method observe the same committed WAL snapshot $\sigma$, preventing cross-statement read skew.
+
+`ReadTx::run` (`crates/shuku-store/src/reader.rs`) executes `BEGIN`, pairs it with a `Drop` guard that issues `ROLLBACK` on error or unwind, and runs `COMMIT` on normal completion. Every multi-statement public `Reader` method runs inside `ReadTx::run`: `archive`, `archive_with_pages`, `library`, `library_with_series`, `archive_series`, `categories`, `missing_archives`, `broken_archives`, `duplicates` (all in `reader.rs`), and `lookup_page_fingerprint` (`crates/shuku-store/src/page_fingerprint.rs`). `Reader::stats` uses a single aggregate SQL statement. All remaining `Reader` methods (`data_version` and the helpers in `copies.rs`, `metadata.rs`, and `page_fingerprint.rs`) execute a single SQL statement each.
+
+### `INV-S5` Duplicate grouping excludes null hashes and matches total count
+
+For `(total, groups) = reader.duplicates(limit)`, every grouped file has `content_hash IS NOT NULL`, and whenever `total <= limit`, `groups.len() == total`.
+
+For any non-null `content_hash` $h$, let $m$ be the number of primary archives carrying $h$ and $c$ the number of `archive_copy` rows attached to them. Expanding every path and checking $m + c > 1$ is equivalent, when grouping by primary archive ($m \ge 1$), to checking $m > 1$ or ($m = 1$ and that single primary archive has at least one copy). Only groups with $m > 1$ need merging. Both the count query and the detail query use this same condition inside a single `ReadTx::run`. `crates/shuku-store/tests/suite/queries.rs` cross-checks both semantics and group ordering against an expanded-path reference model.
+
+### `INV-S6` Valid progress page bounds
+
+For every row $(a, p) \in \text{progress}$, $0 \le p.\text{page} < a.\text{page\_count}$, so computing `p.page + 1` on the read path never overflows `u32`.
+
+1. `Writer::write_progress`, `write_lrr_progress`, and `write_progress_inner` (`crates/shuku-store/src/store.rs`) query `page_count` first. When `page_count == 0`, they return `Ok(false)` without inserting a row; otherwise they clamp `page = page.min(page_count - 1)`. Because `page_count <= u32::MAX`, $0 \le \text{page} < \text{page\_count}$ and `page + 1` cannot overflow. Both `apply_lrr_pending` and `shuku-migrate-lrr` write progress through this path.
+2. `Writer::set_finished` (`store.rs`) is a no-op when `finished == true && page_count == 0`; otherwise it inserts `page_count - 1`. Setting `finished == false` updates only an existing valid row.
+3. `Writer::save_archive` (`store.rs`) updates an existing archive's progress row by deleting it when `pages.is_empty()`, or clamping any `page > pages.len() - 1` to the last page and setting `finished = 1`.
+4. Matching full-file hashes do not guarantee identical page manifests: a source with 3 pages stopped at 0-based page 2 would be out of bounds if copied verbatim onto a 2-page target. `Writer::merge_copy` (`crates/shuku-store/src/copies.rs`) drops incoming progress when the target has 0 pages; otherwise it clamps to `min(page, target.page_count - 1)`, marks `finished` if clamped, selects the page by timestamp, and merges the `finished` flag.
+5. Earlier v17 schemas could carry invalid progress rows. Migration 018 deletes progress on zero-page archives, raises negative pages to 0, and clamps out-of-range pages to `page_count - 1`, leaving in-range rows unchanged. `crates/shuku-store/tests/suite/schema.rs` tests both v17 variants and `crates/shuku-store/tests/suite/properties.rs` exercises random page counts, pages, and timestamps.
+
+### `INV-S7` Deadlock freedom between `ReaderPool` and `LIFECYCLE`
+
+Slot mutexes in `ReaderPool` and the global `crate::LIFECYCLE` mutex never form a lock cycle.
+
+`ReaderPool` (`crates/shuku-store/src/pool.rs`) uses 16 cache-line-aligned slots (`slots: [Slot; 16]`):
+
+1. `ReaderPool::get` probes slots with non-blocking `Slot::try_lock()`, moving out `Option<Reader>` and releasing each guard at the end of the `if` block. It never nests two slot locks and never drops a `Reader` while holding a slot lock. On a full miss, it calls `Reader::open` (which acquires `LIFECYCLE` in `reader.rs`) while holding zero slot locks.
+2. `PooledReader::drop` moves the connection out via `self.reader.take()` into `leftover`, probes for an empty slot with non-blocking `try_lock()` (replacing `None`, so `Reader::drop` cannot run inside the lock), and drops `leftover` only after all slot guards have been released, acquiring `LIFECYCLE` outside every slot lock.
+
+No thread ever holds two slot locks simultaneously or holds a slot lock together with `LIFECYCLE`, so deadlock is unreachable.
+
+### `INV-S8` Automatic page-fingerprint invalidation and conditional writes
+
+Changing an archive's `content_hash` or `page_count` clears any stale `page_fingerprint` to `NULL`, and a background worker cannot write an outdated fingerprint onto an updated archive row.
+
+The trigger in `crates/shuku-store/src/migrations/015_page_fingerprint.sql` resets `page_fingerprint = NULL` on `content_hash` or `page_count` updates. `Writer::record_page_fingerprint` (`crates/shuku-store/src/page_fingerprint.rs`) updates the row with a seven-condition atomic check (`id`, `path`, `mtime`, `content_hash`, `page_count`, `missing = 0`, and `page_fingerprint IS NULL`).
+
+## Search index (`crates/shuku-index`)
+
+### `INV-I1` Numeric monotonicity of natural-order sort keys
+
+For any two strings $s_1, s_2$ differing only in one contiguous ASCII digit run representing non-negative integers $n_1, n_2 \in \mathbb{N}$, $n_1 < n_2 \implies \text{natural\_key}(s_1) < \text{natural\_key}(s_2)$ and $n_1 = n_2 \implies \text{natural\_key}(s_1) = \text{natural\_key}(s_2)$.
+
+In `crates/shuku-index/src/natural.rs` (`push_natural_key` and `push_digits`):
+
+1. Non-ASCII titles are lowercased as a full string with `title.to_lowercase()`, matching `scan_text()` on context-sensitive mappings such as Greek final sigma (`Σ -> ς`).
+2. Each contiguous ASCII digit run has all leading `'0'` bytes stripped to yield `sig` (all-zero runs map to `"0"`), followed by a `'0'` sentinel byte so every numeric run compares uniformly against non-digits as `'0'`.
+3. When `sig.len() <= DIGIT_WIDTH` (`20`), `sig` is left-padded with `'0'` to 20 bytes (all within `'0'..='9'`). When `sig.len() > 20`, `push_digits` emits `':'` (`0x3A > 0x39 = '9'`), a 20-byte zero-padded decimal length, and then `sig`.
+
+Numbers below $10^{20}$ therefore sort strictly before numbers $\ge 10^{20}$. Fixed-width byte order matches numeric order up to 20 digits, and longer integers compare first by digit length and then lexicographically without leading zeros, preserving strict monotonicity for any integer shorter than $10^{20}$ digits.
+
+### `INV-I2` Equivalence of contiguous title buffer and n-gram title search
+
+For every non-empty query `needle`, `TitleIndex::search(&scan_text(needle), ...)` returns the exact set $\{d \mid \text{scan\_text}(\text{title}_d).\text{contains}(\text{scan\_text}(\text{needle}))\}$ and never panics on index underflow.
+
+`TitleIndex` (`crates/shuku-index/src/ngram.rs`) builds inline chunk postings (`ChunkPosting::{One, Small, Bitmap}`) whose bitmap union equals the flat posting list:
+
+1. **Normalization and sentinel isolation**: each title is normalized identically to `scan_text()` (full-string `raw.to_lowercase()` plus `\n -> ' '`) and appended to the contiguous `titles` buffer with a trailing `b'\n'` sentinel. `title_start` is strictly increasing with `title_start[0] = 0`.
+2. **1/2/3-gram lookups and `linear_scan`**: 1-char non-ASCII queries look up `gram_char1`; 2-char queries containing non-ASCII look up `gram_char2`; 3-byte ASCII queries look up `gram_ascii3` (every UTF-8 multibyte byte is $\ge \text{0x80}$, so three contiguous ASCII bytes are guaranteed to be three contiguous ASCII characters). 1–2 byte pure ASCII queries run `linear_scan`, whose exponential search maintains `title_start[doc] <= hit < title_start[hi]` so `partition_point >= 1` never underflows, while `b'\n'` prevents matches across adjacent titles.
+3. **Unique-pivot verification ($\ge 3$ characters)**:
+   - When `all_non_ascii_pivots` is true, every internal character $c_1, \dots, c_{m-2}$ is non-ASCII and every adjacent 2-gram $(c_k, c_{k+1})$ is present in `candidates`. For any $T \in \text{candidates} \setminus \text{suspect}$, each internal pivot $c_j$ occurs at most once in $T$ (documents with repeated pivots are recorded in `dup_non_ascii`). By induction from the match position $i$ of $(c_0, c_1)$ across $j = 1 \dots m-2$, $T[i+j] = c_j$ is unique in $T$, forcing $(c_j, c_{j+1})$ to align at $i+j$ and giving $T[i+j+1] = c_{j+1}$. Every document in `suspect` is checked with `verify_subset` (`memmem`).
+   - When `needle.is_ascii()` and $m \ge 4$, the same induction applies to overlapping 3-grams whose internal 2-byte pivots (`bytes[1..m-1].windows(2)`) are absent from `dup_ascii2`. Mixed strings fall through to `verify_subset`.
+4. **Mask pushdown**: every branch in `crates/shuku-index/src/lib.rs` and `TitleIndex::search` intersects with `mask`, matching a brute-force scan over all titles.
+
+### `INV-I3` Algebraic equivalence of sparse and dense facet paths
+
+For any valid index, `matches: &RoaringBitmap`, and `limit`, `top_tags_per_doc(matches, limit)` and `top_tags_by_size(matches, limit)` produce the same result, ordered by `(count DESC, tag_name ASC)`.
+
+In `crates/shuku-index/src/lib.rs`, `TagIndex` numbers tags strictly in `sorted_names` ascending order, and `tags_by_size` is stably sorted in non-increasing order of `tag_docs[t].len()`. Combined with `INV-I4` (`ids.len() <= u32::MAX`), `counts: Vec<u32>` in `top_tags_per_doc` cannot overflow. `top_tags_by_size` stops early only when `docs.len() < weakest` (strict inequality), so no tied tag with an earlier name can be pruned. `build_from_dense` filters zero-archive tags identically to `Index::build`.
+
+### `INV-I4` `u32::MAX` index capacity ceiling against wraparound
+
+Whenever `Index::build` or `Index::build_from_dense` returns `Ok(index)`, internal `doc` IDs, sort-table lengths, sentinels, and bitmap ranges never wrap on `usize as u32`.
+
+`crates/shuku-index/src/lib.rs` defines `MAX_ENTRIES = u32::MAX as usize` ($2^{32} - 1$) and rejects archive sets or tag sets exceeding `MAX_ENTRIES` in `check_capacity`. Consequently: `0..n as u32` holds exactly `n` IDs with maximum ID `u32::MAX - 1`; `all_docs.insert_range(0..n as u32)` cannot wrap; per-tag counts in `Vec<u32>` stay within `u32::MAX`; and the sentinels `last_rank = u32::MAX` in `TagIndex::suggest`, `u32::MAX` in `MinRmq`, and `u32::MAX` for missing entries in `namespace_order` sit strictly above every valid ID and rank.
+
+### `INV-I5` Series representative selection and recommendation tie-breaking
+
+Series collapsing picks the matching volume with the lowest volume number, breaking volume ties by natural title order. Similar-work recommendations compare similarity score first and apply the volume/title rule only when scores tie. Counterexample: if the target archive has tags `x` and `y`, and two volumes with the same volume number are `A` (only `x`) and `Z` (both `x` and `y`), collapsing can pick `A`, whereas `similar` must pick `Z`.
+
+`Index::evaluate` produces a subset $M \subseteq U$ of the full index $U$. When $|M| = |U|$, $M = U$, so the index caches the full-library representative set once per index. When $M \subsetneq U$, representatives must be chosen inside $M$. For small categories, scanning each member for a matching prefix or substring tag is equivalent to unioning all matching tag bitmaps and intersecting with $M$. `crates/shuku-index/tests/suite/random.rs` compares inclusion, exclusion, and pagination against a naive reference implementation.
+
+### `INV-I6` Searchability of every valid namespaced tag
+
+For every valid namespaced tag $t = \text{ns}:\text{val}$ accepted by `edit::parse_tag` without commas or control characters, there exists a query string $q$ such that `parse_query(q)` returns `Term::Tag(t)`.
+
+In `crates/shuku-index/src/parser.rs`, `numeric_condition(pieces, quoted)` inspects `Piece` slices carrying per-character `escaped` flags:
+
+1. If any character in `namespace` or `value` has `escaped == true`, `numeric_condition` returns `Numeric::No`.
+2. For namespaces other than `pages` and `read`, `numeric_condition` returns `Numeric::Unsupported` only when `!quoted && operator.is_some() && integer`. Expressions such as `artist:=LOVE`, `"other:<3"`, `"artist:=LOVE"`, `other:\<3$`, `pages:\>20$`, `pages:\20$`, and `read:\0$` all yield `Numeric::No`.
+3. **Constructive proof**: for any valid $t = \text{ns}:\text{val}$, set $q = \text{concat}(\{\text{'\\'} + c \mid c \in t\}) + \text{"\$"}$. `parse_query` never splits or opens quotes on escaped characters, so `decode` marks every character of $t$ with `escaped = true` and the trailing `$` with `escaped = false`. `numeric_condition` returns `Numeric::No`, all wildcard checks require `!escaped` and evaluate to false, `piece.ch == ':'` sets `namespaced = true`, and the parser produces exact `Term::Tag(t)`.
+
+**Cross-layer constraint**: existence of a valid expression does not by itself guarantee the UI emits it. The original web client emitted `"read:0"`, which parsed as an unread filter. `tagTerm` (`web/src/lib/query.ts`) now checks numeric namespaces case-insensitively after assembling the full tag and escapes the leading character. Both sides share fixed fixtures in `crates/shuku-index/tests/tag-terms.tsv`, and the [cross-layer regression test](storage.md#routine-regression-checks) (`cargo test --locked -p shuku-index --test web_query`) feeds web-generated queries directly into the Rust parser, asserting that each yields only the original tag with no read filter or degraded match. Bare-tag links use exact filtering (`?t=`) without changing hand-typed bare-word substring semantics.
+
+### `INV-I7` Cursor contract when `Query::limit == 0`
+
+Per the doc comment on `Query` in `crates/shuku-index/src/lib.rs`, `Query::limit == 0` requests a count-only search: after validating `after`, it returns `ids: []`, exact `total`, and `next_after: None`.
+
+`Index::search` (`crates/shuku-index/src/lib.rs`) validates `query.after` first (still returning `Err(UnknownCursor)` for unknown cursors), evaluates `matches` and optional `collapse_series` to compute exact `total`, and then short-circuits when `query.limit == 0 || total == 0` to return empty `ids`, exact `total`, and `next_after: None` without sorting or building namespace orders.
+
+## Archive reading (`crates/shuku-archive`)
+
+### `INV-A1` Strict total order in `page_order` independent of enumeration order
+
+`page_order` is irreflexive, antisymmetric, transitive, and total; sorting any page set $S$ yields a unique order independent of filesystem `readdir` order or ZIP central directory order.
+
+`page_order` (`crates/shuku-archive/src/lib.rs`) uses `natural_cmp(..., fold: true)` on all-ASCII pairs, where bytewise `to_ascii_lowercase()` matches `to_lowercase()` and leaves digits `'0'..='9'` unchanged, falling back to `to_lowercase()` for non-ASCII strings. Comparing tokens under $\Sigma_{<'0'} < \mathbb{N} < \Sigma_{>'9'}$ and breaking ties with raw byte order `a.cmp(b)` defines a strict total order.
+
+### `INV-A2` Read-only archive access and folder traversal or symlink protection
+
+`shuku-archive` never modifies files in the content directory, and `read_folder_page(dir, page)` never reads files outside `dir` or follows symlinks.
+
+The crate contains no write or delete syscalls. In `crates/shuku-archive/src/folder.rs`, `candidate_names` checks `e.file_type()?.is_file()` without following symlinks; `open_image` opens with Unix `O_NOFOLLOW` and checks `file.metadata()?.is_file()`; and `read_folder_page` requires `page.entry_name` to parse as a single `Component::Normal(p)` equal to `name.as_str()`.
+
+**Known boundary**: `identity_with` (called by `identity` and `FolderProbes::identity`) invokes `fs::metadata(path)` on the archive root path itself, which follows a symlink on the top-level archive folder.
+
+### `INV-A3` Page reads bounded by `MAX_PAGE_SIZE` and $O(1)$ header probing
+
+Regardless of crafted ZIP central-directory sizes or compression bombs, single-page decompression allocates at most `MAX_PAGE_SIZE = 256 MiB` (plus a 1-byte sentinel), and scan-time dimension probing and Deflate JPEG garbage-byte fallback use $O(1)$ bounded memory.
+
+1. `validate_zip_entry`, `pick_named` (uses an ASCII fast path only when `wanted.is_ascii() && base.is_ascii()`, falling back to `to_lowercase()` for cases like `Key.xml`), `read_named_by_index`, and `read_zip_page` (`crates/shuku-archive/src/lib.rs`), plus `scan_folder`, `hash_folder_full`, and `read_folder_page` (`crates/shuku-archive/src/folder.rs`), all reject `size > MAX_PAGE_SIZE` or cap reads with `.take(size.saturating_add(1))`.
+2. `DeflateHeaderReader` (`crates/shuku-archive/src/header.rs`) caps buffered prefix bytes at `PREFIX_CAP = 16 KiB` and advances with a fixed 4 KiB sliding window. On JPEG fallback, if `stream_pos <= prefix.len()`, it replays the prefix and continues with fixed-buffer streaming; past 16 KiB it returns `NeedJpegRescan`, causing `inspect_zip_file` (`lib.rs`) to invoke `probe_deflate_jpeg` (`header.rs`) with a fixed 4 KiB streaming scan, keeping memory $O(1)$ even on a 256 MiB corrupt JPEG.
+3. `hash_stream` (`crates/shuku-archive/src/fingerprint.rs`) streams through a reused 64 KiB buffer (at most 8 worker threads per single ZIP; bulk backfill that already parallelizes across archives calls `verified_page_set_serial` to avoid nested thread fan-out).
+
+### `INV-A4` Broken-page zero dimensions and short-read protection across buffer boundaries
+
+Every scanned `Page` satisfies `width == 0 ⇔ height == 0 ⇔ entry ∈ broken`, and valid image headers straddling a 4 KiB decompression or buffer boundary are not misclassified as broken due to short reads.
+
+`valid_size` (`crates/shuku-archive/src/lib.rs`) and `jpeg::size` (`crates/shuku-archive/src/jpeg.rs`) both require `w > 0 && h > 0`. Both `DeflateHeaderReader::read` and `FullBufReader::read` (`crates/shuku-archive/src/header.rs`, wired into `probe_seekable` in `lib.rs` for Stored ZIP entries and `scan_folder` in `folder.rs`) loop over `fill_buf()` until the caller's slice fills or hits EOF, eliminating short-read false negatives such as a JXL `jxlc` box header crossing offset 4095. `inspect_zip_file` and `scan_folder` write positive `(w, h)` on `Ok` and `(0, 0)` plus a `BrokenPage` entry on `Err`.
+
+### `INV-A5` CRC32 verification for page fingerprints and duplicate-check coverage tradeoff
+
+`verified_page_set` and `fingerprint_zip_file` verify per-page ZIP integrity (rejecting Stored bit flips and CRC32 mismatches) so corrupted bytes are never recorded in `page_fingerprint`, where they could make `check-duplicate` falsely report `no_duplicate`.
+
+Enforcing ZIP CRC32 in `verified_page_set` is an intentional safety boundary (introduced in commit `cc43caeb`, covered by `crates/shuku-server/tests/suite/copies_preflight.rs` and `crates/shuku-archive/tests/archive.rs`): Stored entries have no Deflate checksum, leaving CRC32 as the only defense against silent bit flips. Recording a corrupted `page_fingerprint` would cause preflight duplicate checks to miss genuine duplicates.
+
+`hash_zip_verified` (`crates/shuku-archive/src/fingerprint.rs`) reads each entry's `e.crc32()`, validates `crc.sum() != expected_crc` inline via `flate2::Crc` in a single pass (parallel `SliceAt` + `std::thread::scope`, or sequential via `verified_page_set_serial` for `crates/shuku-server/src/preflight.rs` to avoid nested Rayon dispatch), and wraps I/O in `TrackIo<R>` so real disk errors remain `Error::Io` while pure Deflate stream corruption (`!d.get_ref().io_err`) maps to `Error::CorruptEntry` (`is_format_error() == true`), letting `hash.rs` keep the full-file BLAKE3 hash without recording a broken page fingerprint.
+
+**Design boundary**: if the library contains even one ZIP with a CRC32 or Deflate error (even when its image headers scan cleanly), its `page_fingerprint` stays `NULL` (`pending_archives >= 1`), and `POST /api/archives/check-duplicate` conservatively reports `status: "unknown"` with `coverage.reason: "pending_fingerprints"` until that archive is repaired or removed.
+
+### `INV-A6` Cross-crate negative timestamps and concurrent truncation checks
+
+Two requirements hold together: (1) every file timestamp returned by `shuku_archive::identity` is accepted without panicking across scanning, hashing, copy verification, and file download; (2) `folder_content_hash` never returns a digest for a file truncated or extended mid-read.
+
+1. `unix_seconds(SystemTime) -> i64` (`crates/shuku-archive/src/folder.rs`) uses `i128::div_euclid(1_000_000_000)` to floor monotonically, supporting negative pre-1970 timestamps. `scan.rs`, `hash.rs`, `copies.rs`, and `images.rs` in `shuku-server` all call `shuku_archive::unix_seconds` (only the `#[cfg(not(unix))]` fallback in `copies.rs` uses `duration_since(UNIX_EPOCH)`). Single-FD downloads in `copies.rs` and `download.rs` format `Last-Modified` only when `mtime >= UNIX_EPOCH` (avoiding `httpdate` panics on negative timestamps) while still serving pre-1970 files with GET/HEAD/Range and strong-ETag `If-Range`.
+2. `open_non_zip` and `hash_folder_full` (`crates/shuku-archive/src/folder.rs`, shared by `folder_content_hash`, `verified_page_set`, `verified_page_set_serial`, and `fingerprint_folder`) and `hash_stream` (`crates/shuku-archive/src/fingerprint.rs`) read with `.take(size.saturating_add(1))` and verify `len == size`, returning `Err(Error::CorruptEntry)` on concurrent truncation or growth.
+
+## Server core (`crates/shuku-server`)
+
+### `INV-V1` Acyclic server lock hierarchy
+
+The directed graph of nested synchronous and asynchronous mutex acquisitions across `crates/shuku-server` (and leaf locks it calls into in sibling crates) has no directed cycle.
+
+To keep `database.store` strictly below `metadata.settings`, `App::write_metadata` (`crates/shuku-server/src/metadata/mod.rs`, used by candidate approval and metadata writes) reads `Settings::committed(writer)?` directly on the SQLite write connection instead of locking `metadata.settings` inside a write transaction.
+
+The complete lock-nesting edge set is:
+
+- `hash_lock` -> `{scan_lock, tasks, database.store}` (`hash.rs`, `copies.rs`, `preflight.rs`)
+- `scan_lock` -> `{snapshots.refresh, tasks, settings, metadata.settings, database.store, database.observer, image_cache.folders}` (`scan.rs`, `copies.rs`, `edit.rs`)
+- `watcher` -> `settings` -> `database.store` (`watch.rs`, `settings.rs`)
+- `auth.settings` -> `database.store` (`auth.rs`)
+- `metadata.settings` -> `database.store` (`metadata/mod.rs`)
+- `database.store` -> `{database.wal, ReaderPool.slots, LIFECYCLE}`
+- `snapshots.refresh` -> `{database.store, database.observer, ReaderPool.slots, LIFECYCLE}`
+- Async mutex `metadata.network.next` (`metadata/network.rs`) acquires only `metadata.settings` while held; `save_metadata_settings` never acquires `metadata.network.next`.
+
+Progress writes take `snapshots.refresh` before opening the SQLite write transaction; all other writes exit the write transaction before refreshing the snapshot. Background reconciliation never holds a read connection while waiting for `snapshots.refresh`, and long-polling never holds `snapshots.refresh`, a read connection, or an old snapshot.
+
+Leaf locks (no other lock acquired while held): `database.observer` (`db.rs`, only executes `PRAGMA data_version`), `image_cache.folders` (`FolderProbes.entries: Mutex<hashlink::LruCache<FileStamp, bool>>` in `crates/shuku-archive/src/folder.rs`, acquired under `scan_lock` via `scan::classify` -> `probes.scan_zip_magic` and with no outer lock in `images::verify_source`, and always released before reading disk headers), `tasks`, `cache_usage`, `stats_cache`, `auth.touched`, `logs::BUFFER`, `metadata.network.status`, `metadata.network.translations`, `image_cache.flights`, `Flight.done` (never nested with `flights` in `images.rs`), `watch.new_dirs`, `watch.watcher_inner`, `HashQueue.state`, `Index.by_namespace`, `ReaderPool.slots`, and `LIFECYCLE`.
+
+This graph is a strict DAG, so deadlock is impossible.
+
+### `INV-V2` Bounded write-queue memory (channel 1024 + in-flight batch 1024 = 2048)
+
+The number of accepted but uncommitted write requests held in memory is bounded by `2 * QUEUE_CAPACITY = 2048` (at most 1024 buffered in `sync_channel(1024)` plus at most 1024 in the writer thread's active `pending`/commit batch, excluding callers blocked in `SyncSender::send`).
+
+In `crates/shuku-server/src/db.rs` (`spawn_writer` and `run_writer`), `QUEUE_CAPACITY` is `1024`. The writer thread drains `while pending.len() < QUEUE_CAPACITY` and flushes `commit` as soon as `pending.len() >= QUEUE_CAPACITY`, emptying `pending`. Backpressure blocks senders on `SyncSender::send` once the channel fills, preventing unbounded growth.
+
+### `INV-V3` Lost-wakeup freedom in `HashQueue`
+
+Every call to `HashQueue::request(&app)` guarantees that an invocation of `app.hash_contents()` starts after that call and scans the pending set.
+
+`HashQueue` (`crates/shuku-server/src/watch.rs`) stores `(running, again)` under a single `Mutex<(bool, bool)>`. `request()` locks the mutex and sets `again = true`: if `running` is false, it sets `running = true` and spawns the worker; if `running` is true, the active worker must re-acquire the same mutex and observe `again == false` before exiting. Under the mutex's total order, the active worker is guaranteed to observe `again = true` and run another pass of `app.hash_contents().await` (`app.blocking` converts blocking-thread panics into `Err(Error::Join)` instead of aborting the Tokio task). This eliminates Dekker StoreLoad reordering.
+
+### `INV-V4` Moved archives do not apply `lrr_pending`
+
+Existing archives recognized at a new path by fingerprint keep their original ID and manual metadata; only newly added archives claim `lrr_pending`.
+
+In `App::scan_locked` (`crates/shuku-server/src/scan.rs`), a relocated archive sets `moved = Some(A)`, yielding `previous = prior.or(moved) = Some(A)` and `id = Some(A.id)`. Claiming pending LRR rows is gated by `let from_lrr = id.is_none() && writer.apply_lrr_pending(saved, &path)?;`, restricting `lrr_pending` strictly to new archives.
+
+### `INV-V5` Consistent missing status across scan, detail, and record deletion
+
+When the content directory is mounted and no scan is running, any archive marked `missing = 1` by scanning reports `missing: true` in archive detail and can be removed by `delete_missing`. Non-`NotFound` I/O errors such as unreadable files, unreadable folders, or failed `WalkDir` entries never mark an on-disk archive as `missing = 1` or allow record deletion.
+
+1. **Empty/disguised folder books and permission errors**: `files::path_missing` (`crates/shuku-server/src/files.rs`) checks each folder entry for `is_file() && !name.starts_with('.') && is_image(name)` and probes it with `shuku_archive::has_zip_magic(entry.path())`, skipping only `Ok(true)` and `Err(NotFound)`, returning `Ok(false)` (present) on `Ok(false)`, and propagating all other I/O errors (such as `chmod 000`) as `Err(e)`. `edit::delete_missing` (`crates/shuku-server/src/edit.rs`) deletes a record only when `matches!(files::path_missing(...), Ok(true))`, returning `Deletion::FilePresent` (HTTP 409) on `Err`. On the scan side, `scan::classify` (`crates/shuku-server/src/scan.rs`) calls `probes.scan_zip_magic(entry.path())` and returns `Result<Kind>`. Whenever `classify` or `WalkDir` fails on an entry (including unsearchable directories or `DT_UNKNOWN` failures), `scan_locked` records both the entry and its non-root parent directory in `unreadable` / `unreadable_folders` and skips missing-archive marking for them.
+2. **Multi-copy detail status**: `detail_json` (`crates/shuku-server/src/api.rs`) computes `missing` as `(archive.missing && (archive.copies.is_empty() || resolved.is_err())) || matches!(files::path_missing(&path), Ok(true))`, accurately reporting `missing: true` when an overwritten primary causes `source_file` to return a conflict error.
+
+### `INV-V6` Non-empty series names from automatic detection
+
+Whenever `series::detect` returns `Some(v)`, `!v.series.trim().is_empty()` holds (for non-whitespace directory names).
+
+`series::detect` (`crates/shuku-server/src/series.rs`) trims `name` upfront so its first character is non-whitespace. The helper handling `NAMED` matches strips trailing `[' ', '.', '_', '-']` via `trim_end_matches` and filters with `(!series.is_empty()).then_some(...)`. Because the leading non-whitespace character remains whenever the result is non-empty, `!v.series.trim().is_empty()` holds.
+
+### `INV-V7` Unambiguous classification of zero-page ZIP archives vs folder books
+
+A valid empty ZIP (`PK\x05\x06`, 0 pages) continues to be treated as a ZIP file rather than a folder book during copy merging and excluded-path checks.
+
+`scan::prepare` (`crates/shuku-server/src/scan.rs`) sets `copy_stamp = Some(...)` for every ZIP file, including empty ones. `copies.rs` classifies an archive with no first page as a folder book only when `book.copy_stamp.is_none() && path.is_dir()`. `scan::record_excluded` checks `symlink_metadata().is_file()` first, `entry.copy_stamp.is_some()` second, and `pages.first().is_none_or(|p| p.data_offset > 0)` last, classifying empty ZIPs as ZIP files in all cases.
+
+### `INV-V8` Background scan/hash exclusion and `tasks.*.running` state machine
+
+Whenever `tasks.hash.running == false`, no hash task is running or queued on `hash_lock`; whenever `tasks.scan.running == true`, the task status payload does not expose the previous scan's results.
+
+1. `TaskRun::claim()` and `ScanTask::claim()` (`crates/shuku-server/src/admin.rs`) clear `started_at`, `finished_at`, `report`, `error`, `total`, `processed`, and `issues` immediately upon claim, so waiting on `scan_lock` never displays stale scan output.
+2. All hash entry points funnel through `App::hash_contents_blocking(claimed)` (`crates/shuku-server/src/hash.rs`), tracking active and queued runs via `HashTask.pending` (`admin.rs`). `HashTask::claim()` atomically sets `pending = 1` and `running = true`, and `start_hash` calls `hash_contents_claimed()` (`claimed = true`) without double-counting. Startup, background, and `HashQueue` callers enter via `hash_contents()` (`claimed = false`), incrementing `pending += 1` and setting `running = true` upfront. Every exit path (normal completion, error, and panic via `FailOnUnwind`) decrements `pending` in `finish`/`fail` and updates `running = self.pending > 0`, closing both the spawn window and the inter-lock gap.
+
+### `INV-V9` CSRF `same_origin`, DNS rebinding `Host` checks, and token lock-in prevention
+
+Three security guards hold together: (1) non-safe requests with `Sec-Fetch-Site ∉ {same-origin, none}` or an `Origin` host differing from `Host` (ignoring ASCII case and default ports) return 403 without rejecting valid same-origin requests; (2) `host_allowed` rejects public dotted domains and malformed brackets, matching `allowed_hosts` validation rules; (3) enabling `require_token` concurrently with token revocation cannot lock the server into a tokenless state.
+
+1. `same_origin` (`crates/shuku-server/src/admin.rs`) rejects when either the `Sec-Fetch-Site` check fails or `origin_matches_host` returns false (`||`). `origin_matches_host` accepts only `http`/`https`, strips `:80`/`:443`, and compares ASCII case-insensitively.
+2. `strip_port` (`crates/shuku-server/src/hosts.rs`) requires bracketed `[...]` literals to parse as a valid `Ipv6Addr` followed only by empty text or `:<digits>`, rejecting inputs such as `[notdot].evil.com`. `settings.rs` rejects control characters, whitespace, `/`, `:`, `*`, `[`, and `]` in `allowed_hosts` and deduplicates using `trim_end_matches('.').eq_ignore_ascii_case`.
+3. `App::set_auth_settings` (`crates/shuku-server/src/auth.rs`) runs inside `self.write(...)` (`BEGIN IMMEDIATE`) and re-checks the caller's token via `self.reader()?.device_token_by_hash(hash)?`. Because `BEGIN IMMEDIATE` serializes even against cross-process `shuku token revoke`, concurrent revocation fails the check and rolls back without setting `require_token = true`.
+
+### `INV-V10` Image resize bounds, JPEG height clamp, disk cache safety, and folder probe cache
+
+Three guarantees hold: (1) disk cache reads/writes never race with `DELETE /api/admin/cache`; (2) every valid image within `MAX_PIXELS` (`64_000_000`) resizes and encodes with HTTP 200 (never 500), while oversized images return 422; (3) broken pages and modified source files never return a premature 304.
+
+1. **Disk cache and single-flight deduplication**: `serve_resized_with` (`crates/shuku-server/src/images.rs`) writes into a same-directory `NamedTempFile` and atomically replaces the target via `persist`, racing safely with `admin.rs` cache deletion. `ImageCache::enter_flight` and `FlightGuard` deduplicate concurrent cold transcodes without deadlock or livelock (verified by `concurrent_cold_resize_transcodes_exactly_once` in `images.rs`). `resize` constructs `Resizer::new()` on demand instead of keeping large thread-local scratch buffers alive.
+2. **Long-strip JPEG height limit**: in `resize` (`images.rs`), whenever the scaled height exceeds `u16::MAX` (`65535`), height is clamped to `65535` and width is recomputed as `(sw * h / sh).max(1)` (`sw * sh <= 64_000_000` prevents `u32` overflow), ensuring `JpegEncoder` always succeeds.
+3. **Verification order and `FolderProbes` safety**: `respond` (`images.rs`) verifies the source file first, then checks `page.width == 0` (422) and `MAX_PIXELS` (422), and evaluates `If-None-Match` (304) only afterward.
+   - For ZIP archives (single or multi-copy), `verify_source` and `read_source` verify `file_stamp` before and after reading from the reused handle.
+   - For folder books (`page.data_offset == 0`), `verify_source` calls `app.0.image_cache.folders.identity(path)`, where `ImageCache.folders` is `shuku_archive::FolderProbes` (`crates/shuku-archive/src/folder.rs`). `FolderProbes` never caches folder `Identity` digests or file handles; on Unix it caches only a 65,536-entry LRU map (`FolderProbes.entries`) keyed by `FileStamp { dev, ino, ctime: (sec, nsec), mtime: (sec, nsec), size }` recording whether an image-extension file starts with ZIP magic (non-Unix platforms probe headers every time). Inside `FolderProbes::identity` -> `identity_with`, Shuku still reads live directory metadata, enumerates current `candidate_names`, opens every candidate via `open_image` (`O_NOFOLLOW`), reads live `file.metadata()`, and recomputes `size`, `newest`, and the 64-bit BLAKE3 `modified` digest from all live entries. Adding, removing, renaming, resizing, modifying in place, or replacing an entry with a same-size same-mtime file under a new inode either changes the live digest directly or misses `FileStamp` and re-reads the 4-byte header (tested by `repeated_verification_reads_only_new_or_changed_headers` in `folder.rs`). Meanwhile `scan::classify` (`probes.scan_zip_magic`) always reads headers fresh from disk while warming the cache, and deletion (`files::unchanged`) calls `shuku_archive::identity` directly.
+   - Under the private-network threat model in [AGENTS.md](../AGENTS.md#deployment-and-threat-model), protected images keep `private, max-age=31536000, immutable` (`auth.rs`).
+4. **Pre-decode pixel check**: `crates/shuku-server/src/decode.rs` inspects `decoder.dimensions()` and runs `check_pixels(..., MAX_PIXELS)` before calling `from_decoder` for JXL and standard formats.
+5. **Cache versioning**: verifying that the file on disk matches the database row does not prove a cached JPEG came from the current version. An equal-length edit outside the head/tail quick-hash sample could still match an old ETag and get 304. `Writer::save_archive` therefore commits a persistent `image_revision` alongside the page manifest, reusing the previous revision only when a non-empty `content_hash`, `quick_hash`, and page manifest bytes all match. Old-ID image redirects validate both the old version query parameter and the target's `image_revision` (tested across version swaps, restarts, and merge chains in `crates/shuku-server/tests/suite/images.rs`).
+
+**Known upstream boundary**: `avif_decode::Decoder` (`crates/shuku-server/src/decode.rs`) exposes only `to_image()` with no pre-decode dimension query, so a crafted AVIF with a falsified small container header is rejected with 422 by `check_pixels` only after decode (bounded upfront by scan-time `imagesize` checks and `MAX_PAGE_SIZE`).
+
+### `INV-V11` Single-FD downloads, strong `ETag`, and `Range`/`If-Range` streaming semantics
+
+Copy validation opens and verifies a single file descriptor and streams directly from that FD without a second path-based open (preventing TOCTOU and avoiding whole-file buffering). Responses emit a strong `ETag`, enforce exact strong-`ETag` `If-Range` matching (rejecting weak `W/` tags), return `416` for out-of-range or multi-range requests under a matching `If-Range`, fall back to full `200` on `If-Range` mismatch, and stream pre-1970 files without panicking.
+
+`App::open_download_file` (`crates/shuku-server/src/copies.rs`) opens with `O_NOFOLLOW`, validates file type, length, `file_stamp`, and (for multi-copy archives) `content_hash_file` on that same FD, rewinds to offset 0, and tries the next copy or returns `409` on mismatch. `crates/shuku-server/src/download.rs` derives the strong `ETag` from that FD's `metadata()` (BLAKE3 over `quick_hash`, `len`, `file_stamp`, and Unix `dev/ino/mtime/mtime_nsec`), sends it on `200`/`206`/`304`, handles `If-None-Match` and strong-`ETag` `If-Range` in `same_version` (rejecting `W/` per RFC 9110 §13.1.5), and streams via `tokio::fs::File::from_std`, `seek`, `take(len)`, and a 64 KiB `AsyncReadBody`. `Last-Modified` is emitted only when `mtime >= UNIX_EPOCH` (pre-1970 files omit the header and still support `ETag` resume). `evaluate_range` and `parse_byte_range` return `416` for out-of-bounds ranges, multiple `Range` headers, or comma-separated multi-range specs.
+
+**Known compatibility boundary**: the HTTP-date branch of `same_version` (`download.rs`) compares `If-Range: <Last-Modified>` at 1-second resolution to preserve compatibility with existing HTTP-date range clients and `crates/shuku-server/tests/suite/images.rs`; clients resuming with the returned strong `ETag` avoid same-second splicing completely.
+
+### `INV-V12` Linearizable `ArcSwap` snapshots, SQLite lock safety, and series-grouped recent reads
+
+Three properties hold together: (1) snapshot refreshes from SQLite commits (including scans triggered after external writes) are monotonic, lose no updates, and never open/close database files raw in a way that breaks POSIX locks; (2) missing archives never appear in search, category counts, recent reads (flat or series-grouped), 7-day read stats, series listings, or recommendations; (3) `ArchiveItem` and `Archive` details agree on `categories` order, non-ASCII tag case folding, and saved-tag normalization.
+
+1. **Snapshot publication and lock safety**: `Snapshots::write_progress` (`crates/shuku-server/src/snapshot.rs`) serializes SQLite progress commits and snapshot swaps under `snapshots.refresh`. Failed transactions never swap the snapshot; successful commits retain the last committed row per archive ID, publish the immutable snapshot first, and notify waiting readers and callers afterward. Background reconciliation (`refresh_pending`) recomputes progress outside `snapshots.refresh`, re-acquires the lock, and publishes only if the base `Arc<Snapshot>` pointer still matches (otherwise rescheduling). Scans detect external writes via `DbStamp`'s write generation and the persistent read-only observer's `PRAGMA data_version`. `storage_bytes()` (`crates/shuku-server/src/db.rs`) uses `stat(2)` only, never opening/closing the main database or `-shm` raw (covered by cross-connection lock tests in `db.rs`).
+2. **Missing exclusion, series units, and tag/category parity**: `ProgressSets::build` and incremental `apply_progress` admit only visible archives present in `listing.archives` (`missing = 0`), and `Snapshot::read_since` iterates visible progress only. `Snapshot::load` folds `Listing.series_units` via `reader.library_with_series` and `SeriesUnitFold` in lockstep with `listing.series` so `series_with_unit` resolves units in $O(\log |S|)$. `list_item` (`crates/shuku-server/src/api.rs`) sorts `categories` ascending to match `detail_json`. `Tag::write_full_name` (`crates/shuku-store/src/models.rs`) and `crates/shuku-server/src/saved_tags.rs` lowercase the full `"ns:val"` string at once to keep Greek final sigma folding consistent; `apply_change` matches and deduplicates legacy tag formats by normalized key while preserving order, and `valid_tag` checks non-empty values via `split_tag` (allowing tags such as `"title:Re:"`).
+3. **Flat and series-grouped recent reads and `new_count`**: let $V$ be visible archives, $N$ visible archives marked `is_new`, and $P \subseteq V$ visible archives with progress, ordered descending by key $k(a) = (p_a.\text{client\_time}, a.\text{id})$. Each visible archive decrements `new_count` at most once, so `new_count` $= |V \cap N| - |V \cap N \cap P|$.
+   - For flat `recent`, a `LIST_LIMIT`-bounded min-heap (`push_top`, `LIST_LIMIT = 100`) inserts until full and then replaces its minimum only when a strictly larger key arrives. By induction over processed rows, `recent` holds the exact top $\min(100, |P|)$ entries.
+   - For `recent_grouped`, `ProgressSets::build` collapses every series member across all of $P$ into `series_latest: HashMap<i64, (i64, i64)>`, retaining $\max_{a \in P,\, \text{series}(a) = s} k(a)$ per series $s$, pushes standalone books directly into the bounded heap, and pushes each collapsed `(max_key, Some(s))` into the same `LIST_LIMIT`-bounded heap afterward. Collapsing before truncating ensures reading many chapters of one series cannot crowd out distinct works, so `recent_grouped` holds the exact top $\min(100, \text{distinct read works})$ entries as `(client_time, archive_id, Option<series_id>)`.
+4. **Incremental equivalence and resume targets**: first progress on a book decrements `new_count` once. Page turns require strictly larger `client_time` and manual `set_finished` never lowers an existing `client_time`.
+   - In `promote_recent`, removing the book's old key (if present) and inserting its new key at the descending `partition_point` with truncation to `LIST_LIMIT` preserves the relative order of all other entries.
+   - In `promote_grouped`, scanning only the bounded `recent_grouped` vector ($\le 100$ entries) stays algebraically identical to a fresh build: if series $s$ (or standalone book $a$) is already in `recent_grouped` at `at`, that entry already holds the series maximum across all of $P$, so a smaller or equal key leaves the maximum unchanged and returns immediately while a larger key replaces `at` at its new descending `partition_point`; if $s$ is not in `recent_grouped`, every earlier member of $s$ had key at most the tail of `recent_grouped`, so any new key placing at `at < LIST_LIMIT` is strictly greater than every earlier member of $s$ and is the true new series maximum, while `at >= LIST_LIMIT` leaves `recent_grouped` unchanged.
+   - Dynamic categories with `read:` conditions update counts only for archives whose read predicate flipped from false to true or true to false, intersected with the category's remaining terms.
+   - `Item::series_resume_id` returns the next volume ID in `series.volumes` only when the archive belongs to a series, `progress.finished` is true, and `progress.page.saturating_add(1) >= page_count`; otherwise it returns `None` (matching `INV-WEB-6`). `Snapshot::patch_to` emits a single-book `ReadingPatch` only when `new_count`, `category_counts`, the ID order of `recent`, the ID order of `recent_grouped`, and `series_resume_id` for that archive are all unchanged; `refresh_pending` compares `recent_grouped` alongside `recent`, `new_count`, `category_counts`, and shard maps.
+   - Verified by `incremental_read_sets_match_a_fresh_snapshot_after_each_batch` (`crates/shuku-server/tests/suite/search_api.rs`, testing `/api/recent?limit=100&group=series` after randomized batches) and `home_and_page_turn_do_not_walk_all_progress` (`crates/shuku-server/src/snapshot.rs`).
+
+### `INV-V13` MCP routing, safety boundary, and JSON-RPC parameter checks
+
+All MCP tools forward the caller's credentials through the in-process HTTP router and expose no file-deletion tool; response truncation never splits a UTF-8 code point; invalid parameters (including an empty `provider`) return JSON-RPC `-32602`; and JSON-RPC batches are bounded.
+
+In `crates/shuku-server/src/mcp.rs`, the declarative `tools!` table defines all 22 tools without any file-deletion action and dispatches every tool via `call_api` to the cached `api_router()` with the caller's credentials intact. The `cand` closure rejects empty or non-alphanumeric `provider` values with `-32602`, batch requests are capped at `MAX_BATCH = 64` (rejecting larger or empty batches with `-32600`), and output truncation backs up to `is_char_boundary` to guarantee valid UTF-8.
+
+### `INV-V14` Immediate watcher reload on `scan_hidden` changes
+
+Toggling `scan_hidden` in console settings immediately includes or excludes hidden subdirectories in the file watcher (see scan settings in [api.md](api.md#console)).
+
+`ContentWatcher` (`crates/shuku-server/src/watch.rs`) records the `scan_hidden` flag active when it was constructed. `write_scan_settings` (`crates/shuku-server/src/admin.rs`) calls `sync_watcher()` after saving settings; whenever `(true, Some(hidden)) if hidden != scan.scan_hidden`, `sync_watcher` drops the old watcher and rebuilds it with `watch_tree(..., scan_hidden)` immediately without waiting for filesystem events.
+
+**Directories created while waiting to scan**: draining newly created directories before acquiring scan permission could count a newly created directory as handled without ever registering it. The worker now claims the scan and reads the event counter before draining `new_dirs`. Because filesystem callbacks enqueue the directory before incrementing the counter, every directory accounted for in the counter is drained during that pass, and any later increment schedules another pass (assuming the OS allows watch registration and continues delivering events).
+
+### `INV-V15` Bounded file deletion and atomic folder staging in `delete_with_file`
+
+`remove_book` never deletes files outside the canonicalized `content_dir`; for folder books it deletes only images listed in the page manifest, restores every moved page if a mid-delete rename fails, and executes while holding `scan_lock`.
+
+`edit.rs` acquires `scan_lock` with `try_lock` before invoking `files::remove_book` (`crates/shuku-server/src/files.rs`). `remove_book` canonicalizes `parent`, checks `parent.starts_with(content.canonicalize()?)`, validates each `page_name` as a single path component, moves pages into `.shuku-deleting`, calls `restore` on any move error, and removes the staging directory only after all pages have been moved.
+
+**Surviving hard links**: unlinking one hard link updates the `ctime` of sibling links. Only surviving paths sharing the same `(dev, ino)` are re-verified for full content; updates qualify by archive ID, path, and prior stamp so deleted paths are never reinserted. Independent copies require no extra read.
+
+## Metadata providers and queue (`crates/shuku-metadata` and `crates/shuku-server/src/metadata`)
+
+### Merge rules, TOCTOU protection, and candidate approval (`INV-M1`–`INV-M5`)
+
+#### `INV-M1` Metadata writes only add tags
+
+Every metadata write path produces an `ArchiveEdit` with `tags = TagEdit::Merge { add, remove: [] }`.
+
+All metadata application paths construct `ArchiveEdit` exclusively through `edit_from` (`crates/shuku-server/src/metadata/mod.rs`), which hard-codes `remove: Vec::new()`.
+
+#### `INV-M2` Filling `summary` and `source_url` only when empty, with transaction-time checks
+
+For the database archive state $A$ at commit time, the applied edit $e$ satisfies $(\text{trim}(A.\text{source\_url}) \neq \text{""} \Rightarrow e.\text{source\_url} = \text{None}) \land (\text{trim}(A.\text{summary}) \neq \text{""} \Rightarrow e.\text{summary} = \text{None})$, and `add` is deduplicated before validation.
+
+`apply_in` and `changes_for` (`crates/shuku-server/src/metadata/mod.rs`) operate on `writer.archive(id)?` read inside the write transaction. `has_source` checks `is_some_and(|u| !u.trim().is_empty())` so whitespace-only URLs count as missing. `changes_for` deduplicates `add` by `Tag::full_name()` against existing archive tags before invoking `edit.validate()?`.
+
+#### `INV-M3` Concurrent consistency of `replace_title` and `review` settings
+
+When `replace_title == false` at write time, neither automatic scans nor candidate approval overwrite the archive title; enabling `review == true` while a network lookup or cooldown is in flight never bypasses candidate review to write directly to the archive.
+
+Checking only online lookups and candidate approval missed local automatic scans: turning off `replace_title` after batch 1 (64 books) committed could still rename book 65 if later batches reused startup settings. Scanning now reads `plugins.replace_title(writer)?` inside each 64-book write transaction, `write_metadata` reads `Settings::committed(writer)?` inside the write transaction on the write connection (never locking `metadata.settings` under `database.store`), and `finish_metadata_job` pops the job by version and inspects `settings.review(provider)` inside that same write transaction. A title already dropped in an earlier step is not reconstructed if `replace_title` is later turned back on.
+
+#### `INV-M4` Single atomic candidate approval and uniqueness
+
+At most one row exists per `(archive_id, provider)` in `metadata_candidate`; two concurrent approvals succeed at most once, and a failed `apply_in` never loses the candidate.
+
+`crates/shuku-store/src/metadata.rs` enforces uniqueness via primary key and `ON CONFLICT DO UPDATE`, and removes candidates via `DELETE ... RETURNING` (`take_metadata_candidate`). `App::approve_candidate` (`crates/shuku-server/src/metadata/routes.rs`) pops the candidate and invokes `apply_in` within a single `write_metadata` SQLite transaction, rolling back the deletion on any error.
+
+#### `INV-M5` `proposal` sanitization guarantees `ArchiveEdit::validate` passes
+
+For every `(m, r)`, `edit_from(proposal(m, r), has_source, has_summary).validate()` returns `Ok(())`, preventing one bad field from discarding valid metadata or storing an unapprovable candidate.
+
+`proposal` (`crates/shuku-server/src/metadata/mod.rs`) mirrors every constraint in `ArchiveEdit::validate` (`crates/shuku-server/src/edit.rs`): `title` is trimmed, checked for emptiness and control characters, truncated to `TITLE_LIMIT`, and re-trimmed to stay non-empty; `source_url` is trimmed and kept only if non-empty, free of whitespace and control characters, and within `SOURCE_LIMIT`; `summary` is truncated to `SUMMARY_LIMIT = 10_000` ($\le 20\_000$); and `tags` are trimmed, filtered with `edit::valid_tags`, deduplicated by `full_name()`, and capped at `BATCH_LIMIT = 1000`. In addition, `finish_metadata_job` (`crates/shuku-server/src/metadata/queue.rs`) runs `edit_from(found, false, false).validate()?` explicitly before calling `save_metadata_candidate`.
+
+### Online queue, pause/resume, rate limiting, and pagination (`INV-Q1`–`INV-Q6`)
+
+#### `INV-Q1` Resuming a paused provider or saving settings wakes its worker
+
+Let provider $p$'s runtime state be $(\text{paused}_p, \text{generation}_p)$. If `resume_metadata(p)` or `save_metadata_settings` runs at $t_0$ and no new failing request starts after $t_0$, then while $p$'s queue is non-empty, $p$ reaches $\text{paused}_p = \text{None}$ and resumes draining.
+
+In `crates/shuku-server/src/metadata/queue.rs`, `resume_metadata` increments `s.generation` and clears `s.paused = None` under the `status` mutex, then calls `wake.notify_one()`. `process_queued` captures `generation` before starting `run_network` and writes `s.paused` on fatal failure only if `s.generation == generation`, so an older in-flight error cannot overwrite a newer resume. `tokio::sync::Notify` retains one permit, guaranteeing `metadata_worker` wakes and observes `paused == None`.
+
+#### `INV-Q2` Enqueue commits never lose worker wakeups
+
+After `add_to_queue` or scanning commits an `INSERT INTO metadata_queue` for a non-paused provider, the provider's worker cannot block indefinitely on `wake.notified().await`.
+
+Both `metadata/routes.rs` (`add_to_queue`) and `scan.rs` (`scan_locked`) call `metadata_queued()` -> `wake.notify_one()` strictly after the SQLite write transaction commits.
+
+#### `INV-Q3` Atomic write or candidate storage with version-checked dequeue
+
+`(archive_id, provider)` is unique in `metadata_queue`; storing results or candidates commits atomically with dequeue; and clearing the queue via `DELETE /api/metadata/queue` (even if immediately re-queued or reassigned via copy merge) prevents an older in-flight job from consuming the new entry or committing stale results.
+
+The composite primary key allows at most one queued job per archive and provider. New enqueues assign a fresh monotonic `version`, whereas repeating a manual request marks the existing job manual. `finish_metadata_job` (`queue.rs`) calls `writer.take_metadata_job(id, name, version)?` (`DELETE ... RETURNING` matched by ID, provider, and version); if no row matches, nothing is written. Dequeueing and writing either the candidate or the archive edit happen in the same write transaction. Migration 018 backfills the sequence table on older v17 databases without resetting existing sequences.
+
+#### `INV-Q4` Minimum cooldown between upstream lookups
+
+Consecutive external lookups for the same online provider $p$ are separated by at least `cooldown(p, throttled)`, and canceling a manual request mid-flight does not bypass the cooldown.
+
+`CooldownGuard<'a>` (`crates/shuku-server/src/metadata/network.rs`) is an RAII guard holding the per-provider `MutexGuard` after `sleep_until` finishes and before the HTTP request starts. Whether the lookup returns normally, returns an error, or is dropped when Axum cancels the future, `Drop` writes `*self.next = Some(Instant::now() + cooldown(...))` before releasing the mutex.
+
+**Known architectural boundary**: because `shuku-metadata` has no non-test `tokio` dependency, rate limiting operates per `lookup` call in `shuku-server`. A single E-Hentai lookup (`crates/shuku-metadata/src/ehentai.rs`) still issues up to 3 search GETs plus 1 `api.php` POST internally, and if a search page sets `slow_down = true` before `api.php` fails with a non-`Throttled` error, the early return loses `slow_down`, leaving the next cooldown at 4 s instead of 40 s.
+
+#### `INV-Q5` Fatal upstream errors pause the provider instead of draining the queue
+
+IP bans, expired cookies/tokens, upstream 5xx/empty pages, network failures, and unreadable translation databases satisfy `stops_queue == true`, pausing the provider while leaving the current archive in the queue.
+
+1. `gallery_metadata` (`crates/shuku-metadata/src/ehentai.rs`) returns `Error::EmptyPage` on empty responses, runs `ban_or_throttle` on non-JSON bodies, and checks only top-level `value["error"]` and per-entry `entry["error"]` via `check_api_error` on valid JSON, avoiding false positives from gallery titles containing ban/throttle text.
+2. `translations` (`crates/shuku-server/src/metadata/network.rs`) maps all filesystem and parse errors (including `modified()` and `file_stamp()`) via `unavailable` to `Error::Config`, which `stops_queue` (`queue.rs`) treats as queue-pausing.
+
+**Known upstream heuristic boundary**: `parse_search` (`ehentai.rs`) scans raw HTML for upstream ban/throttle strings (matching existing unit tests). An archive whose title literally echoes `"Your IP address has been..."` or `"You are opening..."` into the search page can still trigger a pause or 40 s retry. In addition, an HTTP 200 empty body from AniList or Bangumi yields `Error::Api` and does not pause the queue.
+
+#### `INV-Q6` Keyset pagination order and exact `more` flag for queues and candidates
+
+Under a fixed table state, iterating by `(after, after_provider)` visits rows in strictly increasing `(archive_id, provider)` order with no duplicates or gaps, and `more` is true if and only if additional rows remain.
+
+`PageParams::after` (`crates/shuku-server/src/metadata/routes.rs`) normalizes an empty `after_provider=""` via `.filter(|p| !p.is_empty()).unwrap_or("\u{10ffff}")`, preventing infinite loops on `?after=42&after_provider=` and keeping single-page keyset ordering and `more` exact.
+
+**Known cross-query boundary**: because `shuku_store::ReadTx` is crate-private, `list_queue` and `list_candidates` execute `counts`, the page query, and per-item `reader.archive` as adjacent reads, so `counts` and `items` can momentarily skew under concurrent writes.
+
+### Parsing safety, SSRF isolation, credentials, and translation reloads (`INV-P1`–`INV-P5`)
+
+#### `INV-P1` Panic-free UTF-8 slicing, XXE prevention, and SSRF isolation
+
+All byte slices fall on valid UTF-8 boundaries; XML parsing rejects DTDs and enforces a 1 MiB cap; user-supplied URLs cannot hit arbitrary hosts or leak credentials; and HTTP bodies and credential headers are bounded.
+
+1. All five string-slicing sites in `crates/shuku-metadata` slice only at ASCII delimiters or monotonic character boundaries: `unescape_html` (`src/lib.rs`, bounded to an 11-byte lookahead window for ASCII `b';'`, avoiding both UTF-8 panics and $O(N^2)$ scans on `&` without semicolons), `anilist.rs`, `filename.rs`, and `series.rs`.
+2. `parse_host_url` (`crates/shuku-metadata/src/lib.rs`) enforces an explicit host and `http`/`https` allowlist; `ehentai.rs` checks `url.host_str() == Some(EX)` rather than substring matching (defeating `?ref=exhentai.org`); `Cookies::is_set` trims whitespace; `save_metadata_settings` (`crates/shuku-server/src/metadata/mod.rs`) rejects control characters in cookies and tokens; `http.rs` caps streaming response bodies at `MAX_BODY_BYTES = 8 MiB`; `comicinfo.rs` rejects DTDs by default; and `read_comicinfo` (`metadata/mod.rs`) enforces `COMICINFO_LIMIT = 1 MiB` without following symlinks.
+
+#### `INV-P2` Valid fields from ComicInfo `<Web>` and filename parsing
+
+Multi-URL ComicInfo v2.0 `<Web>` fields and common doujinshi filenames parse into valid fields without mistaking numeric helper groups for tags.
+
+`comicinfo.rs` splits `<Web>` on commas and whitespace while rejecting control characters and URLs longer than 2000 characters, merges comma-separated `LanguageISO` values, and validates tags against control characters, commas, colons, the 500-character limit, and the 1000-tag limit. `filename.rs` splits `event`/`group` on commas, strips trailing numbers cleanly for `title2`/`tail2`, supports standalone `{...}` under `trailing_tags = true`, and sorts/deduplicates tags. On the server side, every metadata path runs through `proposal()` (`INV-M5`), guaranteeing `ArchiveEdit::validate` succeeds.
+
+**Known standalone-crate boundary**: calling `FilenameParser::parse` directly outside `proposal()` does not strip `\n`/`\t` control characters or enforce field length limits on unusual filenames, and the default regex returns `Some(Metadata::default())` on whitespace-only input.
+
+#### `INV-P3` E-Hentai HTML unescaping and empty-string or `null` tolerance in AniList and Bangumi
+
+Valid upstream responses containing whitespace HTML entities, blank fallback strings, or `null` optional JSON fields never trigger 400 validation errors, drop authors, or abort parsing.
+
+`ehentai.rs` runs single-pass `unescape_html` (`crates/shuku-metadata/src/lib.rs`, mapping `&nbsp;` to `' '`) before `.trim()`, falling back from blank `title_jpn` to `title`. `ehentai.rs`, `anilist.rs`, and `bangumi.rs` all parse through `serde_json::Value` helpers in `lib.rs`, tolerating JSON `null` in any optional field. `anilist.rs` and `bangumi.rs` use `non_empty` to skip blank fallback strings (and reject whitespace in `siteUrl`, falling back to the default URL). `translate.rs` trims keys consistently at load and lookup time.
+
+#### `INV-P4` Linear-time bracket and trailing-volume stripping in `series_query`
+
+For titles with nested/mismatched brackets or brackets placed after a trailing volume number, `series_query` strips brackets and volume suffixes in $O(N)$ time.
+
+In `crates/shuku-metadata/src/series.rs`, `series_query` skips blank `series:` tags via `.filter(...).map(trim).find(|s| !s.is_empty())`. `strip_brackets` keeps per-delimiter index stacks (`by_kind: [Vec<usize>; 4]`) to locate the nearest matching opener in $O(1)$ and pops synchronously with `stack.drain(pos..)`. Each bracket is pushed and popped at most once (strict $O(N)$, eliminating $O(N^2)$ behavior on unmatched openers and handling nested or mismatched forms such as `[Circle (Artist)]` and `【组（译）】`). Running `clean_separators` both before and after stripping trailing numbers cleanly extracts titles such as `"Frieren 01 (Digital)"`.
+
+#### `INV-P5` Automatic reload of `db.text.json` after replacement
+
+Replacing `data_dir/db.text.json` (including NixOS symlink generation switches and same-second overwrites) causes the next lookup to load the new file.
+
+`translations` (`crates/shuku-server/src/metadata/network.rs`) resolves symlinks first with `std::fs::canonicalize(&path)` and keys the cached `Arc<Translations>` by `TranslationKey { canonical, len, modified, stamp, dev, ino }` (where `stamp` captures `ctime` nanoseconds). NixOS generation switches change `canonical` and `ino`, while in-place overwrites or `cp -p` change `stamp`, `len`, or `ino`, forcing a cache miss and immediate reload.
+
+## LANraragi migration (`crates/shuku-migrate-lrr`)
+
+### `INV-L1` Isolation between imported LRR records and automatic metadata jobs
+
+Blocking automatic copy-merging on LRR-imported archives is not enough on its own: when an imported primary archive absorbs a new copy, the copy's metadata queue could bring automatic jobs onto the LRR archive. Importing LRR data therefore cancels automatic jobs on that archive, and merging copies whenever either side carries an `lrr_id` cancels automatic jobs on the target and migrates only explicit manual requests. Migrated jobs receive a fresh version so stale in-flight completions cannot commit. User-triggered runs and candidate approvals remain unaffected.
+
+Earlier v17 queues did not record whether a job was manual. Any queued job already sitting on an LRR archive without a known manual flag is routed to `metadata_candidate` instead of writing directly (`finish_metadata_job` in `crates/shuku-server/src/metadata/queue.rs`). Paths already merged before the first import continue pointing to the same primary archive; migration neither splits prior merges nor deletes existing candidates.
+
+### `INV-L2` Path normalization, traversal rejection, and `lrr_pending` vs direct-import equivalence
+
+Under a valid root prefix, paths normalize to clean relative paths (no leading `/`, `.`, `..`, or `//`), out-of-root paths fall into `unmatched`, and migrate-before-scan produces the same category/Tankoubon membership, ordering, and progress (including `finished = true` when the historical maximum reached the last page) as scan-before-migrate.
+
+1. **Normalization and coalescing**: blank roots are rejected. After stripping the root prefix, empty and `.` segments are ignored and `..` pops the previous segment without escaping the root. Records sorted by LRR ID are grouped by normalized path: metadata comes from the last entry, progress takes the maximum `(time, page)`, and the highest historical page is preserved separately (`LrrPending.max_page`). Each category or Tankoubon iterates members in source order, inserting each path at most once at its first position.
+2. **Transaction boundary**: only database-independent grouping happens outside the write transaction. Path matching, category/Tankoubon writes, and clearing/rebuilding `lrr_pending` all execute inside one SQLite write transaction. Already-matched archives receive membership directly, while unmatched paths claim the same membership and progress rules when scanned. Differential tests live in `crates/shuku-migrate-lrr/tests/migrate.rs`.
+
+### `INV-L3` Overflow-free progress and timestamp parsing
+
+For arbitrary Redis `progress` and `lastreadtime` byte strings, `progress()` returns only `Ok` or `Err(Error::InvalidField)` and never panics or wraps.
+
+In `crates/shuku-migrate-lrr/src/lib.rs`, `page == 0` returns `Ok(None)`; non-zero pages compute `page.checked_sub(1).and_then(|z| u32::try_from(z).ok())` (handling `i64::MIN`, negatives, and values $> 2^{32}$); and timestamps use `seconds.checked_mul(1000)`. All out-of-range values map to `Err(Error::InvalidField)`.
+
+### `INV-L4` Redis `SCAN` deduplication, type safety, and Tankoubon order preservation
+
+Migration tolerates duplicate keys from Redis rehashes, keys of unrelated Redis types, and concurrent key deletions while preserving Tankoubon member ordering.
+
+`crates/shuku-migrate-lrr/src/redis_source.rs` sorts and deduplicates `SCAN` output and wraps reads in `ignore_wrongtype`, returning an empty set on `WRONGTYPE`. `crates/shuku-migrate-lrr/src/lib.rs` skips empty results (so keys deleted after `SCAN` do not pollute `unmatched`), matches arbitrary `SET_*` and `TANK_*` suffixes, treats empty or missing static `archives` lists as empty arrays, and orders Tankoubon members strictly by `f64::total_cmp` with 1-based global positions.
+
+**Known compatibility boundaries**: `decode()` (`crates/shuku-migrate-lrr/src/lib.rs`) intentionally mirrors LRR's `redis_decode`, which is not injective on Latin-1 strings whose bytes happen to be valid UTF-8 (for example `"Ã©"` decodes as `"é"`). In addition, an external hash key in the same Redis database with non-UTF-8 field names still returns `RedisError` when deserialized into `HashMap<String, Vec<u8>>`.
+
+### `INV-L5` Tag, `date_added`, and `source` parsing alignment with Shuku rules
+
+Matching the tag and metadata contracts in [api.md](api.md#editing-and-deleting), tags trim both sides of `:`, reject empty values and control characters, stay within 500 characters, keep `source_url` non-empty without whitespace and within 2000 characters, and parse padded `date_added` values without spurious errors.
+
+In `crates/shuku-migrate-lrr/src/lib.rs`, `parse_tag` trims both namespace and value and filters empty values or `char::is_control`; `within_tag_limit` enforces the 500-character limit on archive and Tankoubon tags; `date_added` trims before parsing; and `source:` tags populate `source_url` only when `!tag.value.chars().any(char::is_whitespace) && tag.value.chars().count() <= 2000`, so invalid or blank `source:` tags neither write invalid URLs nor mask a later valid `source:` tag.
+
+### `INV-L6` Idempotent re-runs and data-retention boundaries
+
+Re-running `migrate` against an LRR snapshot converges idempotently for unchanged archive paths without discarding newer Shuku progress.
+
+Re-runs on unchanged paths are idempotent, single-transaction failures roll back cleanly, newer Shuku progress and `finished` flags are retained, and multi-copy archives resolve the matched path's mtime via `import_lrr_archive_from(id, archive, Some(item.path))` (`crates/shuku-migrate-lrr/src/lib.rs`).
+
+**Known public-API boundaries** (also noted in `crates/shuku-migrate-lrr/src/lib.rs`): because `shuku-store`'s public `Category` does not expose `lrr_id`, `Reader`/`Writer` expose no Tankoubon lookup/delete API, and `ScanEntry`/`LibraryArchive` do not expose `lrr_id`, (1) deleting a category or Tankoubon in LRR and re-running migration does not delete the old item in Shuku, and (2) moving an archive's path in Shuku causes re-migration to match only by `find_by_path` rather than by `lrr_id`.
+
+## Web frontend, service worker, and clients (`web/` and `app/`)
+
+### Service worker cache and offline consistency (`INV-SW-1`–`INV-SW-6`)
+
+#### `INV-SW-1` Bounded cache entry ceiling ($0.25B$), total budget ($B$), and new-entry preservation
+
+Let $B = \min(\text{max}, \text{quota} \cdot f) \ge 0$. After every successful `#write`, the steady-state cache $C$ satisfies $\forall e \in C.\ \text{size}(e) \le 0.25B$ and $\sum_{e \in C} \text{size}(e) \le B$, recorded sizes match decoded response body lengths, the in-memory index matches Cache Storage, and quota-retry eviction never deletes more than `maxEvictBytes`.
+
+**Counterexample that drove the design**: when browser quota shrinks, older entries can exceed the new ceiling; if quota-retry accounting counted only retry deletions, a budget of 100 holding ten 10-byte entries writing an 8-byte entry could evict 40 bytes, exceeding the 25-byte eviction cap.
+
+**Enforcement**: rebuilding the index or observing a lower budget first trims existing entries violating the new budget. Pre-write eviction and quota-retry eviction share one budget of `max(2s, B/4)`, where $s$ is the new response's decoded byte size, and FIFO trimming finishes only after the write succeeds. If adding the next victim to the pre-eviction prefix would exceed the cap, the bytes already freed are strictly less than $s$ while that single victim alone exceeds $s$, so deferring the prefix until after write success is safe. Replacing an existing key never counts as an evicted victim.
+
+**Cold start**: Cache Storage request keys can carry decoded byte sizes (never sent over the network). Legacy keys without size metadata, replacements, and `Vary` collisions still measure the response body, accounting for decoded bytes when `Content-Encoding` is present. Tested in `web/src/service-worker/bounded.test.ts`.
+
+#### `INV-SW-2` Complete offline cache purge on logout or 401 across worker restarts
+
+After `DELETE /api/auth/session` returns 2xx or any API call returns 401, local cleanup failures never swallow the server's `204`/`401` response, and even if cleanup fails and the service worker restarts from idle, no subsequent request serves stale data from offline Cache Storage (`pages-v1`, `thumbnails-v1`, `api-v1`) or page-memory `libraryCache`.
+
+In `web/src/service-worker/index.ts`, `web/src/service-worker/bounded.ts`, `web/src/lib/auth.ts`, and `web/src/lib/libraryCache.ts`:
+
+1. Logout and 401 advance `generation`, clear in-flight tracking sets and queued manual writes, and serialize clearing all three `OFFLINE_CACHES`. Stale generations cannot write into a new session, and cleanup errors cannot replace the returned server response.
+2. **Persistent pending-purge marker across idle restarts**: `runPurge` writes a marker cache (`PURGE_PENDING = 'shuku-purge-pending'`, included in `KEPT` so `activate` never deletes it) before clearing `OFFLINE_CACHES`, deleting the marker and advancing `cleanedGeneration` only when all three caches clear and `target === generation`. Both cold start and `ensureClean()` run `checkBootPurge()` first (failing closed to `false` on read errors): seeing the marker advances `generation`, blocks stale cache reads, and retries clearing until the marker is removed across `cacheFirst`, `networkFirst`, `store`, `saveApiRead`, and `sendProgress`.
+3. **Exclusive active-worker purge and `hadController` race guard**: `logout` (`web/src/lib/auth.ts`) captures `hadController = Boolean(navigator.serviceWorker?.controller)` before sending `DELETE /api/auth/session`. If uncontrolled at send time (even if `clients.claim()` attaches mid-flight), it runs `await forgetOfflineData()` upon return. `forgetOfflineData` clears `libraryCache` synchronously and, whenever an active worker exists (`controller` or `reg.active`), delegates exclusively via `notifyWorker(worker, 1500)` so page code never calls `caches.delete` behind `BoundedCache`'s `#sizes` index; it deletes caches directly (returning `'direct'`) only when no active worker exists.
+
+**Private-network HTTP cache boundary**: per [AGENTS.md](../AGENTS.md#deployment-and-threat-model), Shuku targets personal devices on trusted private networks and intentionally keeps `Cache-Control: private, max-age=31536000, immutable` on `?v=`-versioned images and thumbnails (`images.rs`, `auth.rs`), and `cacheFirst` (`web/src/service-worker/index.ts`) keeps `fetch(event.request)` without forcing `no-cache` revalidation. This purge guarantee applies strictly to service worker offline Cache Storage and page-memory caches, not to the browser's own HTTP disk cache.
+
+#### `INV-SW-3` Monotonic interleaving of `sendProgress` and `saveApiRead` (single client)
+
+1. **Response consumption timing**: page code may consume a response body before background caching completes. Every cacheable response must be cloned synchronously before returning it to the page, never after awaiting a cleanup promise. Tests consume the body first and await background tasks afterward, backed by offline replay in headless Chromium.
+2. **Progress merging**: manual writes for the same archive are serialized. Normal page turns advance only on strictly larger `client_time`, while manual confirmation may overwrite the same timestamp. Fresh detail responses carrying empty progress, 0 pages, deletion, or a changed image version never restore old page numbers from cached detail. When both entries share the same version and carry valid progress, an earlier-sent GET that arrives late can contribute only newer progress and never overwrites newer metadata. Cached writes also pass page-count and generation checks.
+
+**Protocol boundary**: client dispatch order does not prove server commit order. Manual changes made on two different devices at the exact same millisecond share no server revision counter and cannot be totally ordered by client clocks alone.
+
+#### `INV-SW-4` Service worker cache route allowlist
+
+Cross-origin requests, write endpoints (apart from logout/progress interception), `/api/admin/*`, `/api/auth*`, `/api/info`, `/api/archives/*/file`, and `/mcp*` are never cached, and image requests with distinct `v` or `w` query parameters never collide.
+
+`web/src/service-worker/routes.ts` maintains an explicit positive allowlist, and `web/src/service-worker/index.ts` keys cached images by full URL.
+
+#### `INV-SW-5` No cache resurrection after 404/410 and generation isolation for `manualWrites`
+
+Once a `GET` returns 404 or 410 for a URL, an earlier in-flight `GET` cannot write that URL back into cache; after `forget()`, manual writes queued in the previous session cannot be dispatched to a new session.
+
+Receiving 404 or 410 marks all in-flight reads and writes for that URL as discarded and queues a deletion on the cache write queue. Only a fresh `GET` started after observing the deletion can repopulate the cache. Even if an older request's 404 arrives late, deletion wins; that may cause one extra refetch, but it never resurrects a deleted archive. Queued manual writes re-check session `generation` before sending.
+
+#### `INV-SW-6` Route filtering and observer lifetime in `warmUp`
+
+`warmUp` prefetches only pre-control requests belonging to the `'api'` route and never leaks its `PerformanceObserver` or URL tracking set.
+
+`web/src/lib/warmup.ts` (wired in `web/src/routes/+layout.svelte`) filters entries by `initiatorType === 'fetch'`, `startTime < before`, and `route === 'api'`. Both the default `windowMs = 30_000` timer and the returned `stop()` cleanup idempotently call `clearTimeout`, `observer?.disconnect()`, and `fetched.clear()`.
+
+### Android offline shelf and client routing (`INV-OFF-1`–`INV-OFF-4`)
+
+#### `INV-OFF-1` Atomic staged publishing and invisibility of partial downloads
+
+Every directory returned by `OfflineLibrary.books()` contains all byte-verified pages `0..pageCount - 1` and a complete `book.json`; concurrent downloads, cancellations, or process kills never expose partial books.
+
+`OfflineLibrary.kt` downloads into hidden `.download-<UUID>` staging directories, verifies MIME types and exact byte counts, publishes via atomic `renameTo` under `synchronized(publication)`, and sweeps abandoned staging directories on startup.
+
+#### `INV-OFF-2` Cross-server archive ID isolation, path traversal guards, and token isolation
+
+Same-numbered archives on distinct `(serverId, origin)` servers never collide; neither user input nor server responses can trigger path traversal or token leakage; and downloading through an old-ID redirect or concurrently for the same canonical ID converges to a single canonical directory.
+
+In `OfflineLibrary.kt` (run in CI via `./gradlew :app:testArm64DebugUnitTest` in `.github/workflows/clients.yml`) and `app/src-tauri/src/lib.rs`:
+
+1. Only `GET /api/archives/{id}` detail requests follow redirects, capped at 2 hops of 307/308. `isSafeArchiveRedirect` enforces same origin (scheme/host/port), empty `userInfo`/`query`/`fragment`, and path matching `^/api/archives/[1-9][0-9]*$`. Page manifests and page image downloads forbid redirects (`archiveBase = null`).
+2. `download()` resolves `canonicalId > 0` from the server first instead of returning an old local directory early, then checks `target = directory(key, canonicalId)` inside `synchronized(publication)`. When reusing an existing `target`, it runs `checkCancelled()`, verifies `readBook(target)` succeeds, and only then calls `trashAlias(destination)` if `canonicalId != archiveId` (preventing loss of the old copy if the canonical copy is corrupt or download is canceled); newly published books apply the same order.
+3. `serverKey`, `directory`, `pageUrl`, and the Tauri ACL in `app/src-tauri/src/lib.rs` isolate per-server paths and tokens.
+
+**Known boundaries**: (1) alias cleanup covers downloads initiated via an old ID redirect and concurrent downloads of the same canonical ID; if a user previously downloaded old ID `5`, merged it into `99` on the server, and later downloads `99` directly from its detail page, `GET /api/archives/99` does not list historical alias IDs, so both `5` and `99` can remain on disk; (2) `trashAlias` removes the old directory without migrating or clearing local `SharedPreferences` reading progress stored under `"$key:$archiveId:*"` (`OfflineActivity.kt`).
+
+#### `INV-OFF-3` Offline reader page bounds, subsampling termination, zero-division guard, and removal cleanup
+
+The offline reader enforces $0 \le \text{pageIndex} < \text{book.pageCount}$, terminates `sample(w, h)` without overflow, never divides by zero in `onDraw`, and clears local reading progress when an offline volume is removed while the process stays alive.
+
+`OfflineLibrary.remove(book, onRemoved)` (`OfflineLibrary.kt`) renames the book directory to a trash name inside `synchronized(publication)` (or confirms it is already absent) and invokes `onRemoved()` immediately before `deleteRecursively()`. `OfflineActivity.kt` resets `atShelf = true` and `currentBook = null` synchronously and calls `clearPosition(book)` inside `onRemoved`, updating the in-memory `SharedPreferences` view immediately and committing asynchronously regardless of UI `generation` cancellation or recursive delete errors. Page bounds, subsampling termination, and zero-division checks hold in `OfflinePageView.kt`.
+
+**Known crash boundary**: `dir.renameTo(trash)` and asynchronous `SharedPreferences.Editor.apply()` do not share a crash-atomic transaction; a `SIGKILL` between them leaves `.remove-*` cleaned up on next startup while stale `SharedPreferences` keys can remain on disk.
+
+#### `INV-OFF-4` Page-level binding for multiple saved servers sharing an origin
+
+When multiple saved server entries share an origin, returning to the launcher or starting an offline download from server $S$ (including after browser history navigation) binds back to $S$ (`S.id` and `S.token`); if the explicitly bound server was deleted or changed origin, binding fails instead of falling back to a sibling entry with the same origin.
+
+In `app/ui/servers.js`, `app/ui/app.js`, `app/src-tauri/src/lib.rs`, and `web/src/lib/nativeApp.ts`: `open(server)` attaches `_shuku_server=<id>` in `#fragment` via `bindServerContext` (keeping tokens out of query strings). The Tauri init script extracts `sid`, records it in `history.state.__shukuServer` (wrapping `pushState`/`replaceState` across SPA navigation) with `sessionStorage` fallback, strips `#_shuku_server`, and freezes `window.shukuApp.home` to `HOME?server=<id>`. `nativeApp.ts` appends `?from=` via `new URL(home)`. Both `start()` and `setupOffline()` in `app/ui/app.js` pass `strict = true` to `rememberPage` and `findServerByOrigin` whenever an explicit `serverHint` exists, returning `null` if that `serverId` is missing or its origin no longer matches.
+
+**Known same-origin boundary**: hard reloads without `history.state` fall back to origin-scoped `sessionStorage['shuku.serverId']` (normally used right after `/login` redirects), and multiple token entries sharing one origin still share origin-scoped session cookies within a single WebView.
+
+### Web routing, authentication, progress, and client state (`INV-WEB-1`–`INV-WEB-6`)
+
+#### `INV-WEB-1` Same-origin safety for login `next` redirects
+
+For every input $u$, `new URL(target(u), u.origin).origin === u.origin`.
+
+`safeNext` (`web/src/lib/url.ts`, called by `web/src/routes/login/+page.svelte`, with no `<base>` tag in `web/src/app.html`) rejects empty inputs, paths not starting with `/`, C0/DEL control characters (`\t`, `\n`, `\r`, `\x00-\x1f`, `\x7f`), and `//` or `/\`. It checks that `base` has a non-null `http:`/`https:` origin, parses `new URL(next, base)` for same-origin equality, rebuilds `clean = pathname + search + hash`, re-checks prefixes (catching forms like `/..//evil.com`), and verifies `new URL(clean, base).origin === base.origin` a second time, falling back to `'/'` on any failure.
+
+#### `INV-WEB-2` Fragment-only token handoff and external URL scheme allowlist
+
+Tokens are passed only in `#token=...` fragments (never sent to the server or in `Referer`), stripped from history immediately on login mount, ignored in regular browsers, and external links allow only `http:` and `https:`.
+
+Enforced across `app/ui/servers.js`, `web/src/lib/nativeApp.ts`, `web/src/routes/login/+page.svelte`, `web/src/lib/url.ts`, and `web/src/lib/tags.ts` (within the single-WebView boundary noted in `INV-OFF-4`).
+
+#### `INV-WEB-3` Strictly monotonic timestamps, last-page confirmation, and retry safety in `ProgressReporter`
+
+Every dispatched progress report satisfies `last_page_time === undefined || last_page_time <= client_time`, rapid same-millisecond page turns satisfy the server's strict `client_time > existing` check, pending last-page confirmation clears only when the server returns `accepted`, and one failed report never poisons later turns.
+
+`ProgressReporter` (`web/src/lib/progress.ts`) initializes `#lastTime = -Infinity`. `turn()` advances timestamps via `Math.max(now, this.#lastTime + 1)`, maintaining `#lastPageTime <= #lastTime === #pending.client_time` even across multiple turns within the same millisecond so `write_progress_inner` (`crates/shuku-store/src/store.rs`) never drops them. `flush()` clears `#lastPageTime` only when `result?.accepted && this.#lastPageTime === visit`, retaining unconfirmed last-page visits across rejections or network failures.
+
+**Reporting trigger**: initial scroll positioning can place a different page across the viewport center (for example, a 400×350 cover followed by a 400×1600 page inside a 390×844 viewport); merely opening a book must not report the final page. The scroll reader tracks an explicit layout anchor, accounts for direct page jumps separately, and uses the viewport centerline only after actual user scrolling. Verified in `web/src/lib/scroll.test.ts` and `nix/reading.mjs`.
+
+#### `INV-WEB-4` Pure frontend algorithm and parameter-validation invariants
+
+`spreads`, `pages`, `zoom`, `wheelTurn`, `libraryUrl`, `logBuffer`, `parseId`, and `settings` persistence each uphold their mathematical and boundary checks.
+
+`parseId` (`web/src/lib/load.ts`) enforces `/^\d+$/` plus `Number.isSafeInteger(id) && id > 0`. `settings.save()` (`web/src/lib/settings.svelte.ts`) wraps storage writes in `try/catch` to survive `QuotaExceededError` and sanitizes every stored field through `parseSettings`.
+
+#### `INV-WEB-5` Quote detection in search completion and strict weak ordering for tag display
+
+`lastWord` splits on spaces only when the active term contains no unescaped quote, and the `tagLine` sort comparator defines a strict weak order (returning `0` on equal keys).
+
+`web/src/lib/query.ts` replaces regex quote detection with character-by-character `hasUnescapedQuote` tracking backslash parity (handling inputs such as `'\\\\"foo bar'`), and `completeWord` doubles a dangling trailing backslash to `\\` so it cannot escape the inserted comma. `tagLine` (`web/src/lib/tags.ts`) compares keys with `ka < kb ? -1 : ka > kb ? 1 : 0`, establishing strict weak order and preserving stable order between un-namespaced and `"other"` tags.
+
+#### `INV-WEB-6` Consistency of optimistic finished toggles, category membership, saved tags, shell cache, and series resume
+
+Five client-state properties hold: (1) repeated finished toggles converge to server state; (2) fresh details are not masked by stale local membership overrides, and stale offline cache or pre-write in-flight details cannot undo confirmed edits; (3) a concurrent write failure never wedges `savedTags.ensure()` on an empty list; (4) the home shell cache never caches degraded payloads and invalidates across route changes, TTL expiry, and logout via generation increments; (5) `nextVolume` balances finished status with staying on the current volume when re-reading earlier pages.
+
+- **Acknowledgment ordering**: single-archive finished toggles and real page turns share one confirmed-progress path; if a newer page turn arrives while a toggle is in flight, the older toggle cannot backfill over it. Batch endpoints return no per-archive progress, so existing page positions stay untouched and unread items display the last page only provisionally. Because manually marking finished at page 50/100 is indistinguishable in the wire payload from re-reading an earlier page, `nextVolume` (`web/src/lib/series.ts`) advances to the next volume only when the book is both marked finished and positioned on its last page.
+- **Cross-device progress**: the client reads `reading_revision` alongside each snapshot, refetches if revisions diverge across queries, subscribes before comparing when long-polling, and aborts waits on page close or navigation. A `ReadingPatch` applies in place only for an adjacent single-archive change that leaves recent lists and counts unchanged; queries whose filters could alter membership still refetch. Reopening the same book uses a newer in-flight page only for initial positioning without treating it as confirmed or triggering a write.
+- **Categories and saved tags**: edits to a single archive or category serialize against each other, global category counts keep at most one refresh in flight (re-running if a write occurred mid-refresh), and membership flags distinguish pre-commit from post-commit GETs via version counters. Only the active navigation generation can populate `libraryCache` and `savedTags`, and partial failures never cache degraded state. Verified in `web/src/lib/libraryState.test.ts`, `web/src/lib/finished.test.ts`, and `web/src/lib/invariants.test.ts`.
+
+### Client update verification and release pipeline (`INV-UPD-1`–`INV-UPD-3`)
+
+#### `INV-UPD-1` Overflow-free order-preserving map from SemVer to Android `versionCode`
+
+For any three-part version $(M, m, p)$, $\text{build}(M, m, p) = 10^6 M + 10^3 m + p + 1 \in [1, 2.1 \times 10^9]$ and $v_1 <_{\text{semver}} v_2 \iff \text{build}(v_1) < \text{build}(v_2)$.
+
+`app/release.py` validates versions against strict ASCII zero-leading-free `SEMVER_CORE`, enforcing `minor < 1000`, `patch < 1000`, and `build <= 2_100_000_000` in `build_number` and verifying monotonic increments across client changes in `check_version`.
+
+#### `INV-UPD-2` Anti-downgrade channel switches and TOCTOU-free desktop signature verification
+
+Switching release channels never offers or installs a version that is not strictly newer (`is_newer`), and desktop installation verifies the embedded public-key signature on the exact validated manifest.
+
+Enforced in `app/src-tauri/src/updates.rs` and `app/ui/updates.js`.
+
+#### `INV-UPD-3` Manifest and URL validation alignment between `release.py` and `updates.rs`
+
+Every valid Stable manifest produced by `app/release.py` is accepted by `app/src-tauri/src/updates.rs`, signature version-comment parsing has no prefix mismatch and rejects duplicate fields, and `Channel::asset` rejects unexpected URL components.
+
+1. `app/release.py` enforces `SEMVER_CORE` on Stable tags (rejecting leading zeros and non-ASCII digits), strips `'trusted comment: '` before splitting tab-delimited fields, collects all `version:` fields, and requires `versions == [f'version:{version}']` (rejecting missing, mismatched, or duplicate `version:` entries).
+2. `Channel::asset` (`app/src-tauri/src/updates.rs`) rejects `username`, `password`, `query`, and `fragment`. `expected_build` rejects pre-release tags, enforces `minor < 1000` and `patch < 1000`, and checks `actual == M * 10^6 + m * 10^3 + p + 1`.
+
+**Known theoretical edge cases**: `release.py` does not explicitly cap Stable tag segments at $2^{64} - 1$ (a manually passed tag above `u64::MAX` would be rejected by `semver::Version::parse`), and `updates.rs`'s `number()` uses `.parse::<u32>()`, which accepts leading-zero build metadata such as `+001004` (which `release.py` never emits).
+
+## Historical baseline summary (`9ff2e41`)
+
+These outcomes record the initial audit at commit `9ff2e41` for provenance, not a live pass rate. Later reviews found additional counterexamples or missing preconditions for `INV-S6`, `INV-I5`, `INV-M3`, `INV-L1`, `INV-SW-1`, and `INV-SW-3`, and later commits updated `INV-V1`, `INV-V10`, and `INV-V12`; the per-invariant entries take precedence.
+
+| ID | Summary | Initial finding | Severity | Baseline status (`9ff2e41`) |
 | --- | --- | --- | --- | --- |
-| `INV-S1` | `archive.path ∩ archive_copy.path = ∅` | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-S2` | SQLite 自回滚时保存点批次原子性 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-S3` | `import_lrr_tankoubon` 删除旧标签清理孤立标签 | 反例违背 | P2 | 已修复转证（严格已证） |
-| `INV-S4` | 全部多语句公开 `Reader` 方法单 WAL 快照一致 | 部分成立 + 边界违背 | P1 | 已修复转证（严格已证） |
-| `INV-S5` | `duplicates` 两支均排除 `content_hash IS NULL` | 部分成立 + 边界违背 | P2 | 已修复转证（严格已证） |
-| `INV-S6` | 0 页空归档拒绝进度、全路径钳制与 017 旧库越界进度修复 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-S7` | 16 槽分片 `ReaderPool` 与 `LIFECYCLE` 锁无死锁 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-S8` | 页面指纹自动失效触发器与条件写保护 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-I1` | `natural_key` 去前导零与任意精度数值单调 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-I2` | 标题 `\n` 缓冲与 n-gram 倒排/唯一枢轴等价（含希腊词尾 `Σ`） | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-I3` | `facets` 稀疏/稠密双路径代数等价 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-I4` | 索引容量上界 `u32::MAX` 防回绕 | 反例违背 | P2 | 已修复转证（严格已证） |
-| `INV-I5` | `series_ranks` 保平局名次恢复同卷号标题破平局 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-I6` | 合法命名空间标签在搜索解析器中的可搜索性 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-I7` | `Query::limit == 0` 仅统计 `total` 契约 | 反例违背 | P2 | 已修复转证（严格已证） |
-| `INV-A1` | `page_order` 构成与枚举序无关的严格全序 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-A2` | 归档只读保证与目录书路径遍历/符号链接防护 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-A3` | 单页读取受 `MAX_PAGE_SIZE` 约束，`DeflateHeaderReader` $O(1)$ 内存有界回退 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-A4` | `valid_size` 与 `FullBufReader` 防短读保证 `width == 0 ⇔ height == 0 ⇔ broken` | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-A5` | `verified_page_set` 单遍并行 CRC32 + `TrackIo` Deflate 损坏映射 | 反例违背 | P0 | 契约权衡（已验证设计边界） |
-| `INV-A6` | 跨 crate 负时间戳 `unix_seconds`、1970 前安全下载与流式长度校验 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-V1` | 服务端全局锁层次构成无环 DAG（含 `database.observer` 叶锁） | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-V2` | `run_writer` 通道 1024 + 在途批 1024 = 上限 2048 有界背压 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-V3` | `HashQueue` 单锁状态机杜绝 Dekker 丢唤醒 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-V4` | 仅 `id.is_none()` 新书认领 `lrr_pending` | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-V5` | 失踪状态三处一致（含点文件/伪装 ZIP/多副本/权限不可读防误删） | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-V6` | `series::detect` 拒绝剥标点后为空的系列名 | 反例违背 | P2 | 已修复转证（严格已证） |
-| `INV-V7` | 0 页空 ZIP 与文件夹书分类无歧义 | 反例违背 | P2 | 已修复转证（严格已证） |
-| `INV-V8` | 扫描/哈希统一 `claim` + `pending` 计数防竞态 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-V9` | `same_origin`、`hosts::strip_port`、`allowed_hosts` 与令牌事务复核 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-V10` | 长条漫 `u16::MAX` 钳制、304 顺序、目录书复核（留 `avif_decode` 上游边界） | 部分成立 + 边界违背 | P0 | 部分修复（留存上游解码边界） |
-| `INV-V11` | `copies`/`download` 单 FD 校验、强 `ETag` `If-Range` 与流式多段 416（留日期兼容边界） | 反例违背 | P1 | 部分修复（留存既有测试兼容边界） |
-| `INV-V12` | 快照线性化、`PRAGMA data_version` 锁安全、`categories` 排序与希腊词尾小写 | 部分成立 + 边界违背 | P1 | 已修复转证（严格已证） |
-| `INV-V13` | MCP 路由安全、空 `provider` 返 `-32602` 与 `MAX_BATCH = 64` | 部分成立 + 边界违背 | P2 | 已修复转证（严格已证） |
-| `INV-V14` | `scan_hidden` 切换后 `sync_watcher` 立即重建监视器 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-V15` | `delete_with_file` 规范化防越界与文件夹原子暂存 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-M1` | 元数据标签只增不删 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-M2` | `summary`/`source_url` 空白视为缺失与先去重后校验 | 部分成立 + 边界违背 | P2 | 已修复转证（严格已证） |
-| `INV-M3` | `replace_title` 写事务直读与联网后重读 `review` | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-M4` | 候选唯一性与同事务单次原子批准 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-M5` | `proposal` 全字段清洗保证产物恒过 `ArchiveEdit::validate` | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-Q1` | `QueueStatus.generation` 阻止陈旧失败覆写恢复状态 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-Q2` | `add_to_queue` 事务提交后通知不丢唤醒 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-Q3` | 写入/存候选与 `version` 条件出队原子提交及停机唤醒 | 部分成立 + 边界违背 | P1 | 已修复转证（严格已证） |
-| `INV-Q4` | `CooldownGuard` 防取消绕过（留 E-Hentai 单次查找多发边界） | 反例违背 | P1 | 部分修复（留存架构边界） |
-| `INV-Q5` | E-Hentai `api.php` 封禁/空页/限速与翻译库读错暂停（留 HTML 启发式边界） | 反例违背 | P0 | 部分修复（主 P0 已修复 + 留存上游 HTML 启发式边界） |
-| `INV-Q6` | 空 `after_provider=""` 归一防死循环（留跨查询计数偏移边界） | 部分成立 + 边界违背 | P1 | 部分修复（分页主反例已修复 + 留存跨请求计数边界） |
-| `INV-P1` | UTF-8 切片、XML 防 XXE、SSRF、8 MiB 响应体上限与凭据校验 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-P2` | ComicInfo `<Web>` 与 `filename` 基线全修（留独立调用控制字符边界） | 反例违背 | P1 | 部分修复（基线反例已修 + 独立调用边界） |
-| `INV-P3` | E-Hentai 先反转义后 trim、AniList/Bangumi 空串回退与 `null` 容错 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-P4` | `series_query` 同类型括号栈与末尾卷号前后分隔符清洗 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-P5` | `db.text.json` 规范路径 + `(dev, ino, len, mtime, stamp)` 支持 NixOS 重载 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-L1` | 单事务原子迁移 + `dequeue_metadata`（留首次先扫已合并边界） | 反例违背 | P0 | 部分修复（在线迁移竞态 P0 已修复 + 留存首次先扫后迁边界） |
-| `INV-L2` | 路径归一化防穿越、双序 `Coalesced` + `LrrPending.max_page` 保留 `finished` | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-L3` | `progress` 与 `lastreadtime` 溢出检查零 panic 零回绕 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-L4` | `SCAN` 去重、`WRONGTYPE`/删键/`SET_*`/`TANK_*`（留 `redis_decode` 边界） | 部分成立 + 边界违背 | P1 | 部分修复（基线可修反例已修 + 留存解码兼容边界） |
-| `INV-L5` | `parse_tag` trim/拒空/拒控制符/限长与 `source_url` 拒空白 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-L6` | 同路径重复迁移幂等（受限外部 `shuku-store` 公开 API 边界） | 部分成立 + 边界违背 | P1 | 部分修复（受限外部 `shuku-store` 公开 API 边界） |
-| `INV-SW-1` | 先驱逐后写、配额受限淘汰、去 `Content-Encoding` 与内存索引同步 | 部分成立 + 边界违背 | P1 | 已修复转证（严格已证） |
-| `INV-SW-2` | SW 持久化待清理标记跨重启 + `hadController` 独占清盘（不含私网 HTTP 缓存） | 反例违背 | P0 | 部分修复（SW 离线缓存已证 + 留存私网 HTTP 缓存契约边界） |
-| `INV-SW-3` | `opSeq`/`latestReadSeq`/0 页拦截单客户端交错与鲜活刷新（留跨设备同毫秒边界） | 反例违背 | P0 | 部分修复（单客户端交错与鲜活刷新已证 + 留存跨设备同毫秒边界） |
-| `INV-SW-4` | Service Worker 路由分类严格白名单 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-SW-5` | 404/410 不复活与 `manualWrites` 代次隔离 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-SW-6` | `warmUp` 路由过滤与 30s 窗口/`stop()` 自动断开观察器 | 部分成立 + 边界违背 | P2 | 已修复转证（严格已证） |
-| `INV-OFF-1` | Android 离线书架原子暂存发布与半成品不可见性 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-OFF-2` | 路径/令牌隔离、2 跳安全重定向与旧 ID `trashAlias`（留新 ID 直下并存与进度边界） | 部分成立 + 边界违背 | P2 | 部分修复（安全重定向与旧 ID 清理已证 + 留存新 ID 直下并存及进度未迁移边界） |
-| `INV-OFF-3` | 页界/采样/防除零与存活路径同步清理进度（留强杀非跨崩溃原子边界） | 部分成立 + 边界违背 | P2 | 部分修复（进程存活路径已证 + 留存强杀非跨崩溃原子边界） |
-| `INV-OFF-4` | `#_shuku_server`/`history.state`/严格绑定拒回退（留同源兜底边界） | 反例违背 | P1 | 部分修复（页面上下文与严格绑定已证 + 留存同源 `sessionStorage`/Cookie 边界） |
-| `INV-WEB-1` | `safeNext` 经 WHATWG URL 双重校验防开放重定向 | 反例违背 | P0 | 已修复转证（严格已证） |
-| `INV-WEB-2` | 令牌 `#fragment` 交接与外链 `http/https` 白名单 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-WEB-3` | `ProgressReporter` 严格递增时间戳与 `accepted` 门控防毒化 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-WEB-4` | 前端纯算法与 `parseId`/`settings.save` 边界安全 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-WEB-5` | 逐字符 `hasUnescapedQuote`、尾反斜杠补齐与 `tagLine` 严格弱序 | 反例违背 | P1 | 已修复转证（严格已证） |
-| `INV-WEB-6` | `finished`/`membership`/`savedTags`/`libraryCache` 全修（留 `series.ts` 边界） | 反例违背 | P1 | 部分修复（4/5 严格已证 + 留存 `series.ts` 契约张力边界） |
-| `INV-UPD-1` | `release.py` SemVer 到 Android `versionCode` 保序单射 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-UPD-2` | 渠道切换防降级与桌面无 TOCTOU 验签 | 已证明 | — | 已证明（基线成立，无回归） |
-| `INV-UPD-3` | Stable tag 前导零/签名注释防重/`Channel::asset`/`expected_build`（留 P2 极值） | 反例违背 | P1 | 部分修复（基线 3 处 P1 全修 + 留存 P2 极值理论边界） |
+| `INV-S1` | `archive.path ∩ archive_copy.path = ∅` | Verified | — | Verified |
+| `INV-S2` | Savepoint batch atomicity under SQLite implicit rollback | Verified | — | Verified |
+| `INV-S3` | `import_lrr_tankoubon` prunes orphaned tags | Counterexample | P2 | Fixed and verified |
+| `INV-S4` | Single WAL snapshot across multi-statement `Reader` methods | Boundary violation | P1 | Fixed and verified |
+| `INV-S5` | `duplicates` excludes `content_hash IS NULL` in both queries | Boundary violation | P2 | Fixed and verified |
+| `INV-S6` | Zero-page progress rejection, clamping, and v17 repair | Counterexample | P1 | Fixed and verified |
+| `INV-S7` | 16-slot `ReaderPool` and `LIFECYCLE` deadlock freedom | Verified | — | Verified |
+| `INV-S8` | Page-fingerprint invalidation trigger and conditional write | Verified | — | Verified |
+| `INV-I1` | `natural_key` leading-zero stripping and arbitrary-precision order | Counterexample | P1 | Fixed and verified |
+| `INV-I2` | Contiguous title buffer and n-gram/unique-pivot equivalence | Verified | — | Verified |
+| `INV-I3` | Sparse and dense `facets` equivalence | Verified | — | Verified |
+| `INV-I4` | `u32::MAX` index capacity ceiling | Counterexample | P2 | Fixed and verified |
+| `INV-I5` | Series representative selection and title tie-breaking | Counterexample | P1 | Fixed and verified |
+| `INV-I6` | Searchability of all valid namespaced tags | Counterexample | P0 | Fixed and verified |
+| `INV-I7` | `Query::limit == 0` count-only cursor contract | Counterexample | P2 | Fixed and verified |
+| `INV-A1` | Strict total order in `page_order` | Verified | — | Verified |
+| `INV-A2` | Read-only archive access and folder traversal/symlink guards | Verified | — | Verified |
+| `INV-A3` | `MAX_PAGE_SIZE` bound and $O(1)$ `DeflateHeaderReader` fallback | Verified | — | Verified |
+| `INV-A4` | `valid_size` and `FullBufReader` broken-page consistency | Counterexample | P1 | Fixed and verified |
+| `INV-A5` | Single-pass CRC32 verification and `TrackIo` error mapping | Counterexample | P0 | Design tradeoff verified |
+| `INV-A6` | Cross-crate `unix_seconds`, pre-1970 downloads, and stream length check | Counterexample | P1 | Fixed and verified |
+| `INV-V1` | Acyclic server lock DAG (later extended with `FolderProbes.entries`) | Verified | — | Verified |
+| `INV-V2` | Bounded write queue (`1024` channel + `1024` batch = `2048`) | Counterexample | P1 | Fixed and verified |
+| `INV-V3` | Single-mutex `HashQueue` eliminating lost wakeups | Counterexample | P0 | Fixed and verified |
+| `INV-V4` | Only `id.is_none()` new archives claim `lrr_pending` | Counterexample | P0 | Fixed and verified |
+| `INV-V5` | Missing-archive parity across scan, detail, and deletion | Counterexample | P0 | Fixed and verified |
+| `INV-V6` | `series::detect` rejects blank stripped series names | Counterexample | P2 | Fixed and verified |
+| `INV-V7` | Zero-page ZIP vs folder book classification | Counterexample | P2 | Fixed and verified |
+| `INV-V8` | Unified scan/hash `claim` and `pending` counter | Counterexample | P1 | Fixed and verified |
+| `INV-V9` | `same_origin`, `strip_port`, `allowed_hosts`, and token re-check | Counterexample | P1 | Fixed and verified |
+| `INV-V10` | Long-strip JPEG clamp, 304 order, and source checks (later `FolderProbes`) | Boundary violation | P0 | Fixed; upstream AVIF boundary |
+| `INV-V11` | Single-FD download, strong `ETag` `If-Range`, and 416 handling | Counterexample | P1 | Fixed; HTTP-date compatibility boundary |
+| `INV-V12` | Linearizable snapshots, WAL lock safety, and recent reads (later `recent_grouped`) | Boundary violation | P1 | Fixed and verified |
+| `INV-V13` | MCP routing safety, empty `provider` `-32602`, and `MAX_BATCH = 64` | Boundary violation | P2 | Fixed and verified |
+| `INV-V14` | Immediate watcher rebuild on `scan_hidden` change | Counterexample | P1 | Fixed and verified |
+| `INV-V15` | Canonicalized `delete_with_file` and atomic folder staging | Verified | — | Verified |
+| `INV-M1` | Metadata writes only add tags | Verified | — | Verified |
+| `INV-M2` | Blank `summary`/`source_url` treated as empty; deduplicate before validate | Boundary violation | P2 | Fixed and verified |
+| `INV-M3` | Transaction-time `replace_title` and `review` checks | Counterexample | P1 | Fixed and verified |
+| `INV-M4` | Candidate uniqueness and atomic single approval | Verified | — | Verified |
+| `INV-M5` | `proposal` sanitization guarantees `ArchiveEdit::validate` | Counterexample | P1 | Fixed and verified |
+| `INV-Q1` | `QueueStatus.generation` prevents stale errors overwriting resume | Counterexample | P0 | Fixed and verified |
+| `INV-Q2` | Post-commit wakeup on `add_to_queue` | Verified | — | Verified |
+| `INV-Q3` | Atomic result/candidate write with version-checked dequeue | Boundary violation | P1 | Fixed and verified |
+| `INV-Q4` | `CooldownGuard` against cancel bypass | Counterexample | P1 | Fixed; per-lookup rate-limit boundary |
+| `INV-Q5` | E-Hentai API error handling and translation read-error pause | Counterexample | P0 | Fixed; HTML heuristic boundary |
+| `INV-Q6` | Empty `after_provider` normalization against pagination loops | Boundary violation | P1 | Fixed; cross-query count skew boundary |
+| `INV-P1` | UTF-8 slicing, XXE, SSRF, 8 MiB body cap, and credential checks | Verified | — | Verified |
+| `INV-P2` | ComicInfo `<Web>` and `filename` parsing validation | Counterexample | P1 | Fixed; standalone-crate boundary |
+| `INV-P3` | E-Hentai unescape-before-trim and AniList/Bangumi `null` tolerance | Counterexample | P1 | Fixed and verified |
+| `INV-P4` | Linear-time bracket stripping and trailing-volume cleanup | Counterexample | P1 | Fixed and verified |
+| `INV-P5` | `db.text.json` canonical path and `(dev, ino, len, mtime, stamp)` reload | Counterexample | P0 | Fixed and verified |
+| `INV-L1` | Single-transaction migration and LRR/automatic job isolation | Counterexample | P0 | Fixed; pre-import merge boundary |
+| `INV-L2` | Path normalization, traversal guard, and `lrr_pending` equivalence | Counterexample | P1 | Fixed and verified |
+| `INV-L3` | Overflow-free `progress` and `lastreadtime` parsing | Counterexample | P0 | Fixed and verified |
+| `INV-L4` | `SCAN` dedup, `WRONGTYPE`, deleted keys, and `SET_*`/`TANK_*` | Boundary violation | P1 | Fixed; `redis_decode` boundary |
+| `INV-L5` | `parse_tag` trimming/limits and `source_url` whitespace rejection | Counterexample | P0 | Fixed and verified |
+| `INV-L6` | Idempotent re-migration on unchanged paths | Boundary violation | P1 | Fixed; `shuku-store` public API boundary |
+| `INV-SW-1` | Bounded pre-eviction, quota cap, decoded sizing, and index sync | Boundary violation | P1 | Fixed and verified |
+| `INV-SW-2` | Persistent purge marker and exclusive active-SW purge | Counterexample | P0 | Fixed; private-network HTTP cache boundary |
+| `INV-SW-3` | Single-client progress/read interleaving and fresh detail rules | Counterexample | P0 | Fixed; cross-device same-ms boundary |
+| `INV-SW-4` | Service worker cache route allowlist | Verified | — | Verified |
+| `INV-SW-5` | No resurrection after 404/410 and `manualWrites` generation check | Verified | — | Verified |
+| `INV-SW-6` | `warmUp` route filter and 30 s / `stop()` observer cleanup | Boundary violation | P2 | Fixed and verified |
+| `INV-OFF-1` | Atomic staged publishing on Android offline shelf | Verified | — | Verified |
+| `INV-OFF-2` | Path/token isolation, 2-hop safe redirect, and `trashAlias` | Boundary violation | P2 | Fixed; direct new-ID download and progress boundaries |
+| `INV-OFF-3` | Offline reader bounds, subsampling, and live-process progress cleanup | Boundary violation | P2 | Fixed; crash-atomicity boundary |
+| `INV-OFF-4` | `#_shuku_server`, `history.state`, and strict same-origin binding | Counterexample | P1 | Fixed; same-origin fallback boundary |
+| `INV-WEB-1` | Double WHATWG URL same-origin validation in `safeNext` | Counterexample | P0 | Fixed and verified |
+| `INV-WEB-2` | Fragment-only token handoff and `http`/`https` link allowlist | Verified | — | Verified |
+| `INV-WEB-3` | Monotonic timestamps and `accepted`-gated confirmation in `ProgressReporter` | Counterexample | P1 | Fixed and verified |
+| `INV-WEB-4` | Pure frontend algorithms, `parseId`, and `settings.save` safety | Verified | — | Verified |
+| `INV-WEB-5` | Character-wise `hasUnescapedQuote`, trailing backslash, and `tagLine` order | Counterexample | P1 | Fixed and verified |
+| `INV-WEB-6` | `finished`, membership, `savedTags`, `libraryCache`, and `nextVolume` | Counterexample | P1 | Fixed; `nextVolume` protocol boundary |
+| `INV-UPD-1` | `release.py` SemVer-to-Android `versionCode` monotonic injection | Verified | — | Verified |
+| `INV-UPD-2` | Anti-downgrade channel switches and desktop signature binding | Verified | — | Verified |
+| `INV-UPD-3` | Stable tag format, signature comment dedup, `Channel::asset`, and `expected_build` | Counterexample | P1 | Fixed; extreme-value edge cases |
