@@ -49,12 +49,15 @@
 			</form>
 		</main>
 		<section id="offline" aria-label="离线阅读" hidden>
-			<button type="button" class="add" id="open-offline">打开离线书架</button>
+			<header><h2>离线阅读</h2></header>
 			<div id="offline-request" hidden>
 				<p id="offline-book"></p>
-				<button type="button" class="primary" id="confirm-offline">下载到本机</button>
-				<button type="button" class="link" id="cancel-offline">取消</button>
+				<div class="offline-actions">
+					<button type="button" class="primary" id="confirm-offline">下载到本机</button>
+					<button type="button" class="link" id="cancel-offline">取消</button>
+				</div>
 			</div>
+			<button type="button" class="secondary" id="open-offline">打开离线书架</button>
 			<p id="offline-status" role="status" hidden></p>
 		</section>
 		<section id="updates" aria-label="客户端更新" hidden>

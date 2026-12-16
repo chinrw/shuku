@@ -47,6 +47,8 @@
 
 body {
 	margin: 0;
+	padding-top: env(safe-area-inset-top);
+	padding-bottom: env(safe-area-inset-bottom);
 	background: var(--bg);
 }
 
@@ -56,7 +58,7 @@ main {
 	gap: 12px;
 	max-width: 32rem;
 	margin: 0 auto;
-	padding: calc(12px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));
+	padding: 12px 16px 24px;
 }
 
 header {
@@ -193,6 +195,19 @@ ul {
 	background: none;
 }
 
+.secondary {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 46px;
+	padding: 0 14px;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+	font-weight: 500;
+}
+
 .note,
 .hint {
 	margin: 0;
@@ -281,13 +296,69 @@ input {
 	margin: 0 auto;
 	padding: 0 16px 24px;
 }
-#updates header { border-top: 1px solid var(--border); }
-#updates h2 { flex: 1; font-size: 15px; }
+#offline header,
+#updates header {
+	border-top: 1px solid var(--border);
+}
+#offline h2,
+#updates h2 {
+	flex: 1;
+	margin: 0;
+	font-size: 15px;
+}
 #installed-version { color: var(--muted); font-size: 13px; }
 .update-controls { display: flex; align-items: flex-end; gap: 12px; }
 .update-controls label { flex: 1; }
 #channel { min-height: 42px; padding: 0 8px; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 #install-update { width: 100%; }
 
-#offline { max-width: 480px; margin: 0 auto; padding: 0 20px; }
-#offline-book { overflow-wrap: anywhere; }
+#offline {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	max-width: 32rem;
+	margin: 0 auto;
+	padding: 0 16px 24px;
+}
+#offline:first-child {
+	padding-top: 12px;
+}
+#offline:first-child header {
+	border-top: none;
+}
+#offline:first-child ~ main {
+	padding-top: 0;
+}
+#offline:first-child ~ main header {
+	border-top: 1px solid var(--border);
+}
+#offline-request {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 14px;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+}
+#offline-book {
+	margin: 0;
+	font-weight: 600;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+.offline-actions {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+}
+#confirm-offline {
+	flex: 1;
+	margin-top: 0;
+}
+#cancel-offline {
+	padding: 0 12px;
+}
+#offline-status {
+	margin: 0;
+}
