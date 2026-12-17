@@ -26,7 +26,19 @@ const info = (name, requireToken = false) => Response.json({
 	name, archives: 3, version: '1', require_token: requireToken
 });
 
-function launcher(t, { servers, current = servers[0]?.id, started, fetcher, offline = false, search = '', invoke }) {
+function launcher(t, {
+	servers,
+	current = servers[0]?.id,
+	started,
+	fetcher,
+	offline = false,
+	search = '',
+	invoke,
+	historyEntries = 1,
+	syncPopState = true,
+	extraStorage = [],
+	onAssign
+}) {
 	const ids = new Map();
 	const document = {
 		body: { prepend() {} },
@@ -37,13 +49,57 @@ function launcher(t, { servers, current = servers[0]?.id, started, fetcher, offl
 		createElement: () => new Element()
 	};
 	const navigations = [];
+	const replaceNavigations = [];
+	const backs = [];
+	const windowTarget = new EventTarget();
+	const stack = Array.from({ length: Math.max(1, historyEntries) }, () => ({ state: null, url: '/index.html' }));
+	let index = stack.length - 1;
+	const pendingPops = [];
+	const history = {
+		get length() { return stack.length; },
+		get index() { return index; },
+		get state() { return stack[index]?.state ?? null; },
+		pushState(state, _title, url = '') {
+			stack.splice(index + 1);
+			stack.push({ state, url });
+			index = stack.length - 1;
+		},
+		replaceState(state, _title, url = '') {
+			stack[index] = { state, url };
+		},
+		back() {
+			backs.push(index);
+			const apply = () => {
+				if (index > 0) {
+					index -= 1;
+					windowTarget.dispatchEvent(new Event('popstate'));
+				}
+			};
+			if (syncPopState) apply();
+			else pendingPops.push(apply);
+		}
+	};
+	windowTarget.shukuApp = { android: true, offline };
+	if (invoke) windowTarget.__TAURI__ = { core: { invoke } };
+	const initialLocal = [
+		...(servers.length ? [['shuku.servers', JSON.stringify(servers)], ...(current ? [['shuku.current', current]] : [])] : []),
+		...extraStorage
+	];
 	const globals = {
 		document,
-		window: { shukuApp: { android: true, offline }, ...(invoke ? { __TAURI__: { core: { invoke } } } : {}) },
-		localStorage: storage(servers.length ? [['shuku.servers', JSON.stringify(servers)], ...(current ? [['shuku.current', current]] : [])] : []),
+		window: windowTarget,
+		localStorage: storage(initialLocal),
 		sessionStorage: storage(started ? [['shuku.started', '1']] : []),
-		history: { replaceState() {} },
-		location: { search, pathname: '/index.html', assign: (url) => navigations.push(new URL(url)) },
+		history,
+		location: {
+			search,
+			pathname: '/index.html',
+			assign: (url) => {
+				onAssign?.(url);
+				navigations.push(new URL(url));
+			},
+			replace: (url) => replaceNavigations.push(new URL(url))
+		},
 		fetch: fetcher
 	};
 	for (const [name, value] of Object.entries(globals)) {
@@ -54,14 +110,30 @@ function launcher(t, { servers, current = servers[0]?.id, started, fetcher, offl
 			else delete globalThis[name];
 		});
 	}
-	return { document, navigations };
+	return {
+		document,
+		window: windowTarget,
+		navigations,
+		replaceNavigations,
+		backs,
+		history,
+		flushPops: () => { while (pendingPops.length) pendingPops.shift()(); }
+	};
 }
 
 for (const manual of [true, false]) {
-	test(manual ? '手选服务器绕过旧的入口页' : '冷启动重连绕过旧的入口页', async (t) => {
-		const server = { id: 's', name: '书库', url: 'http://library', lastUrl: 'http://library/a/2/read?page=3' };
-		const { document, navigations } = launcher(t, {
-			servers: [server], started: manual, fetcher: async () => info('书库')
+	test(manual ? '手选服务器登记延迟清历史并用 assign 保留失败可回退能力' : '冷启动重连登记延迟清历史并用 assign 保留失败可回退能力', async (t) => {
+		const server = { id: 's', name: '书库', url: 'http://library', lastUrl: 'http://library/s/2?sort=date' };
+		const armed = [];
+		const { document, navigations, replaceNavigations } = launcher(t, {
+			servers: [server],
+			started: manual,
+			fetcher: async () => info('书库'),
+			invoke: async (command, args) => {
+				if (command === 'client_info') return { channel: 'stable', version: '0.1.8' };
+				if (command === 'plugin:nav|arm_history_clear') armed.push(args);
+				return null;
+			}
 		});
 		await import(`../ui/app.js?manual=${manual}`);
 		await new Promise((resolve) => setImmediate(resolve));
@@ -71,13 +143,247 @@ for (const manual of [true, false]) {
 			item.children[0].dispatchEvent(new Event('click'));
 			await new Promise((resolve) => setImmediate(resolve));
 		}
+		assert.equal(replaceNavigations.length, 0);
 		assert.equal(navigations.length, 1);
+		assert.deepEqual(armed, [{ origin: 'http://library' }]);
 		const [url] = navigations;
-		assert.equal(url.origin + url.pathname, 'http://library/a/2/read');
-		assert.equal(url.searchParams.get('page'), '3');
+		assert.equal(url.origin + url.pathname, 'http://library/s/2');
+		assert.equal(url.searchParams.get('sort'), 'date');
 		assert.match(url.searchParams.get('_shuku_open'), /^\d+$/);
 	});
 }
+
+test('升级后残留的阅读器 lastUrl 会在启动时清洗并回落到书库首页', async (t) => {
+	const server = { id: 's', name: '书库', url: 'http://library', lastUrl: 'http://library/%61/2/r%65ad?page=3' };
+	const { navigations } = launcher(t, {
+		servers: [server], started: false, fetcher: async () => info('书库')
+	});
+	await import('../ui/app.js?sanitize-legacy-reader');
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(navigations.length, 1);
+	assert.equal(navigations[0].origin + navigations[0].pathname, 'http://library/');
+	const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+	assert.equal(saved[0].lastUrl, null);
+});
+
+test('添加/编辑服务器表单压入历史栈，异步 popstate、快点重开及删最后一台服务器均无鬼步', async (t) => {
+	const server = { id: 's', name: '书库', url: 'http://library', lastUrl: null };
+	const { document, history, backs, flushPops } = launcher(t, {
+		servers: [server], started: true, fetcher: async () => info('书库'), syncPopState: false
+	});
+	await import('../ui/app.js?form-history');
+	assert.equal(document.getElementById('list').hidden, false);
+	assert.equal(document.getElementById('form').hidden, true);
+	assert.equal(history.index, 0);
+
+	// Opening the form pushes one history entry; async Back moves index & fires popstate together.
+	document.getElementById('add').dispatchEvent(new Event('click'));
+	assert.equal(document.getElementById('form').hidden, false);
+	assert.equal(history.index, 1);
+	assert.equal(history.state?.shukuLauncherForm, true);
+	history.back();
+	// Before popstate settles, index has not yet decremented (realistic browser timing).
+	assert.equal(history.index, 1);
+	flushPops();
+	assert.equal(document.getElementById('form').hidden, true);
+	assert.equal(document.getElementById('list').hidden, false);
+	assert.equal(history.index, 0);
+	assert.equal(history.state, null);
+
+	// Clicking UI back closes immediately and tolerates a rapid re-open before index/popstate settle.
+	document.getElementById('add').dispatchEvent(new Event('click'));
+	assert.equal(history.index, 1);
+	const backsBefore = backs.length;
+	document.getElementById('back').dispatchEvent(new Event('click'));
+	assert.equal(document.getElementById('form').hidden, true);
+	assert.equal(backs.length, backsBefore + 1);
+	document.getElementById('add').dispatchEvent(new Event('click'));
+	flushPops();
+	assert.equal(document.getElementById('form').hidden, false);
+	assert.equal(history.index, 1);
+	assert.equal(history.state?.shukuLauncherForm, true);
+
+	// Deleting the last server consumes the form history entry so the empty form sits at root index 0.
+	document.getElementById('back').dispatchEvent(new Event('click'));
+	flushPops();
+	document.getElementById('toggle-edit').dispatchEvent(new Event('click'));
+	document.getElementById('servers').children[0].children[0].dispatchEvent(new Event('click'));
+	assert.equal(document.getElementById('form').hidden, false);
+	assert.equal(history.index, 1);
+	document.getElementById('remove').dispatchEvent(new Event('click'));
+	document.getElementById('remove').dispatchEvent(new Event('click'));
+	flushPops();
+	assert.equal(document.getElementById('form').hidden, false);
+	assert.equal(document.getElementById('back').hidden, true);
+	assert.equal(history.index, 0);
+	assert.equal(history.state, null);
+});
+
+test('OfflineActivity 期间 MainActivity 被销毁重建后，用不含令牌的待返回标记恢复原在线阅读页且不改 lastUrl', async (t) => {
+	const server = { id: 's', name: '本地书库', url: 'http://library', token: 'secret-tok', lastUrl: 'http://library/s/7' };
+	const armed = [];
+	const { navigations } = launcher(t, {
+		servers: [server],
+		started: false,
+		offline: true,
+		extraStorage: [[
+			'shuku.pendingOfflineReturn',
+			JSON.stringify({ serverId: 's', url: 'http://library/a/3/read?page=5', createdAt: Date.now() })
+		]],
+		fetcher: async () => info('本地书库', true),
+		invoke: async (command, args) => {
+			if (command === 'client_info') return { channel: 'stable', version: '0.1.8' };
+			if (command === 'plugin:nav|arm_history_clear') armed.push(args);
+			return null;
+		}
+	});
+	await import('../ui/app.js?offline-return-recover');
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(localStorage.getItem('shuku.pendingOfflineReturn'), null);
+	assert.deepEqual(armed, [{ origin: 'http://library' }]);
+	assert.equal(navigations.length, 1);
+	assert.equal(navigations[0].pathname, '/login');
+	assert.equal(navigations[0].searchParams.get('next'), '/a/3/read?page=5');
+	assert.ok(navigations[0].hash.includes('token=secret-tok'));
+	const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+	assert.equal(saved[0].lastUrl, 'http://library/s/7');
+});
+
+test('过期或未知服务器的 pendingOfflineReturn 会被安全丢弃且不泄露兄弟令牌', async (t) => {
+	const sibling = { id: 's2', name: '兄弟书库', url: 'http://library', token: 'sibling-tok', lastUrl: 'http://library/s/2' };
+	const { navigations } = launcher(t, {
+		servers: [sibling],
+		current: 's2',
+		started: true,
+		offline: true,
+		extraStorage: [[
+			'shuku.pendingOfflineReturn',
+			JSON.stringify({ serverId: 'deleted', url: 'http://library/a/9/read?page=1', createdAt: Date.now() })
+		]],
+		fetcher: async () => info('兄弟书库', true)
+	});
+	await import('../ui/app.js?offline-return-reject');
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(localStorage.getItem('shuku.pendingOfflineReturn'), null);
+	assert.equal(navigations.length, 0);
+});
+
+test('并发点服务器与离线操作由 navGeneration 互斥，且打开表单会收起离线确认卡', async (t) => {
+	const server = { id: 's', name: '本地书库', url: 'http://library', token: null, lastUrl: 'http://library/' };
+	let releaseArm;
+	const offlineCalls = [];
+	const { document, navigations, backs } = launcher(t, {
+		servers: [server],
+		started: true,
+		offline: true,
+		historyEntries: 2,
+		search: '?' + new URLSearchParams({ from: 'http://library/a/3/read?page=2', offline: '3', title: '样本卷' }),
+		fetcher: async () => info('本地书库', false),
+		invoke: async (command) => {
+			if (command === 'client_info') return { channel: 'stable', version: '0.1.8' };
+			if (command === 'plugin:nav|arm_history_clear') {
+				await new Promise((resolve) => { releaseArm = resolve; });
+				return null;
+			}
+			if (command.startsWith('plugin:offline|')) offlineCalls.push(command);
+			return null;
+		}
+	});
+	await import('../ui/app.js?nav-race');
+	assert.equal(document.getElementById('offline-request').hidden, false);
+
+	// Click server to start open(); while arm_history_clear is in flight, tap open-offline.
+	document.getElementById('servers').children[0].children[0].dispatchEvent(new Event('click'));
+	await new Promise((resolve) => setImmediate(resolve));
+	document.getElementById('open-offline').dispatchEvent(new Event('click'));
+	releaseArm();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(navigations.length, 0);
+	assert.deepEqual(offlineCalls, ['plugin:offline|open_library']);
+
+	// Opening the form hides the offline card cleanly without invoking history.back().
+	document.getElementById('offline-request').hidden = false;
+	document.getElementById('add').dispatchEvent(new Event('click'));
+	assert.equal(document.getElementById('form').hidden, false);
+	assert.equal(document.getElementById('offline-request').hidden, true);
+	assert.equal(backs.length, 0);
+
+	// Reverse direction: while confirm-offline is probing serverInfo, clicking a server cancels it.
+	let releaseOfflineProbe;
+	const reverseCalls = [];
+	const rev = launcher(t, {
+		servers: [server],
+		started: true,
+		offline: true,
+		historyEntries: 2,
+		search: '?' + new URLSearchParams({ from: 'http://library/a/3/read?page=2', offline: '3', title: '样本卷' }),
+		fetcher: () => new Promise((resolve) => {
+			if (!releaseOfflineProbe) releaseOfflineProbe = () => resolve(info('本地书库', false));
+			else resolve(info('本地书库', false));
+		}),
+		invoke: async (command) => {
+			if (command === 'client_info') return { channel: 'stable', version: '0.1.8' };
+			if (command.startsWith('plugin:offline|')) reverseCalls.push(command);
+			return null;
+		}
+	});
+	await import('../ui/app.js?nav-race-reverse');
+	// Flush initial list probe; next fetcher call will pause confirm-offline.
+	releaseOfflineProbe();
+	releaseOfflineProbe = null;
+	rev.document.getElementById('confirm-offline').dispatchEvent(new Event('click'));
+	rev.document.getElementById('servers').children[0].children[0].dispatchEvent(new Event('click'));
+	releaseOfflineProbe();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(reverseCalls, []);
+	assert.equal(rev.navigations.length, 1);
+});
+
+test('pageshow bfcache 恢复和 assign 抛错均会复位 opening，且首次非持久化 pageshow 不打断冷启动', async (t) => {
+	const server = { id: 's', name: '书库', url: 'http://library', lastUrl: 'http://library/' };
+	const pending = [];
+	const flushFetches = () => {
+		while (pending.length) pending.shift()(info('书库'));
+	};
+	let failOnce = true;
+	const { document, window: win, navigations } = launcher(t, {
+		servers: [server],
+		started: false,
+		fetcher: () => new Promise((resolve) => pending.push(resolve)),
+		onAssign: () => {
+			if (failOnce) {
+				failOnce = false;
+				throw new Error('transient nav failure');
+			}
+		}
+	});
+	await import('../ui/app.js?pageshow-reset');
+
+	// Non-persisted initial pageshow must NOT cancel pending cold-start autoOpen.
+	const initialPageShow = new Event('pageshow');
+	initialPageShow.persisted = false;
+	win.dispatchEvent(initialPageShow);
+
+	// Let cold-start probe resolve; first location.assign throws and resets opening cleanly.
+	flushFetches();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(navigations.length, 0);
+
+	// Manual retry now succeeds.
+	document.getElementById('servers').children[0].children[0].dispatchEvent(new Event('click'));
+	flushFetches();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(navigations.length, 1);
+
+	// Returning from bfcache (persisted=true) resets opening so opening again works.
+	const bfcacheShow = new Event('pageshow');
+	bfcacheShow.persisted = true;
+	win.dispatchEvent(bfcacheShow);
+	document.getElementById('servers').children[0].children[0].dispatchEvent(new Event('click'));
+	flushFetches();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(navigations.length, 2);
+});
 
 test('旧地址的成功或失败都不能覆盖新地址的连接状态', async (t) => {
 	const replies = new Map();
@@ -125,16 +431,20 @@ for (const customName of ['', '我的书库']) {
 }
 
 for (const known of [true, false]) {
-	test(known ? '离线卷只使用已保存服务器的地址和令牌' : '未保存的来源不能发起原生下载', async (t) => {
+	test(known ? '离线卷只使用已保存服务器的地址和令牌，完成后自动返回原页面且不覆写 lastUrl' : '未保存的来源不能发起原生下载', async (t) => {
 		const calls = [];
-		const server = { id: 's', name: '本地书库', url: 'http://library', token: 'fixture-token' };
-		const from = known ? 'http://library/a/3' : 'http://unknown/a/3';
-		const { document } = launcher(t, {
-			servers: [server], started: true, offline: true,
+		const server = { id: 's', name: '本地书库', url: 'http://library', token: 'fixture-token', lastUrl: 'http://library/s/9' };
+		const from = known ? 'http://library/a/3/read?page=4' : 'http://unknown/a/3/read?page=4';
+		let seenPendingDuringDownload = null;
+		const { document, backs } = launcher(t, {
+			servers: [server], started: true, offline: true, historyEntries: 2,
 			search: '?' + new URLSearchParams({ from, offline: '3', title: '样本卷', token: 'ignored' }),
 			fetcher: async () => info('本地书库', true),
 			invoke: async (command, args) => {
-				if (command === 'client_info') return { channel: 'stable', version: '0.1.4' };
+				if (command === 'client_info') return { channel: 'stable', version: '0.1.8' };
+				if (command === 'plugin:offline|download_book') {
+					seenPendingDuringDownload = localStorage.getItem('shuku.pendingOfflineReturn');
+				}
 				if (command.startsWith('plugin:offline|')) calls.push([command, args]);
 				return null;
 			}
@@ -146,10 +456,38 @@ for (const known of [true, false]) {
 		assert.deepEqual(calls, known ? [['plugin:offline|download_book', {
 			serverId: 's', serverName: '本地书库', origin: 'http://library', archiveId: 3, token: 'fixture-token'
 		}]] : []);
+		if (known) {
+			const pending = JSON.parse(seenPendingDuringDownload);
+			assert.equal(pending.serverId, 's');
+			assert.equal(pending.url, 'http://library/a/3/read?page=4');
+			assert.equal(seenPendingDuringDownload.includes('fixture-token'), false);
+		} else {
+			assert.equal(seenPendingDuringDownload, null);
+		}
+		assert.equal(localStorage.getItem('shuku.pendingOfflineReturn'), null);
+		assert.equal(backs.length, known ? 1 : 0);
+		const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+		assert.equal(saved[0].lastUrl, 'http://library/s/9');
 		document.getElementById('open-offline').dispatchEvent(new Event('click'));
 		assert.equal(calls.at(-1)[0], 'plugin:offline|open_library');
 	});
 }
+
+test('从远端页面进入离线下载确认页时点取消会直接退回原页面', async (t) => {
+	const server = { id: 's', name: '本地书库', url: 'http://library', token: null, lastUrl: 'http://library/' };
+	const { document, backs } = launcher(t, {
+		servers: [server], started: true, offline: true, historyEntries: 2,
+		search: '?' + new URLSearchParams({ from: 'http://library/a/3/read?page=2', offline: '3', title: '样本卷' }),
+		fetcher: async () => info('本地书库', false)
+	});
+	await import('../ui/app.js?offline-cancel');
+	assert.equal(document.getElementById('offline-request').hidden, false);
+	document.getElementById('cancel-offline').dispatchEvent(new Event('click'));
+	assert.equal(document.getElementById('offline-request').hidden, true);
+	assert.equal(backs.length, 1);
+	const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+	assert.equal(saved[0].lastUrl, 'http://library/');
+});
 
 test('属性 55ea837：乱序探测结果与表单切换不能把旧探测写进当前表单', async (t) => {
 	await forall('55ea837', (rng) => {
@@ -242,15 +580,16 @@ test('属性 OFF-4：同源多服务器启动页离线下载严格路由到 curr
 			? `?server=${encodeURIComponent(chosen.id)}&from=${encodeURIComponent(fromUrl)}&offline=${archiveId}`
 			: `?from=${encodeURIComponent(fromUrl)}&offline=${archiveId}`;
 		const calls = [];
-		const { document, navigations } = launcher(t, {
+		const { document, navigations, backs } = launcher(t, {
 			servers,
 			current: staleGlobal.id,
 			started: false,
 			offline: true,
+			historyEntries: 2,
 			search,
 			fetcher: async () => info(chosen.name),
 			invoke: async (cmd, payload) => {
-				if (cmd === 'client_info') return { channel: 'stable', version: '0.1.5' };
+				if (cmd === 'client_info') return { channel: 'stable', version: '0.1.8' };
 				if (cmd.startsWith('plugin:offline|')) calls.push([cmd, payload]);
 				return null;
 			}
@@ -265,8 +604,10 @@ test('属性 OFF-4：同源多服务器启动页离线下载严格路由到 curr
 			archiveId,
 			token: chosen.token
 		}]]);
+		assert.equal(backs.length, 1);
 		const saved = JSON.parse(localStorage.getItem('shuku.servers'));
-		assert.equal(saved[pickSecond ? 1 : 0].lastUrl, `${origin}/a/${archiveId}`);
+		// Offline handoff preserves each server's saved browse lastUrl without overwriting it.
+		assert.equal(saved[pickSecond ? 1 : 0].lastUrl, servers[pickSecond ? 1 : 0].lastUrl);
 		assert.equal(saved[pickSecond ? 0 : 1].lastUrl, servers[pickSecond ? 0 : 1].lastUrl);
 		assert.equal(localStorage.getItem('shuku.current'), chosen.id);
 		// 选服重开时导航 URL 必须把 server.id 绑在片段内且不泄露进查询串。
