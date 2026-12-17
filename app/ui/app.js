@@ -1,6 +1,6 @@
 // 服务器列表页：添加、编辑、删除服务器，选中后跳到那个服务器的网页端。服务器和令牌只存在
 // 这台设备上（这个页面的 localStorage），服务器的页面是别的源，读不到。
-import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from './servers.js';
+import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, upsert } from './servers.js';
 
 import { setupUpdates } from './updates.js';
 
@@ -8,6 +8,9 @@ const SERVERS_KEY = 'shuku.servers';
 const CURRENT_KEY = 'shuku.current';
 /** 启动时自动打开上次的服务器只做一次，从服务器返回这里时不再自动跳走。 */
 const STARTED_KEY = 'shuku.started';
+/** Short-lived, token-free recovery target if Android destroys MainActivity during OfflineActivity. */
+const OFFLINE_RETURN_KEY = 'shuku.pendingOfflineReturn';
+const OFFLINE_RETURN_TTL_MS = 30 * 60 * 1000;
 
 const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const field = (id) => /** @type {HTMLInputElement} */ ($(id));
@@ -27,6 +30,10 @@ let checkVersion = 0;
  * 别的操作就作废，不从他手里跳走。
  */
 let pendingOpen = null;
+let opening = false;
+let closingForm = false;
+// Monotonic generation shared across server open/probe and offline flows to cancel stale continuations.
+let navGeneration = 0;
 
 // 表单的地址变更和提交可能同时等授权，两者共用一次系统对话框。
 let permissionRequest;
@@ -51,12 +58,78 @@ function persist() {
 	else localStorage.removeItem(CURRENT_KEY);
 }
 
-function open(server) {
+function savePendingOfflineReturn(serverId, rawUrl, origin) {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.origin !== origin) return;
+		if (parsed.searchParams.has('_shuku_open')) parsed.searchParams.delete('_shuku_open');
+		const keptHash = parsed.hash
+			.replace(/^#/, '')
+			.split('&')
+			.filter((part) => part && !part.startsWith('_shuku_server='));
+		parsed.hash = keptHash.length ? `#${keptHash.join('&')}` : '';
+		localStorage.setItem(
+			OFFLINE_RETURN_KEY,
+			JSON.stringify({ serverId, url: parsed.href, createdAt: Date.now() })
+		);
+	} catch {}
+}
+
+function clearPendingOfflineReturn() {
+	localStorage.removeItem(OFFLINE_RETURN_KEY);
+}
+
+function consumePendingOfflineReturn() {
+	const raw = localStorage.getItem(OFFLINE_RETURN_KEY);
+	localStorage.removeItem(OFFLINE_RETURN_KEY);
+	if (!raw) return null;
+	try {
+		const entry = JSON.parse(raw);
+		if (!entry || typeof entry.serverId !== 'string' || typeof entry.url !== 'string') return null;
+		if (typeof entry.createdAt !== 'number' || !Number.isFinite(entry.createdAt)) return null;
+		const age = Date.now() - entry.createdAt;
+		if (age > OFFLINE_RETURN_TTL_MS || age < -60_000) return null;
+		const parsed = new URL(entry.url);
+		const match = findServerByOrigin(servers, parsed.origin, entry.serverId, true);
+		if (!match) return null;
+		return { server: match, url: parsed.href };
+	} catch {
+		return null;
+	}
+}
+
+function canHistoryBack() {
+	return typeof history.back === 'function' && (history.length === undefined || history.length > 1);
+}
+
+async function open(server, { resumeUrl = null, generation = ++navGeneration } = {}) {
+	if (opening || generation !== navGeneration) return;
+	opening = true;
 	pendingOpen = null;
+	clearPendingOfflineReturn();
 	current = server.id;
 	persist();
-	const target = openTarget(server, window.shukuApp?.android ? Date.now() : undefined);
-	location.assign(bindServerContext(target, server.id));
+	try {
+		const freshAt = window.shukuApp?.android ? Date.now() : undefined;
+		const target = resumeUrl
+			? openUrlTarget(server, resumeUrl, freshAt)
+			: openTarget(server, freshAt);
+		// Arm a deferred history clear on Android before navigating normally: if the server
+		// returns 503 or drops mid-load, the launcher stays in history so Back can recover;
+		// once Shuku UI renders on `server.url`, MainActivity clears prior launcher/server entries.
+		if (window.shukuApp?.android && window.__TAURI__?.core?.invoke) {
+			await window.__TAURI__.core
+				.invoke('plugin:nav|arm_history_clear', { origin: server.url })
+				.catch(() => {});
+			if (generation !== navGeneration) {
+				opening = false;
+				return;
+			}
+		}
+		location.assign(bindServerContext(target, server.id));
+	} catch {
+		opening = false;
+	}
 }
 
 function showList() {
@@ -85,11 +158,14 @@ function serverItem(server) {
 	// 打开前再确认一次在线：窗口跳到连不上的地址后只剩出错页，回不到这个列表。
 	button.addEventListener('click', () => {
 		if (editing) return showForm(server);
+		const generation = ++navGeneration;
 		pendingOpen = server;
 		button.disabled = true;
 		probe(server, state, true).then((online) => {
 			button.disabled = false;
-			if (online && pendingOpen === server) open(server);
+			if (online && pendingOpen === server && generation === navGeneration) {
+				void open(server, { generation });
+			}
 		});
 	});
 	item.append(button);
@@ -123,9 +199,12 @@ function span(className, text = '') {
 	return element;
 }
 
-function showForm(server) {
+function showForm(server, { pushHistory = true } = {}) {
 	checkVersion++;
+	navGeneration++;
 	pendingOpen = null;
+	clearPendingOfflineReturn();
+	$('offline-request').hidden = true;
 	formServer = server;
 	checked = null;
 	$('list').hidden = true;
@@ -141,8 +220,20 @@ function showForm(server) {
 	$('remove').textContent = '删除这个服务器';
 	delete $('remove').dataset.armed;
 	$('status').hidden = true;
+	if (pushHistory && servers.length > 0 && !history.state?.shukuLauncherForm) {
+		history.pushState?.({ shukuLauncherForm: true }, '');
+	}
 	if (server) void check();
 	else $('url').focus();
+}
+
+function leaveForm() {
+	const hadFormHistory = Boolean(history.state?.shukuLauncherForm);
+	showList();
+	if (hadFormHistory && typeof history.back === 'function') {
+		closingForm = true;
+		history.back();
+	}
 }
 
 /** 按表单里的地址读服务器信息，显示状态，需要令牌时露出令牌一栏。 */
@@ -193,13 +284,14 @@ function setStatus(failed, title, detail) {
 async function save(event) {
 	event.preventDefault();
 	const button = /** @type {HTMLButtonElement} */ ($('save'));
+	const generation = ++navGeneration;
 	button.disabled = true;
 	// 连接检查期间可能返回列表、改去编辑另一台服务器。检查完以后表单已经不是这一台时放弃，
 	// 免得把另一台的令牌和这一台的地址存在一起。
 	const target = formServer;
 	try {
 		const result = await check(true);
-		if (!result || formServer !== target || $('form').hidden) return;
+		if (!result || formServer !== target || $('form').hidden || generation !== navGeneration) return;
 		const token = field('token').value.trim() || null;
 		if (result.info.require_token && !token) {
 			setStatus(true, '这个服务器要求令牌', '在控制台的“设置 › 设备令牌”里新建一个，填到上面。');
@@ -214,10 +306,10 @@ async function save(event) {
 			url: result.origin,
 			token,
 			// 换了地址，上次的页面就不算了。
-			lastUrl: formServer?.url === result.origin ? formServer.lastUrl : null
+			lastUrl: formServer?.url === result.origin ? sanitizeLastUrl(formServer.lastUrl, result.origin) : null
 		};
 		servers = upsert(servers, server);
-		open(server);
+		await open(server, { generation });
 	} finally {
 		button.disabled = false;
 	}
@@ -236,34 +328,88 @@ function remove() {
 	if (current === formServer.id) current = null;
 	persist();
 	editing = servers.length > 0 && editing;
-	if (servers.length === 0) showForm(null);
-	else showList();
+	if (servers.length === 0) {
+		const hadFormHistory = Boolean(history.state?.shukuLauncherForm);
+		showForm(null, { pushHistory: false });
+		if (hadFormHistory && typeof history.back === 'function') {
+			closingForm = true;
+			history.back();
+		} else if (hadFormHistory) {
+			history.replaceState(null, '', location.pathname);
+		}
+	} else {
+		leaveForm();
+	}
 }
 
 function start() {
+	// Clean up any persisted reader lastUrl left by older client versions.
+	let sanitized = false;
+	servers = servers.map((server) => {
+		const clean = sanitizeLastUrl(server.lastUrl, server.url);
+		if (clean !== (server.lastUrl ?? null)) {
+			sanitized = true;
+			return { ...server, lastUrl: clean };
+		}
+		return server;
+	});
+	if (sanitized) persist();
+
 	const params = new URLSearchParams(location.search);
 	const from = params.get('from');
 	const serverHint = extractServerContext(from, params.get('server'));
+	const offlineId = Number(params.get('offline'));
+	const isOfflineHandoff = Number.isSafeInteger(offlineId) && offlineId > 0;
 	if (window.shukuApp?.android && window.shukuApp.offline) setupOffline(params, serverHint);
 	if (from) {
-		const remembered = rememberPage(servers, from, serverHint ?? current, serverHint !== null);
-		servers = remembered.servers;
-		current = remembered.current ?? current;
-		persist();
+		if (isOfflineHandoff) {
+			// Offline handoff returns to the originating page afterwards; keep lastUrl untouched.
+			try {
+				const origin = new URL(from).origin;
+				const match = findServerByOrigin(servers, origin, serverHint ?? current, serverHint !== null);
+				if (match && current !== match.id) {
+					current = match.id;
+					persist();
+				}
+			} catch {}
+		} else {
+			const remembered = rememberPage(servers, from, serverHint ?? current, serverHint !== null);
+			servers = remembered.servers;
+			current = remembered.current ?? current;
+			persist();
+		}
 		history.replaceState(null, '', location.pathname);
 	}
+	const pendingReturn = consumePendingOfflineReturn();
 	const last = servers.find((server) => server.id === current);
 	const autoOpen = !from && !sessionStorage.getItem(STARTED_KEY) && last;
 	sessionStorage.setItem(STARTED_KEY, '1');
 	if (servers.length === 0) {
-		showForm(null);
+		showForm(null, { pushHistory: false });
+	} else if (!from && pendingReturn) {
+		// MainActivity was recreated while OfflineActivity was open; restore the originating
+		// online page once if its server is reachable, without modifying saved lastUrl.
+		showList();
+		const generation = ++navGeneration;
+		pendingOpen = pendingReturn.server;
+		serverInfo(pendingReturn.server.url).then(
+			() => {
+				if (pendingOpen === pendingReturn.server && generation === navGeneration) {
+					void open(pendingReturn.server, { resumeUrl: pendingReturn.url, generation });
+				}
+			},
+			() => {}
+		);
 	} else if (autoOpen) {
 		// 先确认服务器在线。不在线时停在列表上，不然窗口里只剩一张出错的页面，回不到这里。
 		showList();
+		const generation = ++navGeneration;
 		pendingOpen = last;
 		serverInfo(last.url).then(
 			() => {
-				if (pendingOpen === last) open(last);
+				if (pendingOpen === last && generation === navGeneration) {
+					void open(last, { generation });
+				}
 			},
 			() => {}
 		);
@@ -283,7 +429,9 @@ function setupOffline(params, serverHint = null) {
 		status.hidden = false;
 	}
 	$('open-offline').addEventListener('click', () => {
+		navGeneration++;
 		pendingOpen = null;
+		clearPendingOfflineReturn();
 		request.hidden = true;
 		window.__TAURI__.core.invoke('plugin:offline|open_library').catch(showError);
 	});
@@ -302,29 +450,40 @@ function setupOffline(params, serverHint = null) {
 		showError('请先在客户端保存这台服务器，再从书的详情页下载。');
 		return;
 	}
+	const returnToOrigin = Boolean(from);
 	$('offline-book').textContent = `${server.name} · ${params.get('title') || '#' + archiveId}`;
 	request.hidden = false;
 	document.body.prepend(section);
 	download.focus();
-	$('cancel-offline').addEventListener('click', () => { request.hidden = true; });
+	$('cancel-offline').addEventListener('click', () => {
+		navGeneration++;
+		clearPendingOfflineReturn();
+		request.hidden = true;
+		if (returnToOrigin && canHistoryBack()) history.back();
+	});
 	download.addEventListener('click', async () => {
 		if (download.disabled) return;
+		const generation = ++navGeneration;
 		pendingOpen = null;
 		download.disabled = true;
 		status.hidden = true;
 		try {
 			const info = await serverInfo(origin, true);
-			if (request.hidden) return;
+			if (request.hidden || generation !== navGeneration) return;
 			const currentServer = servers.find((entry) => entry.id === server.id && entry.url === origin);
 			if (!currentServer) throw new Error('服务器已更改，请重新打开这本书。');
 			if (info.require_token && !currentServer.token) throw new Error('请编辑这台服务器并保存设备令牌，再下载这本书。');
+			if (returnToOrigin) savePendingOfflineReturn(currentServer.id, from, currentServer.url);
 			await window.__TAURI__.core.invoke('plugin:offline|download_book', {
 				serverId: currentServer.id, serverName: currentServer.name, origin,
 				archiveId, token: currentServer.token
 			});
+			clearPendingOfflineReturn();
 			request.hidden = true;
+			if (generation === navGeneration && returnToOrigin && canHistoryBack()) history.back();
 		} catch (cause) {
-			if (!request.hidden) showError(cause);
+			clearPendingOfflineReturn();
+			if (!request.hidden && generation === navGeneration) showError(cause);
 		} finally {
 			download.disabled = false;
 		}
@@ -332,12 +491,32 @@ function setupOffline(params, serverHint = null) {
 }
 
 $('toggle-edit').addEventListener('click', () => {
+	navGeneration++;
 	pendingOpen = null;
 	editing = !editing;
 	showList();
 });
 $('add').addEventListener('click', () => showForm(null));
-$('back').addEventListener('click', showList);
+$('back').addEventListener('click', leaveForm);
+window.addEventListener?.('pageshow', (event) => {
+	if (event?.persisted) {
+		opening = false;
+		pendingOpen = null;
+		navGeneration++;
+	}
+});
+window.addEventListener?.('popstate', () => {
+	if (closingForm) {
+		closingForm = false;
+		if (!$('form').hidden && servers.length > 0 && !history.state?.shukuLauncherForm) {
+			history.pushState?.({ shukuLauncherForm: true }, '');
+		}
+		return;
+	}
+	if (!$('form').hidden && !history.state?.shukuLauncherForm && servers.length > 0) {
+		showList();
+	}
+});
 $('url').addEventListener('input', () => {
 	checkVersion++;
 	checked = null;
@@ -347,5 +526,8 @@ $('url').addEventListener('input', () => {
 $('url').addEventListener('change', () => void check(true));
 $('server-form').addEventListener('submit', save);
 $('remove').addEventListener('click', remove);
-void setupUpdates(() => { pendingOpen = null; });
+void setupUpdates(() => {
+	navGeneration++;
+	pendingOpen = null;
+});
 start();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, rememberPage, upsert } from '../ui/servers.js';
+import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, isReaderPath, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, upsert } from '../ui/servers.js';
 import { forall } from './prop.js';
 
 const server = (fields) => ({ id: 'a', name: '本子', url: 'http://nas:3002', token: null, lastUrl: null, ...fields });
@@ -13,21 +13,70 @@ test('normalizeUrl keeps only the origin and defaults to http', () => {
 	assert.throws(() => normalizeUrl('http://'), /格式/);
 });
 
-test('rememberPage records the page on the matching server only', () => {
-	const servers = [server(), server({ id: 'b', url: 'http://nas:3003' })];
+test('rememberPage records browse pages only and never stores reader paths', () => {
+	const servers = [
+		server({ lastUrl: 'http://nas:3002/s/4' }),
+		server({ id: 'b', url: 'http://nas:3003', lastUrl: 'http://nas:3003/a/9/read?page=2' })
+	];
 	const { servers: next, current } = rememberPage(servers, 'http://nas:3003/?q=x');
 	assert.equal(current, 'b');
 	assert.equal(next[1].lastUrl, 'http://nas:3003/?q=x');
 	assert.equal(next[0], servers[0]);
-	assert.equal(servers[1].lastUrl, null);
+	assert.equal(servers[1].lastUrl, 'http://nas:3003/a/9/read?page=2');
 	assert.deepEqual(rememberPage(servers, 'http://other/'), { servers, current: null });
 	assert.deepEqual(rememberPage(servers, 'not a url'), { servers, current: null });
+
+	// Reader paths preserve an existing browse lastUrl while updating current.
+	const fromReader = rememberPage(servers, 'http://nas:3002/a/5/read?page=3');
+	assert.equal(fromReader.current, 'a');
+	assert.equal(fromReader.servers[0].lastUrl, 'http://nas:3002/s/4');
+
+	// A legacy persisted reader lastUrl is cleared to null instead of preserved.
+	const legacyCleaned = rememberPage(servers, 'http://nas:3003/a/12/read/');
+	assert.equal(legacyCleaned.current, 'b');
+	assert.equal(legacyCleaned.servers[1].lastUrl, null);
 });
 
-test('openTarget resumes the last page and hands the token over in the fragment', () => {
+test('isReaderPath and sanitizeLastUrl filter reader, encoded reader, malformed, and cross-origin URLs', () => {
+	assert.equal(isReaderPath('/a/5/read'), true);
+	assert.equal(isReaderPath('/a/5/read/'), true);
+	assert.equal(isReaderPath('/%61/8/r%65ad'), true);
+	assert.equal(isReaderPath('/a/8/%72%65%61%64/'), true);
+	assert.equal(isReaderPath('/%61/8/read%2F'), true);
+	assert.equal(isReaderPath('/%zz'), false);
+	assert.equal(isReaderPath('/a/5'), false);
+	assert.equal(isReaderPath('/s/5'), false);
+	assert.equal(isReaderPath('/'), false);
+
+	assert.equal(sanitizeLastUrl('http://nas:3002/s/5?sort=date&_shuku_open=9#top&_shuku_server=a', 'http://nas:3002'), 'http://nas:3002/s/5?sort=date#top');
+	assert.equal(sanitizeLastUrl('http://nas:3002/a/5/read?page=3', 'http://nas:3002'), null);
+	assert.equal(sanitizeLastUrl('http://nas:3002/%61/8/r%65ad?p=2', 'http://nas:3002'), null);
+	assert.equal(sanitizeLastUrl('http://nas:3002/%zz', 'http://nas:3002'), null);
+	assert.equal(sanitizeLastUrl('http://evil/s/5', 'http://nas:3002'), null);
+	assert.equal(sanitizeLastUrl('not a url', 'http://nas:3002'), null);
+	assert.equal(sanitizeLastUrl(null, 'http://nas:3002'), null);
+
+	// rememberPage also rejects encoded reader paths and malformed percent-encodings.
+	const existing = [server({ lastUrl: 'http://nas:3002/s/4' })];
+	assert.equal(rememberPage(existing, 'http://nas:3002/%61/8/r%65ad?p=2').servers[0].lastUrl, 'http://nas:3002/s/4');
+	assert.equal(rememberPage(existing, 'http://nas:3002/%zz').servers[0].lastUrl, 'http://nas:3002/s/4');
+
+	// openUrlTarget preserves an explicit same-origin reader URL (for offline return recovery)
+	// without leaking foreign origins or malformed paths.
+	const recovered = new URL(openUrlTarget(server({ token: 'tok' }), 'http://nas:3002/a/8/read?page=4&_shuku_open=9#_shuku_server=a', 55));
+	assert.equal(recovered.pathname, '/login');
+	assert.equal(recovered.searchParams.get('next'), '/a/8/read?page=4');
+	assert.equal(recovered.searchParams.get('_shuku_open'), '55');
+	assert.equal(recovered.hash, '#token=tok');
+	assert.equal(openUrlTarget(server(), 'http://evil/a/8/read'), 'http://nas:3002/');
+	assert.equal(openUrlTarget(server(), 'http://nas:3002/%zz'), 'http://nas:3002/');
+});
+
+test('openTarget resumes browse pages, sanitizes reader lastUrl, and hands the token over in the fragment', () => {
 	assert.equal(openTarget(server()), 'http://nas:3002/');
-	assert.equal(openTarget(server({ lastUrl: 'http://nas:3002/a/5/read?p=3' })), 'http://nas:3002/a/5/read?p=3');
-	// 别的源的地址不当作上次的页面。
+	assert.equal(openTarget(server({ lastUrl: 'http://nas:3002/s/5?sort=date' })), 'http://nas:3002/s/5?sort=date');
+	// Legacy reader lastUrl and foreign origins fall back to '/'.
+	assert.equal(openTarget(server({ lastUrl: 'http://nas:3002/a/5/read?page=3' })), 'http://nas:3002/');
 	assert.equal(openTarget(server({ lastUrl: 'http://evil/x' })), 'http://nas:3002/');
 	const url = new URL(openTarget(server({ token: 'shuku_t', lastUrl: 'http://nas:3002/?q=a&p=2' })));
 	assert.equal(url.pathname, '/login');
@@ -36,13 +85,13 @@ test('openTarget resumes the last page and hands the token over in the fragment'
 });
 
 test('Android opens a fresh document without changing the saved route or leaking the token', () => {
-	const entry = server({ lastUrl: 'http://nas:3002/a/5/read?page=3#here' });
+	const entry = server({ lastUrl: 'http://nas:3002/s/5?sort=date#here' });
 	const first = openTarget(entry, 100);
 	assert.notEqual(first, openTarget(entry, 101));
 	assert.equal(rememberPage([entry], first).servers[0].lastUrl, entry.lastUrl);
 	const login = new URL(openTarget({ ...entry, token: 'device-secret' }, 100));
 	assert.equal(login.searchParams.get('_shuku_open'), '100');
-	assert.equal(login.searchParams.get('next'), '/a/5/read?page=3#here');
+	assert.equal(login.searchParams.get('next'), '/s/5?sort=date#here');
 	assert.equal(login.search.includes('device-secret'), false);
 	assert.equal(login.hash, '#token=device-secret');
 });
@@ -246,3 +295,32 @@ test('属性 P1-6：显式绑定已删除或改址的服务器时，findServerBy
 		assert.deepEqual(conflictRes.servers, list);
 	});
 });
+
+test('属性 NAV-READER：任意阅读器路径（含编码形式）都不写入 lastUrl 且 openTarget 永不直开阅读器', async () => {
+	await forall('NAV-READER-sanitize', (rng) => ({
+		host: `nas-${rng.string(ALNUM, 3, 6)}`,
+		port: rng.int(3000, 9000),
+		archiveId: rng.int(1, 9999),
+		page: rng.int(0, 500),
+		hasPrevBrowse: rng.bool(),
+		trailingSlash: rng.bool(),
+		encoded: rng.bool()
+	}), ({ host, port, archiveId, page, hasPrevBrowse, trailingSlash, encoded }) => {
+		const origin = `http://${host}:${port}`;
+		const prevBrowse = hasPrevBrowse ? `${origin}/s/${rngHash(archiveId)}` : null;
+		const pathPart = encoded ? `/%61/${archiveId}/r%65ad` : `/a/${archiveId}/read`;
+		const readerUrl = `${origin}${pathPart}${trailingSlash ? '/' : ''}?page=${page}&_shuku_open=7`;
+		const list = [server({ id: 's1', url: origin, lastUrl: prevBrowse })];
+		const remembered = rememberPage(list, readerUrl, 's1');
+		assert.equal(remembered.current, 's1');
+		assert.equal(remembered.servers[0].lastUrl, prevBrowse);
+
+		// Legacy reader lastUrl is sanitized to '/' by openTarget.
+		const opened = new URL(openTarget(server({ id: 's1', url: origin, lastUrl: readerUrl })));
+		assert.equal(opened.pathname, '/');
+	});
+});
+
+function rngHash(n) {
+	return (n % 97) + 1;
+}

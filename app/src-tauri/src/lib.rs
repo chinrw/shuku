@@ -13,16 +13,18 @@ const HOME: &str = "http://tauri.localhost/index.html";
 #[cfg(not(any(windows, target_os = "android")))]
 const HOME: &str = "tauri://localhost/index.html";
 
-fn main_window(app: &tauri::AppHandle) -> WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle> {
+fn init_script(home: &str, android: bool) -> String {
     // 服务器的网页端看到 `window.shukuApp` 就知道自己在客户端里，左上角的书库名改成
-    // 回到服务器列表。脚本在每次加载页面前运行，服务器的页面也有它。
-    let android = cfg!(target_os = "android");
-    let script = format!(
+    // 回到服务器列表。脚本在每次加载页面前运行，但仅在启动页或绑定了 Shuku 服务器
+    // 上下文的源上暴露 `window.shukuApp`，不向页内打开的外部三方网页暴露。
+    format!(
         "(function(){{\
-var home={HOME:?},hOrigin=new URL(home).origin;\
+var home={home:?},hOrigin=new URL(home).origin;\
 var parts=location.hash.slice(1).split('&').filter(Boolean);\
 var hit=parts.find(function(p){{return p.indexOf('_shuku_server=')===0;}});\
-var sid=hit?decodeURIComponent(hit.slice(14)):(history.state&&history.state.__shukuServer)||null;\
+var sid=null;\
+if(hit){{try{{sid=decodeURIComponent(hit.slice(14))||null;}}catch(_){{sid=null;}}}}\
+if(!sid){{sid=(history.state&&history.state.__shukuServer)||null;}}\
 if(!sid&&location.origin!==hOrigin){{try{{sid=sessionStorage.getItem('shuku.serverId');}}catch(_){{}}}}\
 if(sid&&location.origin!==hOrigin){{\
 try{{sessionStorage.setItem('shuku.serverId',sid);}}catch(_){{}}\
@@ -31,14 +33,20 @@ var kept=parts.filter(function(p){{return p.indexOf('_shuku_server=')!==0;}}).jo
 var st=(history.state&&typeof history.state==='object')?Object.assign({{}},history.state,{{__shukuServer:sid}}):{{__shukuServer:sid}};\
 history.replaceState(st,'',location.pathname+location.search+(kept?'#'+kept:''));\
 }}\
-var wrap=function(fn){{return function(s,t,u){{var n=(s&&typeof s==='object')?Object.assign({{}},s,{{__shukuServer:sid}}):{{__shukuServer:sid}};return fn.call(history,n,t,u);}};}};\
+var wrap=function(fn){{return function(s,t,u){{var n=(s&&typeof s==='object')?Object.assign({{}},s,{{__shukuServer:sid}}):{{__shukuServer:sid}};return arguments.length>2?fn.call(history,n,t,u):fn.call(history,n,t);}};}};\
 history.pushState=wrap(history.pushState);\
 history.replaceState=wrap(history.replaceState);\
 home=home+'?server='+encodeURIComponent(sid);\
 }}\
+if(location.origin===hOrigin||sid){{\
 window.shukuApp=Object.freeze({{home:home,android:{android},offline:{android}}});\
+}}\
 }})();"
-    );
+    )
+}
+
+fn main_window(app: &tauri::AppHandle) -> WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle> {
+    let script = init_script(HOME, cfg!(target_os = "android"));
     let handle = app.clone();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .initialization_script(&script)
@@ -70,6 +78,14 @@ pub fn run() {
             tauri::plugin::Builder::<_, ()>::new("lan")
                 .setup(|_, api| {
                     api.register_android_plugin("io.github.chinrw.shuku", "LocalNetworkPlugin")?;
+                    Ok(())
+                })
+                .build(),
+        )
+        .plugin(
+            tauri::plugin::Builder::<_, ()>::new("nav")
+                .setup(|_, api| {
+                    api.register_android_plugin("io.github.chinrw.shuku", "NavigationPlugin")?;
                     Ok(())
                 })
                 .build(),
@@ -117,11 +133,26 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::init_script;
     use std::collections::BTreeMap;
     use tauri::utils::{
         acl::{ExecutionContext, capability::Capability, resolved::Resolved},
         platform::Target,
     };
+
+    #[test]
+    fn init_script_guards_malformed_hash_arity_and_external_origins() {
+        let android = init_script("http://tauri.localhost/index.html", true);
+        assert!(
+            android
+                .contains("try{sid=decodeURIComponent(hit.slice(14))||null;}catch(_){sid=null;}")
+        );
+        assert!(android.contains("arguments.length>2?fn.call(history,n,t,u):fn.call(history,n,t)"));
+        assert!(android.contains("if(location.origin===hOrigin||sid){window.shukuApp=Object.freeze({home:home,android:true,offline:true});}"));
+
+        let desktop = init_script("tauri://localhost/index.html", false);
+        assert!(desktop.contains("if(location.origin===hOrigin||sid){window.shukuApp=Object.freeze({home:home,android:false,offline:false});}"));
+    }
 
     #[test]
     fn offline_commands_are_scoped_to_the_local_android_launcher() {
@@ -141,6 +172,7 @@ mod tests {
         ] {
             let acl = Resolved::resolve(&manifest, capabilities.clone(), target).unwrap();
             for command in [
+                "plugin:nav|arm_history_clear",
                 "plugin:offline|open_library",
                 "plugin:offline|download_book",
             ] {
