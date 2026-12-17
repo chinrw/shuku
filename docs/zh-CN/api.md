@@ -498,20 +498,20 @@ JSON-RPC 错误码：
 
 导入 LRR 元数据或合并含 LRR 身份的副本时，会撤销该书的自动排队任务，保留通过接口手动排队的任务。如果升级前的旧队列（未记录是否手动入队）里已有针对 LRR 归档的非手动任务，查到的结果即使在未开启 `review` 时也强制存为候选，不会直接覆写归档。
 
-在线来源打开 `review`（先放候选）后，后台队列查到的结果不直接写入，存成候选，等人或 agent 读取、改写（例如把标签译成中文）后批准或拒绝。每本书每个来源最多一条候选，再查一次会替换它。
+在线来源打开 `review`（先放候选）后，后台队列查到的结果不直接写入，存成候选，等人或 agent 读取、改写（例如把标签译成中文）后批准或拒绝。无可靠来源的 E-Hentai 推断匹配在置信度不足、需要人工复核时，即使关闭 `review` 也会存成候选而不会静默覆写。每本书每个来源最多一条候选，再查一次会替换它。
 
 Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicInfo 的 Series、文件名解析的原作），没有时用扫描按文件夹和卷号认出的系列名，再没有时是去掉括号内容和卷号（`第3卷`、`Vol.3`、`v03`、`#3`、末尾的数字）的标题。书已有这个站的来源地址时直接取那个条目。Bangumi 加 `series:`、`artist:`（作者、作画、原作、脚本、插图）、`publisher:`、`magazine:` 和按人数排的用户标签；AniList 加 `series:`、`artist:`（Story、Art 等职位）、`genre:` 和按相关度筛过的标签。AniList 以英文和罗马字为主，中文书名多半搜不到。
 
 `POST /api/archives/{id}/metadata`
 
-对一本书手动运行一个来源。请求体 `{"provider": "filename"}`，`provider` 是 `filename`、`comicinfo`、`ehentai`、`bangumi` 或 `anilist`；在线来源还可以带 `"url"`，直接用这个画廊或条目、不搜索（`https://exhentai.org/g/123/abcdef/`、`https://bgm.tv/subject/305429`、`https://anilist.co/manga/118586`），对本地来源传 `"url"` 返回 400。`"apply": false` 时只返回查到、将要写入的内容，不写入，也不存候选；默认的 `"apply": true` 忽略来源的 `review` 设置并直接写入归档。返回实际写入（或将要写入）的内容，`title` 在不替换标题时为 `null`，`summary` 和 `source_url` 在书已有时为 `null`：
+对一本书手动运行一个来源。请求体 `{"provider": "filename"}`，`provider` 是 `filename`、`comicinfo`、`ehentai`、`bangumi` 或 `anilist`；在线来源还可以带 `"url"`，直接用这个画廊或条目、不搜索（`https://exhentai.org/g/123/abcdef/`、`https://bgm.tv/subject/305429`、`https://anilist.co/manga/118586`），对本地来源传 `"url"` 返回 400。`"apply": false` 时只返回查到、将要写入的内容，不写入，也不存候选；默认的 `"apply": true` 忽略来源的 `review` 设置并直接写入归档，但无可靠来源的 E-Hentai 推断匹配若被判为需要复核，`"apply": true` 会拒绝静默写入并返回 422（附带候选画廊地址以便人工或外部 Agent 核对后手动指定 `url` 或走后台队列审阅），而 `"apply": false` 会在预览结果中附带 `"needs_review": true`。E-Hentai 预览响应还会附带 `"match_info"`（含 `confidence`、`candidate_url`、`candidate_title`、`candidate_title_jpn`、`candidate_pages`、可选 `reason` 及各维度 `signals`），即使归档已有其他 `source_url` 也能向调用方或外部 Agent 完整展示待核对的候选画廊信息。返回实际写入（或将要写入）的内容，`title` 在不替换标题时为 `null`，`summary` 和 `source_url` 在书已有时为 `null`：
 
 ```json
 { "title": null, "summary": "简介", "tags": [{ "namespace": "artist", "value": "某作者" }],
   "source_url": "https://bgm.tv/subject/305429" }
 ```
 
-E-Hentai 的查找顺序：指定的画廊地址、归档已有的 E-Hentai 来源地址、封面原图的 SHA-1（以图搜图）、标题里 `[数字]` 形式的画廊 ID、标题文字（有 ASCII 的 `artist` 标签时一并加入）。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败或在线来源没找到返回 422；地址无效或对本地来源传 `url` 返回 400；IP 被封或请求太快返回 503；E-Hentai 返回空页面（cookie 没设或过期）、对方出错或网络请求失败返回 502；打开中文翻译但 `db.text.json` 读取或解析失败返回 500。
+E-Hentai 的查找顺序：优先走可靠直达路径——显式指定的 `url`、归档已有的 E-Hentai `source_url`、`source:` 标签里的完整画廊地址，以及经画廊 ID 核验的 `gid:<id>` 搜索（来自无 token 的 E-Hentai `source_url`/`source:` 地址、`gid:`/`eh_gid:` 标签，或在开启 `search_gid` 时标题中的 `[数字]`，要求返回结果包含匹配的画廊 ID）。没有可靠来源和画廊 ID 时进入推断多候选路径（单次查找内部相邻 HTTP 请求间隔 1 秒）：先按封面原图 SHA-1 以图搜图（`use_thumbnail`），若未得到精确高置信度且汉化组一致的结果且未被限速，再回退到去除括号修饰后的标题文字搜索（有 ASCII `artist` 标签时一并加入）。每阶段最多去重收集 12 个候选并批量请求 `gdata`，综合原文/日文标题（`title`/`title_jpn`）、作者与社团（标签与方括号名）、卷号/话数（含括号卷号与简体分部）、番外/特典/合集标记、汉化组、页数（`filecount`）、语言和封面来源评分；卷号或番外冲突、页数严重不符、仅靠模糊封面或单作者佐证不足、同语种无重合标题以及相近平局都会返回 422 而不再盲取首条（若最终阶段收到软限速提示，仍返回 422 并保留冷却等待，避免队列死循环重试），跨语言等同作品但缺少标题字面重合（含兼容页差）的候选则标记 `needs_review` 并附带结构化 `match_info` 交人工或外部 Agent 复核。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或 E-Hentai 推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效或对本地来源传 `url` 返回 400；IP 被封或请求太快返回 503；E-Hentai 返回空页面（cookie 没设或过期）、对方出错或网络请求失败返回 502；打开中文翻译但 `db.text.json` 读取或解析失败返回 500。
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -526,11 +526,12 @@ E-Hentai 的查找顺序：指定的画廊地址、归档已有的 E-Hentai 来�
 
 `GET /api/metadata/candidates?provider=&after=&after_provider=&limit=`
 
-待确认的候选，排序和翻页同队列。每条带书现在的标题、简介、来源和标签（`archive`，书已经删了时为 `null`），和查到、将要写入的内容（`found`，格式同运行接口的返回）：
+待确认的候选，排序和翻页同队列。每条带 `needs_review`（区分低置信度推断候选与普通 `review: true` 队列候选）、可选 `match_info`（候选画廊地址、标题、页数、复核原因与各维度匹配信号）、书现在的标题、简介、来源和标签（`archive`，书已经删了时为 `null`），以及查到、将要写入的可编辑内容（`found`，格式同运行接口的返回）：
 
 ```json
 { "more": false,
   "items": [{ "id": 42, "provider": "anilist", "fetched_at": 1761800000000,
+              "needs_review": false,
               "archive": { "title": "葬送的芙莉莲 第01卷", "summary": "", "source_url": null,
                            "tags": [{ "namespace": "artist", "value": "山田鐘人" }] },
               "found": { "title": null, "summary": "The adventure is over.",
