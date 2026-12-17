@@ -73,6 +73,8 @@ impl App {
         id: i64,
         version: i64,
         found: shuku_metadata::Metadata,
+        needs_review: bool,
+        match_info: Option<shuku_metadata::ehentai::MatchInfo>,
     ) -> Result<bool> {
         let name = provider.as_str();
         self.write_metadata(|writer, settings| {
@@ -80,11 +82,20 @@ impl App {
                 return Ok((false, false));
             };
             let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
-            // v17 可能已把副本的自动任务转给 LRR 主书。无法确认来源的结果只放候选。
-            if settings.review(provider) || (!manual && archive.metadata.lrr_id.is_some()) {
+            // Store as a candidate whenever review is enabled, inferred match confidence requires
+            // manual review, or a non-manual job targets an LRR archive.
+            if settings.review(provider)
+                || needs_review
+                || (!manual && archive.metadata.lrr_id.is_some())
+            {
+                super::edit_from(found.clone(), false, false).validate()?;
+                let stored = super::StoredCandidate {
+                    metadata: found,
+                    needs_review,
+                    match_info,
+                };
                 let json =
-                    serde_json::to_string(&found).map_err(|e| Error::Write(e.to_string()))?;
-                super::edit_from(found, false, false).validate()?;
+                    serde_json::to_string(&stored).map_err(|e| Error::Write(e.to_string()))?;
                 writer.save_metadata_candidate(id, name, &json, now_ms())?;
                 Ok((true, false))
             } else {
@@ -102,8 +113,17 @@ impl App {
         let name = provider.as_str();
         let result = match self.run_network(provider, id, None).await {
             Ok(found) => {
-                self.blocking(move |app| app.finish_metadata_job(provider, id, version, found))
-                    .await
+                self.blocking(move |app| {
+                    app.finish_metadata_job(
+                        provider,
+                        id,
+                        version,
+                        found.metadata,
+                        found.needs_review,
+                        found.match_info,
+                    )
+                })
+                .await
             }
             Err(error) => Err(error),
         };
