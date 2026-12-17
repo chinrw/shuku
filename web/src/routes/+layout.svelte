@@ -2,11 +2,28 @@
 	import '../app.css';
 	import { onMount } from 'svelte';
 	import { dev } from '$app/env';
+	import { afterNavigate } from '$app/navigation';
+	import { page } from '$app/state';
+	import { navHistory, readHistoryMeta } from '#lib/navHistory.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { activeThemes, applyTheme } from '#lib/themes.ts';
 	import { warmUp } from '#lib/warmup.ts';
 
 	let { children } = $props();
+
+	afterNavigate((nav) => {
+		if (!nav.to) return;
+		if (!page.error) document.documentElement.dataset.shukuReady = '1';
+		const { historyIndex, navigationIndex } = readHistoryMeta(history.state);
+		navHistory.record({
+			type: nav.type,
+			routeId: nav.to.route.id,
+			pathname: nav.to.url.pathname,
+			historyIndex,
+			navigationIndex,
+			delta: nav.type === 'popstate' ? nav.delta : undefined
+		});
+	});
 
 	// 配色和页面在同一轮更新里套上，第一次打开（还没有 app.html 用的缓存）时也不会先画出没有颜色的页面。
 	// 跟随系统时，系统切换深浅色马上换配色。

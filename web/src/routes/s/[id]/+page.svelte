@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { afterNavigate } from '$app/navigation';
 	import { untrack } from 'svelte';
 	import Icon from '#lib/Icon.svelte';
+	import { navigateBack } from '#lib/navHistory.ts';
 	import { nextVolume, seriesEntryLabel, seriesUnitWord } from '#lib/series.ts';
 	import { effectiveProgress, settleFinished } from '#lib/finished.svelte.ts';
 
@@ -22,15 +22,6 @@
 	});
 
 	const label = (item: (typeof volumes)[number]) => seriesEntryLabel(data.series.name, item.title);
-
-	// 从书库点进来时用浏览器返回，书库的滚动位置才会恢复。
-	let fromLibrary = false;
-	afterNavigate(({ from }) => (fromLibrary = from?.route.id === '/'));
-	function back(event: MouseEvent) {
-		if (!fromLibrary) return;
-		event.preventDefault();
-		history.back();
-	}
 </script>
 
 <svelte:head>
@@ -38,7 +29,7 @@
 </svelte:head>
 
 <nav class="back-nav">
-	<a class="icon-button" href="/" onclick={back} aria-label="返回书库"><Icon name="back" /></a>
+	<a class="icon-button" href="/" onclick={(event) => navigateBack(event, '/')} aria-label="返回"><Icon name="back" /></a>
 </nav>
 <main>
 	<header>
