@@ -132,21 +132,24 @@ pub async fn lookup(
     let known = resolve_id(lookup.gallery_url, lookup.source_url, parse_gallery_url)?;
     let (site, gallery, has_source) = match known {
         Some((site, id, token)) => (site, (id, token), lookup.gallery_url.is_none()),
-        None => {
-            let mut found = None;
-            for url in search_urls(domain, options, lookup) {
-                let page = parse_search(&http.get(&url).await?)?;
-                slow_down |= page.slow_down;
-                if let Some(g) = page.gallery {
-                    found = Some(g);
-                    break;
+        None => match tag_gallery_url(lookup.tags) {
+            Some((site, id, token)) => (site, (id, token), false),
+            None => {
+                let mut found = None;
+                for url in search_urls(domain, options, lookup) {
+                    let page = parse_search(&http.get(&url).await?)?;
+                    slow_down |= page.slow_down;
+                    if let Some(g) = page.gallery {
+                        found = Some(g);
+                        break;
+                    }
+                    if page.slow_down {
+                        return Err(Error::Throttled);
+                    }
                 }
-                if page.slow_down {
-                    return Err(Error::Throttled);
-                }
+                (domain, found.ok_or(Error::NotFound)?, false)
             }
-            (domain, found.ok_or(Error::NotFound)?, false)
-        }
+        },
     };
     let req = json!({"method": "gdata", "gidlist": [[gallery.0, gallery.1]], "namespace": 1});
     let mut metadata = gallery_metadata(
@@ -180,18 +183,70 @@ pub fn gallery_id(url: &str) -> Option<(u64, String)> {
     parse_gallery_url(url).map(|(_, id, tok)| (id, tok))
 }
 
+/// Resolve a full `(gid, token)` pair from either `source_url` or a `source:` tag.
+pub fn known_gallery(source_url: Option<&str>, tags: &[Tag]) -> Option<(u64, String)> {
+    source_url
+        .and_then(parse_gallery_url)
+        .or_else(|| tag_gallery_url(tags))
+        .map(|(_, id, tok)| (id, tok))
+}
+
+fn tag_gallery_url(tags: &[Tag]) -> Option<(&'static str, u64, String)> {
+    tags.iter()
+        .filter(|t| t.namespace.eq_ignore_ascii_case("source"))
+        .find_map(|t| parse_gallery_url(&t.value))
+}
+
+/// Extract a numeric gallery ID from an E-Hentai / ExHentai `/g/<gid>` URL even without a token.
+fn parse_gallery_gid(raw: &str) -> Option<u64> {
+    parse_host_url(raw, HOSTS, "g")?
+        .path_segments()?
+        .nth(1)?
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+}
+
+fn parse_positive_gid(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| trimmed.parse::<u64>().ok().filter(|&id| id > 0))
+        .flatten()
+}
+
+fn lookup_gid(lookup: &Lookup<'_>, search_title_gid: bool) -> Option<String> {
+    if let Some(gid) = lookup.source_url.and_then(parse_gallery_gid) {
+        return Some(gid.to_string());
+    }
+    for tag in lookup.tags {
+        if tag.namespace.eq_ignore_ascii_case("source")
+            && let Some(gid) = parse_gallery_gid(&tag.value)
+        {
+            return Some(gid.to_string());
+        }
+        if (tag.namespace.eq_ignore_ascii_case("gid")
+            || tag.namespace.eq_ignore_ascii_case("eh_gid"))
+            && let Some(gid) = parse_positive_gid(&tag.value)
+        {
+            return Some(gid.to_string());
+        }
+    }
+    search_title_gid
+        .then(|| title_gid(lookup.title).map(str::to_owned))
+        .flatten()
+}
+
 fn search_urls(domain: &str, options: &EhOptions, lookup: &Lookup<'_>) -> Vec<String> {
     let base = format!("https://{domain}/");
     let mut urls = Vec::new();
+    // Search by gallery ID before cover-hash lookup so metadata IDs and `search_gid` take priority.
+    if let Some(gid) = lookup_gid(lookup, options.search_gid) {
+        urls.push(format!("{base}?f_search={}", encode(&format!("gid:{gid}"))));
+    }
     if options.use_thumbnail
         && let Some(hash) = lookup.cover_hash
     {
         urls.push(format!("{base}?f_shash={hash}&fs_similar=on&fs_covers=on"));
-    }
-    if options.search_gid
-        && let Some(gid) = title_gid(lookup.title)
-    {
-        urls.push(format!("{base}?f_search={}", encode(&format!("gid:{gid}"))));
     }
     let mut url = format!(
         "{base}?advsearch=1&f_sfu=on&f_sft=on&f_sfl=on&f_search={}",
@@ -545,6 +600,128 @@ mod tests {
         assert_eq!(
             image_hash(b"abc"),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_source_tags_and_gid_priority() {
+        // Full E-Hentai URL in a `source:` tag hits gdata directly even when `source_url` is another site.
+        let source_tags = [tag("source", "exhentai.org/g/123/abcdef0123/")];
+        assert_eq!(
+            known_gallery(
+                Some("https://www.dlsite.com/maniax/work/=/product_id/RJ1.html"),
+                &source_tags
+            ),
+            Some((123, "abcdef0123".into()))
+        );
+        let r = Lookup {
+            title: "Other Title",
+            tags: &source_tags,
+            source_url: Some("https://www.dlsite.com/maniax/work/=/product_id/RJ1.html"),
+            cover_hash: Some("deadbeef"),
+            ..Default::default()
+        };
+        let (res, reqs) = run(&[API], &Default::default(), &r, None).await;
+        let m = res.unwrap().metadata;
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains(r#""gidlist":[[123,"abcdef0123"]]"#));
+        assert_eq!(
+            m.source_url.as_deref(),
+            Some("https://exhentai.org/g/123/abcdef0123/")
+        );
+
+        // Tokenless E-Hentai URL in `source_url`, `source:` tag, or `gid:`/`eh_gid:` tag triggers gid search
+        // ahead of thumbnail lookup even when `search_gid` is false.
+        let default_opts = EhOptions::default();
+        let tokenless_src = search_urls(
+            EH,
+            &default_opts,
+            &Lookup {
+                title: "Title",
+                source_url: Some("https://e-hentai.org/g/789012/"),
+                cover_hash: Some("0123abcd"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            tokenless_src[0],
+            "https://e-hentai.org/?f_search=gid%3A789012"
+        );
+        assert_eq!(
+            tokenless_src[1],
+            "https://e-hentai.org/?f_shash=0123abcd&fs_similar=on&fs_covers=on"
+        );
+
+        let tokenless_tag = [tag("source", "e-hentai.org/g/456789")];
+        let from_source_tag = search_urls(
+            EH,
+            &default_opts,
+            &Lookup {
+                title: "Title",
+                tags: &tokenless_tag,
+                cover_hash: Some("0123abcd"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            from_source_tag[0],
+            "https://e-hentai.org/?f_search=gid%3A456789"
+        );
+
+        for ns in ["gid", "eh_gid"] {
+            let gid_tags = [tag(ns, " 654321 ")];
+            let urls = search_urls(
+                EH,
+                &default_opts,
+                &Lookup {
+                    title: "Title",
+                    tags: &gid_tags,
+                    cover_hash: Some("0123abcd"),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                urls[0], "https://e-hentai.org/?f_search=gid%3A654321",
+                "{ns}"
+            );
+        }
+
+        // Plain numeric `source:` tag (could belong to another site) must not trigger E-Hentai gid search.
+        let ambiguous_source = [tag("source", "123456")];
+        let urls = search_urls(
+            EH,
+            &default_opts,
+            &Lookup {
+                title: "Title",
+                tags: &ambiguous_source,
+                cover_hash: Some("0123abcd"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            urls[0],
+            "https://e-hentai.org/?f_shash=0123abcd&fs_similar=on&fs_covers=on"
+        );
+
+        // When both `use_thumbnail` and `search_gid` are enabled, title `[gid]` runs before cover hash.
+        let both = EhOptions {
+            use_thumbnail: true,
+            search_gid: true,
+            ..Default::default()
+        };
+        let urls = search_urls(
+            EH,
+            &both,
+            &Lookup {
+                title: "Title [1234567]",
+                cover_hash: Some("0123abcd"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(urls[0], "https://e-hentai.org/?f_search=gid%3A1234567");
+        assert_eq!(
+            urls[1],
+            "https://e-hentai.org/?f_shash=0123abcd&fs_similar=on&fs_covers=on"
         );
     }
 }
