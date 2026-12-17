@@ -687,6 +687,57 @@ async fn missing_source_filters_visible_archives_before_paging_and_grouping() {
     assert!(e.ids(&format!("{q}&q=pages:3")).await.is_empty());
 }
 
+#[tokio::test]
+async fn search_includes_catalog_files_only_for_the_requested_page() {
+    let e = Env::new().await;
+    // No source files exist on disk. Search order differs from primary key order.
+    e.sql_batch(
+        "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,
+                             date_added,is_new,source_url) VALUES
+           (7,'old.cbz','Old','',123,1,'a',2,10,0,NULL),
+           (9,'album','Photos','',321,1,'b',2,20,0,NULL),
+           (11,'sub/原稿.zip','Edited title','',5000000000,1,'c',2,30,0,NULL),
+           (13,'other.cbz','Other','',45,1,'d',2,40,0,'example.org');
+         INSERT INTO archive_copy(archive_id,path,mtime) VALUES
+           (11,'copy1.cbz',1),(11,'copy2.cbz',1);",
+    );
+    e.refresh().await;
+    let q = "filter=missing_source&sort=date&limit=2";
+    let plain = e.search(q).await;
+    assert_eq!(plain, e.search(&format!("{q}&include_files=false")).await);
+    for item in arr(&plain, "items") {
+        for name in ["path", "file_size", "copy_count"] {
+            assert!(item.get(name).is_none());
+        }
+    }
+
+    let q = format!("{q}&include_files=true");
+    let page = e.search(&q).await;
+    chk!(page; "total" => 3, "next_after" => 9,
+        "items.0.id" => 11, "items.0.title" => "Edited title", "items.0.path" => "sub/原稿.zip",
+        "items.0.file_size" => 5000000000_u64, "items.0.copy_count" => 2,
+        "items.1.id" => 9, "items.1.path" => "album", "items.1.file_size" => 321,
+        "items.1.copy_count" => 0);
+    let last = e.search(&format!("{q}&after=9")).await;
+    chk!(last; "total" => 3, "next_after" => null, "items.0.id" => 7, "items.0.path" => "old.cbz");
+    assert!(e.ids(&format!("{q}&after=7")).await.is_empty());
+
+    // The index still has the old hits while SQLite has a newer catalog.
+    e.sql_batch(
+        "UPDATE archive SET missing=1 WHERE id=11;
+         UPDATE archive SET path='replacement.cbz', image_revision=image_revision+1 WHERE id=9;",
+    );
+    assert_eq!(e.search(&q).await, plain);
+    let all = e.search("include_files=true&sort=date").await;
+    assert_eq!(item_ids(&all), [13, 11, 9, 7]);
+    chk!(all; "items.0.path" => "other.cbz", "items.3.path" => "old.cbz");
+    e.sql_batch("UPDATE archive SET rescan_required=1 WHERE id=7;");
+    assert_eq!(
+        e.search(&format!("{q}&after=9")).await,
+        e.search("filter=missing_source&sort=date&after=9").await
+    );
+}
+
 async fn paginate_titles(e: &Env, uri: &str) -> Vec<String> {
     let (mut out, mut after) = (Vec::new(), None::<i64>);
     loop {

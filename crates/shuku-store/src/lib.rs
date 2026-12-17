@@ -10,9 +10,9 @@ mod store;
 
 pub use models::{
     Archive, ArchiveMetadata, BrokenArchive, Category, CompressionMethod, DeviceToken,
-    DuplicateFile, Library, LibraryArchive, LibraryStats, LibraryTag, LrrArchive, LrrCategory,
-    LrrPending, LrrTankoubon, MetadataCandidate, MissingArchive, Page, Progress, ScanEntry, Series,
-    Tag,
+    DuplicateFile, FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag, LrrArchive,
+    LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate, MissingArchive, Page, Progress,
+    ScanEntry, Series, Tag,
 };
 pub use pool::{PooledReader, ReaderPool};
 pub use reader::Reader;

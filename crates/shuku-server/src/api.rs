@@ -215,6 +215,8 @@ struct SearchParams {
     offset: Option<usize>,
     limit: Option<usize>,
     group: Option<String>,
+    #[serde(default)]
+    include_files: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -255,7 +257,15 @@ struct SearchResponse {
     total: u64,
     next_after: Option<i64>,
     degraded: bool,
-    items: Vec<ListItem>,
+    items: Vec<SearchItem>,
+}
+
+#[derive(Serialize)]
+struct SearchItem {
+    #[serde(flatten)]
+    item: ListItem,
+    #[serde(flatten)]
+    files: Option<shuku_store::FileSummary>,
 }
 
 async fn search(
@@ -281,12 +291,29 @@ async fn search(
         query.limit = limit;
         query.collapse_series = collapse_series;
         let res = snap.index.search(&query).map_err(Error::bad_request)?;
+        let mut files = if p.include_files && !res.ids.is_empty() {
+            Some(app.reader()?.file_summaries(&res.ids)?)
+        } else {
+            None
+        };
+        let items = res
+            .ids
+            .iter()
+            .filter_map(|&id| snap.item(id))
+            .map(|item| {
+                let key = (item.archive.id, item.archive.image_revision);
+                SearchItem {
+                    item: list_item(&snap, &item),
+                    files: files.as_mut().and_then(|map| map.remove(&key)),
+                }
+            })
+            .collect();
         Ok(Json(SearchResponse {
             reading_revision: snap.reading_revision,
             total: res.total,
             next_after: res.next_after,
             degraded,
-            items: list_items(&snap, &res.ids),
+            items,
         }))
     })
     .await

@@ -55,7 +55,7 @@ JSON-RPC 错误码：
 
 每个工具对应 `/api` 下的一个接口：调用工具时服务端在进程内带着调用方的认证凭据请求那个接口，校验、认证和写入规则和网页端一样，接口的 JSON 响应原样放进工具结果的文本里（无响应体的成功响应如 204 写成 `{"status": 204}`），超过 200,000 字节时在 UTF-8 字符边界截断并附提示。接口返回 4xx、5xx 时工具结果的 `isError` 为 `true`，文本是错误 JSON。
 
-部分工具只暴露对应 `/api` 接口的参数子集：`search` 不暴露 `tag` 和 `offset`；`random_archive` 不暴露 `tag`；`batch_edit` 不暴露 `finished` 和 `search.tags`。
+部分工具只暴露对应 `/api` 接口的参数子集：`search` 不暴露 `tag`、`offset` 和 `include_files`；`random_archive` 不暴露 `tag`；`batch_edit` 不暴露 `finished` 和 `search.tags`。
 
 | 工具 | 接口 |
 | --- | --- |
@@ -109,7 +109,7 @@ JSON-RPC 错误码：
 
 ## 搜索
 
-`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=`
+`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&include_files=`
 
 - `q`：LRR 风格的搜索语句，语法见[搜索语句语法](#搜索语句语法)。为空时返回全部。
 - `category`：分类 ID（见下面的分类接口），只返回这个分类里的归档，和 `q` 同时生效。静态分类按成员筛选；动态分类按它的搜索语句筛选，语句 Shuku 还不能解析时这个分类为空。分类不存在时返回 400。
@@ -121,6 +121,7 @@ JSON-RPC 错误码：
 - `offset`：在 `after` 之后再跳过这么多条，书库页按页码翻页用，默认 0。
 - `limit`：默认 50，范围 1 到 200。
 - `group`：`series` 时同一系列在结果里只留序号最小的一名成员，`total` 也按留下的算，书库页据此给每个系列只显示一张卡。搜到系列里的部分成员时留下的是其中序号最小的那一本。省略或为空时每名成员单独列出。其他值返回 400。
+- `include_files`：仅 HTTP 支持，默认 `false`。例如，`GET /api/search?filter=missing_source&sort=date&include_files=true` 会给每个列表项增加三个字段：`path`（主文件相对内容目录的路径）、`file_size`（字节数）和 `copy_count`（登记的附本数，不含主文件）。散图归档的路径是目录名，大小为目录内图片的总字节数。服务端只查本页，在同一个 SQLite 快照中读取这三个字段，不检查磁盘文件。如果记录已被删除、标为缺失、等待重扫，或文件版本与搜索快照不符，该项会省略全部三个字段，列表项本身、`total` 和游标不变。
 
 要按入库时间从新到旧列出缺来源的书，调用 `GET /api/search?filter=missing_source&sort=date&limit=50`，或给 MCP 的 `search` 传 `{"filter":"missing_source","sort":"date","limit":50}`。把上一页的 `next_after` 作为下一页的 `after`，直到 `next_after` 为 null。只查近期时，遇到第一条 `date_added` 早于起始时间（Unix 秒）的记录就可以停止。`total` 仍是所有匹配的本数，不限于这段时间。修改来源后，筛选结果在下次快照刷新时更新。
 
@@ -157,7 +158,7 @@ JSON-RPC 错误码：
 
 `next_after` 为 `null` 表示没有下一页。`degraded` 为 `true` 表示语句里有降级为分段子串匹配的通配符位置，结果可能比预期多，客户端可以提示用户。语句有错误或用到不支持的写法时返回 400。`after` 指向的归档已不存在时返回 400，客户端应从第一页重新开始。
 
-扫描确认缺失的归档不参与搜索、计数、系列分组、最近阅读和推荐。详情仍可按原 ID 访问。搜索结果和列表项来自服务端的内存快照。阅读进度提交后，服务端先增量更新列表项、`read:` 和阅读状态筛选，再确认写入。已经在途的查询仍可能返回旧快照，可用下文的 `reading_revision` 追上新进度。
+扫描确认缺失的归档不参与搜索、计数、系列分组、最近阅读和推荐。详情仍可按原 ID 访问。除可选的文件字段外，搜索结果和列表项来自服务端的内存快照。阅读进度提交后，服务端先增量更新列表项、`read:` 和阅读状态筛选，再确认写入。已经在途的查询仍可能返回旧快照，可用下文的 `reading_revision` 追上新进度。
 
 ## 分类
 
