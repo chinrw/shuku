@@ -606,6 +606,16 @@ fn tags_json(tags: &[shuku_store::Tag]) -> Vec<Value> {
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct StoredCandidate {
+    #[serde(flatten)]
+    pub(super) metadata: Metadata,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) needs_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) match_info: Option<shuku_metadata::ehentai::MatchInfo>,
+}
+
 fn metadata_json(m: &Metadata) -> Value {
     json!({"title": m.title, "summary": m.summary, "tags": tags_json(&m.tags), "source_url": m.source_url})
 }
@@ -693,7 +703,10 @@ mod tests {
             title: Some("新标题".into()),
             ..Default::default()
         };
-        assert!(app.finish_metadata_job(provider, 1, 0, found()).unwrap());
+        assert!(
+            app.finish_metadata_job(provider, 1, 0, found(), false, None)
+                .unwrap()
+        );
         let reader = app.reader().unwrap();
         let title = || reader.archive(1).unwrap().unwrap().metadata.title;
         assert_eq!(title(), "LRR");
@@ -705,12 +718,197 @@ mod tests {
             .next_queued_metadata_entry("ehentai")
             .unwrap()
             .unwrap();
-        assert!(!app.finish_metadata_job(provider, 1, 0, found()).unwrap());
         assert!(
-            app.finish_metadata_job(provider, 1, version, found())
+            !app.finish_metadata_job(provider, 1, 0, found(), false, None)
+                .unwrap()
+        );
+        assert!(
+            app.finish_metadata_job(provider, 1, version, found(), false, None)
                 .unwrap()
         );
         assert_eq!(title(), "新标题");
+    }
+
+    #[tokio::test]
+    async fn review_and_needs_review_keep_candidates_without_auto_apply() {
+        let (_root, app) = test_library().await;
+        let path = app.0.config.data_dir.join("shuku.sqlite");
+        shuku_store::open_connection(path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+                 VALUES(10,'orig.cbz','Orig Title','',1,1,'q1',28,1,1),
+                       (11,'rev.cbz','Rev Title','',1,1,'q2',28,1,1);",
+            )
+            .unwrap();
+        let found = |name: &str| Metadata {
+            title: Some(name.into()),
+            source_url: Some("https://exhentai.org/g/200/bbbbbbbbbb/".into()),
+            ..Default::default()
+        };
+
+        let sample_info = |confidence: shuku_metadata::ehentai::MatchConfidence| {
+            shuku_metadata::ehentai::MatchInfo {
+                confidence,
+                candidate_url: "https://exhentai.org/g/200/bbbbbbbbbb/".into(),
+                candidate_title: Some("[Artist] Midnight Tea".into()),
+                candidate_title_jpn: Some("[Artist] 真夜中の紅茶".into()),
+                candidate_pages: Some(28),
+                reason: (confidence == shuku_metadata::ehentai::MatchConfidence::NeedsReview)
+                    .then(|| "跨语言候选缺少标题字面重合，建议复核".into()),
+                signals: None,
+            }
+        };
+
+        // Even with ehentai.review=false, an inferred `needs_review` match must go to candidate
+        // review instead of silently overwriting the archive, preserving `needs_review` and `match_info`.
+        app.write(|w| Ok(w.request_metadata(10, "ehentai")?))
+            .unwrap();
+        let reader = app.reader().unwrap();
+        let (id, ver) = reader
+            .next_queued_metadata_entry("ehentai")
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, 10);
+        assert!(
+            app.finish_metadata_job(
+                Provider::Ehentai,
+                10,
+                ver,
+                found("Cross Lang"),
+                true,
+                Some(sample_info(
+                    shuku_metadata::ehentai::MatchConfidence::NeedsReview
+                )),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            reader.archive(10).unwrap().unwrap().metadata.title,
+            "Orig Title"
+        );
+        let c10 = reader.metadata_candidate(10, "ehentai").unwrap().unwrap();
+        let c10_json = routes::candidate_json(&reader, &c10).unwrap();
+        assert_eq!(c10_json["needs_review"], true);
+        assert_eq!(c10_json["match_info"]["confidence"], "needs_review");
+        assert_eq!(
+            c10_json["match_info"]["candidate_url"],
+            "https://exhentai.org/g/200/bbbbbbbbbb/"
+        );
+
+        // Preview (`apply: false`) never modifies the archive or stores a candidate, and keeps
+        // `match_info.candidate_url` even when the archive already has a non-EH `source_url`.
+        app.write(|w| {
+            Ok(w.set_source_url(
+                11,
+                Some("https://www.dlsite.com/maniax/work/=/product_id/RJ1.html"),
+            )?)
+        })
+        .unwrap();
+        let preview = app
+            .finalize_run(
+                11,
+                false,
+                found("Preview Only"),
+                true,
+                Some(sample_info(
+                    shuku_metadata::ehentai::MatchConfidence::NeedsReview,
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["title"], "Preview Only");
+        assert_eq!(preview["source_url"], Value::Null);
+        assert_eq!(preview["needs_review"], true);
+        assert_eq!(
+            preview["match_info"]["candidate_url"],
+            "https://exhentai.org/g/200/bbbbbbbbbb/"
+        );
+        assert_eq!(
+            reader.archive(11).unwrap().unwrap().metadata.title,
+            "Rev Title"
+        );
+        assert!(reader.metadata_candidate(11, "ehentai").unwrap().is_none());
+
+        // Direct apply (`apply: true`) with `needs_review: true` refuses silent overwrite with HTTP 422.
+        let err = app
+            .finalize_run(
+                11,
+                true,
+                found("Should Not Apply"),
+                true,
+                Some(sample_info(
+                    shuku_metadata::ehentai::MatchConfidence::NeedsReview,
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Http {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
+        ));
+        assert!(
+            err.to_string()
+                .contains("https://exhentai.org/g/200/bbbbbbbbbb/")
+        );
+        assert_eq!(
+            reader.archive(11).unwrap().unwrap().metadata.title,
+            "Rev Title"
+        );
+        assert!(reader.metadata_candidate(11, "ehentai").unwrap().is_none());
+
+        // Confident preview (`needs_review: false`) omits `needs_review` and still does not write.
+        let confident_preview = app
+            .finalize_run(
+                11,
+                false,
+                found("Confident Preview"),
+                false,
+                Some(sample_info(shuku_metadata::ehentai::MatchConfidence::High)),
+            )
+            .await
+            .unwrap();
+        assert!(confident_preview.get("needs_review").is_none());
+        assert_eq!(confident_preview["match_info"]["confidence"], "high");
+        assert_eq!(
+            reader.archive(11).unwrap().unwrap().metadata.title,
+            "Rev Title"
+        );
+        assert!(reader.metadata_candidate(11, "ehentai").unwrap().is_none());
+
+        // With ehentai.review=true, even a high-confidence match (`needs_review=false`) stays in
+        // candidates and is distinguishable from low-confidence `needs_review=true` entries.
+        app.save_metadata_settings(&json!({"ehentai": {"review": true}}))
+            .unwrap();
+        app.write(|w| Ok(w.request_metadata(11, "ehentai")?))
+            .unwrap();
+        let (id2, ver2) = reader
+            .next_queued_metadata_entry("ehentai")
+            .unwrap()
+            .unwrap();
+        assert_eq!(id2, 11);
+        assert!(
+            app.finish_metadata_job(
+                Provider::Ehentai,
+                11,
+                ver2,
+                found("High Match"),
+                false,
+                Some(sample_info(shuku_metadata::ehentai::MatchConfidence::High)),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            reader.archive(11).unwrap().unwrap().metadata.title,
+            "Rev Title"
+        );
+        let c11 = reader.metadata_candidate(11, "ehentai").unwrap().unwrap();
+        let c11_json = routes::candidate_json(&reader, &c11).unwrap();
+        assert_eq!(c11_json["needs_review"], false);
+        assert_eq!(c11_json["match_info"]["confidence"], "high");
     }
 
     #[tokio::test]

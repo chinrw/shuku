@@ -16,6 +16,48 @@ use tokio::{sync::Notify, time::Instant};
 
 const TRANSLATION_FILE: &str = "db.text.json";
 const TRANSLATION_LIMIT: u64 = 64 * 1024 * 1024;
+/// Minimum spacing between consecutive HTTP calls inside a single multi-step E-Hentai lookup.
+const EH_INTERNAL_PACE: Duration = Duration::from_secs(1);
+
+struct PacedHttp<H> {
+    inner: H,
+    interval: Duration,
+    next: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl<H> PacedHttp<H> {
+    fn new(inner: H, interval: Duration) -> Self {
+        Self {
+            inner,
+            interval,
+            next: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn wait(&self) {
+        let mut guard = self.next.lock().await;
+        if let Some(at) = *guard {
+            tokio::time::sleep_until(at).await;
+        }
+        *guard = Some(Instant::now() + self.interval);
+    }
+}
+
+impl<H: shuku_metadata::http::Http + Sync> shuku_metadata::http::Http for PacedHttp<H> {
+    async fn get(&self, url: &str) -> shuku_metadata::Result<String> {
+        self.wait().await;
+        self.inner.get(url).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> shuku_metadata::Result<String> {
+        self.wait().await;
+        self.inner.post_json(url, body).await
+    }
+}
 
 fn cooldown(provider: Provider, throttled: bool) -> Duration {
     Duration::from_secs(match (provider, throttled) {
@@ -94,6 +136,12 @@ impl Default for MetadataNetwork {
     }
 }
 
+pub(super) struct NetworkFound {
+    pub(super) metadata: Metadata,
+    pub(super) needs_review: bool,
+    pub(super) match_info: Option<ehentai::MatchInfo>,
+}
+
 impl App {
     fn network(&self) -> &MetadataNetwork {
         &self.0.metadata.network
@@ -112,7 +160,7 @@ impl App {
         provider: Provider,
         id: i64,
         url: Option<String>,
-    ) -> Result<Metadata> {
+    ) -> Result<NetworkFound> {
         let limiter = self
             .network()
             .next
@@ -122,7 +170,7 @@ impl App {
         let use_cover = provider == Provider::Ehentai
             && settings.ehentai.online.options.use_thumbnail
             && url.is_none();
-        let (archive, cover_hash, series) = self
+        let (archive, page_count, cover_hash, series) = self
             .blocking(move |app| {
                 let reader = app.reader()?;
                 let (archive, pages) = reader
@@ -130,6 +178,7 @@ impl App {
                     .ok_or_else(Error::not_found)?;
                 let series = reader.archive_series(id)?.map(|s| s.name);
                 drop(reader);
+                let page_count = u32::try_from(pages.len()).ok().filter(|&n| n > 0);
                 let known =
                     ehentai::known_gallery(archive.metadata.source_url.as_deref(), &archive.tags)
                         .is_some();
@@ -140,7 +189,7 @@ impl App {
                         .ok(),
                     _ => None,
                 };
-                Ok((archive, cover_hash, series))
+                Ok((archive, page_count, cover_hash, series))
             })
             .await?;
         let translations = if provider == Provider::Ehentai && settings.translation.enabled {
@@ -161,20 +210,31 @@ impl App {
         };
         let s = self.metadata_settings();
         let result = match provider {
-            Provider::Ehentai => ehentai::lookup(
-                &ehentai::client(&s.ehentai.cookies)?,
-                &s.ehentai.online.options,
-                &ehentai::Lookup {
-                    title: &archive.metadata.title,
-                    tags: &archive.tags,
-                    source_url: source,
-                    gallery_url: url.as_deref(),
-                    cover_hash: cover_hash.as_deref(),
-                },
-                translations.as_deref(),
-            )
-            .await
-            .map(|f| (f.metadata, f.slow_down)),
+            Provider::Ehentai => {
+                let http = PacedHttp::new(ehentai::client(&s.ehentai.cookies)?, EH_INTERNAL_PACE);
+                ehentai::lookup(
+                    &http,
+                    &s.ehentai.online.options,
+                    &ehentai::Lookup {
+                        title: &archive.metadata.title,
+                        tags: &archive.tags,
+                        source_url: source,
+                        gallery_url: url.as_deref(),
+                        cover_hash: cover_hash.as_deref(),
+                        page_count,
+                    },
+                    translations.as_deref(),
+                )
+                .await
+                .map(|f| {
+                    (
+                        f.metadata,
+                        f.slow_down,
+                        f.confidence == ehentai::MatchConfidence::NeedsReview,
+                        Some(f.match_info),
+                    )
+                })
+            }
             Provider::Bangumi => bangumi::lookup(
                 &bangumi::client(&s.bangumi.token)?,
                 &s.bangumi.online.options,
@@ -185,7 +245,7 @@ impl App {
                 },
             )
             .await
-            .map(|m| (m, false)),
+            .map(|m| (m, false, false, None)),
             Provider::Anilist => anilist::lookup(
                 &anilist::client()?,
                 &s.anilist.options,
@@ -196,16 +256,22 @@ impl App {
                 },
             )
             .await
-            .map(|m| (m, false)),
+            .map(|m| (m, false, false, None)),
             _ => return Err(Error::bad_request("本地来源不联网")),
         };
         guard.throttled = match &result {
-            Ok((_, slow)) => *slow,
-            Err(e) => matches!(e, shuku_metadata::Error::Throttled),
+            Ok((_, slow, _, _)) => *slow,
+            Err(shuku_metadata::Error::Throttled) => true,
+            Err(shuku_metadata::Error::Uncertain { slow_down, .. }) => *slow_down,
+            Err(_) => false,
         };
         drop(guard);
-        let (metadata, _) = result?;
-        Ok(proposal(metadata, self.metadata_settings().replace_title))
+        let (metadata, _, needs_review, match_info) = result?;
+        Ok(NetworkFound {
+            metadata: proposal(metadata, self.metadata_settings().replace_title),
+            needs_review,
+            match_info,
+        })
     }
 
     pub(super) fn cover_hash(
