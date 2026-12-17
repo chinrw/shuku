@@ -35,7 +35,7 @@ jobs:
           if grep -Exq 'web/pnpm-lock\.yaml|flake\.lock' "$RUNNER_TEMP/paths"; then echo "web=true" >> "$GITHUB_OUTPUT"; fi
           if grep -q '^app/src-tauri/' "$RUNNER_TEMP/paths"; then echo "client=true" >> "$GITHUB_OUTPUT"; fi
 
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         if: steps.paths.outputs.web == 'true'
         with:
           github_access_token: ${{ github.token }}
