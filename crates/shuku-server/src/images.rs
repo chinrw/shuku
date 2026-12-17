@@ -107,6 +107,67 @@ pub(crate) struct ImageParams {
     w: Option<u32>,
 }
 
+#[derive(Default, Deserialize)]
+pub(crate) struct PageShaParams {
+    v: Option<String>,
+}
+
+/// Read-only SHA-256 of the uncompressed image bytes for 0-based page `n` without returning
+/// image bytes, absolute paths, or mutating any database state.
+pub(crate) async fn page_sha256(
+    State(app): State<App>,
+    ValidPath((id, n)): ValidPath<(i64, usize)>,
+    ValidQuery(p): ValidQuery<PageShaParams>,
+) -> Result<axum::Json<serde_json::Value>> {
+    app.blocking(move |app| {
+        let (archive, pages) = app
+            .reader()?
+            .archive_with_pages(id)?
+            .ok_or_else(Error::not_found)?;
+        let current_version = version(&archive.metadata.quick_hash, archive.image_revision);
+        if let Some(expected) = p.v.as_deref()
+            && expected != current_version.as_ref()
+        {
+            return Err(Error::Http {
+                status: StatusCode::CONFLICT,
+                message: "归档版本已过期，请刷新后重试".into(),
+            });
+        }
+        let page_count = pages.len();
+        let page = pages.into_iter().nth(n).ok_or_else(Error::not_found)?;
+        let (source, mtime) = app.source_file(&archive)?;
+        let path = app.0.config.content_dir.join(source);
+        let is_folder = page.data_offset == 0;
+        let before_stamp = verify_source_readonly(&app, &archive, is_folder, source, &path, mtime)?;
+        if page.width == 0 {
+            return Err(broken_page());
+        }
+        let ap = to_archive_page(&page);
+        let digest = shuku_archive::page_sha256(&path, &ap).map_err(|e| match e {
+            shuku_archive::Error::CorruptEntry { .. } => broken_page(),
+            shuku_archive::Error::Io(io) => file_error(io),
+            other => other.into(),
+        })?;
+        // Re-verify source and file stamp after hashing so concurrent replacement cannot return a stale digest.
+        let after_stamp = verify_source_readonly(&app, &archive, is_folder, source, &path, mtime)?;
+        if before_stamp != after_stamp {
+            return Err(changed_file());
+        }
+        Ok(axum::Json(serde_json::json!({
+            "id": archive.id,
+            "page": n,
+            "page_count": page_count,
+            "version": current_version.as_ref(),
+            "entry_name": page.entry_name,
+            "size": page.size,
+            "width": page.width,
+            "height": page.height,
+            "sha256": shuku_archive::sha256_hex(&digest),
+        })))
+    })
+    .await
+}
+
 pub(crate) async fn page(
     State(app): State<App>,
     ValidPath((id, n)): ValidPath<(i64, usize)>,
@@ -175,6 +236,59 @@ async fn serve(
 }
 
 type VerifiedZip = Option<(Option<fs::File>, i64)>;
+
+pub(crate) fn verify_source_readonly(
+    app: &App,
+    archive: &Archive,
+    is_folder: bool,
+    rel: &str,
+    path: &Path,
+    mtime: i64,
+) -> Result<Option<i64>> {
+    if is_folder {
+        let id = app
+            .0
+            .image_cache
+            .folders
+            .identity(path)
+            .map_err(|e| match e {
+                shuku_archive::Error::Io(io) => file_error(io),
+                other => other.into(),
+            })?;
+        if id.size != archive.metadata.file_size || id.modified != mtime {
+            return Err(changed_file());
+        }
+        return Ok(None);
+    }
+    let meta = fs::metadata(path).map_err(file_error)?;
+    if !meta.is_file()
+        || meta.len() != archive.metadata.file_size
+        || shuku_archive::unix_seconds(meta.modified()?) != mtime
+    {
+        return Err(changed_file());
+    }
+    let stamp = crate::copies::file_stamp(&meta)?;
+    let known_stamp = if rel == archive.metadata.path {
+        archive.copy_stamp
+    } else {
+        archive
+            .copies
+            .iter()
+            .find(|(p, ..)| p == rel)
+            .and_then(|(_, _, st)| *st)
+    };
+    match known_stamp {
+        Some(known) if stamp == known => {}
+        Some(_) => return Err(changed_file()),
+        None => {
+            let mut file = fs::File::open(path).map_err(file_error)?;
+            if shuku_archive::quick_hash_file(&mut file)? != archive.metadata.quick_hash {
+                return Err(changed_file());
+            }
+        }
+    }
+    Ok(Some(stamp))
+}
 
 fn verify_source(
     app: &App,
