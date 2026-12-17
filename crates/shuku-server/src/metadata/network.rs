@@ -130,12 +130,9 @@ impl App {
                     .ok_or_else(Error::not_found)?;
                 let series = reader.archive_series(id)?.map(|s| s.name);
                 drop(reader);
-                let known = archive
-                    .metadata
-                    .source_url
-                    .as_deref()
-                    .and_then(ehentai::gallery_id)
-                    .is_some();
+                let known =
+                    ehentai::known_gallery(archive.metadata.source_url.as_deref(), &archive.tags)
+                        .is_some();
                 let cover_hash = match pages.first() {
                     Some(page) if use_cover && !known => app
                         .cover_hash(&archive, page)
