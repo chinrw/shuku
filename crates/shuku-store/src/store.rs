@@ -278,6 +278,9 @@ impl Writer<'_> {
                 self.exec(sql, params![saved, (pages.len() - 1) as u32])?;
             }
         }
+        if id.is_some() || m.source_url.is_some() {
+            crate::source::sync_archive_sources(self.connection, saved)?;
+        }
         Ok(saved)
     }
 
@@ -305,6 +308,7 @@ impl Writer<'_> {
         if self.exec(sql, params![id, source_url])? == 0 {
             return Err(Error::ArchiveNotFound(id));
         }
+        crate::source::sync_archive_sources(self.connection, id)?;
         Ok(())
     }
 
@@ -316,6 +320,13 @@ impl Writer<'_> {
         for tag in tags {
             let tid = ensure_tag(self.connection, &mut self.tag_cache, &mut self.tag_buf, tag)?;
             stmt.execute([tid, id])?;
+        }
+        drop(stmt);
+        if tags
+            .iter()
+            .any(|t| crate::source::is_source_tag_namespace(&t.namespace))
+        {
+            crate::source::sync_archive_sources(self.connection, id)?;
         }
         Ok(())
     }
@@ -335,7 +346,14 @@ impl Writer<'_> {
                 removed.extend(ids);
             }
         }
-        prune_tags(self.connection, &mut self.tag_cache, &removed)
+        prune_tags(self.connection, &mut self.tag_cache, &removed)?;
+        if tags
+            .iter()
+            .any(|t| crate::source::is_source_tag_namespace(&t.namespace))
+        {
+            crate::source::sync_archive_sources(self.connection, id)?;
+        }
+        Ok(())
     }
 
     /// 把标签 `from` 改名为 `to`，返回用到它的归档数；`to` 已存在时合并。
@@ -346,6 +364,18 @@ impl Writer<'_> {
                 r.get(0)
             })?
             .ok_or(Error::TagNotFound(from_full))?;
+        let sync_sources = crate::source::is_source_tag_namespace(&from.namespace)
+            || crate::source::is_source_tag_namespace(&to.namespace);
+        let affected_archives = if sync_sources {
+            query_vec(
+                self.connection,
+                "SELECT archive_id FROM archive_tag WHERE tag_id = ?1",
+                [from_id],
+                |r| r.get::<_, i64>(0),
+            )?
+        } else {
+            Vec::new()
+        };
         let uses: u64 = self.one(
             "SELECT count(*) FROM archive_tag WHERE tag_id = ?1",
             [from_id],
@@ -373,6 +403,9 @@ impl Writer<'_> {
             }
         }
         self.tag_cache.clear();
+        for archive_id in affected_archives {
+            crate::source::sync_archive_sources(self.connection, archive_id)?;
+        }
         Ok(uses)
     }
 
@@ -746,7 +779,8 @@ impl Writer<'_> {
             "INSERT INTO archive_tag (archive_id, tag_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
             id,
             tags,
-        )
+        )?;
+        crate::source::sync_archive_sources(self.connection, id)
     }
 
     fn replace_entity_tags(

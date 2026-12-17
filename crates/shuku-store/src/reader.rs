@@ -5,10 +5,11 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, Row, params};
 
 use crate::{
-    Archive, ArchiveMetadata, BrokenArchive, Category, DeviceToken, DuplicateFile, Error,
-    FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag, MIGRATIONS, MissingArchive,
-    Page, Progress, Result, ScanEntry, Series, Tag, configure, exec, query_one, query_opt,
-    query_vec,
+    Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
+    BrokenArchive, Category, DeviceToken, DuplicateFile, DuplicateGroup, DuplicatesCursor,
+    DuplicatesPage, Error, FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag,
+    MIGRATIONS, MissingArchive, Page, PreviewTargetState, Progress, Result, ScanEntry, Series, Tag,
+    configure, exec, query_one, query_opt, query_vec,
 };
 
 /// 只读连接。WAL 模式下读不挡写，写也不挡读；[`crate::Store`] 的写连接也包在这里面。
@@ -160,6 +161,98 @@ impl Reader {
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keyset-paginated listing of primary files and copies inside a single WAL snapshot (INV-S4).
+    /// Returns `(data_version, total, items, next_after)` using only library-relative paths.
+    pub fn archive_files_page(
+        &self,
+        after: i64,
+        limit: usize,
+        include_missing: bool,
+    ) -> Result<(i64, u64, Vec<ArchiveFileEntry>, Option<i64>)> {
+        ReadTx::run(&self.connection, |tx| {
+            let total: u64 = if include_missing {
+                query_one(tx, "SELECT count(*) FROM archive", [], |r| r.get(0))?
+            } else {
+                query_one(
+                    tx,
+                    "SELECT count(*) FROM archive WHERE missing = 0",
+                    [],
+                    |r| r.get(0),
+                )?
+            };
+            let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            let sql = if include_missing {
+                "SELECT id, title, path, file_size, mtime, page_count, quick_hash, content_hash,
+                        image_revision, missing, rescan_required
+                 FROM archive WHERE id > ?1 ORDER BY id LIMIT ?2"
+            } else {
+                "SELECT id, title, path, file_size, mtime, page_count, quick_hash, content_hash,
+                        image_revision, missing, rescan_required
+                 FROM archive WHERE missing = 0 AND id > ?1 ORDER BY id LIMIT ?2"
+            };
+            let fetch = limit.saturating_add(1) as i64;
+            let mut items = query_vec(tx, sql, params![after, fetch], |r| {
+                Ok(ArchiveFileEntry {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    path: r.get(2)?,
+                    copies: Vec::new(),
+                    file_size: r.get(3)?,
+                    mtime: r.get(4)?,
+                    page_count: r.get(5)?,
+                    quick_hash: r.get(6)?,
+                    content_hash: r.get(7)?,
+                    image_revision: r.get(8)?,
+                    missing: r.get(9)?,
+                    rescan_required: r.get(10)?,
+                })
+            })?;
+            let more = items.len() > limit;
+            if more {
+                items.truncate(limit);
+            }
+            let next_after = if more {
+                items.last().map(|i| i.id)
+            } else {
+                None
+            };
+            if !items.is_empty() {
+                let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
+                let pos: HashMap<i64, usize> =
+                    ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+                let placeholders = vec!["?"; ids.len()].join(",");
+                let copy_sql = format!(
+                    "SELECT archive_id, path FROM archive_copy
+                     WHERE archive_id IN ({placeholders}) ORDER BY archive_id, path"
+                );
+                let mut stmt = tx.prepare_cached(&copy_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let path: String = r.get(1)?;
+                    if let Some(&idx) = pos.get(&id) {
+                        items[idx].copies.push(path);
+                    }
+                }
+            }
+            Ok((data_version, total, items, next_after))
+        })
+    }
+
+    /// Load both sides of a version-link preview inside one consistent WAL snapshot (INV-S4).
+    pub fn archive_preview_pair(
+        &self,
+        source_id: i64,
+        target_id: i64,
+    ) -> Result<(i64, PreviewTargetState, PreviewTargetState)> {
+        ReadTx::run(&self.connection, |tx| {
+            let src = read_preview_state(tx, source_id)?;
+            let dst = read_preview_state(tx, target_id)?;
+            let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            Ok((data_version, src, dst))
+        })
     }
 
     pub fn pages(&self, id: i64) -> Result<Vec<Page>> {
@@ -476,6 +569,420 @@ impl Reader {
             Ok((total, groups))
         })
     }
+
+    /// Stable keyset-paginated duplicate groups ordered by `(pending DESC, content_hash ASC)`,
+    /// with snapshot invalidation whenever duplicate groups change between pages (INV-S4, INV-S5).
+    /// Uses covering index `archive_by_content` and `archive_copy` first so non-duplicate rows
+    /// never touch the main `archive` table.
+    pub fn duplicates_page(
+        &self,
+        limit: usize,
+        cursor: Option<&DuplicatesCursor>,
+    ) -> Result<DuplicatesPage> {
+        const DUP_HASHES_SQL: &str = "
+            SELECT content_hash FROM archive
+            WHERE content_hash IS NOT NULL
+            GROUP BY content_hash HAVING count(*) > 1
+            UNION
+            SELECT a.content_hash FROM archive_copy c
+            JOIN archive a ON a.id = c.archive_id
+            WHERE a.content_hash IS NOT NULL";
+
+        ReadTx::run(&self.connection, |tx| {
+            let cand_hashes: Vec<String> =
+                query_vec(tx, DUP_HASHES_SQL, [], |r| r.get::<_, String>(0))?;
+            let mut by_hash_meta: HashMap<String, DupHeader> =
+                HashMap::with_capacity(cand_hashes.len());
+            for chunk in cand_hashes.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT content_hash, 0 AS is_copy, id, path, mtime FROM archive
+                     WHERE content_hash IN ({placeholders})
+                     UNION ALL
+                     SELECT a.content_hash, 1 AS is_copy, a.id, c.path, c.mtime
+                     FROM archive a JOIN archive_copy c ON c.archive_id = a.id
+                     WHERE a.content_hash IN ({placeholders})
+                     ORDER BY 1, 2, 4, 3"
+                );
+                let mut stmt = tx.prepare_cached(&sql)?;
+                let params = chunk.iter().chain(chunk.iter());
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(r) = rows.next()? {
+                    let hash: String = r.get(0)?;
+                    let is_copy: bool = r.get::<_, i64>(1)? != 0;
+                    let id: i64 = r.get(2)?;
+                    let path: String = r.get(3)?;
+                    let mtime: i64 = r.get(4)?;
+                    let entry = by_hash_meta
+                        .entry(hash.clone())
+                        .or_insert_with(|| DupHeader {
+                            hash,
+                            pending: false,
+                            primary_count: 0,
+                            rows: Vec::new(),
+                        });
+                    if !is_copy {
+                        entry.primary_count += 1;
+                    }
+                    entry.rows.push((is_copy, id, path, mtime));
+                }
+            }
+            let mut headers: Vec<DupHeader> = by_hash_meta
+                .into_values()
+                .filter(|h| h.rows.len() > 1)
+                .map(|mut h| {
+                    h.pending = h.primary_count > 1;
+                    h
+                })
+                .collect();
+            headers.sort_by(|a, b| b.pending.cmp(&a.pending).then_with(|| a.hash.cmp(&b.hash)));
+            let version = duplicates_snapshot_version(&headers);
+            let total = headers.len() as u64;
+
+            if let Some(cur) = cursor
+                && cur.version != version
+            {
+                return Err(Error::StaleCursor);
+            }
+
+            let start = match cursor {
+                None => 0,
+                Some(cur) => headers.partition_point(|h| {
+                    (h.pending && !cur.pending)
+                        || (h.pending == cur.pending
+                            && h.hash.as_str() <= cur.content_hash.as_str())
+                }),
+            };
+
+            let end = start.saturating_add(limit).min(headers.len());
+            let more = end < headers.len();
+            let slice = &headers[start..end];
+            if slice.is_empty() {
+                return Ok(DuplicatesPage {
+                    total,
+                    version,
+                    groups: Vec::new(),
+                    next_cursor: None,
+                    more: false,
+                });
+            }
+
+            let hashes: Vec<&str> = slice.iter().map(|h| h.hash.as_str()).collect();
+            let placeholders = vec!["?"; hashes.len()].join(",");
+            let detail_sql = format!(
+                "SELECT content_hash, id, path, title, file_size FROM archive
+                 WHERE content_hash IN ({placeholders})
+                 UNION ALL
+                 SELECT a.content_hash, a.id, c.path, a.title, a.file_size
+                 FROM archive a JOIN archive_copy c ON c.archive_id = a.id
+                 WHERE a.content_hash IN ({placeholders})
+                 ORDER BY 1, 3, 2"
+            );
+            let mut by_hash: HashMap<String, Vec<DuplicateFile>> =
+                HashMap::with_capacity(slice.len());
+            {
+                let mut stmt = tx.prepare_cached(&detail_sql)?;
+                let params = hashes.iter().chain(hashes.iter());
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(r) = rows.next()? {
+                    let hash: String = r.get(0)?;
+                    let file = DuplicateFile {
+                        content_hash: hash.clone(),
+                        id: r.get(1)?,
+                        path: r.get(2)?,
+                        title: r.get(3)?,
+                        file_size: r.get(4)?,
+                    };
+                    by_hash.entry(hash).or_default().push(file);
+                }
+            }
+
+            let mut groups = Vec::with_capacity(slice.len());
+            for h in slice {
+                if let Some(files) = by_hash.remove(h.hash.as_str()) {
+                    groups.push(DuplicateGroup {
+                        content_hash: h.hash.clone(),
+                        pending: h.pending,
+                        files,
+                    });
+                }
+            }
+            let next_cursor = if more {
+                slice.last().map(|h| {
+                    DuplicatesCursor {
+                        version: version.clone(),
+                        pending: h.pending,
+                        content_hash: h.hash.clone(),
+                    }
+                    .encode()
+                })
+            } else {
+                None
+            };
+            Ok(DuplicatesPage {
+                total,
+                version,
+                groups,
+                next_cursor,
+                more,
+            })
+        })
+    }
+
+    /// Bounded, indexed candidate buckets for near-version detection (no all-pairs library scan).
+    /// Returns `(data_version, total_buckets, buckets, next_offset)` where each bucket carries its
+    /// indexed grouping key (`content_hash`, `page_fingerprint`, `source:eh_gid`, or `source:url`)
+    /// and up to `max_members` archives loaded inside one WAL snapshot (INV-S4).
+    pub fn near_version_buckets(
+        &self,
+        archive_id: Option<i64>,
+        offset: usize,
+        limit: usize,
+        max_members: usize,
+    ) -> Result<(i64, u64, Vec<NearVersionBucket>)> {
+        ReadTx::run(&self.connection, |tx| {
+            let mut raw_keys: Vec<(String, String, Vec<i64>)> = Vec::new();
+            if let Some(target_id) = archive_id {
+                let Some((ch, pf)) = query_opt(
+                    tx,
+                    "SELECT content_hash, page_fingerprint FROM archive WHERE id = ?1",
+                    [target_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<Vec<u8>>>(1)?,
+                        ))
+                    },
+                )?
+                else {
+                    return Err(Error::ArchiveNotFound(target_id));
+                };
+                if let Some(hash) = ch {
+                    let mut ids = query_vec(
+                        tx,
+                        "SELECT id FROM archive WHERE content_hash = ?1
+                         ORDER BY (id != ?2), id LIMIT ?3",
+                        params![hash, target_id, max_members as i64],
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    ids.sort_unstable();
+                    if ids.len() > 1 {
+                        raw_keys.push(("content_hash".into(), hash, ids));
+                    }
+                }
+                if let Some(fp) = pf {
+                    let distinct_ch: i64 = query_one(
+                        tx,
+                        "SELECT count(DISTINCT coalesce(content_hash, '')) FROM archive
+                         WHERE (missing = 0 OR id = ?2) AND page_fingerprint = ?1",
+                        params![fp, target_id],
+                        |r| r.get(0),
+                    )?;
+                    if distinct_ch > 1 {
+                        let mut ids = query_vec(
+                            tx,
+                            "SELECT id FROM archive
+                             WHERE (missing = 0 OR id = ?2) AND page_fingerprint = ?1
+                             ORDER BY (id != ?2), id LIMIT ?3",
+                            params![fp, target_id, max_members as i64],
+                            |r| r.get::<_, i64>(0),
+                        )?;
+                        ids.sort_unstable();
+                        if ids.len() > 1 {
+                            let key = bytes_hex(&fp);
+                            raw_keys.push(("page_fingerprint".into(), key, ids));
+                        }
+                    }
+                }
+                let src_keys = query_vec(
+                    tx,
+                    "SELECT DISTINCT kind, key FROM archive_source_index WHERE archive_id = ?1 ORDER BY kind, key",
+                    [target_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?;
+                for (kind, key) in src_keys {
+                    let mut ids = query_vec(
+                        tx,
+                        "SELECT DISTINCT archive_id FROM archive_source_index
+                         WHERE kind = ?1 AND key = ?2
+                         ORDER BY (archive_id != ?3), archive_id LIMIT ?4",
+                        params![kind, key, target_id, max_members as i64],
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    ids.sort_unstable();
+                    if ids.len() > 1 {
+                        raw_keys.push((format!("source:{kind}"), key, ids));
+                    }
+                }
+            } else {
+                // Covering-index GROUP BY queries only (uses archive_by_content, archive_by_pages,
+                // and archive_source_index PK without touching main archive rows for unique books).
+                let ch_keys = query_vec(
+                    tx,
+                    "SELECT content_hash FROM archive WHERE content_hash IS NOT NULL
+                     GROUP BY content_hash HAVING count(*) > 1 ORDER BY content_hash",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?;
+                for hash in ch_keys {
+                    raw_keys.push(("content_hash".into(), hash, Vec::new()));
+                }
+                let pf_candidates = query_vec(
+                    tx,
+                    "SELECT page_fingerprint FROM archive
+                     WHERE missing = 0 AND page_fingerprint IS NOT NULL
+                     GROUP BY page_fingerprint HAVING count(*) > 1
+                     ORDER BY page_fingerprint",
+                    [],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )?;
+                for fp in pf_candidates {
+                    let distinct_ch: i64 = query_one(
+                        tx,
+                        "SELECT count(DISTINCT coalesce(content_hash, '')) FROM archive
+                         WHERE missing = 0 AND page_fingerprint = ?1",
+                        [&fp],
+                        |r| r.get(0),
+                    )?;
+                    if distinct_ch > 1 {
+                        raw_keys.push(("page_fingerprint".into(), bytes_hex(&fp), Vec::new()));
+                    }
+                }
+                let src_keys = query_vec(
+                    tx,
+                    "SELECT kind, key FROM archive_source_index
+                     GROUP BY kind, key HAVING count(DISTINCT archive_id) > 1
+                     ORDER BY kind, key",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?;
+                for (kind, key) in src_keys {
+                    raw_keys.push((format!("source:{kind}"), key, Vec::new()));
+                }
+            }
+            let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+
+            let total = raw_keys.len() as u64;
+            let page_slice: Vec<_> = raw_keys.into_iter().skip(offset).take(limit).collect();
+            let mut buckets = Vec::with_capacity(page_slice.len());
+            for (signal, key, mut ids) in page_slice {
+                if ids.is_empty() {
+                    ids = match signal.as_str() {
+                        "content_hash" => query_vec(
+                            tx,
+                            "SELECT id FROM archive WHERE content_hash = ?1 ORDER BY id LIMIT ?2",
+                            params![key, max_members as i64],
+                            |r| r.get::<_, i64>(0),
+                        )?,
+                        "page_fingerprint" => {
+                            let bytes = hex_bytes(&key).unwrap_or_default();
+                            query_vec(
+                                tx,
+                                "SELECT id FROM archive WHERE missing = 0 AND page_fingerprint = ?1 ORDER BY id LIMIT ?2",
+                                params![bytes, max_members as i64],
+                                |r| r.get::<_, i64>(0),
+                            )?
+                        }
+                        other => {
+                            let kind = other.strip_prefix("source:").unwrap_or(other);
+                            query_vec(
+                                tx,
+                                "SELECT DISTINCT archive_id FROM archive_source_index
+                                 WHERE kind = ?1 AND key = ?2 ORDER BY archive_id LIMIT ?3",
+                                params![kind, key, max_members as i64],
+                                |r| r.get::<_, i64>(0),
+                            )?
+                        }
+                    };
+                }
+                let mut members = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(archive) = read_archive(tx, id)? {
+                        let page_fp: Option<Vec<u8>> = query_opt(
+                            tx,
+                            "SELECT page_fingerprint FROM archive WHERE id = ?1",
+                            [id],
+                            |r| r.get(0),
+                        )?
+                        .flatten();
+                        members.push((archive, page_fp));
+                    }
+                }
+                if members.len() > 1 {
+                    buckets.push(NearVersionBucket {
+                        signal,
+                        key,
+                        members,
+                    });
+                }
+            }
+            Ok((data_version, total, buckets))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NearVersionBucket {
+    pub signal: String,
+    pub key: String,
+    pub members: Vec<(Archive, Option<Vec<u8>>)>,
+}
+
+struct DupHeader {
+    hash: String,
+    pending: bool,
+    primary_count: usize,
+    /// Sorted `(is_copy, archive_id, path, mtime)` entries for overflow-free snapshot digesting.
+    rows: Vec<(bool, i64, String, i64)>,
+}
+
+fn bytes_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+fn duplicates_snapshot_version(headers: &[DupHeader]) -> String {
+    // Two independent 64-bit FNV-1a lanes over every duplicate group header and sorted file entry.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mix = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h1 ^= u64::from(b);
+            *h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            *h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            *h2 = h2.rotate_left(13);
+        }
+    };
+    mix(&mut h1, &mut h2, &(headers.len() as u64).to_le_bytes());
+    for h in headers {
+        mix(&mut h1, &mut h2, &(h.hash.len() as u64).to_le_bytes());
+        mix(&mut h1, &mut h2, h.hash.as_bytes());
+        mix(&mut h1, &mut h2, &[u8::from(h.pending)]);
+        mix(&mut h1, &mut h2, &(h.rows.len() as u64).to_le_bytes());
+        for (is_copy, id, path, mtime) in &h.rows {
+            mix(&mut h1, &mut h2, &[u8::from(*is_copy)]);
+            mix(&mut h1, &mut h2, &id.to_le_bytes());
+            mix(&mut h1, &mut h2, &(path.len() as u64).to_le_bytes());
+            mix(&mut h1, &mut h2, path.as_bytes());
+            mix(&mut h1, &mut h2, &mtime.to_le_bytes());
+        }
+    }
+    format!("{h1:016x}{h2:016x}")
 }
 
 fn build_tag_positions(tag_ids: &[i64], max_id: i64) -> TagPositions {
@@ -636,6 +1143,65 @@ pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>
 pub(crate) fn find_by_path(conn: &Connection, path: &str) -> Result<Option<i64>> {
     let sql = "SELECT id FROM archive WHERE path = ?1 UNION ALL SELECT archive_id FROM archive_copy WHERE path = ?1";
     query_opt(conn, sql, [path], |r| r.get(0))
+}
+
+fn read_preview_state(tx: &Connection, id: i64) -> Result<PreviewTargetState> {
+    let Some(archive) = read_archive(tx, id)? else {
+        let redirected: Option<i64> = query_opt(
+            tx,
+            "SELECT archive_id FROM archive_redirect WHERE old_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        return Ok(match redirected {
+            Some(target) => PreviewTargetState::Redirected(target),
+            None => PreviewTargetState::NotFound,
+        });
+    };
+    let pages = read_pages(tx, id)?;
+    let categories = query_vec(
+        tx,
+        "SELECT c.id, c.name FROM category_archive ca JOIN category c ON c.id = ca.category_id
+         WHERE ca.archive_id = ?1 ORDER BY c.id",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let tankoubons = query_vec(
+        tx,
+        "SELECT t.id, t.name, ta.position
+         FROM tankoubon_archive ta JOIN tankoubon t ON t.id = ta.tankoubon_id
+         WHERE ta.archive_id = ?1 ORDER BY t.id",
+        [id],
+        |r| {
+            Ok(ArchiveTankoubonRef {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                position: r.get(2)?,
+            })
+        },
+    )?;
+    let (series, rescan_required) = query_one(
+        tx,
+        "SELECT a.series_id, s.name, a.volume, a.rescan_required
+         FROM archive a LEFT JOIN series s ON s.id = a.series_id
+         WHERE a.id = ?1",
+        [id],
+        |r| {
+            let sid: Option<i64> = r.get(0)?;
+            let name: Option<String> = r.get(1)?;
+            let vol: Option<f64> = r.get(2)?;
+            let rescan: bool = r.get(3)?;
+            Ok((sid.zip(name).map(|(id, n)| (id, n, vol)), rescan))
+        },
+    )?;
+    Ok(PreviewTargetState::Found(Box::new(ArchivePreviewRecord {
+        archive,
+        pages,
+        categories,
+        tankoubons,
+        series,
+        rescan_required,
+    })))
 }
 
 pub(crate) fn read_categories(conn: &Connection) -> Result<Vec<Category>> {

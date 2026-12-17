@@ -6,16 +6,23 @@ mod models;
 mod page_fingerprint;
 mod pool;
 mod reader;
+pub mod source;
 mod store;
 
 pub use models::{
-    Archive, ArchiveMetadata, BrokenArchive, Category, CompressionMethod, DeviceToken,
-    DuplicateFile, FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag, LrrArchive,
-    LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate, MissingArchive, Page, Progress,
-    ScanEntry, Series, Tag,
+    Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
+    BrokenArchive, Category, CompressionMethod, DeviceToken, DuplicateFile, DuplicateGroup,
+    DuplicatesCursor, DuplicatesPage, FileSummary, Library, LibraryArchive, LibraryStats,
+    LibraryTag, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate,
+    MissingArchive, Page, PreviewTargetState, Progress, ScanEntry, Series, Tag,
 };
 pub use pool::{PooledReader, ReaderPool};
-pub use reader::Reader;
+pub use reader::{NearVersionBucket, Reader};
+pub use source::{
+    LookupArchive, NormalizedUrl, PathMatchKind, SourceEvidence, SourceKind, SourceLookupResult,
+    SourceOrigin, detect_source_conflicts, extract_archive_sources, normalize_source_url,
+    parse_positive_gid, sanitize_source_url,
+};
 pub use store::{Store, Writer};
 
 use std::{
@@ -62,6 +69,10 @@ const MIGRATIONS: &[Migration] = &[
         include_str!("migrations/018_library.sql"),
         Some(upgrade_metadata_queue),
     ),
+    (
+        include_str!("migrations/019_source_lookup.sql"),
+        Some(source::rebuild_source_index),
+    ),
 ];
 
 fn upgrade_metadata_queue(connection: &Connection) -> Result<()> {
@@ -101,6 +112,8 @@ pub enum Error {
     CategoryKindChange(i64),
     #[error("标签 {0} 不存在")]
     TagNotFound(String),
+    #[error("分页快照已变化，请不带 cursor 从头重新分页")]
+    StaleCursor,
     #[error("SQLite 已经回滚了整个事务")]
     TransactionAborted,
     #[error("页面清单编码错误：{0}")]

@@ -2,7 +2,7 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const CURRENT_VERSION: i64 = 18;
+const CURRENT_VERSION: i64 = 19;
 const MIGRATIONS: [&str; 17] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
@@ -93,6 +93,7 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
         "archive",
         "archive_copy",
         "archive_redirect",
+        "archive_source_index",
         "archive_tag",
         "category",
         "category_archive",
@@ -358,6 +359,14 @@ fn migrations_pack_pages_keep_categories_and_upgrade_queue() {
         (
             "SELECT 1 FROM tankoubon_tag WHERE tag_id=1",
             "tankoubon_tag_by_tag",
+        ),
+        (
+            "SELECT key, archive_id, origin FROM archive_source_index WHERE kind='eh_gid' AND key IN ('123','456')",
+            "archive_source_index",
+        ),
+        (
+            "SELECT archive_id, kind, key, origin FROM archive_source_index WHERE archive_id IN (1, 2)",
+            "archive_source_index_by_archive",
         ),
     ];
     for (sql, index) in cases {
