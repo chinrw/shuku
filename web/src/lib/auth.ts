@@ -88,7 +88,7 @@ export async function redirectToLogin(): Promise<void> {
 	await forgetOfflineData();
 	if (typeof location === 'undefined' || location.pathname === '/login') return;
 	const next = location.pathname + location.search;
-	location.assign(`/login?${new URLSearchParams({ next })}`);
+	location.replace(`/login?${new URLSearchParams({ next })}`);
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {

@@ -1,10 +1,6 @@
-<script module lang="ts">
-	// 书库在历史记录里是否就在这一页之前。从书库点进来时为真；从阅读器按返回回到这里时保持不变。
-	let libraryBehind = false;
-</script>
-
 <script lang="ts">
 	import { offlineBookHref } from '#lib/nativeApp.ts';
+	import { navigateBack } from '#lib/navHistory.ts';
 	import { afterNavigate, goto, refreshAll } from '$app/navigation';
 	import { onDestroy } from 'svelte';
 	import { ApiError, deleteArchive, downloadUrl } from '#lib/api.ts';
@@ -55,7 +51,7 @@
 		try {
 			await deleteArchive(target);
 			// 删除返回前已经去了别的页面时，不把人拽回书库。
-			if (mounted && book.id === target) await goto('/', { replaceState: true, refreshAll: true });
+			if (mounted && book.id === target) await goto('/', { replace: true, refreshAll: true });
 		} catch (cause) {
 			if (book.id === target) deleteError = cause instanceof ApiError ? cause.message : '网络错误';
 		} finally {
@@ -67,24 +63,15 @@
 	async function deleted(target: number) {
 		if (!mounted || book.id !== target) return;
 		if (book.files && book.files.length > 1) await refreshAll();
-		else await goto('/', { replaceState: true, refreshAll: true });
+		else await goto('/', { replace: true, refreshAll: true });
 	}
 
-	afterNavigate(({ from, to, type }) => {
+	afterNavigate(({ from, to }) => {
 		// 换了书就结束这次编辑；不清掉的话，回到原书时编辑框会带着旧的保存回调重新出现。
 		if (from?.params?.id !== to?.params?.id) editing = null;
 		// 书库的详情抽屉和阅读器的详情面板用 `?edit` 直接打开编辑。
 		if (to?.url.searchParams.has('edit')) editing = { id: book.id };
-		if (from?.route.id === '/') libraryBehind = true;
-		else if (!(from?.route.id === '/a/[id]/read' && type === 'popstate')) libraryBehind = false;
 	});
-
-	// 用浏览器返回回到书库，书库的快照和滚动位置才会恢复。
-	function back(event: MouseEvent) {
-		if (!libraryBehind) return;
-		event.preventDefault();
-		history.back();
-	}
 
 	function formatSize(bytes: number) {
 		if (bytes >= 1 << 30) return `${(bytes / (1 << 30)).toFixed(1)} GiB`;
@@ -98,7 +85,7 @@
 </svelte:head>
 
 <nav class="back-nav">
-	<a class="icon-button" href="/" onclick={back} aria-label="返回书库"><Icon name="back" /></a>
+	<a class="icon-button" href="/" onclick={(event) => navigateBack(event, '/')} aria-label="返回"><Icon name="back" /></a>
 </nav>
 
 <main>

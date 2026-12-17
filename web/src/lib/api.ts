@@ -39,7 +39,7 @@ export interface ArchiveItem {
 	categories: number[];
 	/** 所属系列，只有一本的系列不算。 */
 	series: SeriesRef | null;
-	/** 按系列合并的最近阅读中，需要切到下一本续读时的目标归档。 */
+	/** 按系列合并的搜索与最近阅读中，续读目标归档与代表项不同时给出。 */
 	resume?: ResumeTarget;
 }
 
