@@ -7,6 +7,7 @@ pub mod bangumi;
 pub mod comic18;
 pub mod comicinfo;
 pub mod ehentai;
+mod ehentai_match;
 pub mod filename;
 pub mod http;
 pub mod series;
@@ -86,6 +87,12 @@ pub enum Error {
     Throttled,
     #[error("没有找到匹配的结果")]
     NotFound,
+    #[error("{reason}")]
+    Uncertain {
+        reason: String,
+        /// E-Hentai returned a soft throttle notice alongside the final candidate set.
+        slow_down: bool,
+    },
     #[error("地址无效：{0}")]
     GalleryUrl(String),
 }

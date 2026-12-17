@@ -4,6 +4,7 @@
 
 use crate::{
     Error, Metadata, Result,
+    ehentai_match::{CandidateInfo, Selection, search_title_query, select_best},
     http::{Client, Http},
     json_arr, json_str, parse_host_url, parse_tag, push_tag, resolve_id,
     translate::Translations,
@@ -14,12 +15,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use shuku_store::Tag;
-use std::sync::OnceLock;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
+
+pub use crate::ehentai_match::{MatchConfidence, MatchInfo, MatchSignals};
 
 const API_URL: &str = "https://api.e-hentai.org/api.php";
 const EH: &str = "e-hentai.org";
 const EX: &str = "exhentai.org";
 const HOSTS: &[&str] = &[EH, EX, "g.e-hentai.org", "www.e-hentai.org"];
+/// Maximum number of deduplicated search candidates fetched via batched `gdata` (E-Hentai API cap is 25).
+const MAX_CANDIDATES: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -55,7 +63,7 @@ impl Default for EhOptions {
 }
 
 /// E-Hentai 的登录 cookie，和 LRR 的 E-Hentai 登录插件的四个参数一样。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cookies {
     pub ipb_member_id: String,
@@ -64,6 +72,24 @@ pub struct Cookies {
     pub star: String,
     /// 可选，有它在欧美以外的 IP 上也能访问 ExHentai。
     pub igneous: String,
+}
+
+impl std::fmt::Debug for Cookies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mask = |s: &str| {
+            if s.trim().is_empty() {
+                "<unset>"
+            } else {
+                "<redacted>"
+            }
+        };
+        f.debug_struct("Cookies")
+            .field("ipb_member_id", &mask(&self.ipb_member_id))
+            .field("ipb_pass_hash", &mask(&self.ipb_pass_hash))
+            .field("star", &mask(&self.star))
+            .field("igneous", &mask(&self.igneous))
+            .finish()
+    }
 }
 
 impl Cookies {
@@ -103,6 +129,7 @@ pub struct Lookup<'a> {
     pub source_url: Option<&'a str>,
     pub gallery_url: Option<&'a str>,
     pub cover_hash: Option<&'a str>,
+    pub page_count: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -110,6 +137,10 @@ pub struct Found {
     pub metadata: Metadata,
     /// E-Hentai 提示请求太频繁了，下一次之前应该多等一会儿。
     pub slow_down: bool,
+    /// Confidence tier: `Direct` for reliable URL/source/gid, `High` or `NeedsReview` for inferred search.
+    pub confidence: MatchConfidence,
+    /// Structured candidate details and matching evidence for preview and agent/human review.
+    pub match_info: MatchInfo,
 }
 
 /// 文件内容的 SHA-1。E-Hentai 的以图搜图比对的就是原图文件的 SHA-1。
@@ -129,44 +160,283 @@ pub async fn lookup(
 ) -> Result<Found> {
     let domain = if options.exhentai { EX } else { EH };
     let mut slow_down = false;
-    let known = resolve_id(lookup.gallery_url, lookup.source_url, parse_gallery_url)?;
-    let (site, gallery, has_source) = match known {
-        Some((site, id, token)) => (site, (id, token), lookup.gallery_url.is_none()),
-        None => match tag_gallery_url(lookup.tags) {
-            Some((site, id, token)) => (site, (id, token), false),
-            None => {
-                let mut found = None;
-                for url in search_urls(domain, options, lookup) {
-                    let page = parse_search(&http.get(&url).await?)?;
-                    slow_down |= page.slow_down;
-                    if let Some(g) = page.gallery {
-                        found = Some(g);
-                        break;
-                    }
-                    if page.slow_down {
-                        return Err(Error::Throttled);
-                    }
-                }
-                (domain, found.ok_or(Error::NotFound)?, false)
+
+    // 1. Reliable direct paths: explicit gallery URL, existing E-Hentai `source_url`, or `source:` tag.
+    if let Some((site, id, token)) =
+        resolve_id(lookup.gallery_url, lookup.source_url, parse_gallery_url)?
+    {
+        let has_source = lookup.gallery_url.is_none();
+        return fetch_direct(
+            http,
+            site,
+            (id, token),
+            has_source,
+            false,
+            options,
+            translations,
+        )
+        .await;
+    }
+    if let Some((site, id, token)) = tag_gallery_url(lookup.tags) {
+        return fetch_direct(http, site, (id, token), false, false, options, translations).await;
+    }
+
+    // 2. Reliable gallery ID lookup (`source_url`/`source:` tokenless URL, `gid:`/`eh_gid:` tag, or `search_gid`).
+    if let Some(gid_str) = lookup_gid(lookup, options.search_gid)
+        && let Ok(wanted_gid) = gid_str.parse::<u64>()
+    {
+        let url = gid_search_url(domain, &gid_str);
+        let page = parse_search_candidates(&http.get(&url).await?, MAX_CANDIDATES)?;
+        slow_down |= page.slow_down;
+        if let Some((id, token)) = page.galleries.into_iter().find(|(id, _)| *id == wanted_gid) {
+            return fetch_direct(
+                http,
+                domain,
+                (id, token),
+                false,
+                slow_down,
+                options,
+                translations,
+            )
+            .await;
+        }
+        if page.slow_down {
+            return Err(Error::Throttled);
+        }
+    }
+
+    // 3. Inferred multi-candidate search (no reliable source/URL/gid).
+    let mut pool: Vec<(CandidateInfo, Metadata)> = Vec::new();
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    let mut attempted: HashSet<u64> = HashSet::new();
+
+    if options.use_thumbnail
+        && let Some(hash) = lookup.cover_hash
+    {
+        let url = cover_search_url(domain, hash);
+        let page = parse_search_candidates(&http.get(&url).await?, MAX_CANDIDATES)?;
+        slow_down |= page.slow_down;
+        if !page.galleries.is_empty() {
+            for (gid, _) in &page.galleries {
+                attempted.insert(*gid);
             }
-        },
-    };
+            let fetched = fetch_batch_gdata(
+                http,
+                domain,
+                &page.galleries,
+                true,
+                false,
+                options,
+                translations.is_some(),
+            )
+            .await?;
+            for entry in fetched {
+                insert_pool_entry(&mut pool, &mut seen, entry);
+            }
+            let infos: Vec<_> = pool.iter().map(|(info, _)| info.clone()).collect();
+            match select_best(lookup.title, lookup.tags, lookup.page_count, &infos) {
+                Selection::Picked {
+                    index,
+                    confidence: MatchConfidence::High,
+                    signals,
+                    reason,
+                    allow_cover_short_circuit: true,
+                } => {
+                    return Ok(finalize_candidate(
+                        pool.swap_remove(index),
+                        slow_down,
+                        MatchConfidence::High,
+                        signals,
+                        reason,
+                        translations,
+                    ));
+                }
+                Selection::Picked {
+                    index,
+                    confidence,
+                    signals,
+                    reason,
+                    ..
+                } if slow_down => {
+                    return Ok(finalize_candidate(
+                        pool.swap_remove(index),
+                        slow_down,
+                        confidence,
+                        signals,
+                        reason,
+                        translations,
+                    ));
+                }
+                Selection::Uncertain(_) if slow_down => return Err(Error::Throttled),
+                _ => {}
+            }
+        } else if page.slow_down {
+            return Err(Error::Throttled);
+        }
+    }
+
+    if !slow_down {
+        let url = title_search_url(domain, options, lookup);
+        let page = parse_search_candidates(&http.get(&url).await?, MAX_CANDIDATES)?;
+        slow_down |= page.slow_down;
+        let mut new_batch = Vec::new();
+        for (gid, tok) in page.galleries {
+            if let Some(&idx) = seen.get(&gid) {
+                pool[idx].0.from_title = true;
+            } else if attempted.insert(gid) {
+                new_batch.push((gid, tok));
+                if new_batch.len() >= MAX_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        if !new_batch.is_empty() {
+            let fetched = fetch_batch_gdata(
+                http,
+                domain,
+                &new_batch,
+                false,
+                true,
+                options,
+                translations.is_some(),
+            )
+            .await?;
+            for entry in fetched {
+                insert_pool_entry(&mut pool, &mut seen, entry);
+            }
+        } else if pool.is_empty() && page.slow_down {
+            return Err(Error::Throttled);
+        }
+    }
+
+    if pool.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let infos: Vec<_> = pool.iter().map(|(info, _)| info.clone()).collect();
+    match select_best(lookup.title, lookup.tags, lookup.page_count, &infos) {
+        Selection::Picked {
+            index,
+            confidence,
+            signals,
+            reason,
+            ..
+        } => Ok(finalize_candidate(
+            pool.swap_remove(index),
+            slow_down,
+            confidence,
+            signals,
+            reason,
+            translations,
+        )),
+        Selection::Uncertain(reason) => Err(Error::Uncertain { reason, slow_down }),
+    }
+}
+
+fn insert_pool_entry(
+    pool: &mut Vec<(CandidateInfo, Metadata)>,
+    seen: &mut HashMap<u64, usize>,
+    entry: (CandidateInfo, Metadata),
+) {
+    if let Some(&idx) = seen.get(&entry.0.gid) {
+        pool[idx].0.from_cover |= entry.0.from_cover;
+        pool[idx].0.from_title |= entry.0.from_title;
+    } else {
+        let idx = pool.len();
+        seen.insert(entry.0.gid, idx);
+        pool.push(entry);
+    }
+}
+
+async fn fetch_direct(
+    http: &impl Http,
+    site: &'static str,
+    gallery: (u64, String),
+    has_source: bool,
+    slow_down: bool,
+    options: &EhOptions,
+    translations: Option<&Translations>,
+) -> Result<Found> {
     let req = json!({"method": "gdata", "gidlist": [[gallery.0, gallery.1]], "namespace": 1});
-    let mut metadata = gallery_metadata(
-        &http.post_json(API_URL, &req).await?,
-        options,
-        translations.is_some(),
-    )?;
+    let raw = http.post_json(API_URL, &req).await?;
+    let value = parse_gdata_json(&raw)?;
+    let entry = json_arr(&value, "gmetadata")
+        .first()
+        .filter(|e| e.is_object())
+        .ok_or_else(|| Error::Api("回复里没有画廊".into()))?;
+    check_api_error(entry)?;
+    let mut metadata = entry_metadata(entry, options, translations.is_some());
+    let candidate_title = entry_title(entry, "title");
+    let candidate_title_jpn = entry_title(entry, "title_jpn");
+    let candidate_pages = json_u64_or_str(entry, "filecount")
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
     if let Some(tr) = translations {
         metadata.tags = metadata.tags.iter().map(|t| tr.translate(t)).collect();
     }
+    let candidate_url = format!("https://{site}/g/{}/{}/", gallery.0, gallery.1);
     if !has_source {
-        metadata.source_url = Some(format!("https://{site}/g/{}/{}/", gallery.0, gallery.1));
+        metadata.source_url = Some(candidate_url.clone());
     }
     Ok(Found {
         metadata,
         slow_down,
+        confidence: MatchConfidence::Direct,
+        match_info: MatchInfo {
+            confidence: MatchConfidence::Direct,
+            candidate_url,
+            candidate_title,
+            candidate_title_jpn,
+            candidate_pages,
+            reason: None,
+            signals: None,
+        },
     })
+}
+
+fn finalize_candidate(
+    (info, mut metadata): (CandidateInfo, Metadata),
+    slow_down: bool,
+    confidence: MatchConfidence,
+    signals: MatchSignals,
+    reason: Option<String>,
+    translations: Option<&Translations>,
+) -> Found {
+    if let Some(tr) = translations {
+        metadata.tags = metadata.tags.iter().map(|t| tr.translate(t)).collect();
+    }
+    let candidate_url = format!("https://{}/g/{}/{}/", info.site, info.gid, info.token);
+    metadata.source_url = Some(candidate_url.clone());
+    Found {
+        metadata,
+        slow_down,
+        confidence,
+        match_info: MatchInfo {
+            confidence,
+            candidate_url,
+            candidate_title: info.title,
+            candidate_title_jpn: info.title_jpn,
+            candidate_pages: info.filecount,
+            reason,
+            signals: Some(signals),
+        },
+    }
+}
+
+async fn fetch_batch_gdata(
+    http: &impl Http,
+    site: &'static str,
+    batch: &[(u64, String)],
+    from_cover: bool,
+    from_title: bool,
+    options: &EhOptions,
+    chinese: bool,
+) -> Result<Vec<(CandidateInfo, Metadata)>> {
+    let gidlist: Vec<Value> = batch.iter().map(|(id, tok)| json!([id, tok])).collect();
+    let req = json!({"method": "gdata", "gidlist": gidlist, "namespace": 1});
+    let response = http.post_json(API_URL, &req).await?;
+    parse_batch_gdata(
+        &response, site, batch, from_cover, from_title, options, chinese,
+    )
 }
 
 fn parse_gallery_url(raw: &str) -> Option<(&'static str, u64, String)> {
@@ -224,6 +494,8 @@ fn lookup_gid(lookup: &Lookup<'_>, search_title_gid: bool) -> Option<String> {
         {
             return Some(gid.to_string());
         }
+    }
+    for tag in lookup.tags {
         if (tag.namespace.eq_ignore_ascii_case("gid")
             || tag.namespace.eq_ignore_ascii_case("eh_gid"))
             && let Some(gid) = parse_positive_gid(&tag.value)
@@ -236,21 +508,23 @@ fn lookup_gid(lookup: &Lookup<'_>, search_title_gid: bool) -> Option<String> {
         .flatten()
 }
 
-fn search_urls(domain: &str, options: &EhOptions, lookup: &Lookup<'_>) -> Vec<String> {
+fn gid_search_url(domain: &str, gid: &str) -> String {
+    format!(
+        "https://{domain}/?f_search={}",
+        encode(&format!("gid:{gid}"))
+    )
+}
+
+fn cover_search_url(domain: &str, hash: &str) -> String {
+    format!("https://{domain}/?f_shash={hash}&fs_similar=on&fs_covers=on")
+}
+
+fn title_search_url(domain: &str, options: &EhOptions, lookup: &Lookup<'_>) -> String {
     let base = format!("https://{domain}/");
-    let mut urls = Vec::new();
-    // Search by gallery ID before cover-hash lookup so metadata IDs and `search_gid` take priority.
-    if let Some(gid) = lookup_gid(lookup, options.search_gid) {
-        urls.push(format!("{base}?f_search={}", encode(&format!("gid:{gid}"))));
-    }
-    if options.use_thumbnail
-        && let Some(hash) = lookup.cover_hash
-    {
-        urls.push(format!("{base}?f_shash={hash}&fs_similar=on&fs_covers=on"));
-    }
+    let query = search_title_query(lookup.title);
     let mut url = format!(
         "{base}?advsearch=1&f_sfu=on&f_sft=on&f_sfl=on&f_search={}",
-        encode(&format!("\"{}\"", lookup.title))
+        encode(&format!("\"{query}\""))
     );
     if let Some(artist) = lookup
         .tags
@@ -269,7 +543,22 @@ fn search_urls(domain: &str, options: &EhOptions, lookup: &Lookup<'_>) -> Vec<St
     if options.expunged {
         url.push_str("&f_sh=on");
     }
-    urls.push(url);
+    url
+}
+
+#[cfg(test)]
+fn search_urls(domain: &str, options: &EhOptions, lookup: &Lookup<'_>) -> Vec<String> {
+    let mut urls = Vec::new();
+    // Search by gallery ID before cover-hash lookup so metadata IDs and `search_gid` take priority.
+    if let Some(gid) = lookup_gid(lookup, options.search_gid) {
+        urls.push(gid_search_url(domain, &gid));
+    }
+    if options.use_thumbnail
+        && let Some(hash) = lookup.cover_hash
+    {
+        urls.push(cover_search_url(domain, hash));
+    }
+    urls.push(title_search_url(domain, options, lookup));
     urls
 }
 
@@ -286,7 +575,7 @@ fn title_gid(title: &str) -> Option<&str> {
 }
 
 pub(crate) struct SearchPage {
-    pub(crate) gallery: Option<(u64, String)>,
+    pub(crate) galleries: Vec<(u64, String)>,
     pub(crate) slow_down: bool,
 }
 
@@ -301,7 +590,12 @@ fn ban_or_throttle(text: &str) -> Option<Error> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_search(body: &str) -> Result<SearchPage> {
+    parse_search_candidates(body, MAX_CANDIDATES)
+}
+
+pub(crate) fn parse_search_candidates(body: &str, limit: usize) -> Result<SearchPage> {
     if body.trim().is_empty() {
         return Err(Error::EmptyPage);
     }
@@ -313,11 +607,20 @@ pub(crate) fn parse_search(body: &str) -> Result<SearchPage> {
         Regex::new(r#"<a href="https?://e(?:x|-)hentai\.org/g/([0-9]+)/([0-9a-z]+)/?"[^>]*>\s*<div class="[^"]*\bglink\b"#)
             .expect("固定的正则")
     });
-    let gallery = re
-        .captures(body)
-        .and_then(|c| Some((c[1].parse().ok()?, c[2].to_owned())));
+    let mut seen = HashSet::new();
+    let mut galleries = Vec::new();
+    for caps in re.captures_iter(body) {
+        if let Ok(id) = caps[1].parse::<u64>()
+            && seen.insert(id)
+        {
+            galleries.push((id, caps[2].to_owned()));
+            if galleries.len() >= limit {
+                break;
+            }
+        }
+    }
     Ok(SearchPage {
-        gallery,
+        galleries,
         slow_down: matches!(ban_or_throttle(body), Some(Error::Throttled)),
     })
 }
@@ -329,12 +632,7 @@ fn check_api_error(value: &Value) -> Result<()> {
     }
 }
 
-/// 把 API 的 gdata 回复变成元数据。空响应、封禁和限速绝不降级成 `Error::Api`。
-pub(crate) fn gallery_metadata(
-    response: &str,
-    options: &EhOptions,
-    chinese: bool,
-) -> Result<Metadata> {
+fn parse_gdata_json(response: &str) -> Result<Value> {
     if response.trim().is_empty() {
         return Err(Error::EmptyPage);
     }
@@ -345,11 +643,22 @@ pub(crate) fn gallery_metadata(
         }
     };
     check_api_error(&value)?;
-    let entry = json_arr(&value, "gmetadata")
-        .first()
-        .filter(|e| e.is_object())
-        .ok_or_else(|| Error::Api("回复里没有画廊".into()))?;
-    check_api_error(entry)?;
+    Ok(value)
+}
+
+fn entry_title(entry: &Value, key: &str) -> Option<String> {
+    // Unescape before trimming so `&#32;` / `&nbsp;` never produce blank titles.
+    let s = unescape_html(json_str(entry, key));
+    (!s.trim().is_empty()).then(|| s.trim().to_owned())
+}
+
+fn json_u64_or_str(entry: &Value, key: &str) -> Option<u64> {
+    let val = entry.get(key)?;
+    val.as_u64()
+        .or_else(|| val.as_str()?.trim().parse::<u64>().ok())
+}
+
+fn entry_metadata(entry: &Value, options: &EhOptions, chinese: bool) -> Metadata {
     let mut tags: Vec<Tag> = json_arr(entry, "tags")
         .iter()
         .filter_map(Value::as_str)
@@ -365,21 +674,109 @@ pub(crate) fn gallery_metadata(
         push_tag(&mut tags, up, json_str(entry, "uploader"));
         push_tag(&mut tags, ts, json_str(entry, "posted"));
     }
-    // 先反转义再 trim，避免 `&#32;`/`&nbsp;` 产出空白标题。
-    let clean = |k| {
-        let s = unescape_html(json_str(entry, k));
-        (!s.trim().is_empty()).then(|| s.trim().to_owned())
-    };
     let title = if options.japanese_title {
-        clean("title_jpn").or_else(|| clean("title"))
+        entry_title(entry, "title_jpn").or_else(|| entry_title(entry, "title"))
     } else {
-        clean("title")
+        entry_title(entry, "title")
     };
-    Ok(Metadata {
+    Metadata {
         title,
         tags,
         ..Metadata::default()
-    })
+    }
+}
+
+fn parse_batch_gdata(
+    response: &str,
+    site: &'static str,
+    batch: &[(u64, String)],
+    from_cover: bool,
+    from_title: bool,
+    options: &EhOptions,
+    chinese: bool,
+) -> Result<Vec<(CandidateInfo, Metadata)>> {
+    let value = parse_gdata_json(response)?;
+    let entries = json_arr(&value, "gmetadata");
+    if entries.is_empty() {
+        return Err(Error::Api("回复里没有画廊".into()));
+    }
+    let requested: HashMap<u64, &str> = batch.iter().map(|(id, tok)| (*id, tok.as_str())).collect();
+    let mut seen_gids: HashSet<u64> = HashSet::with_capacity(entries.len());
+    let mut out = Vec::with_capacity(entries.len());
+    let mut last_err: Option<Error> = None;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.is_object() {
+            continue;
+        }
+        if let Err(err) = check_api_error(entry) {
+            if matches!(err, Error::Banned | Error::Throttled) || batch.len() == 1 {
+                return Err(err);
+            }
+            last_err = Some(err);
+            continue;
+        }
+        let Some(gid) = json_u64_or_str(entry, "gid").or_else(|| batch.get(idx).map(|(id, _)| *id))
+        else {
+            continue;
+        };
+        if !seen_gids.insert(gid) {
+            continue;
+        }
+        let token = requested
+            .get(&gid)
+            .map(|t| (*t).to_owned())
+            .or_else(|| {
+                let raw = json_str(entry, "token").trim();
+                (!raw.is_empty()).then(|| raw.to_ascii_lowercase())
+            })
+            .or_else(|| batch.get(idx).map(|(_, tok)| tok.clone()));
+        let Some(token) = token else {
+            continue;
+        };
+        let raw_tags: Vec<Tag> = json_arr(entry, "tags")
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(parse_tag)
+            .collect();
+        let filecount = json_u64_or_str(entry, "filecount")
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+        let info = CandidateInfo {
+            gid,
+            token,
+            site,
+            title: entry_title(entry, "title"),
+            title_jpn: entry_title(entry, "title_jpn"),
+            filecount,
+            tags: raw_tags,
+            from_cover,
+            from_title,
+        };
+        let metadata = entry_metadata(entry, options, chinese);
+        out.push((info, metadata));
+    }
+
+    if out.is_empty() {
+        return Err(last_err.unwrap_or_else(|| Error::Api("回复里没有画廊".into())));
+    }
+    Ok(out)
+}
+
+/// 把 API 的 gdata 回复变成元数据。空响应、封禁和限速绝不降级成 `Error::Api`。
+#[cfg(test)]
+pub(crate) fn gallery_metadata(
+    response: &str,
+    options: &EhOptions,
+    chinese: bool,
+) -> Result<Metadata> {
+    let value = parse_gdata_json(response)?;
+    let entry = json_arr(&value, "gmetadata")
+        .first()
+        .filter(|e| e.is_object())
+        .ok_or_else(|| Error::Api("回复里没有画廊".into()))?;
+    check_api_error(entry)?;
+    Ok(entry_metadata(entry, options, chinese))
 }
 
 #[cfg(test)]
@@ -431,7 +828,7 @@ mod tests {
                 && reqs[0].contains(r#""gidlist":[[123,"abcdef0123"]]"#)
         );
 
-        let tags = [tag("artist", "some artist")];
+        let tags = [tag("artist", "some artist"), tag("language", "chinese")];
         let opts = EhOptions {
             exhentai: true,
             extra_tags: true,
@@ -575,7 +972,7 @@ mod tests {
         );
 
         let page = parse_search(&format!("You are opening pages too fast {RESULT}")).unwrap();
-        assert!(page.slow_down && page.gallery == Some((123, "abcdef0123".into())));
+        assert!(page.slow_down && page.galleries.first() == Some(&(123, "abcdef0123".into())));
         let ck = |id: &str, h: &str, s: &str, i: &str| Cookies {
             ipb_member_id: id.into(),
             ipb_pass_hash: h.into(),
@@ -723,5 +1120,738 @@ mod tests {
             urls[1],
             "https://e-hentai.org/?f_shash=0123abcd&fs_similar=on&fs_covers=on"
         );
+    }
+
+    fn html_rows(entries: &[(u64, &str, &str)]) -> String {
+        let mut s = String::from(r#"<table class="itg gltc">"#);
+        for (gid, tok, title) in entries {
+            s.push_str(&format!(
+                r#"<tr><td class="gl3c glname"><a href="https://exhentai.org/g/{gid}/{tok}/"><div class="glink">{title}</div></a></td></tr>"#
+            ));
+        }
+        s.push_str("</table>");
+        s
+    }
+
+    #[tokio::test]
+    async fn repro_similar_cover_must_not_blindly_pick_wrong_first_hit() {
+        let html = html_rows(&[
+            (100, "aaaaaaaaaa", "[WrongCircle] Unrelated Book"),
+            (
+                200,
+                "bbbbbbbbbb",
+                "[CircleA (ArtistA)] Starlight Promise [Chinese]",
+            ),
+        ]);
+        let batch_gdata = r#"{"gmetadata":[
+            {"gid":100,"token":"aaaaaaaaaa","title":"[WrongCircle] Unrelated Book","title_jpn":"[別サークル] 無関係な本","category":"Doujinshi","filecount":"48","tags":["artist:other","language:japanese"]},
+            {"gid":200,"token":"bbbbbbbbbb","title":"[CircleA (ArtistA)] Starlight Promise [Chinese]","title_jpn":"[CircleA (ArtistA)] 星空の約束 [中国翻訳]","category":"Doujinshi","filecount":"28","tags":["group:circlea","artist:artista","language:chinese","language:translated"]}
+        ]}"#;
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+        let r = Lookup {
+            title: "[CircleA (ArtistA)] 星空の約束 [中国翻訳]",
+            cover_hash: Some("0123abcd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, reqs) = run(&[&html, batch_gdata], &opts, &r, None).await;
+        let found = res.expect("should select matching second candidate");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/200/bbbbbbbbbb/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::High);
+        // Short-circuits on High confidence without an extra title search GET.
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains(r#"[100,"aaaaaaaaaa"]"#));
+        assert!(reqs[1].contains(r#"[200,"bbbbbbbbbb"]"#));
+    }
+
+    #[tokio::test]
+    async fn fallback_title_search_recovers_after_saturated_wrong_cover_hits_with_dedup() {
+        // Fill cover search with MAX_CANDIDATES (12) wrong similar-cover hits + duplicates.
+        let mut cover_entries: Vec<(u64, &str, &str)> = Vec::new();
+        let mut cover_meta = Vec::new();
+        for i in 1..=14u64 {
+            cover_entries.push((1000 + i, "aaaaaaaaaa", "[Other] Unrelated"));
+            if i <= MAX_CANDIDATES as u64 {
+                cover_meta.push(format!(
+                    r#"{{"gid":{},"token":"aaaaaaaaaa","title":"[Other] Unrelated {}","title_jpn":"[別] 無関係{}","category":"Doujinshi","filecount":"40","tags":["artist:other"]}}"#,
+                    1000 + i, i, i
+                ));
+            }
+        }
+        // Duplicate the first gallery in HTML to verify HTML-level dedup too.
+        cover_entries.insert(1, (1001, "aaaaaaaaaa", "[Other] Unrelated dup"));
+        let cover_html = html_rows(&cover_entries);
+        let cover_gdata = format!(r#"{{"gmetadata":[{}]}}"#, cover_meta.join(","));
+
+        // Fallback title search includes already-attempted 1001 plus the real match 2000.
+        let title_html = html_rows(&[
+            (1001, "aaaaaaaaaa", "[Other] Unrelated"),
+            (2000, "cccccccccc", "[CircleB] Moonlit Garden [Chinese]"),
+        ]);
+        let title_gdata = r#"{"gmetadata":[
+            {"gid":2000,"token":"cccccccccc","title":"[CircleB] Moonlit Garden [Chinese]","title_jpn":"[CircleB] 月光の庭 [中国翻訳]","category":"Doujinshi","filecount":"32","tags":["group:circleb","language:chinese","language:translated"]}
+        ]}"#;
+
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+        let r = Lookup {
+            title: "(C103) [CircleB] 月光の庭 [中国翻訳]",
+            cover_hash: Some("deadbeef"),
+            page_count: Some(32),
+            ..Default::default()
+        };
+        let (res, reqs) = run(
+            &[&cover_html, &cover_gdata, &title_html, title_gdata],
+            &opts,
+            &r,
+            None,
+        )
+        .await;
+        let found = res.expect("title fallback should find matching gallery");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/2000/cccccccccc/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::High);
+        assert_eq!(reqs.len(), 4);
+        // Cover batch is capped at MAX_CANDIDATES (12) and deduplicated.
+        assert!(!reqs[1].contains("1013"));
+        // Title search strips brackets so E-Hentai receives the core title.
+        assert!(reqs[2].contains("%22%E6%9C%88%E5%85%89%E3%81%AE%E5%BA%AD%22"));
+        // Already-attempted gid 1001 is not re-requested in the second gdata POST.
+        assert!(!reqs[3].contains("1001"));
+        assert!(reqs[3].contains(r#"[2000,"cccccccccc"]"#));
+    }
+
+    #[tokio::test]
+    async fn same_artist_different_volume_picks_matching_and_rejects_conflict() {
+        let html = html_rows(&[
+            (301, "aaaaaaaaaa", "[CircleX (AuthorX)] Night Tale Vol. 1"),
+            (302, "bbbbbbbbbb", "[CircleX (AuthorX)] Night Tale Vol. 2"),
+        ]);
+        let batch_gdata = r#"{"gmetadata":[
+            {"gid":301,"token":"aaaaaaaaaa","title":"[CircleX (AuthorX)] Night Tale Vol. 1","title_jpn":"[CircleX (AuthorX)] 夜物語 1","category":"Doujinshi","filecount":"24","tags":["artist:authorx","language:chinese"]},
+            {"gid":302,"token":"bbbbbbbbbb","title":"[CircleX (AuthorX)] Night Tale Vol. 2","title_jpn":"[CircleX (AuthorX)] 夜物語 2","category":"Doujinshi","filecount":"26","tags":["artist:authorx","language:chinese"]}
+        ]}"#;
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+        let r_vol2 = Lookup {
+            title: "[AuthorX] 夜物語2 [中国翻訳]",
+            cover_hash: Some("11223344"),
+            page_count: Some(26),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&html, batch_gdata], &opts, &r_vol2, None).await;
+        let found = res.expect("should pick Vol. 2 over Vol. 1");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/302/bbbbbbbbbb/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::High);
+
+        // When only Vol. 1 is returned for a Vol. 2 archive, reject as Uncertain instead of wrong volume.
+        let only_vol1_html =
+            html_rows(&[(301, "aaaaaaaaaa", "[CircleX (AuthorX)] Night Tale Vol. 1")]);
+        let only_vol1_gdata = r#"{"gmetadata":[
+            {"gid":301,"token":"aaaaaaaaaa","title":"[CircleX (AuthorX)] Night Tale Vol. 1","title_jpn":"[CircleX (AuthorX)] 夜物語 1","category":"Doujinshi","filecount":"26","tags":["artist:authorx","language:chinese"]}
+        ]}"#;
+        let (res, _) = run(
+            &[&only_vol1_html, only_vol1_gdata, NONE],
+            &opts,
+            &r_vol2,
+            None,
+        )
+        .await;
+        assert!(matches!(res.unwrap_err(), Error::Uncertain { .. }));
+
+        // Multi-part 上巻 vs 下巻 conflict is also rejected.
+        let part_html = html_rows(&[(303, "cccccccccc", "[AuthorX] 蒼穹物語 上巻")]);
+        let part_gdata = r#"{"gmetadata":[
+            {"gid":303,"token":"cccccccccc","title":"[AuthorX] Sky Story Part 1","title_jpn":"[AuthorX] 蒼穹物語 上巻","category":"Doujinshi","filecount":"30","tags":["artist:authorx"]}
+        ]}"#;
+        let r_part2 = Lookup {
+            title: "[AuthorX] 蒼穹物語 下巻",
+            cover_hash: Some("11223344"),
+            page_count: Some(30),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&part_html, part_gdata, NONE], &opts, &r_part2, None).await;
+        assert!(matches!(res.unwrap_err(), Error::Uncertain { .. }));
+    }
+
+    #[tokio::test]
+    async fn cross_language_same_work_requires_review_and_prefers_matching_language() {
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+        // Local Chinese translated title has zero lexical overlap with Japanese original,
+        // but creator + cover search + close page count (28 vs 29) independently corroborate it.
+        let cover_html = html_rows(&[(401, "aaaaaaaaaa", "[CircleK (Kuro)] Midnight Tea")]);
+        let cover_gdata = r#"{"gmetadata":[
+            {"gid":401,"token":"aaaaaaaaaa","title":"[CircleK (Kuro)] Midnight Tea","title_jpn":"[CircleK (Kuro)] 真夜中の紅茶","category":"Doujinshi","filecount":"29","tags":["group:circlek","artist:kuro"]}
+        ]}"#;
+        let r = Lookup {
+            title: "[CircleK (Kuro)] 午夜红茶物语 [某汉化组]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&cover_html, cover_gdata, NONE], &opts, &r, None).await;
+        let found = res.expect("cross-language match must not be rejected as wrong");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/401/aaaaaaaaaa/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::NeedsReview);
+
+        // When both Japanese raw and Chinese edition exist for the same work, prefer Chinese.
+        let both_html = html_rows(&[
+            (401, "aaaaaaaaaa", "[CircleK (Kuro)] Midnight Tea"),
+            (402, "bbbbbbbbbb", "[CircleK (Kuro)] Midnight Tea [Chinese]"),
+        ]);
+        let both_gdata = r#"{"gmetadata":[
+            {"gid":401,"token":"aaaaaaaaaa","title":"[CircleK (Kuro)] Midnight Tea","title_jpn":"[CircleK (Kuro)] 真夜中の紅茶","category":"Doujinshi","filecount":"28","tags":["group:circlek","artist:kuro"]},
+            {"gid":402,"token":"bbbbbbbbbb","title":"[CircleK (Kuro)] Midnight Tea [Chinese]","title_jpn":"[CircleK (Kuro)] 真夜中の紅茶 [中国翻訳]","category":"Doujinshi","filecount":"28","tags":["group:circlek","artist:kuro","language:chinese","language:translated"]}
+        ]}"#;
+        let (res, _) = run(&[&both_html, both_gdata, NONE], &opts, &r, None).await;
+        let found = res.expect("should prefer matching language edition");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/402/bbbbbbbbbb/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::NeedsReview);
+    }
+
+    #[tokio::test]
+    async fn rejects_uncorroborated_fuzzy_cover_same_artist_only_page_conflict_and_ties() {
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+
+        // 1. Fuzzy cover hit alone with unrelated title and creator -> Uncertain.
+        let cover_only_html = html_rows(&[(501, "aaaaaaaaaa", "[Stranger] Completely Different")]);
+        let cover_only_gdata = r#"{"gmetadata":[
+            {"gid":501,"token":"aaaaaaaaaa","title":"[Stranger] Completely Different","title_jpn":"[別人] 全く別の本","category":"Doujinshi","filecount":"24","tags":["artist:stranger"]}
+        ]}"#;
+        let r = Lookup {
+            title: "[MyArtist] 冬の記憶 [中国翻訳]",
+            cover_hash: Some("55667788"),
+            page_count: Some(24),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&cover_only_html, cover_only_gdata, NONE], &opts, &r, None).await;
+        assert!(matches!(res.unwrap_err(), Error::Uncertain { .. }));
+
+        // 2. Same artist alone from title search (no cover match, different title) -> Uncertain.
+        let no_thumb = EhOptions {
+            exhentai: true,
+            use_thumbnail: false,
+            ..Default::default()
+        };
+        let same_artist_html = html_rows(&[(502, "bbbbbbbbbb", "[MyArtist] Unrelated Summer")]);
+        let same_artist_gdata = r#"{"gmetadata":[
+            {"gid":502,"token":"bbbbbbbbbb","title":"[MyArtist] Unrelated Summer","title_jpn":"[MyArtist] 別の夏本","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]}
+        ]}"#;
+        let (res, _) = run(&[&same_artist_html, same_artist_gdata], &no_thumb, &r, None).await;
+        assert!(matches!(res.unwrap_err(), Error::Uncertain { .. }));
+
+        // 3. Severe page-count mismatch (24p vs 180p omnibus) without exact title+creator -> Uncertain.
+        let page_bad_html = html_rows(&[(503, "cccccccccc", "[MyArtist] 冬の記憶 完全版")]);
+        let page_bad_gdata = r#"{"gmetadata":[
+            {"gid":503,"token":"cccccccccc","title":"[MyArtist] Winter Memory Complete","title_jpn":"[MyArtist] 冬の記憶 完全版","category":"Doujinshi","filecount":"180","tags":["artist:myartist","language:chinese"]}
+        ]}"#;
+        let (res, _) = run(&[&page_bad_html, page_bad_gdata, NONE], &opts, &r, None).await;
+        assert!(matches!(res.unwrap_err(), Error::Uncertain { .. }));
+
+        // 4. Two indistinguishable tied candidates -> Uncertain (never arbitrary order pick).
+        let tie_html = html_rows(&[
+            (504, "dddddddddd", "[MyArtist] 冬の記憶 [中国翻訳]"),
+            (505, "eeeeeeeeee", "[MyArtist] 冬の記憶 [中国翻訳]"),
+        ]);
+        let tie_gdata = r#"{"gmetadata":[
+            {"gid":504,"token":"dddddddddd","title":"[MyArtist] Winter Memory [Chinese]","title_jpn":"[MyArtist] 冬の記憶 [中国翻訳]","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]},
+            {"gid":505,"token":"eeeeeeeeee","title":"[MyArtist] Winter Memory [Chinese]","title_jpn":"[MyArtist] 冬の記憶 [中国翻訳]","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]}
+        ]}"#;
+        let (res, _) = run(&[&tie_html, tie_gdata, NONE], &opts, &r, None).await;
+        assert!(matches!(res.unwrap_err(), Error::Uncertain { .. }));
+    }
+
+    #[tokio::test]
+    async fn direct_sources_and_verified_gid_bypass_inferred_scoring() {
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+        let unrelated_api = r#"{"gmetadata":[{"gid":777,"token":"abcdef0123","title":"Totally Different Title","title_jpn":"全く違う名前","category":"Doujinshi","filecount":"200","tags":["artist:someone"]}]}"#;
+
+        // Explicit gallery_url -> Direct even when local title and page count differ completely.
+        let r = Lookup {
+            title: "Local Name",
+            gallery_url: Some("https://exhentai.org/g/777/abcdef0123/"),
+            cover_hash: Some("deadbeef"),
+            page_count: Some(12),
+            ..Default::default()
+        };
+        let (res, reqs) = run(&[unrelated_api], &opts, &r, None).await;
+        let found = res.expect("explicit url must succeed directly");
+        assert_eq!(found.confidence, MatchConfidence::Direct);
+        assert_eq!(reqs.len(), 1);
+
+        // Verified `gid:` tag only accepts matching gid=777, ignoring wrong first link gid=999.
+        let gid_tags = [tag("gid", "777")];
+        let gid_html = html_rows(&[
+            (999, "wrongtoken", "Wrong First Hit"),
+            (777, "abcdef0123", "Exact Gid Hit"),
+        ]);
+        let r_gid = Lookup {
+            title: "Local Name",
+            tags: &gid_tags,
+            cover_hash: Some("deadbeef"),
+            page_count: Some(12),
+            ..Default::default()
+        };
+        let (res, reqs) = run(&[&gid_html, unrelated_api], &opts, &r_gid, None).await;
+        let found = res.expect("verified gid must succeed directly");
+        assert_eq!(found.confidence, MatchConfidence::Direct);
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/777/abcdef0123/")
+        );
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("gid%3A777"));
+
+        // Unmatched gid search (returns only wrong gid=999) does NOT pass as Direct.
+        let wrong_gid_html = html_rows(&[(999, "wrongtoken", "Wrong First Hit")]);
+        let (res, reqs) = run(&[&wrong_gid_html, NONE, NONE], &opts, &r_gid, None).await;
+        assert!(matches!(res.unwrap_err(), Error::NotFound));
+        assert_eq!(reqs.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn slow_down_and_partial_gdata_errors_preserve_contracts() {
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+        let r = Lookup {
+            title: "[CircleK (Kuro)] 午夜红茶物语 [某汉化组]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+
+        // Throttled warning alongside a NeedsReview cover match stops further search GETs and propagates slow_down.
+        let throttled_html = format!(
+            "You are opening pages too fast {}",
+            html_rows(&[(401, "aaaaaaaaaa", "[CircleK (Kuro)] Midnight Tea")])
+        );
+        let gdata = r#"{"gmetadata":[
+            {"gid":401,"token":"aaaaaaaaaa","title":"[CircleK (Kuro)] Midnight Tea","title_jpn":"[CircleK (Kuro)] 真夜中の紅茶","category":"Doujinshi","filecount":"29","tags":["group:circlek","artist:kuro"]}
+        ]}"#;
+        let (res, reqs) = run(&[&throttled_html, gdata], &opts, &r, None).await;
+        let found = res.expect("valid throttled cover match should return with slow_down");
+        assert!(found.slow_down);
+        assert_eq!(found.confidence, MatchConfidence::NeedsReview);
+        assert_eq!(reqs.len(), 2);
+
+        // One broken gallery entry in a batch gdata response must not discard valid sibling candidates.
+        let two_html = html_rows(&[
+            (601, "aaaaaaaaaa", "Broken Entry"),
+            (602, "bbbbbbbbbb", "[CircleK (Kuro)] Midnight Tea"),
+        ]);
+        let mixed_gdata = r#"{"gmetadata":[
+            {"gid":601,"error":"Key missing, or incorrect key provided."},
+            {"gid":602,"token":"bbbbbbbbbb","title":"[CircleK (Kuro)] Midnight Tea","title_jpn":"[CircleK (Kuro)] 真夜中の紅茶","category":"Doujinshi","filecount":"28","tags":["group:circlek","artist:kuro"]}
+        ]}"#;
+        let (res, _) = run(&[&two_html, mixed_gdata, NONE], &opts, &r, None).await;
+        let found = res.expect("valid sibling in batch should survive partial entry error");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/602/bbbbbbbbbb/")
+        );
+    }
+
+    #[tokio::test]
+    async fn repro_first_result_wrong_and_unverified_inferred_match() {
+        let two_hits = concat!(
+            r#"<table class="itg gltc">"#,
+            r#"<tr><td class="gl3c glname"><a href="https://exhentai.org/g/101/aaaaaaaaaa/"><div class="glink">[OtherArtist] Unrelated Book</div></a></td></tr>"#,
+            r#"<tr><td class="gl3c glname"><a href="https://exhentai.org/g/202/bbbbbbbbbb/"><div class="glink">[Circle (TargetArtist)] Exact Story Vol.2 [Chinese]</div></a></td></tr>"#,
+            r#"</table>"#
+        );
+        let batch_api = r#"{"gmetadata":[
+            {"gid":101,"token":"aaaaaaaaaa","title":"[OtherArtist] Unrelated Book","title_jpn":"[別作者] 無関係な本","category":"Doujinshi","filecount":"44","tags":["artist:otherartist","language:japanese"]},
+            {"gid":202,"token":"bbbbbbbbbb","title":"[Circle (TargetArtist)] Exact Story Vol.2 [Chinese]","title_jpn":"[サークル (TargetArtist)] Exact Story 2 [中国翻訳]","category":"Doujinshi","filecount":"28","tags":["group:circle","artist:targetartist","language:chinese","language:translated"]}
+        ]}"#;
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: false,
+            ..Default::default()
+        };
+        let req = Lookup {
+            title: "[Circle (TargetArtist)] Exact Story Vol.2 [Chinese]",
+            ..Default::default()
+        };
+        let (res, _reqs) = run(&[two_hits, batch_api], &opts, &req, None).await;
+        let m = res
+            .expect("should select the better second candidate")
+            .metadata;
+        assert_eq!(
+            m.source_url.as_deref(),
+            Some("https://exhentai.org/g/202/bbbbbbbbbb/")
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_review_p1_p2_p3_regressions() {
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+
+        // P1-1: Bracketed volumes `(2)` vs `(1)`, `(下)` vs `(上)`, simplified `前编`/`后编`, and
+        // CJK-adjacent `Vol.2` vs `Vol. 1` must all reject as volume conflicts.
+        for (local_title, cand_title, pages) in [
+            (
+                "[AuthorX] 夜物語 (2) [中国翻訳]",
+                "[AuthorX] 夜物語 (1) [中国翻訳]",
+                26,
+            ),
+            ("[AuthorX] 蒼穹物語 (下)", "[AuthorX] 蒼穹物語 (上)", 30),
+            (
+                "[AuthorX] 星空的约定物语 前编",
+                "[AuthorX] 星空的约定物语 后编",
+                30,
+            ),
+            (
+                "[AuthorX] 星空的约定真夜物語Vol.2",
+                "[AuthorX] 星空的约定真夜物語 Vol. 1",
+                30,
+            ),
+        ] {
+            let html = html_rows(&[(311, "aaaaaaaaaa", cand_title)]);
+            let gdata = json!({"gmetadata":[{
+                "gid": 311, "token": "aaaaaaaaaa", "title": cand_title, "title_jpn": cand_title,
+                "category": "Doujinshi", "filecount": pages.to_string(), "tags": ["artist:authorx"]
+            }]})
+            .to_string();
+            let req = Lookup {
+                title: local_title,
+                cover_hash: Some("aabbccdd"),
+                page_count: Some(pages),
+                ..Default::default()
+            };
+            let (res, _) = run(&[&html, &gdata, NONE], &opts, &req, None).await;
+            assert!(
+                matches!(res, Err(Error::Uncertain { .. })),
+                "expected volume conflict for {local_title} vs {cand_title}, got {res:?}"
+            );
+        }
+
+        // P1-2a: Global `options.language="chinese"` must not contaminate an untagged Japanese raw.
+        let cn_opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            language: "chinese".into(),
+            ..Default::default()
+        };
+        let jp_cn_html = html_rows(&[
+            (605, "aaaaaaaaaa", "[CircleA (ArtistA)] 星空の約束"),
+            (
+                606,
+                "bbbbbbbbbb",
+                "[CircleA (ArtistA)] 星空の約束 [中国翻訳]",
+            ),
+        ]);
+        let jp_cn_gdata = r#"{"gmetadata":[
+            {"gid":605,"token":"aaaaaaaaaa","title":"[CircleA (ArtistA)] Starry Promise","title_jpn":"[CircleA (ArtistA)] 星空の約束","category":"Doujinshi","filecount":"28","tags":["group:circlea","artist:artista"]},
+            {"gid":606,"token":"bbbbbbbbbb","title":"[CircleA (ArtistA)] Starry Promise [Chinese]","title_jpn":"[CircleA (ArtistA)] 星空の約束 [中国翻訳]","category":"Doujinshi","filecount":"30","tags":["group:circlea","artist:artista","language:chinese","language:translated"]}
+        ]}"#;
+        let raw_req = Lookup {
+            title: "[CircleA (ArtistA)] 星空の約束",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&jp_cn_html, jp_cn_gdata, NONE], &cn_opts, &raw_req, None).await;
+        assert!(
+            !matches!(&res, Ok(f) if f.metadata.source_url.as_deref() == Some("https://exhentai.org/g/606/bbbbbbbbbb/")),
+            "untagged Japanese raw must never silently pick Chinese 606: {res:?}"
+        );
+
+        // P1-2b: Circle name containing "日本" must not override explicit `[中国翻訳]`.
+        let circle_html = html_rows(&[
+            (607, "aaaaaaaaaa", "[大日本帝国 (AuthorZ)] 星空の約束"),
+            (
+                608,
+                "bbbbbbbbbb",
+                "[大日本帝国 (AuthorZ)] 星空の約束 [中国翻訳]",
+            ),
+        ]);
+        let circle_gdata = r#"{"gmetadata":[
+            {"gid":607,"token":"aaaaaaaaaa","title":"[Dainippon (AuthorZ)] Starry Promise","title_jpn":"[大日本帝国 (AuthorZ)] 星空の約束","category":"Doujinshi","filecount":"28","tags":["artist:authorz"]},
+            {"gid":608,"token":"bbbbbbbbbb","title":"[Dainippon (AuthorZ)] Starry Promise [Chinese]","title_jpn":"[大日本帝国 (AuthorZ)] 星空の約束 [中国翻訳]","category":"Doujinshi","filecount":"28","tags":["artist:authorz","language:chinese","language:translated"]}
+        ]}"#;
+        let circle_req = Lookup {
+            title: "[大日本帝国 (AuthorZ)] 星空の約束 [中国翻訳]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&circle_html, circle_gdata], &opts, &circle_req, None).await;
+        let found = res.expect("circle name must not trigger false Japanese language match");
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/608/bbbbbbbbbb/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::High);
+
+        // P1-3a: Cover hit from a different scanlation group `[汉化组A]` must not short-circuit;
+        // title fallback discovers matching `[汉化组B]`.
+        let group_a_html = html_rows(&[(
+            603,
+            "aaaaaaaaaa",
+            "[CircleA (ArtistA)] 星空の約束 [汉化组A]",
+        )]);
+        let group_a_gdata = r#"{"gmetadata":[
+            {"gid":603,"token":"aaaaaaaaaa","title":"[CircleA (ArtistA)] Starry Promise [Chinese]","title_jpn":"[CircleA (ArtistA)] 星空の約束 [汉化组A]","category":"Doujinshi","filecount":"28","tags":["group:circlea","artist:artista","language:chinese","language:translated"]}
+        ]}"#;
+        let group_b_html = html_rows(&[(
+            604,
+            "bbbbbbbbbb",
+            "[CircleA (ArtistA)] 星空の約束 [汉化组B]",
+        )]);
+        let group_b_gdata = r#"{"gmetadata":[
+            {"gid":604,"token":"bbbbbbbbbb","title":"[CircleA (ArtistA)] Starry Promise [Chinese]","title_jpn":"[CircleA (ArtistA)] 星空の約束 [汉化组B]","category":"Doujinshi","filecount":"28","tags":["group:circlea","artist:artista","language:chinese","language:translated"]}
+        ]}"#;
+        let group_req = Lookup {
+            title: "[CircleA (ArtistA)] 星空の約束 [汉化组B]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, reqs) = run(
+            &[&group_a_html, group_a_gdata, &group_b_html, group_b_gdata],
+            &opts,
+            &group_req,
+            None,
+        )
+        .await;
+        let found = res.expect("title fallback must pick matching scanlator group B");
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/604/bbbbbbbbbb/")
+        );
+        assert_eq!(found.confidence, MatchConfidence::High);
+
+        // P1-3b: Spin-off suffix `番外編` must not auto-pick `High` for the main work.
+        let extra_html = html_rows(&[(203, "aaaaaaaaaa", "[ArtistA] 魔法少女の日常 番外編")]);
+        let extra_gdata = r#"{"gmetadata":[
+            {"gid":203,"token":"aaaaaaaaaa","title":"[ArtistA] Magical Girl Daily Extra","title_jpn":"[ArtistA] 魔法少女の日常 番外編","category":"Doujinshi","filecount":"28","tags":["artist:artista"]}
+        ]}"#;
+        let main_req = Lookup {
+            title: "[ArtistA] 魔法少女の日常",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&extra_html, extra_gdata, NONE], &opts, &main_req, None).await;
+        assert!(matches!(res, Err(Error::Uncertain { .. })));
+
+        // P1-4: Bilingual gallery with `title: Part 1` and `title_jpn: 上巻` matches `Part 1` as High.
+        let bilingual_html = html_rows(&[(315, "aaaaaaaaaa", "[AuthorX] Sky Story Part 1")]);
+        let bilingual_gdata = r#"{"gmetadata":[
+            {"gid":315,"token":"aaaaaaaaaa","title":"[AuthorX] Sky Story Part 1","title_jpn":"[AuthorX] 蒼穹物語 上巻","category":"Doujinshi","filecount":"30","tags":["artist:authorx"]}
+        ]}"#;
+        let part1_req = Lookup {
+            title: "[AuthorX] Sky Story Part 1",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(30),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&bilingual_html, bilingual_gdata], &opts, &part1_req, None).await;
+        let found = res.expect("bilingual Part 1 / 上巻 must not self-conflict");
+        assert_eq!(found.confidence, MatchConfidence::High);
+        assert_eq!(
+            found.metadata.source_url.as_deref(),
+            Some("https://exhentai.org/g/315/aaaaaaaaaa/")
+        );
+
+        // P1-5: Final title search with soft throttle returns Uncertain { slow_down: true }, NOT Throttled.
+        let throttled_title_html = format!(
+            "You are opening pages too fast {}",
+            html_rows(&[(301, "aaaaaaaaaa", "[AuthorX] 夜物語 1")])
+        );
+        let vol1_gdata = r#"{"gmetadata":[
+            {"gid":301,"token":"aaaaaaaaaa","title":"[AuthorX] Night Tale 1","title_jpn":"[AuthorX] 夜物語 1","category":"Doujinshi","filecount":"26","tags":["artist:authorx","language:chinese"]}
+        ]}"#;
+        let vol2_req = Lookup {
+            title: "[AuthorX] 夜物語2 [中国翻訳]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(26),
+            ..Default::default()
+        };
+        let (res, _) = run(
+            &[NONE, &throttled_title_html, vol1_gdata],
+            &opts,
+            &vol2_req,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            res,
+            Err(Error::Uncertain {
+                slow_down: true,
+                ..
+            })
+        ));
+
+        // P2-1: Single-character creator `[泉]` matches both exact (`High`) and cross-language (`NeedsReview`).
+        let single_html = html_rows(&[(703, "aaaaaaaaaa", "[泉] 星空の約束")]);
+        let single_gdata = r#"{"gmetadata":[
+            {"gid":703,"token":"aaaaaaaaaa","title":"[Izumi] Starry Promise","title_jpn":"[泉] 星空の約束","category":"Doujinshi","filecount":"28","tags":["artist:izumi"]}
+        ]}"#;
+        let single_req = Lookup {
+            title: "[泉] 星空の約束",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&single_html, single_gdata], &opts, &single_req, None).await;
+        assert_eq!(
+            res.expect("single-char exact").confidence,
+            MatchConfidence::High
+        );
+
+        let single_xl_html = html_rows(&[(704, "aaaaaaaaaa", "[泉] 真夜中の紅茶")]);
+        let single_xl_gdata = r#"{"gmetadata":[
+            {"gid":704,"token":"aaaaaaaaaa","title":"[Izumi] Midnight Tea","title_jpn":"[泉] 真夜中の紅茶","category":"Doujinshi","filecount":"28","tags":["artist:izumi"]}
+        ]}"#;
+        let single_xl_req = Lookup {
+            title: "[泉] 午夜红茶物语 [某汉化组]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(
+            &[&single_xl_html, single_xl_gdata, NONE],
+            &opts,
+            &single_xl_req,
+            None,
+        )
+        .await;
+        assert_eq!(
+            res.expect("single-char cross-language").confidence,
+            MatchConfidence::NeedsReview
+        );
+
+        // P2-2: Duplicate gid entries returned by `gdata` deduplicate instead of self-tying.
+        let dup_html = html_rows(&[(200, "aaaaaaaaaa", "[ArtistA] 星空の約束")]);
+        let dup_gdata = r#"{"gmetadata":[
+            {"gid":200,"token":"aaaaaaaaaa","title":"[ArtistA] Starry Promise","title_jpn":"[ArtistA] 星空の約束","category":"Doujinshi","filecount":"28","tags":["artist:artista"]},
+            {"gid":200,"token":"aaaaaaaaaa","title":"[ArtistA] Starry Promise","title_jpn":"[ArtistA] 星空の約束","category":"Doujinshi","filecount":"28","tags":["artist:artista"]}
+        ]}"#;
+        let dup_req = Lookup {
+            title: "[ArtistA] 星空の約束",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&dup_html, dup_gdata], &opts, &dup_req, None).await;
+        assert_eq!(
+            res.expect("duplicate gid must dedup").confidence,
+            MatchConfidence::High
+        );
+
+        // P2-3: Cross-language +3p scanlator credits goes to NeedsReview with structured `match_info`,
+        // while same-language Japanese unrelated work with equal pages is rejected.
+        let xl_plus3_html = html_rows(&[(702, "aaaaaaaaaa", "[CircleK (Kuro)] Midnight Tea")]);
+        let xl_plus3_gdata = r#"{"gmetadata":[
+            {"gid":702,"token":"aaaaaaaaaa","title":"[CircleK (Kuro)] Midnight Tea","title_jpn":"[CircleK (Kuro)] 真夜中の紅茶","category":"Doujinshi","filecount":"28","tags":["group:circlek","artist:kuro"]}
+        ]}"#;
+        let xl_plus3_req = Lookup {
+            title: "[CircleK (Kuro)] 午夜红茶物语 [某汉化组]",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(31),
+            ..Default::default()
+        };
+        let (res, _) = run(
+            &[&xl_plus3_html, xl_plus3_gdata, NONE],
+            &opts,
+            &xl_plus3_req,
+            None,
+        )
+        .await;
+        let found =
+            res.expect("cross-language +3p credits should enter NeedsReview for agent/human");
+        assert_eq!(found.confidence, MatchConfidence::NeedsReview);
+        assert!(found.match_info.reason.is_some());
+        assert_eq!(
+            found.match_info.signals.as_ref().unwrap().pages,
+            "compatible"
+        );
+
+        let same_lang_diff_html = html_rows(&[(202, "aaaaaaaaaa", "[ArtistA] 夏の海")]);
+        let same_lang_diff_gdata = r#"{"gmetadata":[
+            {"gid":202,"token":"aaaaaaaaaa","title":"[ArtistA] Natsu no Umi","title_jpn":"[ArtistA] 夏の海","category":"Doujinshi","filecount":"28","tags":["artist:artista"]}
+        ]}"#;
+        let same_lang_req = Lookup {
+            title: "[ArtistA] 冬の記憶",
+            cover_hash: Some("aabbccdd"),
+            page_count: Some(28),
+            ..Default::default()
+        };
+        let (res, _) = run(
+            &[&same_lang_diff_html, same_lang_diff_gdata, NONE],
+            &opts,
+            &same_lang_req,
+            None,
+        )
+        .await;
+        assert!(matches!(res, Err(Error::Uncertain { .. })));
+
+        // P3-1: Tokenless `source:` URL takes priority over `gid:` regardless of tag order.
+        let order_tags = [
+            tag("gid", "111"),
+            tag("source", "https://e-hentai.org/g/222/"),
+        ];
+        let order_req = Lookup {
+            title: "Book",
+            tags: &order_tags,
+            ..Default::default()
+        };
+        assert_eq!(lookup_gid(&order_req, false).as_deref(), Some("222"));
+
+        // P3-2: Cookies Debug formatting never exposes secret values.
+        let cookies = Cookies {
+            ipb_member_id: "12345".into(),
+            ipb_pass_hash: "super-secret-pass-hash".into(),
+            star: "secret-star".into(),
+            igneous: "secret-igneous".into(),
+        };
+        let dbg = format!("{cookies:?}");
+        assert!(!dbg.contains("super-secret-pass-hash") && !dbg.contains("secret-igneous"));
+        assert!(dbg.contains("<redacted>"));
     }
 }
