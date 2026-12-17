@@ -53,14 +53,16 @@ JSON-RPC error codes:
 
 There are no SSE streams and no sessions; `GET /mcp` returns `405`.
 
-Each tool calls the matching `/api` route in-process with the caller's credentials, so validation, auth, and write behavior match the web UI. The `/api` JSON body is returned verbatim as tool result text (empty 2xx bodies such as `204` become `{"status": 204}`), truncated at 200,000 bytes on a UTF-8 character boundary with a truncation note. When `/api` returns 4xx or 5xx, the tool result sets `isError: true` with the error JSON text.
+Each tool calls the matching `/api` route in-process with the caller's credentials, so validation, auth, and write behavior match the web UI. For `GET` tools, a single same-origin `307 Temporary Redirect` under `/api/` (such as a merged archive ID redirect with a valid `?v=` token) is followed automatically; stale or invalid versions still return `isError: true`. The `/api` JSON body is returned verbatim as tool result text (empty 2xx bodies such as `204` become `{"status": 204}`), truncated at 200,000 bytes on a UTF-8 character boundary with a truncation note. When `/api` returns 4xx or 5xx, the tool result sets `isError: true` with the error JSON text.
 
 A few tools expose a subset of their corresponding `/api` parameters: `search` omits `tag`, `offset`, and `include_files`, `random_archive` omits `tag`, and `batch_edit` omits `finished` and `search.tags`.
 
 | Tools | Corresponding `/api` scope |
 | --- | --- |
 | `search`, `random_archive`, `recent`, `tag_facets`, `suggest_tags` | Search, random pick, recent reads, tag facets, autocomplete |
-| `get_archive`, `get_series`, `list_categories` | Archive detail, series, category list |
+| `get_archive`, `get_archive_pages`, `page_sha256`, `get_series`, `list_categories` | Archive detail, page manifest, 0-based page raw-byte SHA-256, series, category list |
+| `lookup_archives`, `list_archive_files`, `version_preview` | Exact batch source/path lookup, paginated primary/copy file list, read-only version/progress preview |
+| `list_duplicates`, `near_versions`, `preview_18comic_metadata` | Stable duplicates pagination, bounded local near-version report, embedded `18comic_metadata.json` preview |
 | `edit_archive`, `batch_edit`, `rename_tag` | Archive edits, batch edits, tag rename |
 | `create_category`, `set_category_member` | Create category, add or remove static category member |
 | `fetch_metadata`, `metadata_status`, `metadata_queue`, `queue_metadata` | Run provider, provider status, background queue |
@@ -586,7 +588,7 @@ Returns per-provider queue and worker state plus translation database status. `q
 
 ## Console
 
-The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and read-only `POST /api/archives/check-duplicate` are not wrapped by this check.
+The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/version-preview`) are not wrapped by this check.
 
 `GET /api/admin/status`
 
@@ -633,12 +635,19 @@ Issues from the current or last scan, capped at 1,000 items per category with th
 
 All paths are relative to the content directory. `unreadable` lists subdirectories and individual files that lacked read permission. `missing` lists archives confirmed missing along with their current titles, persisting across restarts and failed scans. `broken` lists archives with broken pages and their entry names, stored in SQLite (`archive.broken_pages`) and retained across scans; `scan.issues.broken` in `/api/admin/status` reports its archive count.
 
-`GET /api/admin/duplicates?limit=`
+`GET /api/admin/duplicates?limit=&cursor=`
 
-Groups archives sharing the same full `content_hash`, ordered by path within each group, placing groups that still have multiple distinct archive IDs (pending merge) ahead of already-merged multi-path groups. `limit` caps the number of groups returned (default `100`, range `1` to `500`). Archives without a full hash are excluded.
+Groups archives sharing the same full `content_hash`, ordered by `(pending DESC, hash ASC)` across pages and by `(path ASC, id ASC)` within each group, placing groups that still have multiple distinct archive IDs (`pending: true`) ahead of already-merged single-ID multi-path groups (`pending: false`). `limit` caps the number of groups per page (default `100`, range `1` to `500`). Archives without a full hash are excluded. Pass `next_cursor` from the previous page as `cursor` until `more` is `false`. Each cursor binds a deterministic `version` digest of all duplicate group headers: if a scan, hash backfill, merge, or copy change modifies duplicate groups between pages, the server returns `409` so callers restart from page 1 instead of silently skipping or duplicating groups. Malformed cursors return `400`.
 
 ```json
-{ "total": 214, "groups": [{ "hash": "<full BLAKE3>", "files": [{ "id": 7, "path": "a.zip", "title": "Title", "file_size": 43200000 }] }] }
+{
+  "total": 650,
+  "version": "0123456789abcdef0123456789abcdef",
+  "next_cursor": "0123456789abcdef0123456789abcdef:1:<full BLAKE3>",
+  "more": true,
+  "groups": [{ "hash": "<full BLAKE3>", "pending": true,
+               "files": [{ "id": 7, "path": "a.zip", "title": "Title", "file_size": 43200000 }] }]
+}
 ```
 
 Multiple paths in a group may already share one ID. To merge ZIP archives that still have separate IDs, send `POST /api/admin/duplicates/merge` with `{"keep": 7, "others": [9], "hash": "<group full BLAKE3>"}`. The server re-verifies hashes and merges in one transaction, returning `{"id": 7}` (or `409` if hashes or files changed). After merging, requests referencing an old ID behave as follows:
@@ -691,6 +700,96 @@ Rebuilds the in-memory snapshot from SQLite immediately and returns `{"snapshot"
 `DELETE /api/admin/cache`
 
 Removes cached image files while keeping the cache directory, returning `{"removed_files": 18302, "removed_bytes": 2576980378}`. Images regenerate on demand.
+
+## Read-only maintenance and lookup
+
+All endpoints in this section are strictly read-only: they never modify SQLite rows, reading progress, source files, ZIP archives, or copy redirects, never call external sites, and never return raw image bytes, absolute server paths, or credentials.
+
+### Exact batch source and path lookup
+
+`POST /api/archives/lookup` (MCP: `lookup_archives`)
+
+Looks up local archives in a single SQLite WAL snapshot using B-tree indexes (`archive_source_index`, `archive.path`, `archive_copy.path`) without full-library scans or per-book queries. Accepts any non-empty combination of `gids` (exact positive integers or digit strings), `source_urls`, and library-relative `paths`, capped at `1,000` total entries (`400` on empty/oversized input, malformed GIDs, invalid/non-HTTP(S) URLs, or path traversal). Matches `archive.source_url` plus `source:`, `gid:`, and `eh_gid:` tags; exact GIDs never prefix-match (`123` never matches `1234`); spoofed domains (`e-hentai.org.evil.com`, `e-hentai.org@evil.com`) never resolve as E-Hentai GIDs; embedded URL credentials, query strings, and fragments are stripped from both the index and responses.
+
+```json
+// Request
+{
+  "gids": ["123456", "999999"],
+  "source_urls": ["https://exhentai.org/g/123456/abcdef0123/?p=1"],
+  "paths": ["dir/book.cbz", "copies/book-copy.cbz"]
+}
+
+// Response
+{
+  "data_version": 42,
+  "gids": [
+    {
+      "query": "123456",
+      "status": "multiple",
+      "matches": [
+        {
+          "id": 10, "title": "Book v1", "path": "dir/book.cbz",
+          "copies": ["copies/book-copy.cbz"], "missing": false, "rescan_required": false,
+          "page_count": 76, "file_size": 12345678, "image_revision": 0,
+          "source_url": "https://e-hentai.org/g/123456/abcdef0123/",
+          "match_kind": "source", "origins": ["source_url"],
+          "source_conflict": false, "conflict_reasons": [],
+          "sources": [
+            { "kind": "eh_gid", "key": "123456", "origin": "source_url" },
+            { "kind": "url", "key": "https://e-hentai.org/g/123456/abcdef0123/", "origin": "source_url" }
+          ]
+        }
+      ]
+    },
+    { "query": "999999", "status": "not_found", "matches": [] }
+  ],
+  "source_urls": [ "..." ],
+  "paths": [
+    { "query": "copies/book-copy.cbz", "status": "matched",
+      "matches": [{ "id": 10, "match_kind": "copy", "matched_path": "copies/book-copy.cbz", "...": "..." }] }
+  ]
+}
+```
+
+Per-item `status` distinguishes `"matched"` (single present archive), `"multiple"` (multiple distinct archives, e.g. different versions of the same GID), `"missing"` (all matched archives have `missing: true`), `"unknown"` (no match while `coverage` is non-null, e.g. `scan_not_started`, `scan_in_progress`, `scan_changed`, `scan_failed`, or `archive_format_failures`), and `"not_found"` (no match with complete coverage). Conflicting sources on a single archive (such as differing `source_url` and `gid:` tags) set `source_conflict: true` with `conflict_reasons` and full `sources` evidence instead of picking the first source silently.
+
+### Paginated primary and copy file list
+
+`GET /api/archives/files?after=&limit=&include_missing=` (MCP: `list_archive_files`)
+
+Keyset-paginates archives by primary key (`after` defaults to `0`, `limit` defaults to `100`, range `1` to `500`, `include_missing` defaults to `false`), returning `data_version`, optional `coverage`, `total`, `next_after`, `more`, and `items` with library-relative primary `path`, `copies`, `file_size`, `mtime`, `page_count`, `quick_hash`, `content_hash`, `image_revision`, `missing`, and `rescan_required`.
+
+### Single-page raw-byte SHA-256
+
+`GET /api/archives/{id}/pages/{n}/sha256?v=` (MCP: `page_sha256`)
+
+Streams the uncompressed bytes of 0-based page `n` (with ZIP CRC32 verification and pre/post disk-identity checks, never returning raw image bytes or absolute paths) and returns:
+
+```json
+{ "id": 42, "page": 0, "page_count": 76, "version": "<image-version>",
+  "entry_name": "001.jpg", "size": 123456, "width": 1200, "height": 1700,
+  "sha256": "<64-hex>" }
+```
+
+Errors: `404` on unknown archive ID, out-of-bounds page, or merged old ID with missing/stale `?v=` (valid `?v=` on a merged old ID with an unchanged target `image_revision` returns `307 Temporary Redirect`, which MCP follows automatically); `409` on stale `?v=` for an active archive or modified file on disk; `422` on a broken or CRC32-corrupt page.
+
+### Safe version-link and reading-progress preview
+
+`POST /api/archives/version-preview` (MCP: `version_preview`)
+
+Body: `{"source_id": 137167, "target_id": 137210, "source_image_revision": 0, "target_image_revision": 0}` (revisions optional; `400` if IDs match, `404` if missing, `409` if either ID was already merged/redirected). Compares both versions read-only across ordered per-page SHA-256 digests (LCS alignment for insertions, deletions, and reordered pages), landscape spread counts, language/translation markers, reading progress, categories, Tankoubon memberships/positions, series, tags, sources, copies, and bookmarks (`bookmarks.supported: false`). Equal page counts never imply identical page order; when both versions carry reading progress, `progress_plan.status` is `"conflict_both_have_progress"` with `proposed_target_page: null` and `requires_manual_decision: true` (never taking `max(page)` or overwriting either side). Returns `exact_copy_merge_eligible: false` for distinct versions; callers still own any approval or manual edits.
+
+### Bounded local near-version report
+
+`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=` (MCP: `near_versions`)
+
+Read-only local comparison grouped strictly by existing SQLite indexes (`content_hash`, `page_fingerprint`, and `archive_source_index`), avoiding library-wide all-pairs scans. `limit` defaults to `20` (range `1` to `100`); `verify_pages=true` computes bounded on-disk page SHA-256 overlap for up to 20 groups. Classifies each group into `identical_file`, `repacked_same_pages`, `suspected_revision`, `different_translation`, or `uncertain_same_source` with `page_evidence`, `uncertainty_reasons`, and `auto_action: "none"`. Archives that share only title, file size, or cover are never flagged as duplicates, and no merges or deletions are performed.
+
+### Embedded `18comic_metadata.json` preview
+
+`GET /api/archives/{id}/metadata/18comic-preview` (MCP: `preview_18comic_metadata`)
+
+Read-only inspection of `18comic_metadata.json` inside a ZIP archive (1 MiB limit; detects duplicate members, oversized entries, invalid JSON, conflicting `album_id`/`id`, embedded URL mismatch, existing source/EH GID conflicts, and invalid tags). Returns `to_add` (always `title: null`, preserving user titles, existing tags, and existing sources), `existing`, `conflicts`, and `missing_evidence` (always containing `"embedded_json_is_not_trusted_download_receipt"` and `trusted_download_receipt: false`). Never writes to the ZIP or SQLite; callers remain responsible for download receipts, full digests, and approval policy.
 
 ## Static files
 
