@@ -157,12 +157,14 @@
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
+	flex-shrink: 0;
 	gap: 0.4rem;
 	min-height: 2.5rem;
 	padding: 0 1rem;
 	border: 1px solid var(--chip-border);
 	border-radius: 8px;
 	background: transparent;
+	white-space: nowrap;
 	cursor: pointer;
 	text-decoration: none;
 	transition:
