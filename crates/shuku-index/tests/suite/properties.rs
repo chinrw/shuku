@@ -377,6 +377,7 @@ fn prop_shrinking_library_search_collapse_facets_suggest_similar_and_dense() {
                         .collect(),
                     page_count: *rng.pick(&[0, 1, 2, 10, u32::MAX]),
                     is_new: rng.bool(1, 2),
+                    has_source: false,
                     series: rng
                         .bool(1, 2)
                         .then(|| (rng.range(1, 5) as i64, rng.range(0, 3) as u32)),

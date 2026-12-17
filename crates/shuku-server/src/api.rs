@@ -425,6 +425,7 @@ fn restrict_to_category(
 pub(crate) enum Filter {
     New,
     Untagged,
+    MissingSource,
     Unread,
     Reading,
     Finished,
@@ -438,12 +439,13 @@ pub(crate) fn parse_filters(raw: &str) -> Result<Vec<Filter>> {
         .map(|s| match s {
             "new" => Ok(Filter::New),
             "untagged" => Ok(Filter::Untagged),
+            "missing_source" => Ok(Filter::MissingSource),
             "unread" => Ok(Filter::Unread),
             "reading" => Ok(Filter::Reading),
             "finished" => Ok(Filter::Finished),
             "unfinished" => Ok(Filter::Unfinished),
             _ => Err(Error::bad_request(format!(
-                "filter 只能是 new、untagged、unread、reading、finished、unfinished：{s}"
+                "filter 只能是 new、untagged、missing_source、unread、reading、finished、unfinished：{s}"
             ))),
         })
         .collect()
@@ -477,6 +479,7 @@ pub(crate) fn build_query(
                 query.exclude.push(Term::Archives(sets.read_ids()));
             }
             Filter::Untagged => query.include.push(Term::Untagged),
+            Filter::MissingSource => query.include.push(Term::MissingSource),
             Filter::Unread => query.exclude.push(Term::Archives(sets.read_ids())),
             Filter::Reading => query.include.push(Term::Archives(sets.reading_ids())),
             Filter::Finished => query.include.push(Term::Archives(sets.finished_ids())),

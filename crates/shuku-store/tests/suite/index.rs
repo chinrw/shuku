@@ -9,6 +9,9 @@ fn exports_index_records_with_and_without_tags() {
     let first = save(&mut store, "first.cbz", &pages());
     let second = save(&mut store, "second.cbz", &[]);
     store
+        .write(|w| w.set_source_url(second, Some("example.org/book")))
+        .unwrap();
+    store
         .replace_tags(first, &[tag("Artist", "ÄLPHA,\nBeta"), tag("", "独立")])
         .unwrap();
     let lib = store.library().unwrap();
@@ -23,6 +26,7 @@ fn exports_index_records_with_and_without_tags() {
                 tags: vec!["artist:älpha,\nbeta".into(), "独立".into()],
                 page_count: 2,
                 is_new: true,
+                has_source: false,
                 series: None
             },
             ArchiveRecord {
@@ -32,6 +36,7 @@ fn exports_index_records_with_and_without_tags() {
                 tags: Vec::new(),
                 page_count: 0,
                 is_new: true,
+                has_source: true,
                 series: None
             },
         ]

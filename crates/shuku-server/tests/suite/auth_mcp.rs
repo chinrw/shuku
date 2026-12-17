@@ -180,6 +180,19 @@ async fn tokens_auth_session_and_server_info() {
 }
 
 #[tokio::test]
+async fn mcp_missing_source_tracks_source_only_edits_after_refresh() {
+    let (mc, id) = McpClient::new().await;
+    let args = v!({"filter": "missing_source", "sort": "date", "limit": 1});
+    assert_eq!(mc.ok("search", args.clone()).await["items"][0]["id"], id);
+    for (source, total) in [("example.org/book", 0), ("", 1)] {
+        mc.ok("edit_archive", v!({"id": id, "source_url": source}))
+            .await;
+        mc.env.refresh().await;
+        assert_eq!(mc.ok("search", args.clone()).await["total"], total);
+    }
+}
+
+#[tokio::test]
 async fn mcp_protocol_tools_cookie_and_batches() {
     let (mc, id) = McpClient::new().await;
     let ping = v!({"jsonrpc": "2.0", "id": 1, "method": "ping"});

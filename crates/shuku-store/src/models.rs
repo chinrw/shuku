@@ -178,6 +178,7 @@ impl Library {
                 .collect(),
             page_count: a.page_count,
             is_new: a.is_new,
+            has_source: a.has_source(),
             series: a.series.and_then(|(s, _)| Some((s, *ranks.get(&a.id)?))),
         })
     }
@@ -196,6 +197,7 @@ impl Library {
                 tags: &a.tags,
                 page_count: a.page_count,
                 is_new: a.is_new,
+                has_source: a.has_source(),
                 series: a.series.and_then(|(s, _)| Some((s, *ranks.get(&a.id)?))),
             })
             .collect();
@@ -227,6 +229,14 @@ pub struct LibraryArchive {
     /// 所属系列的 ID 和卷号，只有一卷的系列不算。卷号是系列里的排序位置，可以有小数
     /// （`第10.2話`），番外等附加篇在正篇后面，见服务端的 `series` 模块。
     pub series: Option<(i64, f64)>,
+}
+
+impl LibraryArchive {
+    fn has_source(&self) -> bool {
+        self.source_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    }
 }
 
 /// 见 [`crate::Reader::stats`]。

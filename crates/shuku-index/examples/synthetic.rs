@@ -321,6 +321,7 @@ fn main() {
             tags: &dataset.tags[i],
             page_count: dataset.meta[i].1,
             is_new: dataset.meta[i].2,
+            has_source: false,
             series: None,
         })
         .collect();
@@ -394,6 +395,7 @@ fn generate() -> (Vec<ArchiveRecord>, usize) {
                 tags,
                 page_count: dataset.meta[i].1,
                 is_new: dataset.meta[i].2,
+                has_source: false,
                 series: None,
             }
         })

@@ -50,7 +50,9 @@ const SEARCH_F: &[Field] = &[
     ("category", Prop::IntDesc("只在这个分类里找"), false),
     (
         "filter",
-        Prop::StrDesc("逗号分隔的 new、unread、reading、finished、unfinished、untagged"),
+        Prop::StrDesc(
+            "逗号分隔的 new、unread、reading、finished、unfinished、untagged、missing_source（缺来源）",
+        ),
         false,
     ),
 ];

@@ -66,6 +66,7 @@ fn index_matches_a_brute_force_scan() {
                 .collect(),
             page_count: rng.random_range(0..30),
             is_new: rng.random_bool(0.3),
+            has_source: rng.random_bool(0.7),
             series: rng
                 .random_bool(0.3)
                 .then(|| (rng.random_range(0..20), rng.random_range(0..5))),
@@ -315,7 +316,7 @@ fn random_query(rng: &mut StdRng, tags: &[String], naive: &Naive) -> Query {
 }
 
 fn random_term(rng: &mut StdRng, tags: &[String], naive: &Naive, depth: u32) -> Term {
-    match rng.random_range(0..if depth == 0 { 8 } else { 9 }) {
+    match rng.random_range(0..if depth == 0 { 9 } else { 10 }) {
         0 if rng.random_bool(0.1) => Term::Tag("missing:tag".into()),
         0 => Term::Tag(random_tag(rng, tags)),
         1 => {
@@ -360,6 +361,7 @@ fn random_term(rng: &mut StdRng, tags: &[String], naive: &Naive, depth: u32) -> 
         }
         6 => Term::New,
         7 => Term::Untagged,
+        8 => Term::MissingSource,
         _ => Term::Any(
             (0..rng.random_range(0..=3))
                 .map(|_| random_term(rng, tags, naive, depth - 1))
@@ -397,6 +399,7 @@ pub struct NaiveRecord {
     pub tags: BTreeSet<String>,
     pub page_count: u32,
     pub is_new: bool,
+    pub has_source: bool,
     pub series: Option<(i64, u32)>,
 }
 
@@ -420,6 +423,7 @@ impl Naive {
                 tags: r.tags.iter().map(|t| normalize(t)).collect(),
                 page_count: r.page_count,
                 is_new: r.is_new,
+                has_source: r.has_source,
                 series: r.series,
             })
             .collect();
@@ -675,6 +679,7 @@ fn matches(r: &NaiveRecord, term: &Term) -> bool {
         Term::Pages(cmp) => cmp.matches(r.page_count),
         Term::New => r.is_new,
         Term::Untagged => r.tags.is_empty(),
+        Term::MissingSource => !r.has_source,
     }
 }
 
