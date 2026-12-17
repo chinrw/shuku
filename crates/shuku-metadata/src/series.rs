@@ -28,7 +28,7 @@ pub fn series_query(title: &str, tags: &[Tag], detected: Option<&str>) -> Option
 
 /// 按同类型括号匹配并移除所有括号块（含嵌套，如 `[Circle (Artist)]`），书名号只去符号保留内容。
 /// 用分类型栈索引保证不配对括号时仍为严格 $O(N)$ 线性时间。
-fn strip_brackets(text: &str) -> String {
+pub(crate) fn strip_brackets(text: &str) -> String {
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut by_kind: [Vec<usize>; 4] = Default::default();
     let mut spans: Vec<(usize, usize)> = Vec::new();
