@@ -266,6 +266,47 @@ pub struct FileSummary {
     pub copy_count: u64,
 }
 
+/// Paginated archive file listing (library-relative paths only, primary + copies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchiveFileEntry {
+    pub id: i64,
+    pub title: String,
+    pub path: String,
+    pub copies: Vec<String>,
+    pub file_size: u64,
+    pub mtime: i64,
+    pub page_count: u32,
+    pub quick_hash: String,
+    pub content_hash: Option<String>,
+    pub image_revision: i64,
+    pub missing: bool,
+    pub rescan_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchiveTankoubonRef {
+    pub id: i64,
+    pub name: String,
+    pub position: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivePreviewRecord {
+    pub archive: Archive,
+    pub pages: Vec<Page>,
+    pub categories: Vec<(i64, String)>,
+    pub tankoubons: Vec<ArchiveTankoubonRef>,
+    pub series: Option<(i64, String, Option<f64>)>,
+    pub rescan_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewTargetState {
+    Found(Box<ArchivePreviewRecord>),
+    Redirected(i64),
+    NotFound,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MissingArchive {
     pub id: i64,
@@ -291,6 +332,64 @@ pub struct DuplicateFile {
     pub path: String,
     pub title: String,
     pub file_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub content_hash: String,
+    pub pending: bool,
+    pub files: Vec<DuplicateFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicatesCursor {
+    pub version: String,
+    pub pending: bool,
+    pub content_hash: String,
+}
+
+impl DuplicatesCursor {
+    pub fn encode(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.version,
+            u8::from(self.pending),
+            self.content_hash
+        )
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let mut parts = raw.splitn(3, ':');
+        let version = parts.next()?;
+        let pending_raw = parts.next()?;
+        let hash = parts.next()?;
+        if version.len() != 32
+            || !version.bytes().all(|b| b.is_ascii_hexdigit())
+            || hash.is_empty()
+            || hash.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let pending = match pending_raw {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        Some(Self {
+            version: version.to_ascii_lowercase(),
+            pending,
+            content_hash: hash.to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicatesPage {
+    pub total: u64,
+    pub version: String,
+    pub groups: Vec<DuplicateGroup>,
+    pub next_cursor: Option<String>,
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

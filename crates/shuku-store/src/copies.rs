@@ -231,6 +231,7 @@ impl Writer<'_> {
             params![keep, other, target_stamp],
         )?;
         self.delete_archive(other)?;
+        crate::source::sync_archive_sources(self.connection, keep)?;
         self.record_copy(
             keep,
             &source.metadata.path,
