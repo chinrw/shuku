@@ -7,7 +7,8 @@ mod jpeg;
 
 pub use fingerprint::{
     ArchiveFingerprints, content_hash, content_hash_file, fingerprint_folder, fingerprint_zip_file,
-    page_set_signature, quick_hash, quick_hash_file, verified_page_set, verified_page_set_serial,
+    ordered_page_sha256, page_set_signature, page_sha256, quick_hash, quick_hash_file, sha256_hex,
+    verified_page_set, verified_page_set_serial,
 };
 pub use folder::{
     FolderInspection, FolderProbes, Identity, folder_content_hash, folder_quick_hash, identity,
@@ -333,6 +334,93 @@ pub fn read_named_entry(
     }
     best.map_or(Ok(None), |(_, i)| {
         read_named_by_index(&mut a, i, limit).map(Some)
+    })
+}
+
+/// Read-only inspection of all ZIP members matching a filename (detecting duplicates and size cap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedEntriesInspection {
+    pub members: Vec<String>,
+    pub declared_size: Option<u64>,
+    pub oversized: bool,
+    pub bytes: Option<Vec<u8>>,
+}
+
+pub fn inspect_named_entries(
+    path: impl AsRef<Path>,
+    file_name: &str,
+    limit: u64,
+) -> Result<NamedEntriesInspection> {
+    let mut file = File::open(path)?;
+    let mut head = [0_u8; 4];
+    let n = read_up_to(&mut file, &mut head)?;
+    if !is_zip_magic(&head[..n]) {
+        return Err(Error::UnsupportedFormat);
+    }
+    file.rewind()?;
+    let mut a = zip::ZipArchive::new(BufReader::new(file))?;
+    let wanted = file_name.to_lowercase();
+    let mut matched = Vec::new();
+    for i in 0..a.len() {
+        let Some(raw) = a.name_for_index(i) else {
+            continue;
+        };
+        let raw = raw?;
+        if raw.ends_with('/') {
+            continue;
+        }
+        let base = raw.rsplit('/').next().unwrap_or(&raw);
+        let eq = if wanted.is_ascii() && base.is_ascii() {
+            base.eq_ignore_ascii_case(&wanted)
+        } else {
+            base.to_lowercase() == wanted
+        };
+        if eq {
+            matched.push((raw.into_owned(), i));
+        }
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    let members: Vec<String> = matched.iter().map(|(n, _)| n.clone()).collect();
+    if matched.len() != 1 {
+        return Ok(NamedEntriesInspection {
+            members,
+            declared_size: None,
+            oversized: false,
+            bytes: None,
+        });
+    }
+    let idx = matched[0].1;
+    let declared_size = {
+        let e = a.by_index_raw(idx)?;
+        if e.encrypted() {
+            return Err(zip::result::ZipError::UnsupportedArchive("不支持加密的 ZIP 条目").into());
+        }
+        e.size()
+    };
+    if declared_size > limit {
+        return Ok(NamedEntriesInspection {
+            members,
+            declared_size: Some(declared_size),
+            oversized: true,
+            bytes: None,
+        });
+    }
+    let e = a.by_index(idx)?;
+    let mut bytes = Vec::with_capacity(declared_size.min(limit) as usize);
+    let read = e.take(limit.saturating_add(1)).read_to_end(&mut bytes)? as u64;
+    if read > limit {
+        return Ok(NamedEntriesInspection {
+            members,
+            declared_size: Some(read),
+            oversized: true,
+            bytes: None,
+        });
+    }
+    Ok(NamedEntriesInspection {
+        members,
+        declared_size: Some(read),
+        oversized: false,
+        bytes: Some(bytes),
     })
 }
 
