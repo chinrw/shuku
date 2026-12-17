@@ -37,6 +37,7 @@ pub struct ArchiveRecord {
     pub tags: Vec<String>,
     pub page_count: u32,
     pub is_new: bool,
+    pub has_source: bool,
     pub series: Option<(i64, u32)>,
 }
 
@@ -49,6 +50,7 @@ pub struct DenseArchive<'a> {
     pub tags: &'a [u32],
     pub page_count: u32,
     pub is_new: bool,
+    pub has_source: bool,
     pub series: Option<(i64, u32)>,
 }
 
@@ -84,6 +86,7 @@ pub enum Term {
     Pages(Comparison),
     New,
     Untagged,
+    MissingSource,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -181,6 +184,7 @@ struct DocMeta {
     dates: Vec<i64>,
     page_counts: Vec<u32>,
     new_docs: Vec<u32>,
+    missing_source_docs: Vec<u32>,
     series_docs: Vec<u32>,
     doc_series: FastHashMap<u32, (i64, u32)>,
 }
@@ -201,6 +205,7 @@ pub struct Index {
     page_counts: Vec<u32>,
     all_docs: RoaringBitmap,
     new_docs: RoaringBitmap,
+    missing_source_docs: RoaringBitmap,
     untagged_docs: RoaringBitmap,
     series_docs: RoaringBitmap,
     collapsed_all: OnceLock<RoaringBitmap>,
@@ -216,7 +221,14 @@ impl Index {
         let records: Vec<ArchiveRecord> = records.into_iter().collect();
         let meta = collect_meta(records.len(), |i| {
             let r = &records[i];
-            (r.id, r.date_added, r.page_count, r.is_new, r.series)
+            (
+                r.id,
+                r.date_added,
+                r.page_count,
+                r.is_new,
+                r.has_source,
+                r.series,
+            )
         })?;
         let n = records.len();
         let threads = if n < 4_096 { 1 } else { worker_count(n) };
@@ -304,7 +316,14 @@ impl Index {
     ) -> Result<Self, BuildError> {
         let meta = collect_meta(archives.len(), |i| {
             let a = &archives[i];
-            (a.id, a.date_added, a.page_count, a.is_new, a.series)
+            (
+                a.id,
+                a.date_added,
+                a.page_count,
+                a.is_new,
+                a.has_source,
+                a.series,
+            )
         })?;
         let mut used = vec![0u32; tag_names.len()];
         for archive in archives {
@@ -780,6 +799,7 @@ impl Index {
             Term::Pages(cmp) => self.pages_docs(*cmp),
             Term::New => Cow::Borrowed(&self.new_docs),
             Term::Untagged => Cow::Borrowed(&self.untagged_docs),
+            Term::MissingSource => Cow::Borrowed(&self.missing_source_docs),
         }
     }
 
@@ -979,18 +999,19 @@ type TagShardBuckets<'a> = Vec<Vec<(Cow<'a, str>, u32)>>;
 
 fn collect_meta(
     n: usize,
-    mut get: impl FnMut(usize) -> (ArchiveId, i64, u32, bool, Option<(i64, u32)>),
+    mut get: impl FnMut(usize) -> (ArchiveId, i64, u32, bool, bool, Option<(i64, u32)>),
 ) -> Result<DocMeta, BuildError> {
     check_capacity(n, BuildError::TooManyArchives)?;
     let mut ids = Vec::with_capacity(n);
     let mut doc_of = FastHashMap::with_capacity_and_hasher(n, FastBuildHasher);
     let mut dates = Vec::with_capacity(n);
     let mut page_counts = Vec::with_capacity(n);
+    let mut missing_source_docs = Vec::new();
     let (mut new_docs, mut series_docs, mut doc_series) =
         (Vec::new(), Vec::new(), FastHashMap::default());
     for i in 0..n {
         let doc = i as u32;
-        let (id, date, pages, is_new, series) = get(i);
+        let (id, date, pages, is_new, has_source, series) = get(i);
         if doc_of.insert(id, doc).is_some() {
             return Err(BuildError::DuplicateId(id));
         }
@@ -999,6 +1020,9 @@ fn collect_meta(
         page_counts.push(pages);
         if is_new {
             new_docs.push(doc);
+        }
+        if !has_source {
+            missing_source_docs.push(doc);
         }
         if let Some(s) = series {
             series_docs.push(doc);
@@ -1011,6 +1035,7 @@ fn collect_meta(
         dates,
         page_counts,
         new_docs,
+        missing_source_docs,
         series_docs,
         doc_series,
     })
@@ -1098,6 +1123,9 @@ fn finish_index(
     all_docs.optimize();
     let mut new_docs = RoaringBitmap::from_sorted_iter(meta.new_docs).unwrap();
     new_docs.optimize();
+    let mut missing_source_docs =
+        RoaringBitmap::from_sorted_iter(meta.missing_source_docs).unwrap();
+    missing_source_docs.optimize();
     let mut series_docs = RoaringBitmap::from_sorted_iter(meta.series_docs).unwrap();
     series_docs.optimize();
 
@@ -1117,6 +1145,7 @@ fn finish_index(
         page_counts: meta.page_counts,
         all_docs,
         new_docs,
+        missing_source_docs,
         untagged_docs,
         series_docs,
         collapsed_all: OnceLock::new(),
@@ -1195,7 +1224,7 @@ fn collect_dense_page(
 fn term_priority(term: &Term) -> u8 {
     match term {
         Term::Tag(_) | Term::Archives(_) => 0,
-        Term::New | Term::Untagged => 1,
+        Term::New | Term::Untagged | Term::MissingSource => 1,
         Term::TagPrefix(_) | Term::TagContains(_) => 2,
         Term::TitleContains(_) => 3,
         Term::Any(_) => 4,
@@ -1396,6 +1425,7 @@ mod tests {
             page_count: 1,
             date_added: 0,
             is_new: false,
+            has_source: false,
             series: None,
         }])
         .unwrap();

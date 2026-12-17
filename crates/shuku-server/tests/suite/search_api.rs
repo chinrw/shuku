@@ -649,6 +649,44 @@ async fn filters_conditions_and_dynamic_categories() {
     }
 }
 
+#[tokio::test]
+async fn missing_source_filters_visible_archives_before_paging_and_grouping() {
+    let e = Env::new().await;
+    e.sql_batch(
+        "INSERT INTO series(id,name,key) VALUES(1,'Books','books');
+         INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,
+                             date_added,is_new,missing,series_id,volume,source_url) VALUES
+           (1,'a.cbz','a','',1,1,'a',2,50,1,0,1,1,'example.org/a'),
+           (2,'b.cbz','b','',1,1,'b',2,30,1,0,1,2,NULL),
+           (3,'c.cbz','c','',1,1,'c',2,40,1,0,1,3,''),
+           (4,'d.cbz','d','',1,1,'d',1,20,0,0,NULL,NULL,' \t'),
+           (5,'e.cbz','e','',1,1,'e',1,60,1,1,NULL,NULL,NULL);",
+    );
+    e.set_tags(2, &[("source", "legacy")]);
+    e.refresh().await;
+
+    let q = "filter=missing_source&sort=date";
+    let first = e.search(&format!("{q}&limit=1")).await;
+    chk!(first; "total" => 3, "items.0.id" => 3, "next_after" => 3);
+    let rest = e.search(&format!("{q}&after=3")).await;
+    chk!(rest; "total" => 3, "next_after" => null);
+    assert_eq!(item_ids(&rest), [2, 4]);
+    assert_eq!(e.ids(&format!("{q}&offset=1")).await, [2, 4]);
+    assert_eq!(e.ids(&format!("{q}&order=asc")).await, [4, 2, 3]);
+    let grouped = e.search(&format!("{q}&group=series")).await;
+    assert_eq!(grouped["total"], 2);
+    assert_eq!(item_ids(&grouped), [2, 4]);
+
+    assert_eq!(e.ids("filter=untagged").await, [1, 3, 4]);
+    assert_eq!(e.ids("filter=missing_source,untagged").await, [3, 4]);
+    assert_eq!(e.ids("filter=missing_source&tag=source:legacy").await, [2]);
+    let cat = e
+        .create_cat(v!({"name":"Two pages", "search":"pages:2"}))
+        .await;
+    assert_eq!(e.ids(&format!("{q}&category={cat}")).await, [3, 2]);
+    assert!(e.ids(&format!("{q}&q=pages:3")).await.is_empty());
+}
+
 async fn paginate_titles(e: &Env, uri: &str) -> Vec<String> {
     let (mut out, mut after) = (Vec::new(), None::<i64>);
     loop {

@@ -107,6 +107,7 @@ pub fn build_dense_from_records(records: &[ArchiveRecord]) -> Index {
             tags: t,
             page_count: r.page_count,
             is_new: r.is_new,
+            has_source: r.has_source,
             series: r.series,
         })
         .collect();

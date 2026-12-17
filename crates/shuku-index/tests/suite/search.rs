@@ -246,6 +246,7 @@ fn search_filters_pagination_any_and_dense() {
                 tags: &[1, 2, 3],
                 page_count: 24,
                 is_new: true,
+                has_source: false,
                 series: Some((7, 1)),
             },
             DenseArchive {
@@ -255,6 +256,7 @@ fn search_filters_pagination_any_and_dense() {
                 tags: &[2],
                 page_count: u32::MAX,
                 is_new: false,
+                has_source: true,
                 series: Some((7, 1)),
             },
         ],
@@ -302,6 +304,7 @@ fn search_filters_pagination_any_and_dense() {
                 tags: &[99],
                 page_count: 1,
                 is_new: false,
+                has_source: true,
                 series: None
             }]
         )
