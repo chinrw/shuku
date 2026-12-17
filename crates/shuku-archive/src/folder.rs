@@ -45,6 +45,13 @@ fn candidate_names(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+fn entry_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("<page>")
+        .to_owned()
+}
+
 fn open_image(path: &Path) -> Result<(File, fs::Metadata)> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -53,7 +60,7 @@ fn open_image(path: &Path) -> Result<(File, fs::Metadata)> {
     let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(corrupt(path.display().to_string(), "不是普通文件"));
+        return Err(corrupt(entry_label(path), "不是普通文件"));
     }
     Ok((file, meta))
 }
@@ -78,7 +85,7 @@ fn read_non_zip_head(
         return Ok(None);
     }
     if n != want {
-        return Err(corrupt(path.display().to_string(), "图片大小与清单不符"));
+        return Err(corrupt(entry_label(path), "图片大小与清单不符"));
     }
     Ok(Some(n))
 }
@@ -304,6 +311,14 @@ pub fn folder_content_hash(dir: impl AsRef<Path>) -> Result<String> {
 
 /// 单遍流式计算文件夹完整指纹与可选每页 SHA-256（复用 64 KiB 缓冲，O(1) 内存）。
 pub(super) fn hash_folder_full(dir: &Path, need_pages: bool) -> Result<(String, Vec<[u8; 32]>)> {
+    let (content, named) = hash_folder_ordered(dir, need_pages)?;
+    Ok((content, named.into_iter().map(|(_, d)| d).collect()))
+}
+
+pub(super) type OrderedFolderHashes = (String, Vec<(String, [u8; 32])>);
+
+/// 按自然页序计算文件夹内各页的 `(entry_name, sha256)` 与整体内容哈希。
+pub(super) fn hash_folder_ordered(dir: &Path, need_pages: bool) -> Result<OrderedFolderHashes> {
     let mut content = blake3::Hasher::new();
     content.update(b"shuku-folder-v1");
     let (mut digests, mut child, mut buf) =
@@ -336,10 +351,28 @@ pub(super) fn hash_folder_full(dir: &Path, need_pages: bool) -> Result<(String, 
             None,
         )?;
         if let Some(s) = sha {
-            digests.push(s.finalize().into());
+            digests.push((name, s.finalize().into()));
         }
     }
     Ok((content.finalize().to_hex().to_string(), digests))
+}
+
+/// 流式计算文件夹单页的原始字节 SHA-256（不整页载入内存，拒绝符号链接与路径穿越）。
+pub(super) fn hash_folder_page(dir: &Path, page: &Page) -> Result<[u8; 32]> {
+    let name = &page.entry_name;
+    let mut c = Path::new(name).components();
+    let ok = matches!((c.next(), c.next()), (Some(std::path::Component::Normal(p)), None) if p == name.as_str());
+    if !ok || page.size > MAX_PAGE_SIZE {
+        return Err(corrupt(name, "文件夹页面无效或超过上限"));
+    }
+    let (file, meta) = open_image(&dir.join(name))?;
+    if meta.len() != page.size {
+        return Err(corrupt(name, "图片大小与清单不符"));
+    }
+    let mut buf = vec![0_u8; QUICK_SAMPLE_LEN];
+    let mut sha = Sha256::new();
+    hash_stream(file, name, page.size, &mut buf, None, Some(&mut sha), None)?;
+    Ok(sha.finalize().into())
 }
 
 pub(crate) fn read_folder_page(dir: &Path, page: &Page) -> Result<Vec<u8>> {

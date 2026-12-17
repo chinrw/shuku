@@ -4,6 +4,7 @@
 
 pub mod anilist;
 pub mod bangumi;
+pub mod comic18;
 pub mod comicinfo;
 pub mod ehentai;
 pub mod filename;

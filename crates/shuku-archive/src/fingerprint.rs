@@ -357,3 +357,95 @@ pub fn fingerprint_folder(
         page_signature,
     }))
 }
+
+/// 按自然页序流式计算归档每一页原始解压字节的 SHA-256（含 CRC32 与大小校验）。
+pub fn ordered_page_sha256(path: impl AsRef<Path>) -> Result<Vec<(String, [u8; 32])>> {
+    let path = path.as_ref();
+    if path.is_dir() {
+        return Ok(folder::hash_folder_ordered(path, true)?.1);
+    }
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut z = zip::ZipArchive::new(BufReader::new(&mut file))?;
+    let mut pages = Vec::new();
+    for i in 0..z.len() {
+        let Some(raw) = z.name_for_index(i) else {
+            continue;
+        };
+        let raw = raw?;
+        if raw.ends_with('/') || !is_image(&raw) {
+            continue;
+        }
+        let name = raw.into_owned();
+        let e = z.by_index_raw(i)?;
+        if !e.is_dir() {
+            pages.push((validate_zip_entry(&e, name, size)?, e.crc32()));
+        }
+    }
+    drop(z);
+    pages.sort_by(|(a, _), (b, _)| crate::page_order(&a.entry_name, &b.entry_name));
+    let mut buf = vec![0_u8; QUICK_SAMPLE_LEN];
+    let mut out = Vec::with_capacity(pages.len());
+    for (p, crc) in pages {
+        file.seek(SeekFrom::Start(p.data_offset))?;
+        let digest = hash_page(file.by_ref().take(p.compressed_size), &p, crc, &mut buf)?;
+        out.push((p.entry_name, digest));
+    }
+    Ok(out)
+}
+
+/// 流式计算单页原始解压字节的 SHA-256（ZIP 路径同步核对中央目录定位与 CRC32）。
+pub fn page_sha256(path: impl AsRef<Path>, page: &Page) -> Result<[u8; 32]> {
+    let path = path.as_ref();
+    if path.is_dir() {
+        return folder::hash_folder_page(path, page);
+    }
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut z = zip::ZipArchive::new(BufReader::new(&mut file))?;
+    let mut matched = None;
+    for i in 0..z.len() {
+        let Some(raw) = z.name_for_index(i) else {
+            continue;
+        };
+        let raw = raw?;
+        if raw != page.entry_name {
+            continue;
+        }
+        let name = raw.into_owned();
+        let e = z.by_index_raw(i)?;
+        if e.is_dir() {
+            continue;
+        }
+        let verified = validate_zip_entry(&e, name, size)?;
+        if verified.data_offset == page.data_offset
+            && verified.compressed_size == page.compressed_size
+            && verified.size == page.size
+            && verified.method == page.method
+        {
+            matched = Some((verified, e.crc32()));
+            break;
+        }
+    }
+    drop(z);
+    let Some((verified, crc)) = matched else {
+        return Err(corrupt(&page.entry_name, "页面条目与扫描清单不符"));
+    };
+    file.seek(SeekFrom::Start(verified.data_offset))?;
+    let mut buf = vec![0_u8; QUICK_SAMPLE_LEN];
+    hash_page(
+        file.by_ref().take(verified.compressed_size),
+        &verified,
+        crc,
+        &mut buf,
+    )
+}
+
+pub fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
