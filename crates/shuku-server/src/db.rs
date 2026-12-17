@@ -94,6 +94,13 @@ impl Database {
         })
     }
 
+    /// Pool-independent monotonic version stamp across internal and external SQLite commits.
+    pub(crate) fn monotonic_version(&self) -> Result<i64> {
+        let s = self.stamp()?;
+        let combined = s.write_gen.saturating_add(s.data_version.max(0) as u64);
+        Ok(combined.min(i64::MAX as u64) as i64)
+    }
+
     pub(crate) fn storage_bytes(&self) -> Result<(u64, u64)> {
         Ok((
             file_len(&self.path)?,

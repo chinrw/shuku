@@ -252,6 +252,10 @@ impl App {
             .route("/api/admin/issues", get(issues))
             .route("/api/admin/duplicates/merge", post(crate::copies::merge))
             .route("/api/admin/duplicates", get(duplicates))
+            .route(
+                "/api/admin/near-versions",
+                get(crate::near_versions::report),
+            )
             .route("/api/admin/namespaces", get(namespaces))
             .route("/api/admin/logs", get(logs))
             .route(
@@ -449,6 +453,7 @@ async fn issues(State(app): State<App>) -> Result<Json<Value>> {
 #[derive(Default, Deserialize)]
 struct DuplicateParams {
     limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 async fn duplicates(
@@ -459,14 +464,38 @@ async fn duplicates(
     if !(1..=500).contains(&limit) {
         return Err(Error::bad_request("limit 必须在 1 到 500 之间"));
     }
+    let cursor = match p.cursor.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            shuku_store::DuplicatesCursor::decode(raw)
+                .ok_or_else(|| Error::bad_request("cursor 格式无效"))?,
+        ),
+        None => None,
+    };
     app.blocking(move |app| {
-        let (total, groups) = app.reader()?.duplicates(limit)?;
-        let groups: Vec<_> = groups.into_iter().map(|files| {
-            let hash = files[0].content_hash.clone();
-            let files: Vec<_> = files.into_iter().map(|f| json!({"id": f.id, "path": f.path, "title": f.title, "file_size": f.file_size})).collect();
-            json!({ "hash": hash, "files": files })
-        }).collect();
-        Ok(Json(json!({"total": total, "groups": groups})))
+        let page = app.reader()?.duplicates_page(limit, cursor.as_ref())?;
+        let groups: Vec<_> = page
+            .groups
+            .into_iter()
+            .map(|g| {
+                let files: Vec<_> = g
+                    .files
+                    .into_iter()
+                    .map(|f| {
+                        json!({
+                            "id": f.id, "path": f.path, "title": f.title, "file_size": f.file_size
+                        })
+                    })
+                    .collect();
+                json!({ "hash": g.content_hash, "pending": g.pending, "files": files })
+            })
+            .collect();
+        Ok(Json(json!({
+            "total": page.total,
+            "version": page.version,
+            "next_cursor": page.next_cursor,
+            "more": page.more,
+            "groups": groups,
+        })))
     })
     .await
 }

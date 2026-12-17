@@ -15,6 +15,7 @@ pub mod auth_mcp;
 pub mod copies_preflight;
 pub mod images;
 pub mod library_ops;
+pub mod maintenance;
 pub mod metadata;
 pub mod prop;
 pub mod properties;
