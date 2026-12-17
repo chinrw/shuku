@@ -41,6 +41,10 @@ export function formatSeriesCount(count: number, unit?: SeriesUnit | null): stri
 	return `${count} ${seriesUnitWord(unit)}`;
 }
 
+export function previousSeriesEntryLabel(unit?: SeriesUnit | null): string {
+	return `上一${seriesUnitWord(unit)}`;
+}
+
 export function nextSeriesEntryLabel(unit?: SeriesUnit | null): string {
 	return `下一${seriesUnitWord(unit)}`;
 }

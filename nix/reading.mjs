@@ -244,6 +244,8 @@ async function checkChapterSeriesMobile(browser, t) {
 	const chapterSeries = bySeries('新作品').series;
 	const chItems = (await api(`/api/series/${chapterSeries.id}`)).items;
 	assert.equal(chItems.length, 11);
+	const volSeries = bySeries('真卷作品').series;
+	const volItems = (await api(`/api/series/${volSeries.id}`)).items;
 	const solo = grouped.items.find((item) => item.title === '独立单本');
 	const putProgress = (id, page, client_time) =>
 		api(`/api/archives/${id}/progress`, {
@@ -264,11 +266,17 @@ async function checkChapterSeriesMobile(browser, t) {
 	await client.goto(origin);
 	await peer.goto(origin);
 
-	// 书库合并卡角标与分组开关文案
+	// 书库合并卡角标、直接续读封面入口、目录标题入口与分组开关文案
 	const badgeOf = (name) => client.locator('main .card', { hasText: name }).locator('.badge.pages').innerText();
 	assert.equal(await badgeOf('新作品'), '11 话');
 	assert.equal(await badgeOf('姐姐作品'), '3 本');
 	assert.equal(await badgeOf('真卷作品'), '2 卷');
+	const chapterCard = client.locator('main .card', { hasText: '新作品' });
+	assert.equal(await chapterCard.locator('a.title').getAttribute('href'), `/s/${chapterSeries.id}`);
+	assert.equal(await chapterCard.locator('a.cover').getAttribute('href'), `/a/${chItems[3].id}/read`);
+	assert.equal(await chapterCard.locator('a.cover').getAttribute('data-sveltekit-preload-data'), 'off');
+	const volCard = client.locator('main .card', { hasText: '真卷作品' });
+	assert.equal(await volCard.locator('a.cover').getAttribute('href'), `/a/${volItems[0].id}/read`);
 	const toggle = client.getByRole('button', { name: '系列已合并，展开全部', exact: true });
 	await toggle.waitFor();
 
@@ -299,10 +307,19 @@ async function checkChapterSeriesMobile(browser, t) {
 	// 手机竖屏隐藏顶栏单页按钮，从右往左翻页时轻点左侧三分之一进入下一页。
 	await client.locator('.paged').tap({ position: { x: 40, y: 300 } });
 	await client.waitForURL('**?page=1');
-	// 确认阅读器详情面板（手机“信息”页签）用“查看目录”和“下一话”。
+	// 确认阅读器详情面板（手机“信息”页签）用“查看目录”“上一话”“下一话”，且翻页后开关面板不重新请求接口。
+	const panelFetches = [];
+	const onPanelReq = (r) => {
+		const path = new URL(r.url()).pathname;
+		if (/^\/api\/archives\/\d+(?:\/pages)?$/.test(path) || path === '/api/categories') {
+			panelFetches.push(path);
+		}
+	};
+	client.on('request', onPanelReq);
 	await client.locator('.top [aria-label="详情"]').tap();
 	await client.getByRole('tab', { name: '信息', exact: true }).tap();
 	await client.getByRole('link', { name: '查看目录', exact: true }).waitFor();
+	await client.getByRole('link', { name: '上一话', exact: true }).waitFor();
 	await client.getByRole('link', { name: '下一话', exact: true }).waitFor();
 	const panelPopped = client.evaluate(
 		() => new Promise((resolve) => window.addEventListener('popstate', () => resolve(true), { once: true }))
@@ -310,7 +327,9 @@ async function checkChapterSeriesMobile(browser, t) {
 	await client.locator('.panel-head [aria-label="关闭"]').tap();
 	await panelPopped;
 	await client.locator('.panel').waitFor({ state: 'detached' });
-	await client.locator('.top [aria-label="返回书库"]').tap();
+	client.off('request', onPanelReq);
+	assert.deepEqual(panelFetches, [], '翻页后开关阅读器浅层面板不应触发整页重新拉取');
+	await client.locator('.top [aria-label="返回"]').tap();
 	await savedCh4;
 	await client.waitForURL(origin + '/');
 	await client.waitForFunction(() => {
@@ -321,16 +340,18 @@ async function checkChapterSeriesMobile(browser, t) {
 	await firstRecent.locator('a.cover-box').tap();
 	await client.waitForURL(`**/a/${chItems[3].id}/read`);
 	await client.waitForFunction(() => document.querySelector('.top .counter')?.textContent?.trim() === '2 / 3');
-	await client.locator('.top [aria-label="返回书库"]').tap();
+	await client.locator('.top [aria-label="返回"]').tap();
 	await client.waitForURL(origin + '/');
 
-	// 同系列跨话同步：另一设备读完第04话后，peer 的最近阅读自动切到「接着 第05话」。
+	// 同系列跨话同步：另一设备读完第04话后，peer 的最近阅读和主书库系列封面都自动切到第05话。
 	const ch4Detail = await api(`/api/archives/${chItems[3].id}`);
 	await putProgress(chItems[3].id, 2, ch4Detail.progress.client_time + 10);
 	await peer.waitForFunction((nextHref) => {
 		const first = document.querySelector('#recent-heading')?.closest('section')?.querySelector('.book');
+		const card = [...document.querySelectorAll('main .card')].find((el) => el.textContent?.includes('新作品'));
 		return first?.querySelector('a.cover-box')?.getAttribute('href') === nextHref &&
-			first?.textContent?.includes('接着 第05话');
+			first?.textContent?.includes('接着 第05话') &&
+			card?.querySelector('a.cover')?.getAttribute('href') === nextHref;
 	}, `/a/${chItems[4].id}/read`);
 
 	// 切换分组开关：展开后最近阅读显示 5 本（第04/03/02/01话 + 独立单本），切回合并恢复 2 项。
@@ -340,4 +361,86 @@ async function checkChapterSeriesMobile(browser, t) {
 	await client.getByRole('button', { name: '按系列合并', exact: true }).tap();
 	await client.getByRole('button', { name: '系列已合并，展开全部', exact: true }).waitFor();
 	assert.equal(await recentBooks.count(), 2);
+
+	// 连续切话（replace）与返回验证：从带参数的书库进系列页，再进第05话 → 详情面板点下一话到第06话 →
+	// 末页浮条点下一话到第07话 → 详情面板点上一话回第06话 → 按一次返回直达系列页，再点系列页返回直回原书库参数。
+	await client.goto(origin + '/?sort=title');
+	await client.locator('main .card', { hasText: '新作品' }).locator('a.title').tap();
+	await client.waitForURL(`**/s/${chapterSeries.id}`);
+	await client.locator(`a.volume[href="/a/${chItems[4].id}/read"]`).tap();
+	await client.waitForURL(`**/a/${chItems[4].id}/read`);
+	await client.locator('.paged').waitFor();
+	await client.locator('.top [aria-label="详情"]').tap();
+	await client.getByRole('tab', { name: '信息', exact: true }).tap();
+	await client.getByRole('link', { name: '下一话', exact: true }).tap();
+	await client.waitForURL(`**/a/${chItems[5].id}/read`);
+	await client.locator('.paged').waitFor();
+	assert.equal(await client.locator('.panel').count(), 0, '面板内切话后不应残留打开的面板');
+	// P1 回归：面板内切下一话后，点浏览器 Forward 到残留前进槽再 Back，URL、标题与当前书必须始终一致。
+	await client.goForward();
+	await client.waitForURL(`**/a/${chItems[4].id}/read`);
+	await client.waitForFunction(() => document.querySelector('.top h1')?.textContent?.includes('第05话'));
+	await client.goBack();
+	await client.waitForURL(`**/a/${chItems[5].id}/read`);
+	await client.waitForFunction(() => document.querySelector('.top h1')?.textContent?.includes('第06话'));
+	// 翻完第06话（3页）触发末页下一话浮条并切到第07话。
+	for (let i = 0; i < 3; i++) await client.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await client.locator('.next-volume a').tap();
+	await client.waitForURL(`**/a/${chItems[6].id}/read`);
+	await client.locator('.paged').waitFor();
+	// 详情面板点上一话回到第06话。
+	await client.locator('.top [aria-label="详情"]').tap();
+	await client.getByRole('tab', { name: '信息', exact: true }).tap();
+	await client.getByRole('link', { name: '上一话', exact: true }).tap();
+	await client.waitForURL(`**/a/${chItems[5].id}/read`);
+	await client.locator('.paged').waitFor();
+	// 仅一次系统返回应直接回到系列目录页，而不是上一话或残留面板。
+	await client.goBack();
+	await client.waitForURL(`**/s/${chapterSeries.id}`);
+	// 系列页左上角返回应直接回到带原排序参数的书库页。
+	await client.locator('nav.back-nav [aria-label="返回"]').tap();
+	await client.waitForURL(origin + '/?sort=title');
+
+	// 从系列页进阅读器后在详情面板点「查看目录」直接退回原系列页，不制造 /s ↔ read 乒乓环。
+	await client.locator('main .card', { hasText: '新作品' }).locator('a.title').tap();
+	await client.waitForURL(`**/s/${chapterSeries.id}`);
+	await client.locator(`a.volume[href="/a/${chItems[5].id}/read"]`).tap();
+	await client.waitForURL(`**/a/${chItems[5].id}/read`);
+	await client.locator('.top [aria-label="详情"]').tap();
+	await client.getByRole('tab', { name: '信息', exact: true }).tap();
+	await client.getByRole('link', { name: '查看目录', exact: true }).tap();
+	await client.waitForURL(`**/s/${chapterSeries.id}`);
+	await client.goBack();
+	await client.waitForURL(origin + '/?sort=title');
+
+	// 从主书库点系列封面直接开看；详情面板点「查看目录」入栈系列页，返回回阅读器（无面板），再点返回直回书库。
+	await client.locator('main .card', { hasText: '新作品' }).locator('a.cover').tap();
+	await client.waitForURL(/\/a\/\d+\/read$/);
+	await client.locator('.paged').waitFor();
+	await client.locator('.top [aria-label="详情"]').tap();
+	await client.getByRole('tab', { name: '信息', exact: true }).tap();
+	await client.getByRole('link', { name: '查看目录', exact: true }).tap();
+	await client.waitForURL(`**/s/${chapterSeries.id}`);
+	await client.goBack();
+	await client.waitForURL(/\/a\/\d+\/read/);
+	assert.equal(await client.locator('.panel').count(), 0);
+	await client.locator('.top [aria-label="返回"]').tap();
+	await client.waitForURL(origin + '/?sort=title');
+
+	// 无站内来源页的直达阅读器（depth=0）：点左上角返回原地 replace 回书库，不留下可倒吸回阅读器的历史记录。
+	const direct = await context.newPage();
+	t.after(() => direct.close());
+	await direct.goto(`${origin}/a/${chItems[4].id}/read?panel=detail`);
+	await direct.locator('.panel').waitFor();
+	assert.ok(!new URL(direct.url()).searchParams.has('panel'), 'panel=detail 应作为一次性参数立即从地址剥离');
+	await direct.getByRole('tab', { name: '信息', exact: true }).tap();
+	await direct.getByRole('link', { name: '相关作品', exact: true }).tap();
+	await direct.waitForURL(`**/a/${chItems[4].id}`);
+	await direct.goBack();
+	await direct.waitForURL(`**/a/${chItems[4].id}/read`);
+	assert.equal(await direct.locator('.panel').count(), 0, '从详情返回后 panel=detail 不应重新弹开面板');
+	const beforeDepth = await direct.evaluate(() => history.length);
+	await direct.locator('.top [aria-label="返回"]').tap();
+	await direct.waitForURL(origin + '/');
+	assert.equal(await direct.evaluate(() => history.length), beforeDepth, '直达阅读器返回兜底应 replace 而非 push');
 }

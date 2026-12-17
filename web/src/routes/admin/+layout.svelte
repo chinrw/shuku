@@ -3,9 +3,16 @@
 	import { adminStatus } from '#lib/adminStatus.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { clock, duration } from '#lib/format.ts';
+	import { navHistory, plainClick } from '#lib/navHistory.ts';
 	import './admin.css';
 
 	let { children } = $props();
+
+	function backToLibrary(event: MouseEvent) {
+		if (!plainClick(event) || navHistory.previousRouteId() !== '/') return;
+		event.preventDefault();
+		history.back();
+	}
 
 	$effect(() => adminStatus.poll());
 
@@ -36,7 +43,7 @@
 
 <div class="console">
 	<nav aria-label="控制台分区">
-		<a class="back" href="/"><Icon name="back" size={16} />书库</a>
+		<a class="back" href="/" onclick={backToLibrary}><Icon name="back" size={16} />书库</a>
 		<div class="heading">控制台</div>
 		<div class="links">
 			{#each sections as section (section.href)}

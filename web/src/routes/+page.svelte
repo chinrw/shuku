@@ -58,7 +58,12 @@
 		return watchReading(readingRevision, ({ id, progress, filters_changed }) => {
 			// 进度条件可能让整本书进出结果，不能只改可见的卡片。
 			if (/read:/i.test(q) || (filters_changed && filters.some((f) => f !== 'untagged'))) return false;
-			if (findBook(id) || data.recent.some((item) => item.resume?.id === id) || drawer?.id === id) {
+			if (
+				findBook(id) ||
+				items.some((item) => item.resume?.id === id) ||
+				data.recent.some((item) => item.resume?.id === id) ||
+				drawer?.id === id
+			) {
 				rememberProgress(id, progress);
 			}
 			return true;
@@ -416,7 +421,7 @@
 			: { namespace: tag.slice(0, colon), value: tag.slice(colon + 1) };
 	}
 
-	// 合并显示时，系列只占一张卡，点开是系列页。
+	// 合并显示时，系列只占一张卡：点封面按系列续读规则直接开看，点标题进系列目录页。
 	const seriesOf = (item: ArchiveItem) => (data.group ? item.series : null);
 
 	function toggleSeries() {
@@ -844,7 +849,11 @@
 	<main class="grid" onclickcapture={pickCard}>
 		{#each items as item, index (item.id)}
 			{@const series = seriesOf(item)}
+			{@const readTarget = series && item.resume ? item.resume : item}
 			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
+			{@const resumeProgress = series && item.resume
+				? effectiveProgress(item.resume.id, item.resume.progress, item.resume.page_count)
+				: null}
 			<div class="card" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
 				{#if series}
 					<a class="title clamp-2" href="/s/{series.id}" title={series.name}>{series.name}</a>
@@ -855,11 +864,11 @@
 					class="cover cover-box outlined"
 					class:stack={series}
 					class:is-active={drawer?.id === item.id}
-					aria-label={series ? `查看系列 ${series.name}` : `阅读 ${item.title}`}
-					data-sveltekit-preload-data={series ? undefined : 'off'}
-					href={series ? `/s/${series.id}` : `/a/${item.id}/read`}>
+					aria-label="阅读 {series ? series.name : item.title}"
+					data-sveltekit-preload-data="off"
+					href="/a/{readTarget.id}/read">
 					<img src={item.cover_url} alt="" loading="lazy" />
-					{#if item.is_new && !progress}<span class="badge new">新</span>{/if}
+					{#if item.is_new && !progress && !resumeProgress}<span class="badge new">新</span>{/if}
 					{#if !series && progress?.finished}<FinishedBadge />{/if}
 					<span class="badge pages">{series ? formatSeriesCount(series.volumes, series.unit) : `${item.page_count}P`}</span>
 					{#if !series && progress && item.page_count > 0}
@@ -896,17 +905,18 @@
 		</div>
 		{#each items as item (item.id)}
 			{@const series = seriesOf(item)}
-			{@const href = series ? `/s/${series.id}` : `/a/${item.id}/read`}
+			{@const readTarget = series && item.resume ? item.resume : item}
+			{@const readHref = `/a/${readTarget.id}/read`}
 			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
 			{@const read = progress ? progress.page + 1 : 0}
 			{@const author = byline(item.tags)}
 			<article class="row" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
-				<a class="thumb cover-box" data-sveltekit-preload-data={series ? undefined : 'off'} {href} aria-label="阅读 {series?.name ?? item.title}">
+				<a class="thumb cover-box" data-sveltekit-preload-data="off" href={readHref} aria-label="阅读 {series?.name ?? item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
 				</a>
 				<div class="main">
 					{#if series}
-						<a class="title trunc" {href}>{series.name}</a>
+						<a class="title trunc" href="/s/{series.id}">{series.name}</a>
 					{:else}
 						<button class="btn-reset title trunc" onclick={() => openDrawer(item)}>{item.title}</button>
 					{/if}

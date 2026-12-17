@@ -149,7 +149,7 @@
 
 <nav class="adm-tabs sections" aria-label="设置分区">
 	{#each sections as [key, label] (key)}
-		<a class="adm-tab" href="#{key}" aria-current={section === key ? 'page' : undefined}>{label}</a>
+		<a class="adm-tab" href="#{key}" data-sveltekit-replacestate aria-current={section === key ? 'page' : undefined}>{label}</a>
 	{/each}
 </nav>
 

@@ -6,6 +6,7 @@ import {
 	formatSeriesCount,
 	nextSeriesEntryLabel,
 	nextVolume,
+	previousSeriesEntryLabel,
 	seriesEntryLabel,
 	seriesUnitWord
 } from './series';
@@ -130,6 +131,9 @@ describe('series labels and units', () => {
 		expect(formatSeriesCount(11, 'chapter')).toBe('11 话');
 		expect(formatSeriesCount(3, 'volume')).toBe('3 卷');
 		expect(formatSeriesCount(580, null)).toBe('580 本');
+		expect(previousSeriesEntryLabel('chapter')).toBe('上一话');
+		expect(previousSeriesEntryLabel('volume')).toBe('上一卷');
+		expect(previousSeriesEntryLabel(null)).toBe('上一本');
 		expect(nextSeriesEntryLabel('chapter')).toBe('下一话');
 		expect(nextSeriesEntryLabel('volume')).toBe('下一卷');
 		expect(nextSeriesEntryLabel(null)).toBe('下一本');
