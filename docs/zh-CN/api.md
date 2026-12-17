@@ -53,14 +53,16 @@ JSON-RPC 错误码：
 
 不开 SSE 流，也没有会话，`GET /mcp` 返回 405。
 
-每个工具对应 `/api` 下的一个接口：调用工具时服务端在进程内带着调用方的认证凭据请求那个接口，校验、认证和写入规则和网页端一样，接口的 JSON 响应原样放进工具结果的文本里（无响应体的成功响应如 204 写成 `{"status": 204}`），超过 200,000 字节时在 UTF-8 字符边界截断并附提示。接口返回 4xx、5xx 时工具结果的 `isError` 为 `true`，文本是错误 JSON。
+每个工具对应 `/api` 下的一个接口：调用工具时服务端在进程内带着调用方的认证凭据请求那个接口，校验、认证和写入规则和网页端一样。对于 `GET` 工具，如果 `/api/` 下返回同源 `307 Temporary Redirect`（例如合并后旧 ID 带有效 `?v=` 的版本校验重定向），MCP 会自动跟随一次；过期或无效版本仍返回 `isError: true`。接口的 JSON 响应原样放进工具结果的文本里（无响应体的成功响应如 204 写成 `{"status": 204}`），超过 200,000 字节时在 UTF-8 字符边界截断并附提示。接口返回 4xx、5xx 时工具结果的 `isError` 为 `true`，文本是错误 JSON。
 
 部分工具只暴露对应 `/api` 接口的参数子集：`search` 不暴露 `tag`、`offset` 和 `include_files`；`random_archive` 不暴露 `tag`；`batch_edit` 不暴露 `finished` 和 `search.tags`。
 
 | 工具 | 接口 |
 | --- | --- |
 | `search`、`random_archive`、`recent`、`tag_facets`、`suggest_tags` | 搜索、随机、最近阅读、标签统计和补全 |
-| `get_archive`、`get_series`、`list_categories` | 详情、系列、分类列表 |
+| `get_archive`、`get_archive_pages`、`page_sha256`、`get_series`、`list_categories` | 详情、页面清单、0 起始单页原始字节 SHA-256、系列、分类列表 |
+| `lookup_archives`、`list_archive_files`、`version_preview` | 精确批量查来源/路径、分页列出主文件与附本、版本与阅读进度迁移只读预览 |
+| `list_duplicates`、`near_versions`、`preview_18comic_metadata` | 重复组稳定分页、有界本地近似版本报告、内嵌 `18comic_metadata.json` 只读预览 |
 | `edit_archive`、`batch_edit`、`rename_tag` | 编辑、批量修改、标签改名 |
 | `create_category`、`set_category_member` | 新建分类、加进或移出分类 |
 | `fetch_metadata`、`metadata_status`、`metadata_queue`、`queue_metadata` | 运行元数据来源、来源状态、查找队列 |
@@ -586,7 +588,7 @@ E-Hentai 的查找顺序：指定的画廊地址、归档已有的 E-Hentai 来�
 
 ## 控制台
 
-网页端的 `/admin` 页用下面这些接口。它们和其他接口一样默认不要令牌；删除失踪记录和标签改名见[编辑和删除](#编辑和删除)。为了不让别的网页借浏览器触发操作，服务端对所有受保护路由（控制台、认证、MCP、分类、收藏标签、归档编辑删除、批量修改和元数据接口）上的非安全 HTTP 方法（`POST`、`PUT`、`PATCH`、`DELETE`）执行同源检查：`Sec-Fetch-Site` 不是 `same-origin` 或 `none`，或者 `Origin` 与 `Host` 不一致（忽略大小写及默认 80/443 端口）时返回 403；两个头都没有的请求（如 curl）照常处理。`PUT /api/archives/{id}/progress`、`PUT /api/archives/{id}/finished` 和只读的 `POST /api/archives/check-duplicate` 不经过这项检查。
+网页端的 `/admin` 页用下面这些接口。它们和其他接口一样默认不要令牌；删除失踪记录和标签改名见[编辑和删除](#编辑和删除)。为了不让别的网页借浏览器触发操作，服务端对所有受保护路由（控制台、认证、MCP、分类、收藏标签、归档编辑删除、批量修改和元数据接口）上的非安全 HTTP 方法（`POST`、`PUT`、`PATCH`、`DELETE`）执行同源检查：`Sec-Fetch-Site` 不是 `same-origin` 或 `none`，或者 `Origin` 与 `Host` 不一致（忽略大小写及默认 80/443 端口）时返回 403；两个头都没有的请求（如 curl）照常处理。`PUT /api/archives/{id}/progress`、`PUT /api/archives/{id}/finished` 和只读查询/预览接口（`POST /api/archives/check-duplicate`、`POST /api/archives/lookup`、`POST /api/archives/version-preview`）不经过这项检查。
 
 `GET /api/admin/status`
 
@@ -633,12 +635,19 @@ E-Hentai 的查找顺序：指定的画廊地址、归档已有的 E-Hentai 来�
 
 路径都相对内容目录。`unreadable` 是没有读权限的子目录和单个文件；`missing` 列出扫描确认缺失的归档及其当前标题；重启和扫描失败都保留上次确认的状态。`broken` 是有坏页的书和坏页的条目名，存在库里（`archive.broken_pages`），不随扫描清空；状态接口的 `scan.issues.broken` 是它的本数。
 
-`GET /api/admin/duplicates?limit=`
+`GET /api/admin/duplicates?limit=&cursor=`
 
-完整指纹相同的归档，每组按路径排列，仍存在多个独立归档 ID（待合并）的组排在前面。`limit` 是最多返回的组数，默认 100，范围 1 到 500。还没算出完整指纹的归档不参与。
+完整指纹相同的归档，跨页固定按 `(pending DESC, hash ASC)` 排序、组内按 `(path ASC, id ASC)` 排列，仍存在多个独立归档 ID（`pending: true`）的组排在已合并单 ID 多路径组（`pending: false`）之前。`limit` 是单页最多返回的组数，默认 100，范围 1 到 500。还没算出完整指纹的归档不参与。翻页时把上一页的 `next_cursor` 传给 `cursor`，直到 `more` 为 `false`。游标绑定了所有重复分组头的确定性摘要 `version`：若翻页期间发生重扫、补算哈希、合并或附本变化，服务端返回 409 要求不带 `cursor` 从头重新分页，绝不默默漏组或重复；格式无效的 `cursor` 返回 400。
 
 ```json
-{ "total": 214, "groups": [{ "hash": "<完整 BLAKE3>", "files": [{ "id": 7, "path": "a.zip", "title": "标题", "file_size": 43200000 }] }] }
+{
+  "total": 650,
+  "version": "0123456789abcdef0123456789abcdef",
+  "next_cursor": "0123456789abcdef0123456789abcdef:1:<完整 BLAKE3>",
+  "more": true,
+  "groups": [{ "hash": "<完整 BLAKE3>", "pending": true,
+               "files": [{ "id": 7, "path": "a.zip", "title": "标题", "file_size": 43200000 }] }]
+}
 ```
 
 同一组内多个路径可以已经指向同一个 ID。要合并仍有独立 ID 的 ZIP，发送 `POST /api/admin/duplicates/merge`，请求体为 `{"keep":7,"others":[9],"hash":"<该组完整 BLAKE3>"}`。服务端复核指纹后在一个事务里合并，返回 `{"id":7}`；指纹变化返回 409。合并后旧 ID 的处理规则如下：
@@ -691,6 +700,96 @@ E-Hentai 的查找顺序：指定的画廊地址、归档已有的 E-Hentai 来�
 `DELETE /api/admin/cache`
 
 删除图片缓存里的文件，目录本身保留，返回 `{"removed_files": 18302, "removed_bytes": 2576980378}`。图片之后按需重新生成。
+
+## 只读维护与精确查询
+
+本节所有接口严格只读：不修改数据库记录、阅读进度、源文件、ZIP 或副本重定向，不联网请求外站，也不返回图片原始字节、服务端绝对路径或登录凭据。
+
+### 精确批量查来源与路径
+
+`POST /api/archives/lookup`（MCP：`lookup_archives`）
+
+在单个 SQLite WAL 快照内通过 B-tree 索引（`archive_source_index`、`archive.path`、`archive_copy.path`）批量精确反查本地归档，不扫描全库也不逐书回查。请求体可组合传入 `gids`（正整数或数字串）、`source_urls` 和库内相对 `paths`，三者总计 1 到 1000 条（超限、非法 GID、非 HTTP(S) URL 或路径穿越返回 400）。兼容 `archive.source_url` 与 `source:`、`gid:`、`eh_gid:` 标签；精确 GID 不做前缀匹配（`123` 不会匹配 `1234`）；伪域名（如 `e-hentai.org.evil.com`、`e-hentai.org@evil.com`）不解析为 E-Hentai GID；URL 中的账密、查询参数和片段在索引与响应中均剥离不泄露。
+
+```json
+// 请求
+{
+  "gids": ["123456", "999999"],
+  "source_urls": ["https://exhentai.org/g/123456/abcdef0123/?p=1"],
+  "paths": ["dir/book.cbz", "copies/book-copy.cbz"]
+}
+
+// 响应
+{
+  "data_version": 42,
+  "gids": [
+    {
+      "query": "123456",
+      "status": "multiple",
+      "matches": [
+        {
+          "id": 10, "title": "Book v1", "path": "dir/book.cbz",
+          "copies": ["copies/book-copy.cbz"], "missing": false, "rescan_required": false,
+          "page_count": 76, "file_size": 12345678, "image_revision": 0,
+          "source_url": "https://e-hentai.org/g/123456/abcdef0123/",
+          "match_kind": "source", "origins": ["source_url"],
+          "source_conflict": false, "conflict_reasons": [],
+          "sources": [
+            { "kind": "eh_gid", "key": "123456", "origin": "source_url" },
+            { "kind": "url", "key": "https://e-hentai.org/g/123456/abcdef0123/", "origin": "source_url" }
+          ]
+        }
+      ]
+    },
+    { "query": "999999", "status": "not_found", "matches": [] }
+  ],
+  "source_urls": [ "..." ],
+  "paths": [
+    { "query": "copies/book-copy.cbz", "status": "matched",
+      "matches": [{ "id": 10, "match_kind": "copy", "matched_path": "copies/book-copy.cbz", "...": "..." }] }
+  ]
+}
+```
+
+每条结果的 `status` 明确区分 `"matched"`（命中唯一在库归档）、`"multiple"`（命中多个不同版本/归档 ID）、`"missing"`（命中归档均已标为缺失）、`"unknown"`（未命中且 `coverage` 非空，例如 `scan_not_started`、`scan_in_progress`、`scan_changed`、`scan_failed`、`archive_format_failures`）与 `"not_found"`（覆盖完整且确认无结果）。单本归档存在冲突来源（如 `source_url` 与 `gid:` 标签指向不同画廊）时标记 `source_conflict: true` 并返回 `conflict_reasons` 和全部 `sources` 依据，不按第一条静默决定。
+
+### 分页列出主文件与附本
+
+`GET /api/archives/files?after=&limit=&include_missing=`（MCP：`list_archive_files`）
+
+按归档主键游标分页（`after` 默认 0，`limit` 默认 100、范围 1 到 500，`include_missing` 默认 `false`），返回 `data_version`、可选 `coverage`、`total`、`next_after`、`more` 和每本的库内相对 `path`、`copies`、`file_size`、`mtime`、`page_count`、`quick_hash`、`content_hash`、`image_revision`、`missing`、`rescan_required`。
+
+### 单页原始字节 SHA-256
+
+`GET /api/archives/{id}/pages/{n}/sha256?v=`（MCP：`page_sha256`）
+
+按 0 起始页码 `n` 流式计算该页原始解压图片字节的 SHA-256（ZIP 路径核对中央目录定位与 CRC32，并在计算前后只读校验磁盘身份，不返回图片字节和绝对路径）：
+
+```json
+{ "id": 42, "page": 0, "page_count": 76, "version": "<图片版本>",
+  "entry_name": "001.jpg", "size": 123456, "width": 1200, "height": 1700,
+  "sha256": "<64 位十六进制>" }
+```
+
+错误语义：归档不存在、页码越界，或已合并旧 ID 缺少/传入错误 `?v=` 返回 404（已合并旧 ID 传入有效 `?v=` 且目标 `image_revision` 未变时返回 `307 Temporary Redirect`，MCP 自动跟随一次）；在库归档传入过期 `?v=` 或磁盘文件已变化返回 409；坏页或 CRC32 损坏返回 422。
+
+### 安全版本关联与阅读进度迁移预览
+
+`POST /api/archives/version-preview`（MCP：`version_preview`）
+
+请求体：`{"source_id": 137167, "target_id": 137210, "source_image_revision": 0, "target_image_revision": 0}`（版本号可选；两侧相同返回 400，不存在返回 404，任一侧已合并重定向返回 409）。只读比对两侧有序逐页 SHA-256（LCS 对齐识别插页、删页与页序重排）、横向跨页数变化、语言/翻译线索、阅读进度与读完状态、分类、合辑（Tankoubon）及位置冲突、系列、标签、来源、附本和书签（`bookmarks.supported: false`）。页数相等不代表页序一致；当两侧都有阅读进度时，`progress_plan.status` 返回 `"conflict_both_have_progress"` 且 `proposed_target_page: null`、`requires_manual_decision: true`，绝不默认取最大页码或覆盖任一侧；不同版本返回 `exact_copy_merge_eligible: false`，仅输出可审核计划，由调用方决定后续操作。
+
+### 本地近似版本只读报告
+
+`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=`（MCP：`near_versions`）
+
+严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对最多 20 组计算磁盘逐页 SHA-256 重合证据。区分 `identical_file`、`repacked_same_pages`、`suspected_revision`、`different_translation` 与 `uncertain_same_source`，每组附带 `page_evidence`、`uncertainty_reasons` 和 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
+
+### 18comic 内嵌元数据只读预览
+
+`GET /api/archives/{id}/metadata/18comic-preview`（MCP：`preview_18comic_metadata`）
+
+只读检测 ZIP 内的 `18comic_metadata.json`（上限 1 MiB；校验重复成员、超大条目、JSON 格式、`album_id`/`id` 一致性、内嵌 URL 一致性、已有来源/EH GID 冲突及非法标签）。输出 `to_add`（`title` 恒为 `null`，保留用户标题、已有标签与已有来源）、`existing`、`conflicts` 和 `missing_evidence`（固定包含 `"embedded_json_is_not_trusted_download_receipt"` 且 `trusted_download_receipt: false`）。不写 ZIP、不改库、不自动回填；下载回执、完整摘要与批准策略仍由调用方保管。
 
 ## 静态文件
 
