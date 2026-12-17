@@ -19,7 +19,9 @@ const RESULT_LIMIT: usize = 200_000;
 const MAX_BATCH: usize = 64;
 const INSTRUCTIONS: &str = "Shuku 是自用的漫画书库。用 search 找书（语法同 LRR：逗号分隔词条，\
 `artist:某某` 匹配标签前缀，末尾加 $ 精确匹配，前面加 - 排除，`pages:>20`、`read:0` 比较页数和已读页），\
-get_archive 看一本书的详情。改元数据用 edit_archive，或 batch_edit 一次改很多本。\
+get_archive 看一本书的详情，lookup_archives 按精确 GID/规范化来源 URL/相对路径批量查书，\
+list_archive_files 分页列出主文件与附本，get_archive_pages 和 page_sha256 查页清单和单页原始字节 SHA-256，\
+version_preview 只读预览两个版本的页序与进度迁移冲突。改元数据用 edit_archive，或 batch_edit 一次改很多本。\
 帮忙翻译或整理在线来源查到的元数据时：metadata_candidates 列出待确认的候选，\
 把 found 里的标签、简介译好后用 update_metadata_candidate 写回，再 approve_metadata_candidate 批准，\
 不合适的用 reject_metadata_candidate 拒绝；queue_metadata 把书放进某个来源的查找队列。\
@@ -33,6 +35,7 @@ enum Prop {
     OptStr,
     IntArr,
     StrArr,
+    StrOrIntArr,
     TagArr,
     IntDesc(&'static str),
     StrDesc(&'static str),
@@ -107,6 +110,41 @@ const FETCH_F: &[Field] = &[
 const ID_F: &[Field] = &[("id", Prop::Int, true)];
 const CAND_F: &[Field] = &[("id", Prop::Int, true), ("provider", Prop::Str, true)];
 const LIM100_F: &[Field] = &[("limit", Prop::Lim(crate::api::LIST_LIMIT as u64), false)];
+const LOOKUP_F: &[Field] = &[
+    ("gids", Prop::StrOrIntArr, false),
+    ("source_urls", Prop::StrArr, false),
+    ("paths", Prop::StrArr, false),
+];
+const FILES_F: &[Field] = &[
+    ("after", Prop::Int, false),
+    ("limit", Prop::Lim(500), false),
+    ("include_missing", Prop::Bool, false),
+];
+const PAGE_SHA_F: &[Field] = &[
+    ("id", Prop::Int, true),
+    ("page", Prop::IntDesc("从 0 开始的页码"), true),
+    (
+        "v",
+        Prop::StrDesc("可选的归档版本号（来自 pages/cover_url 的 v 参数，用于校验与重定向）"),
+        false,
+    ),
+];
+const VERSION_PREVIEW_F: &[Field] = &[
+    ("source_id", Prop::Int, true),
+    ("target_id", Prop::Int, true),
+    ("source_image_revision", Prop::Int, false),
+    ("target_image_revision", Prop::Int, false),
+];
+const DUPS_F: &[Field] = &[
+    ("limit", Prop::Lim(500), false),
+    ("cursor", Prop::Str, false),
+];
+const NEAR_VERSIONS_F: &[Field] = &[
+    ("archive_id", Prop::Int, false),
+    ("offset", Prop::Int, false),
+    ("limit", Prop::Lim(100), false),
+    ("verify_pages", Prop::Bool, false),
+];
 
 #[derive(Clone, Copy)]
 enum Dispatch {
@@ -114,6 +152,10 @@ enum Dispatch {
     Get(&'static str),
     /// GET `{base}/{id}`。
     GetId(&'static str),
+    /// GET `{base}/{id}{tail}`。
+    GetIdTail(&'static str, &'static str),
+    /// GET `/api/archives/{id}/pages/{page}/sha256`（可选 `?v=`）。
+    PageSha256,
     /// POST `path`，把 `fields` 里的全部键原样放进 JSON 请求体。
     Post(&'static str),
     /// PATCH `{base}/{id}`，把 `fields` 里除 `id` 外的键放进 JSON 请求体。
@@ -145,6 +187,14 @@ macro_rules! tools {
 tools! {
     "search" true "搜索书库，返回一页结果（标题、页数、标签、进度）。next_after 不为空时把它作为 after 取下一页。" => [SEARCH_F, SEARCH_EXTRA] => Dispatch::Get("/api/search");
     "get_archive" true "一本书的详情：标题、简介、标签、来源、所在分类、阅读进度。" => [ID_F] => Dispatch::GetId("/api/archives");
+    "get_archive_pages" true "一本书的页面清单（页数、尺寸、坏页标记与当前版本号 v，不返回图片字节）。" => [ID_F] => Dispatch::GetIdTail("/api/archives", "/pages");
+    "page_sha256" true "按 0 起始页码计算单页原始解压图片字节的 SHA-256（只读，不返回图片或绝对路径）。" => [PAGE_SHA_F] => Dispatch::PageSha256;
+    "lookup_archives" true "按已知画廊 GID、规范化来源 URL 或库内相对路径批量精确查书（只读，不联网、不按标题模糊匹配）。" => [LOOKUP_F] => Dispatch::Post("/api/archives/lookup");
+    "list_archive_files" true "分页列出归档主文件与附本的库内相对路径、大小与指纹元数据（只读，不返回绝对路径）。" => [FILES_F] => Dispatch::Get("/api/archives/files");
+    "version_preview" true "只读预览两本不同版本的页序内容差异、阅读进度迁移冲突与元数据差异（不修改任何数据）。" => [VERSION_PREVIEW_F] => Dispatch::Post("/api/archives/version-preview");
+    "list_duplicates" true "按稳定游标分页列出完整文件哈希重复组，库变更时自动失效游标。" => [DUPS_F] => Dispatch::Get("/api/admin/duplicates");
+    "near_versions" true "基于现有索引的有界本地近似版本只读报告（区分同文件、重打包同页、疑似修订与不同翻译，不合并也不删除）。" => [NEAR_VERSIONS_F] => Dispatch::Get("/api/admin/near-versions");
+    "preview_18comic_metadata" true "只读预览 ZIP 内嵌 18comic_metadata.json 的校验结果、拟新增与冲突（不写 ZIP，不自动回填，不视为下载凭证）。" => [ID_F] => Dispatch::GetIdTail("/api/archives", "/metadata/18comic-preview");
     "get_series" true "一个系列的全部归档，按序号排列。" => [ID_F] => Dispatch::GetId("/api/series");
     "random_archive" true "在搜索条件范围里随机挑一本，返回它的 ID。" => [SEARCH_F] => Dispatch::Get("/api/random");
     "recent" true "最近读过的书，新的在前。" => [LIM100_F, &[("group", Prop::GroupSeries, false)]] => Dispatch::Get("/api/recent");
@@ -175,6 +225,7 @@ fn prop_json(prop: Prop) -> Value {
         Prop::OptStr => json!({ "type": ["string", "null"] }),
         Prop::IntArr => json!({ "type": "array", "items": { "type": "integer" } }),
         Prop::StrArr => json!({ "type": "array", "items": { "type": "string" } }),
+        Prop::StrOrIntArr => json!({ "type": "array", "items": { "type": ["string", "integer"] } }),
         Prop::TagArr => json!({
             "type": "array",
             "items": {
@@ -296,6 +347,29 @@ fn build_call(
             })
         }
         Dispatch::GetId(base) => Ok(req(Method::GET, format!("{base}/{}", int("id")?), None)),
+        Dispatch::GetIdTail(base, tail) => Ok(req(
+            Method::GET,
+            format!("{base}/{}{tail}", int("id")?),
+            None,
+        )),
+        Dispatch::PageSha256 => {
+            let page = int("page")?;
+            if page < 0 {
+                return Err("参数 page 不能为负数".into());
+            }
+            let mut query = Vec::new();
+            match a.get("v") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => query.push(("v", s.clone())),
+                Some(_) => return Err("参数 v 必须是字符串".into()),
+            }
+            Ok(Call {
+                method: Method::GET,
+                path: format!("/api/archives/{}/pages/{page}/sha256", int("id")?),
+                query,
+                body: None,
+            })
+        }
         Dispatch::Post(path) => Ok(req(Method::POST, path.into(), Some(pick_except(None)))),
         Dispatch::PatchId(base) => Ok(req(
             Method::PATCH,
@@ -356,29 +430,46 @@ impl App {
             uri.push('?');
             uri.push_str(&serde_urlencoded::to_string(&call.query).map_err(Error::bad_request)?);
         }
-        let mut req = Request::builder().method(call.method).uri(uri);
-        for name in [header::AUTHORIZATION, header::COOKIE] {
-            for val in credentials.get_all(&name) {
-                req = req.header(&name, val);
+        let body_str = call.body.map(|b| b.to_string());
+        let mut hops = 0usize;
+        loop {
+            let mut req = Request::builder().method(call.method.clone()).uri(&uri);
+            for name in [header::AUTHORIZATION, header::COOKIE] {
+                for val in credentials.get_all(&name) {
+                    req = req.header(&name, val);
+                }
             }
+            let body = match &body_str {
+                Some(b) => {
+                    req = req.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(b.clone())
+                }
+                None => Body::empty(),
+            };
+            let resp = self
+                .api_router()
+                .oneshot(req.body(body).map_err(Error::bad_request)?)
+                .await
+                .unwrap_or_else(|n| match n {});
+            let status = resp.status();
+            if call.method == Method::GET
+                && status == StatusCode::TEMPORARY_REDIRECT
+                && hops == 0
+                && let Some(loc) = resp
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                && loc.starts_with("/api/")
+            {
+                uri = loc.to_owned();
+                hops += 1;
+                continue;
+            }
+            let bytes = to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .map_err(|e| Error::Write(e.to_string()))?;
+            return Ok((status, bytes.to_vec()));
         }
-        let body = match call.body {
-            Some(b) => {
-                req = req.header(header::CONTENT_TYPE, "application/json");
-                Body::from(b.to_string())
-            }
-            None => Body::empty(),
-        };
-        let resp = self
-            .api_router()
-            .oneshot(req.body(body).map_err(Error::bad_request)?)
-            .await
-            .unwrap_or_else(|n| match n {});
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .map_err(|e| Error::Write(e.to_string()))?;
-        Ok((status, bytes.to_vec()))
     }
 }
 

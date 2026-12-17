@@ -5,6 +5,7 @@ mod api;
 mod auth;
 mod batch;
 mod categories;
+mod comic18;
 mod copies;
 mod db;
 mod decode;
@@ -16,14 +17,17 @@ mod hosts;
 mod images;
 mod info;
 mod logs;
+mod lookup;
 mod mcp;
 mod metadata;
+mod near_versions;
 mod preflight;
 mod saved_tags;
 mod scan;
 mod series;
 mod settings;
 mod snapshot;
+mod version_preview;
 mod watch;
 mod webtoon;
 
@@ -284,6 +288,10 @@ impl App {
 
     fn reader(&self) -> Result<PooledReader<'_>> {
         self.0.database.reader()
+    }
+
+    pub(crate) fn db_version(&self) -> Result<i64> {
+        self.0.database.monotonic_version()
     }
 
     fn write<T>(&self, work: impl FnOnce(&mut Writer<'_>) -> Result<T>) -> Result<T> {

@@ -24,6 +24,7 @@ impl IntoResponse for Error {
             Self::Store(
                 shuku_store::Error::DynamicCategory(_) | shuku_store::Error::CategoryKindChange(_),
             ) => StatusCode::BAD_REQUEST,
+            Self::Store(shuku_store::Error::StaleCursor) => StatusCode::CONFLICT,
             Self::Metadata(e) => match e {
                 shuku_metadata::Error::NotFound
                 | shuku_metadata::Error::Xml(_)
@@ -57,6 +58,15 @@ fn cached_api_routes(app: &App) -> Router<App> {
                     "/api/archives/check-duplicate",
                     axum::routing::post(crate::preflight::check),
                 )
+                .route(
+                    "/api/archives/lookup",
+                    axum::routing::post(crate::lookup::lookup),
+                )
+                .route("/api/archives/files", get(crate::lookup::list_files))
+                .route(
+                    "/api/archives/version-preview",
+                    axum::routing::post(crate::version_preview::preview),
+                )
                 .route("/api/search", get(search))
                 .route("/api/facets", get(facets))
                 .route("/api/tags", get(suggest_tags))
@@ -65,8 +75,16 @@ fn cached_api_routes(app: &App) -> Router<App> {
                 .route("/api/random", get(random))
                 .route("/api/series/{id}", get(series))
                 .route("/api/archives/{id}/pages", get(pages))
+                .route(
+                    "/api/archives/{id}/metadata/18comic-preview",
+                    get(crate::comic18::preview),
+                )
                 .route("/api/archives/{id}/similar", get(similar))
                 .route("/api/archives/{id}/pages/{n}", get(crate::images::page))
+                .route(
+                    "/api/archives/{id}/pages/{n}/sha256",
+                    get(crate::images::page_sha256),
+                )
                 .route(
                     "/api/archives/{id}/pages/{n}/thumbnail",
                     get(crate::images::page_thumbnail),
