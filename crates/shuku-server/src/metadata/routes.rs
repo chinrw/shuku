@@ -1,6 +1,6 @@
 //! 元数据的 HTTP 接口。
 
-use super::{Provider, apply_in, metadata_json, settings_json, tags_json};
+use super::{Provider, StoredCandidate, apply_in, metadata_json, settings_json, tags_json};
 use crate::{App, Error, Result, ValidJson, ValidPath, ValidQuery};
 use axum::{
     Json, Router,
@@ -55,7 +55,7 @@ impl App {
                 .ok_or_else(Error::not_found)?;
             let metadata = match found {
                 Some(found) => found,
-                None => parse_found(&candidate.found)?,
+                None => parse_stored_candidate(&candidate.found)?.metadata,
             };
             let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
             apply_in(writer, settings, &archive, metadata)
@@ -63,7 +63,7 @@ impl App {
     }
 }
 
-fn parse_found(json: &str) -> Result<Metadata> {
+fn parse_stored_candidate(json: &str) -> Result<StoredCandidate> {
     serde_json::from_str(json).map_err(|e| Error::Write(format!("候选内容损坏：{e}")))
 }
 
@@ -94,21 +94,69 @@ async fn run(
         .map(|u| u.trim().to_owned())
         .filter(|u| !u.is_empty());
     let provider = body.provider;
-    let found = match url {
-        _ if provider.is_network() => app.run_network(provider, id, url).await?,
+    let (found, needs_review, match_info) = match url {
+        _ if provider.is_network() => {
+            let net = app.run_network(provider, id, url).await?;
+            (net.metadata, net.needs_review, net.match_info)
+        }
         Some(_) => return Err(Error::bad_request("只有在线来源能指定地址")),
-        None => app.blocking(move |app| app.run_local(id, provider)).await?,
+        None => (
+            app.blocking(move |app| app.run_local(id, provider)).await?,
+            false,
+            None,
+        ),
     };
-    let applied = app
-        .blocking(move |app| {
-            if body.apply {
-                app.apply_found(id, found)
-            } else {
-                app.preview_found(id, found)
+    Ok(Json(
+        app.finalize_run(id, body.apply, found, needs_review, match_info)
+            .await?,
+    ))
+}
+
+impl App {
+    pub(super) async fn finalize_run(
+        &self,
+        id: i64,
+        apply: bool,
+        found: Metadata,
+        needs_review: bool,
+        match_info: Option<shuku_metadata::ehentai::MatchInfo>,
+    ) -> Result<Value> {
+        if apply && needs_review {
+            let candidate_url = match_info
+                .as_ref()
+                .map(|m| m.candidate_url.as_str())
+                .or(found.source_url.as_deref());
+            let hint = match candidate_url {
+                Some(url) => format!(
+                    "候选匹配证据不足，需要人工或 Agent 复核，未自动写入（候选：{url}；请核对后指定画廊地址，或放入后台队列审阅）"
+                ),
+                None => "候选匹配证据不足，需要人工或 Agent 复核，未自动写入（请核对后指定画廊地址，或放入后台队列审阅）".into(),
+            };
+            return Err(super::nothing_found(&hint));
+        }
+        let applied = self
+            .blocking(move |app| {
+                if apply {
+                    app.apply_found(id, found)
+                } else {
+                    app.preview_found(id, found)
+                }
+            })
+            .await?;
+        let mut body_json = metadata_json(&applied);
+        if let Some(obj) = body_json.as_object_mut() {
+            if needs_review {
+                obj.insert("needs_review".into(), json!(true));
             }
-        })
-        .await?;
-    Ok(Json(metadata_json(&applied)))
+            if let Some(info) = match_info {
+                obj.insert(
+                    "match_info".into(),
+                    serde_json::to_value(info).map_err(|e| Error::Write(e.to_string()))?,
+                );
+            }
+        }
+        Ok(body_json)
+    }
 }
 
 async fn get_settings(State(app): State<App>) -> Result<Json<Value>> {
@@ -300,18 +348,28 @@ async fn clear_queue(
     .await
 }
 
-fn candidate_json(
+pub(super) fn candidate_json(
     reader: &shuku_store::Reader,
     c: &shuku_store::MetadataCandidate,
 ) -> Result<Value> {
-    let found = parse_found(&c.found)?;
+    let stored = parse_stored_candidate(&c.found)?;
     let current = reader.archive(c.archive_id)?.map(|a| {
         json!({"title": a.metadata.title, "summary": a.metadata.summary, "source_url": a.metadata.source_url, "tags": tags_json(&a.tags)})
     });
-    Ok(json!({
-        "id": c.archive_id, "provider": c.provider, "fetched_at": c.fetched_at,
-        "archive": current, "found": metadata_json(&found),
-    }))
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(c.archive_id));
+    obj.insert("provider".into(), json!(c.provider));
+    obj.insert("fetched_at".into(), json!(c.fetched_at));
+    obj.insert("needs_review".into(), json!(stored.needs_review));
+    if let Some(info) = stored.match_info {
+        obj.insert(
+            "match_info".into(),
+            serde_json::to_value(info).map_err(|e| Error::Write(e.to_string()))?,
+        );
+    }
+    obj.insert("archive".into(), json!(current));
+    obj.insert("found".into(), metadata_json(&stored.metadata));
+    Ok(Value::Object(obj))
 }
 
 async fn list_candidates(

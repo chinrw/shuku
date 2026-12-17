@@ -27,6 +27,7 @@ impl IntoResponse for Error {
             Self::Store(shuku_store::Error::StaleCursor) => StatusCode::CONFLICT,
             Self::Metadata(e) => match e {
                 shuku_metadata::Error::NotFound
+                | shuku_metadata::Error::Uncertain { .. }
                 | shuku_metadata::Error::Xml(_)
                 | shuku_metadata::Error::XmlEncoding => StatusCode::UNPROCESSABLE_ENTITY,
                 shuku_metadata::Error::GalleryUrl(_) | shuku_metadata::Error::Regex(_) => {
