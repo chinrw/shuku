@@ -260,6 +260,13 @@ pub struct LibraryStats {
 }
 
 #[derive(Debug, Serialize)]
+pub struct FileSummary {
+    pub path: String,
+    pub file_size: u64,
+    pub copy_count: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct MissingArchive {
     pub id: i64,
     pub path: String,

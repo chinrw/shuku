@@ -5,9 +5,10 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, Row, params};
 
 use crate::{
-    Archive, ArchiveMetadata, BrokenArchive, Category, DeviceToken, DuplicateFile, Error, Library,
-    LibraryArchive, LibraryStats, LibraryTag, MIGRATIONS, MissingArchive, Page, Progress, Result,
-    ScanEntry, Series, Tag, configure, exec, query_one, query_opt, query_vec,
+    Archive, ArchiveMetadata, BrokenArchive, Category, DeviceToken, DuplicateFile, Error,
+    FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag, MIGRATIONS, MissingArchive,
+    Page, Progress, Result, ScanEntry, Series, Tag, configure, exec, query_one, query_opt,
+    query_vec,
 };
 
 /// 只读连接。WAL 模式下读不挡写，写也不挡读；[`crate::Store`] 的写连接也包在这里面。
@@ -132,6 +133,33 @@ impl Reader {
 
     pub fn archive(&self, id: i64) -> Result<Option<Archive>> {
         ReadTx::run(&self.connection, |tx| read_archive(tx, id))
+    }
+
+    /// Read one page in a single SQLite snapshot. Key by (ID, image revision)
+    /// so a rescan cannot attach a replacement file to a stale search hit.
+    pub fn file_summaries(&self, ids: &[i64]) -> Result<HashMap<(i64, i64), FileSummary>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let params = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT a.id, a.image_revision, a.path, a.file_size, count(c.archive_id)
+             FROM archive a LEFT JOIN archive_copy c ON c.archive_id = a.id
+             WHERE a.id IN ({params}) AND a.missing = 0 AND a.rescan_required = 0
+             GROUP BY a.id"
+        );
+        let mut stmt = self.connection.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?),
+                FileSummary {
+                    path: r.get(2)?,
+                    file_size: r.get(3)?,
+                    copy_count: r.get(4)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn pages(&self, id: i64) -> Result<Vec<Page>> {

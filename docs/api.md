@@ -55,7 +55,7 @@ There are no SSE streams and no sessions; `GET /mcp` returns `405`.
 
 Each tool calls the matching `/api` route in-process with the caller's credentials, so validation, auth, and write behavior match the web UI. The `/api` JSON body is returned verbatim as tool result text (empty 2xx bodies such as `204` become `{"status": 204}`), truncated at 200,000 bytes on a UTF-8 character boundary with a truncation note. When `/api` returns 4xx or 5xx, the tool result sets `isError: true` with the error JSON text.
 
-A few tools expose a subset of their corresponding `/api` parameters: `search` omits `tag` and `offset`, `random_archive` omits `tag`, and `batch_edit` omits `finished` and `search.tags`.
+A few tools expose a subset of their corresponding `/api` parameters: `search` omits `tag`, `offset`, and `include_files`, `random_archive` omits `tag`, and `batch_edit` omits `finished` and `search.tags`.
 
 | Tools | Corresponding `/api` scope |
 | --- | --- |
@@ -109,7 +109,7 @@ Clients must use `cover_url` and page URLs verbatim instead of constructing them
 
 ## Search
 
-`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=`
+`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&include_files=`
 
 - `q`: LRR-style search query (see [Search query syntax](#search-query-syntax)). Empty returns all archives.
 - `category`: category ID, intersected with `q`. Static categories filter by membership; dynamic categories apply their saved query (an unparseable dynamic query yields empty results). Returns `400` if the category does not exist.
@@ -121,6 +121,7 @@ Clients must use `cover_url` and page URLs verbatim instead of constructing them
 - `offset`: number of items to skip after `after` (default `0`), used for page-number jumps.
 - `limit`: default `50`, range `1` to `200`.
 - `group`: `series` keeps only the member with the lowest sequence number per series (`total` counts the kept entries, so the library shows one card per series; if only a subset of members match, the matching member with the lowest sequence number is kept). Omit or pass empty to list every member individually. Other values return `400`.
+- `include_files`: HTTP only, default `false`. For example, `GET /api/search?filter=missing_source&sort=date&include_files=true` adds three fields to each item: `path` (primary path relative to the content directory), `file_size` (bytes), and `copy_count` (registered copies excluding the primary). For a loose-image folder, the path names the directory and the size is the sum of its images. The server reads these fields for this page in one SQLite snapshot without checking the filesystem. If an archive was deleted, marked missing, flagged for rescan, or replaced since the search snapshot, all three fields are omitted for that item. The item, `total`, and cursor are unchanged.
 
 To list archives without a source, use `GET /api/search?filter=missing_source&sort=date&limit=50` or call MCP `search` with `{"filter":"missing_source","sort":"date","limit":50}`. Pass `next_after` as `after` until it is null. For a date window, stop at the first `date_added` older than the cutoff (Unix seconds). `total` counts all matches, not just the window. Source edits affect the filter on the next snapshot refresh.
 
@@ -157,7 +158,7 @@ Response:
 
 `next_after` is `null` on the last page. `degraded` is `true` when `q` contains a wildcard position that degraded to segmented substring matching, which can return more results than an exact wildcard match. Syntax errors and unsupported forms return `400`. If `after` refers to an archive that no longer exists, the server returns `400` and the client should restart from the first page.
 
-Archives confirmed missing by a scan are excluded from search, counts, series grouping, recent reads, and similar recommendations, though archive detail remains accessible by ID. Search results and list items come from the server's in-memory snapshot. When reading progress is submitted, the server updates list items, `read:`, and reading-status filters incrementally before acknowledging the write. Requests already in flight may still see the previous snapshot; use `reading_revision` below to catch up.
+Archives confirmed missing by a scan are excluded from search, counts, series grouping, recent reads, and similar recommendations, though archive detail remains accessible by ID. Except for the optional file fields, search results and list items come from the server's in-memory snapshot. When reading progress is submitted, the server updates list items, `read:`, and reading-status filters incrementally before acknowledging the write. Requests already in flight may still see the previous snapshot; use `reading_revision` below to catch up.
 
 ## Categories
 
