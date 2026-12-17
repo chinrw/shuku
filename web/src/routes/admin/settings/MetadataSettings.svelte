@@ -45,6 +45,7 @@
 		['expunged', '也搜索已删除的画廊']
 	];
 
+	const REVIEW_HELP = '候选在任务页的队列里能看到数量，用接口或 MCP 读取、改写后批准。';
 	const onOff = (value: boolean) => (value ? '开' : '关');
 
 	function describe(cause: unknown) {
@@ -157,11 +158,15 @@
 					)}</span
 				>
 			</summary>
-			<Check bind:checked={form.ehentai.auto} label="新书放进后台队列" help="每本之间隔 4 秒。" />
+			<Check
+				bind:checked={form.ehentai.auto}
+				label="新书放进后台队列"
+				help="按单本画廊查（优先用来源地址或 source: 标签里的画廊链接，其次按画廊 ID、封面图或标题），加标签和来源地址，打开“用找到的标题替换原标题”时也会改标题。每本之间隔 4 秒。"
+			/>
 			<Check
 				bind:checked={form.ehentai.review}
 				label="查到的先放进候选，确认后才写入"
-				help="候选在任务页的队列里能看到数量，用接口或 MCP 读取、改写后批准。"
+				help={REVIEW_HELP}
 			/>
 			<Check
 				bind:checked={form.translation.enabled}
@@ -215,7 +220,11 @@
 				label="新书放进后台队列"
 				help="按系列查（用 series 标签，没有时用去掉卷号的标题），加作者、出版社、连载杂志、简介和用户标签，不改标题。每本之间隔 1 秒。"
 			/>
-			<Check bind:checked={form.bangumi.review} label="查到的先放进候选，确认后才写入" />
+			<Check
+				bind:checked={form.bangumi.review}
+				label="查到的先放进候选，确认后才写入"
+				help={REVIEW_HELP}
+			/>
 			<h4>账号</h4>
 			<label class="field">
 				<span class="adm-label"
@@ -254,7 +263,11 @@
 				label="新书放进后台队列"
 				help="按系列查，加作者、类型、标签和简介，不改标题。条目以英文和罗马字为主，中文书名多半搜不到。每本之间隔 2 秒。"
 			/>
-			<Check bind:checked={form.anilist.review} label="查到的先放进候选，确认后才写入" />
+			<Check
+				bind:checked={form.anilist.review}
+				label="查到的先放进候选，确认后才写入"
+				help={REVIEW_HELP}
+			/>
 			<details class="adm-advanced">
 				<summary>高级</summary>
 				<Setting label="系列名用">
@@ -305,17 +318,24 @@
 	.field {
 		display: grid;
 		gap: 0.3rem;
+		min-width: 0;
 	}
 
 	.cookies {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
 		gap: 0.6rem;
 	}
 
 	.cookie {
 		display: flex;
 		gap: 0.4rem;
+		min-width: 0;
+	}
+
+	.cookie input {
+		flex: 1;
+		min-width: 0;
 	}
 
 	.bad {
