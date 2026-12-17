@@ -180,6 +180,7 @@ async fn incremental_read_sets_match_a_fresh_snapshot_after_each_batch() {
         let counts = e.j("/api/categories").await;
         let recent = e.j("/api/recent?limit=100").await;
         let recent_grouped = e.j("/api/recent?limit=100&group=series").await;
+        let search_grouped = e.j("/api/search?limit=200&group=series").await;
         let mut sets = Vec::new();
         for filter in ["new", "unread", "reading", "finished", "unfinished"] {
             sets.push(e.ids(&format!("filter={filter}&limit=200")).await);
@@ -189,6 +190,7 @@ async fn incremental_read_sets_match_a_fresh_snapshot_after_each_batch() {
             counts["categories"],
             recent["items"],
             recent_grouped["items"],
+            search_grouped["items"],
             sets
         ])
     }
@@ -936,4 +938,263 @@ async fn recent_group_series_dedups_before_truncation_and_follows_resume_rules()
     let g4 = e2.j("/api/recent?group=series").await;
     assert_eq!(item_ids(&g4), [ch(11), solo]);
     assert!(g4["items"][0].get("resume").is_none());
+}
+
+#[tokio::test]
+async fn search_group_series_populates_resume_and_tracks_changes() {
+    let f = Fixture::new();
+    for n in 1..=4 {
+        f.archive_with_pages(&format!("连载作品/第{n:02}话.cbz"), 3);
+    }
+    f.archive_with_pages("单行本.cbz", 3);
+    let e = f.boot_scan().await;
+    let ch = |n: usize| e.id(&format!("连载作品/第{n:02}话.cbz"));
+    let solo = e.id("单行本.cbz");
+
+    let series_item = |resp: &Value| {
+        arr(resp, "items")
+            .iter()
+            .find(|i| i["series"]["name"] == "连载作品")
+            .cloned()
+            .unwrap()
+    };
+    let solo_item = |resp: &Value| {
+        arr(resp, "items")
+            .iter()
+            .find(|i| i["id"] == solo)
+            .cloned()
+            .unwrap()
+    };
+
+    // 1) All unread: representative is ch(1) which equals resume target, so resume is omitted.
+    let s0 = e.search("group=series").await;
+    let item0 = series_item(&s0);
+    assert_eq!(item0["id"], ch(1));
+    assert!(item0.get("resume").is_none());
+    assert!(solo_item(&s0).get("resume").is_none());
+
+    // Filtered search matching only ch(2) still resolves whole-series resume target to ch(1).
+    let filtered_unread = e
+        .search(&format!("group=series&q={}", encode_q("第02话")))
+        .await;
+    assert_eq!(arr(&filtered_unread, "items").len(), 1);
+    let f_item = &filtered_unread["items"][0];
+    assert_eq!(f_item["id"], ch(2));
+    chk!(f_item;
+        "resume.id" => (ch(1)),
+        "resume.title" => "连载作品 第01话",
+        "resume.page_count" => 3,
+        "resume.progress" => null,
+        "resume.cover_url" => (item0["cover_url"])
+    );
+
+    // 2) Reading ch(1) partway: target stays ch(1) == item.id, so resume stays omitted.
+    e.put(
+        &format!("/api/archives/{}/progress", ch(1)),
+        v!({"page": 1, "client_time": 1000}),
+    )
+    .await;
+    let s1 = e.search("group=series").await;
+    let item1 = series_item(&s1);
+    assert_eq!(item1["id"], ch(1));
+    chk!(item1; "progress.page" => 1, "progress.finished" => false);
+    assert!(item1.get("resume").is_none());
+
+    // 3) Finish ch(1) at last page: resume advances to ch(2).
+    e.put(
+        &format!("/api/archives/{}/progress", ch(1)),
+        v!({"page": 2, "client_time": 1001}),
+    )
+    .await;
+    let s2 = e.search("group=series").await;
+    let item2 = series_item(&s2);
+    assert_eq!(item2["id"], ch(1));
+    chk!(item2;
+        "resume.id" => (ch(2)),
+        "resume.title" => "连载作品 第02话",
+        "resume.page_count" => 3,
+        "resume.progress" => null
+    );
+    assert!(item2["resume"]["cover_url"].is_string());
+
+    // When a filtered search returns ch(2) itself and resume target is ch(2), resume is omitted.
+    let filtered_exact = e
+        .search(&format!("group=series&q={}", encode_q("第02话")))
+        .await;
+    assert_eq!(filtered_exact["items"][0]["id"], ch(2));
+    assert!(filtered_exact["items"][0].get("resume").is_none());
+
+    // 4) Reading ch(2) partway: resume points to ch(2) with its progress.
+    e.put(
+        &format!("/api/archives/{}/progress", ch(2)),
+        v!({"page": 1, "client_time": 2000}),
+    )
+    .await;
+    let s3 = e.search("group=series").await;
+    let item3 = series_item(&s3);
+    assert_eq!(item3["id"], ch(1));
+    chk!(item3;
+        "resume.id" => (ch(2)),
+        "resume.progress" => {"page": 1, "client_time": 2000, "finished": false}
+    );
+
+    // Without group=series, resume is always omitted on every item.
+    let flat = e.search("").await;
+    assert_eq!(arr(&flat, "items").len(), 5);
+    for item in arr(&flat, "items") {
+        assert!(item.get("resume").is_none());
+    }
+
+    // 5) Finish ch(2) at last page: resume advances to ch(3) and reading_changes emits patch: null.
+    let rev = s3["reading_revision"].as_i64().unwrap();
+    e.put(
+        &format!("/api/archives/{}/progress", ch(2)),
+        v!({"page": 2, "client_time": 2001}),
+    )
+    .await;
+    assert_eq!(
+        e.j(&format!("/api/reading/changes?since={rev}")).await["patch"],
+        Value::Null
+    );
+    let s4 = e.search("group=series").await;
+    chk!(series_item(&s4); "resume.id" => (ch(3)), "resume.progress" => null);
+
+    // 6) Manually unmark finished at ch(2) last page: stays on ch(2).
+    let rev = s4["reading_revision"].as_i64().unwrap();
+    e.put(
+        &format!("/api/archives/{}/finished", ch(2)),
+        v!({"finished": false}),
+    )
+    .await;
+    assert_eq!(
+        e.j(&format!("/api/reading/changes?since={rev}")).await["patch"],
+        Value::Null
+    );
+    let s5 = e.search("group=series").await;
+    chk!(series_item(&s5);
+        "resume.id" => (ch(2)),
+        "resume.progress" => {"page": 2, "client_time": 2001, "finished": false}
+    );
+
+    // 7) Re-mark ch(2) finished (advances to ch(3)), then re-read ch(2) page 0: stays on ch(2).
+    e.put(
+        &format!("/api/archives/{}/finished", ch(2)),
+        v!({"finished": true}),
+    )
+    .await;
+    let s6 = e.search("group=series").await;
+    chk!(series_item(&s6); "resume.id" => (ch(3)));
+    let rev = s6["reading_revision"].as_i64().unwrap();
+    e.put(
+        &format!("/api/archives/{}/progress", ch(2)),
+        v!({"page": 0, "client_time": 2002}),
+    )
+    .await;
+    assert_eq!(
+        e.j(&format!("/api/reading/changes?since={rev}")).await["patch"],
+        Value::Null
+    );
+    let s7 = e.search("group=series").await;
+    chk!(series_item(&s7);
+        "resume.id" => (ch(2)),
+        "resume.progress" => {"page": 0, "client_time": 2002, "finished": true}
+    );
+
+    // 8) Equal client_time tie-break: larger archive_id wins (matching nextVolume).
+    e.put(
+        &format!("/api/archives/{}/progress", ch(3)),
+        v!({"page": 1, "client_time": 2002}),
+    )
+    .await;
+    let tie_winner = ch(2).max(ch(3));
+    let s8 = e.search("group=series").await;
+    chk!(series_item(&s8); "resume.id" => tie_winner);
+
+    // 9) Finish final chapter ch(4): stays on ch(4).
+    e.put(
+        &format!("/api/archives/{}/progress", ch(4)),
+        v!({"page": 2, "client_time": 3000}),
+    )
+    .await;
+    let s9 = e.search("group=series").await;
+    chk!(series_item(&s9);
+        "resume.id" => (ch(4)),
+        "resume.progress" => {"page": 2, "client_time": 3000, "finished": true}
+    );
+
+    // 10) Re-read ch(1) earlier page: target returns to ch(1) == item.id, so resume is omitted.
+    e.put(
+        &format!("/api/archives/{}/progress", ch(1)),
+        v!({"page": 0, "client_time": 4000}),
+    )
+    .await;
+    let s10 = e.search("group=series").await;
+    let item10 = series_item(&s10);
+    assert_eq!(item10["id"], ch(1));
+    chk!(item10; "progress" => {"page": 0, "client_time": 4000, "finished": true});
+    assert!(item10.get("resume").is_none());
+
+    // 11) Series outside top-100 recent_grouped: switching resume target still invalidates patch.
+    let e2 = Env::new().await;
+    let mut sql =
+        String::from("BEGIN; INSERT INTO series(id,name,key) VALUES (1,'冷门系列','冷门系列');");
+    for ch_no in 1..=3 {
+        sql.push_str(&format!(
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,series_id,volume)
+             VALUES({ch_no},'冷门系列/第{ch_no:02}话.cbz','冷门系列 第{ch_no:02}话','',1,1,'q',3,1,0,1,{ch_no});"
+        ));
+    }
+    for n in 1..=105 {
+        let id = 100 + n;
+        sql.push_str(&format!(
+            "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+             VALUES({id},'热门{n}.cbz','热门{n}','',1,1,'q',3,1,0);
+             INSERT INTO progress(archive_id,page,client_time,updated_at,finished)
+             VALUES({id},0,{},1,0);",
+            10_000 + n
+        ));
+    }
+    sql.push_str("COMMIT;");
+    e2.sql_batch(&sql);
+    e2.refresh().await;
+
+    let q_cold = format!("group=series&q={}", encode_q("冷门系列"));
+    let cold0 = e2.search(&q_cold).await;
+    assert_eq!(cold0["items"][0]["id"], 1);
+    assert!(cold0["items"][0].get("resume").is_none());
+    let rev = cold0["reading_revision"].as_i64().unwrap();
+
+    // Older than all 105 recent entries, so recent/recent_grouped/new_count stay unchanged,
+    // yet the series resume target changes from 1 to 2 -> patch must be null.
+    e2.put(
+        "/api/archives/2/progress",
+        v!({"page": 0, "client_time": 500}),
+    )
+    .await;
+    let c1 = e2.j(&format!("/api/reading/changes?since={rev}")).await;
+    assert_eq!(c1["patch"], Value::Null);
+    let cold1 = e2.search(&q_cold).await;
+    chk!(cold1["items"][0]; "id" => 1, "resume.id" => 2, "resume.progress.page" => 0);
+
+    // Turning a page inside ch(2) without changing the resume target emits an in-place patch.
+    let rev = cold1["reading_revision"].as_i64().unwrap();
+    e2.put(
+        "/api/archives/2/progress",
+        v!({"page": 1, "client_time": 501}),
+    )
+    .await;
+    let c2 = e2.j(&format!("/api/reading/changes?since={rev}")).await;
+    chk!(c2; "patch.id" => 2, "patch.progress.page" => 1);
+
+    // Finishing ch(2) advances target from 2 to 3 -> patch must be null again.
+    let rev = c2["reading_revision"].as_i64().unwrap();
+    e2.put(
+        "/api/archives/2/progress",
+        v!({"page": 2, "client_time": 502}),
+    )
+    .await;
+    let c3 = e2.j(&format!("/api/reading/changes?since={rev}")).await;
+    assert_eq!(c3["patch"], Value::Null);
+    let cold2 = e2.search(&q_cold).await;
+    chk!(cold2["items"][0]; "id" => 1, "resume.id" => 3, "resume.progress" => null);
 }

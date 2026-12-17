@@ -302,8 +302,14 @@ async fn search(
             .filter_map(|&id| snap.item(id))
             .map(|item| {
                 let key = (item.archive.id, item.archive.image_revision);
+                let mut view = list_item(&snap, &item);
+                if collapse_series {
+                    view.resume = snap
+                        .series_resume_item(&item)
+                        .map(|next| resume_view(&next));
+                }
                 SearchItem {
-                    item: list_item(&snap, &item),
+                    item: view,
                     files: files.as_mut().and_then(|map| map.remove(&key)),
                 }
             })
@@ -379,17 +385,7 @@ async fn recent(
                     && let Some(next_id) = item.series_resume_id()
                     && let Some(next) = snap.item(next_id)
                 {
-                    view.resume = Some(ResumeView {
-                        id: next.archive.id,
-                        title: next.archive.title.clone(),
-                        page_count: next.archive.page_count,
-                        progress: progress_view(next.progress),
-                        cover_url: crate::images::cover_url(
-                            next.archive.id,
-                            &next.archive.quick_hash,
-                            next.archive.image_revision,
-                        ),
-                    });
+                    view.resume = Some(resume_view(&next));
                 }
                 view
             })
@@ -614,6 +610,20 @@ struct ListItem {
     series: Option<SeriesSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume: Option<ResumeView>,
+}
+
+fn resume_view(item: &crate::snapshot::Item<'_>) -> ResumeView {
+    ResumeView {
+        id: item.archive.id,
+        title: item.archive.title.clone(),
+        page_count: item.archive.page_count,
+        progress: progress_view(item.progress),
+        cover_url: crate::images::cover_url(
+            item.archive.id,
+            &item.archive.quick_hash,
+            item.archive.image_revision,
+        ),
+    }
 }
 
 fn list_items(snap: &crate::snapshot::Snapshot, ids: &[i64]) -> Vec<ListItem> {

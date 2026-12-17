@@ -51,6 +51,8 @@ pub(crate) struct NamespaceCount {
 struct Listing {
     tags: Vec<LibraryTag>,
     archives: Vec<LibraryArchive>,
+    /// Next volume archive ID in `series.volumes` order, parallel to `archives`.
+    next_volume: Vec<Option<i64>>,
     series: Vec<Series>,
     series_units: Vec<Option<crate::series::SeriesUnit>>,
     namespaces: Vec<NamespaceCount>,
@@ -89,9 +91,18 @@ impl Listing {
         }
         let mut namespaces: Vec<_> = map.into_values().collect();
         namespaces.sort_by(|a, b| b.uses.cmp(&a.uses).then_with(|| a.name.cmp(&b.name)));
+        let mut next_volume = vec![None; archives.len()];
+        for s in &series {
+            for pair in s.volumes.windows(2) {
+                if let Ok(pos) = archives.binary_search_by_key(&pair[0], |a| a.id) {
+                    next_volume[pos] = Some(pair[1]);
+                }
+            }
+        }
         Self {
             tags,
             archives,
+            next_volume,
             series,
             series_units,
             namespaces,
@@ -104,15 +115,26 @@ impl Listing {
         let pos = self.archives.binary_search_by_key(&id, |a| a.id).ok()?;
         Some(&self.archives[pos])
     }
+
+    fn archive_with_next(&self, id: i64) -> Option<(&LibraryArchive, Option<i64>)> {
+        let pos = self.archives.binary_search_by_key(&id, |a| a.id).ok()?;
+        Some((&self.archives[pos], self.next_volume[pos]))
+    }
 }
 
 // 每次提交只复制涉及的分片。已经开始的搜索继续使用原快照，不必持锁遍历索引。
 const SHARDS: usize = 256;
+// Separate sharding for per-series latest archive IDs so series updates never CoW archive shards.
+const SERIES_SHARDS: usize = 64;
 
 // 相邻 ID 尽量留在同一片。这样全量构建后拼出的阅读筛选列表接近有序，
 // 不必在索引里把 256 路交错的文档号重新排序。片数固定，稀疏大 ID 也不会撑大数组。
 fn progress_shard(id: i64) -> usize {
     (id as usize / 2048) % SHARDS
+}
+
+fn series_shard(id: i64) -> usize {
+    (id as usize) % SERIES_SHARDS
 }
 
 #[derive(Clone, Default)]
@@ -126,6 +148,10 @@ struct ProgressShard {
 #[derive(Clone)]
 pub(crate) struct ProgressSets {
     shards: Vec<Arc<ProgressShard>>,
+    /// Per-series archive ID with the largest `(client_time, archive_id)` across all visible
+    /// members. Stores only the winning `archive_id` in isolated shards so repeated page turns
+    /// within the current winning volume perform zero CoW.
+    series_latest: Vec<Arc<HashMap<i64, i64>>>,
     recent: Vec<(i64, i64)>,
     /// 按系列归并后的最近阅读榜（前 `LIST_LIMIT` 个不同作品或单本），存 `(client_time, archive_id, series_id)`。
     /// 构建时先全量按系列归并再截断；增量更新只需在该有界列表内查同系列，未上榜系列的旧值必不大于末位。
@@ -191,6 +217,7 @@ impl ProgressSets {
     fn build(map: HashMap<i64, Progress>, listing: &Listing) -> Self {
         let mut sets = Self {
             shards: vec![Arc::default(); SHARDS],
+            series_latest: vec![Arc::default(); SERIES_SHARDS],
             recent: Vec::new(),
             recent_grouped: Vec::new(),
             new_count: listing.marked_new,
@@ -233,6 +260,7 @@ impl ProgressSets {
         }
         for (sid, key) in series_latest {
             push_top(&mut recent_grouped, (key, Some(sid)));
+            Arc::make_mut(&mut sets.series_latest[series_shard(sid)]).insert(sid, key.1);
         }
         sets.recent = recent
             .into_sorted_vec()
@@ -251,6 +279,12 @@ impl ProgressSets {
         #[cfg(test)]
         self.visits.fetch_add(1, Ordering::Relaxed);
         self.shards[progress_shard(id)].map.get(&id)
+    }
+
+    fn series_latest_id(&self, sid: i64) -> Option<i64> {
+        #[cfg(test)]
+        self.visits.fetch_add(1, Ordering::Relaxed);
+        self.series_latest[series_shard(sid)].get(&sid).copied()
     }
 
     fn iter(&self) -> impl Iterator<Item = (&i64, &Progress)> {
@@ -321,12 +355,20 @@ impl ProgressSets {
         let id = archive.id;
         let old_key = old.map(|previous| (previous.client_time, id));
         promote_recent(&mut self.recent, old_key, (time, id));
-        promote_grouped(
-            &mut self.recent_grouped,
-            id,
-            archive.series.map(|(sid, _)| sid),
-            time,
-        );
+        let series = archive.series.map(|(sid, _)| sid);
+        promote_grouped(&mut self.recent_grouped, id, series, time);
+        if let Some(sid) = series {
+            let current_best = self.series_latest_id(sid);
+            if current_best == Some(id) {
+                return;
+            }
+            let beats_current = current_best
+                .and_then(|best_id| self.get(best_id).map(|p| (p.client_time, best_id)))
+                .is_none_or(|best_key| (time, id) > best_key);
+            if beats_current {
+                Arc::make_mut(&mut self.series_latest[series_shard(sid)]).insert(sid, id);
+            }
+        }
     }
 }
 
@@ -335,6 +377,7 @@ pub(crate) struct Item<'a> {
     pub(crate) progress: Option<&'a Progress>,
     pub(crate) series: Option<&'a Series>,
     pub(crate) series_unit: Option<crate::series::SeriesUnit>,
+    next_volume: Option<i64>,
     tags: &'a [LibraryTag],
 }
 
@@ -348,13 +391,11 @@ impl Item<'_> {
 
     /// 沿用系列页续读规则：最近一本已读完且停在末页时切到系列下一本，否则返回 `None`（留在原书原页）。
     pub(crate) fn series_resume_id(&self) -> Option<i64> {
-        let series = self.series?;
         let progress = self.progress?;
         if !progress.finished || progress.page.saturating_add(1) < self.archive.page_count {
             return None;
         }
-        let pos = series.volumes.iter().position(|&v| v == self.archive.id)?;
-        series.volumes.get(pos + 1).copied()
+        self.next_volume
     }
 }
 
@@ -532,13 +573,15 @@ impl Snapshot {
         Some((patch, self.progress.get(patch.id)?))
     }
 
-    // 只有一本书变化时，分类本数没变就意味着分类成员也没变。最近阅读看顺序和系列续读目标。
+    // When a single archive changes, unchanged category counts imply unchanged membership.
+    // Recent order and the affected series's whole-series resume target must also stay unchanged.
     fn patch_to(&self, next: &Self, id: i64) -> Option<ReadingPatch> {
-        let resume_id = |snap: &Self| {
-            snap.listing
-                .archive(id)
-                .filter(|a| a.series.is_some())
-                .and_then(|_| snap.item(id)?.series_resume_id())
+        let archive = self.listing.archive(id)?;
+        let series_resume = |snap: &Self| {
+            archive
+                .series
+                .and_then(|(sid, _)| snap.series_with_unit(sid))
+                .and_then(|(s, _)| snap.series_resume_target(s))
         };
         if self.progress.new_count != next.progress.new_count
             || self.category_counts != next.category_counts
@@ -553,11 +596,11 @@ impl Snapshot {
                 .recent_grouped
                 .iter()
                 .map(|p| p.1))
-            || resume_id(self) != resume_id(next)
+            || series_resume(self) != series_resume(next)
         {
             return None;
         }
-        let pages = self.listing.archive(id)?.page_count;
+        let pages = archive.page_count;
         let status = |p: &Progress| (p.finished, p.page.saturating_add(1) < pages);
         let filters_changed =
             self.progress.get(id).map(status) != next.progress.get(id).map(status);
@@ -658,7 +701,7 @@ impl Snapshot {
     }
 
     pub(crate) fn item(&self, id: i64) -> Option<Item<'_>> {
-        let archive = self.listing.archive(id)?;
+        let (archive, next_volume) = self.listing.archive_with_next(id)?;
         let (series, series_unit) = match archive.series.and_then(|(s, _)| self.series_with_unit(s))
         {
             Some((s, unit)) => (Some(s), unit),
@@ -669,6 +712,7 @@ impl Snapshot {
             progress: self.progress.get(id),
             series,
             series_unit,
+            next_volume,
             tags: &self.listing.tags,
         })
     }
@@ -687,6 +731,42 @@ impl Snapshot {
             .binary_search_by_key(&id, |s| s.id)
             .ok()?;
         Some((&self.listing.series[pos], self.listing.series_units[pos]))
+    }
+
+    /// Computes the whole-series resume target archive ID using the same rule as `nextVolume`:
+    /// returns `volumes[0]` when unread; otherwise picks the member with the largest
+    /// `(client_time, archive_id)` and advances to the next volume only when it is finished
+    /// on its last page and a next volume exists.
+    pub(crate) fn series_resume_target(&self, series: &Series) -> Option<i64> {
+        let Some(latest_id) = self.progress.series_latest_id(series.id) else {
+            return series.volumes.first().copied();
+        };
+        let latest = self.item(latest_id)?;
+        Some(latest.series_resume_id().unwrap_or(latest_id))
+    }
+
+    /// Returns the whole-series resume target item for a grouped series list item when that
+    /// target differs from `item.archive.id`.
+    pub(crate) fn series_resume_item(&self, item: &Item<'_>) -> Option<Item<'_>> {
+        let series = item.series?;
+        let Some(latest_id) = self.progress.series_latest_id(series.id) else {
+            let first_id = *series.volumes.first()?;
+            return (first_id != item.archive.id)
+                .then(|| self.item(first_id))
+                .flatten();
+        };
+        let target_id = if latest_id == item.archive.id {
+            item.series_resume_id()?
+        } else {
+            let latest = self.item(latest_id)?;
+            match latest.series_resume_id() {
+                Some(next_id) => next_id,
+                None => return Some(latest),
+            }
+        };
+        (target_id != item.archive.id)
+            .then(|| self.item(target_id))
+            .flatten()
     }
 }
 
@@ -846,7 +926,8 @@ impl App {
                 .shards
                 .iter()
                 .zip(&cur.progress.shards)
-                .any(|(a, b)| a.map != b.map);
+                .any(|(a, b)| a.map != b.map)
+            || next.progress.series_latest != cur.progress.series_latest;
         let _refresh = lock(&self.0.snapshots.refresh);
         if !Arc::ptr_eq(&cur, &self.snapshot()) {
             self.0.snapshots.changed.notify_one();
@@ -986,6 +1067,199 @@ mod tests {
         assert!(
             shared > before.archive_count() / 2,
             "单本翻页只复用了 {shared} 条原进度"
+        );
+    }
+
+    #[test]
+    fn series_search_and_page_turn_do_not_walk_all_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        std::fs::create_dir(&config.content_dir).unwrap();
+        std::fs::create_dir(&config.data_dir).unwrap();
+        // 50 series: series 11 has 200 volumes and all others have 21 volumes (1,229 archives).
+        // Archive IDs for series `s` live in progress shard `(s + 10)`, so series 11's archives
+        // live in shard 21 while `series_shard(11) == 11` is populated by series 1's archives.
+        shuku_store::open_connection(config.data_dir.join("shuku.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "BEGIN;
+                 WITH RECURSIVE s(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM s WHERE n<50)
+                 INSERT INTO series(id,name,key) SELECT n,'系列'||n,'s'||n FROM s;
+                 WITH RECURSIVE
+                   s(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM s WHERE n<50),
+                   v(k) AS (VALUES (1) UNION ALL SELECT k+1 FROM v WHERE k<200)
+                 INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,series_id,volume)
+                 SELECT (s.n+10)*2048+v.k, s.n||'/'||v.k||'.cbz', '系列'||s.n||' 第'||v.k||'话', '', 1, 1, 'q', 4, s.n*1000+v.k, 0, s.n, v.k
+                 FROM s JOIN v ON v.k <= CASE WHEN s.n=11 THEN 200 ELSE 21 END;
+                 INSERT INTO progress(archive_id,page,client_time,updated_at,finished)
+                 SELECT id,
+                        CASE WHEN (series_id=11 AND volume=198) OR (series_id<>11 AND volume=19) THEN 3 ELSE 1 END,
+                        volume*100+series_id,
+                        1,
+                        CASE WHEN (series_id=11 AND volume=198) OR (series_id<>11 AND volume=19) THEN 1 ELSE 0 END
+                 FROM archive
+                 WHERE (series_id=11 AND volume<=198) OR (series_id<>11 AND volume<=19);
+                 COMMIT;",
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = runtime.block_on(App::open(config)).unwrap();
+        let before = app.snapshot();
+        let vol = |sid: i64, v: i64| (sid + 10) * 2048 + v;
+        let (v198, v199, v200) = (vol(11, 198), vol(11, 199), vol(11, 200));
+        assert_ne!(progress_shard(v199), series_shard(11));
+        assert!(!before.progress.shards[series_shard(11)].map.is_empty());
+
+        // Next-volume pointers are precomputed in Listing so `series_resume_id` never scans `series.volumes`.
+        assert_eq!(
+            before.listing.archive_with_next(v198).unwrap().1,
+            Some(v199)
+        );
+        assert_eq!(
+            before.listing.archive_with_next(v199).unwrap().1,
+            Some(v200)
+        );
+        assert_eq!(before.listing.archive_with_next(v200).unwrap().1, None);
+        let mut detached = before.item(v198).unwrap();
+        detached.series = None;
+        assert_eq!(detached.series_resume_id(), Some(v199));
+
+        let visits = &before.progress.visits;
+        visits.store(0, Ordering::Relaxed);
+        let body = runtime.block_on(async {
+            let response = app
+                .router()
+                .oneshot(
+                    Request::get("/api/search?limit=50&group=series")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        });
+        assert_eq!(body["items"].as_array().unwrap().len(), 50);
+        for item in body["items"].as_array().unwrap() {
+            let sid = item["series"]["id"].as_i64().unwrap();
+            let expected = if sid == 11 { v199 } else { vol(sid, 20) };
+            assert_eq!(item["resume"]["id"].as_i64().unwrap(), expected);
+        }
+        let search_visits = visits.swap(0, Ordering::Relaxed);
+        assert!(
+            search_visits <= 4 * 50,
+            "group=series search visited {search_visits} progress entries (budget 200)"
+        );
+
+        let enqueue = |id: i64, page: u32, client_time: i64| {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            app.enqueue(db::Request::Progress(db::ProgressRequest {
+                id,
+                page,
+                client_time,
+                last_page_time: None,
+                reply,
+            }))
+            .unwrap();
+            assert!(result.blocking_recv().unwrap().unwrap().accepted);
+            app.snapshot()
+        };
+        let assert_only_archive_shard_cloned = |prev: &Snapshot, next: &Snapshot, id: i64| {
+            let expected = progress_shard(id);
+            for (idx, (a, b)) in prev
+                .progress
+                .shards
+                .iter()
+                .zip(&next.progress.shards)
+                .enumerate()
+            {
+                assert_eq!(
+                    !Arc::ptr_eq(a, b),
+                    idx == expected,
+                    "progress shard {idx} clone mismatch (expected only {expected})"
+                );
+            }
+        };
+
+        // 1) Cross-chapter winner switch (198 -> 199): clones only archive shard 21 and series shard 11.
+        let mid = enqueue(v199, 0, 1_000_000);
+        let turn1_visits = visits.swap(0, Ordering::Relaxed);
+        assert!(
+            turn1_visits <= 16,
+            "cross-chapter turn visited {turn1_visits} progress entries (budget 16)"
+        );
+        assert_eq!(mid.progress.series_latest_id(11), Some(v199));
+        assert_only_archive_shard_cloned(&before, &mid, v199);
+        for (idx, (a, b)) in before
+            .progress
+            .series_latest
+            .iter()
+            .zip(&mid.progress.series_latest)
+            .enumerate()
+        {
+            assert_eq!(
+                !Arc::ptr_eq(a, b),
+                idx == series_shard(11),
+                "series_latest shard {idx} clone mismatch"
+            );
+        }
+        visits.store(0, Ordering::Relaxed);
+
+        // 2) Same-winner page turn without changing recent/recent_grouped order:
+        // exercises `patch_to` full series-resume comparison with zero CoW on `series_latest`.
+        let after = enqueue(v199, 1, 1_000_001);
+        let turn2_visits = visits.swap(0, Ordering::Relaxed);
+        assert!(
+            turn2_visits <= 16,
+            "same-winner page turn visited {turn2_visits} progress entries (budget 16)"
+        );
+        let (patch, prog) = after.reading_patch(mid.reading_revision).unwrap();
+        assert_eq!(
+            (patch.id, patch.filters_changed, prog.page),
+            (v199, false, 1)
+        );
+        assert_only_archive_shard_cloned(&mid, &after, v199);
+        assert!(
+            mid.progress
+                .series_latest
+                .iter()
+                .zip(&after.progress.series_latest)
+                .all(|(a, b)| Arc::ptr_eq(a, b)),
+            "same-winner page turn must not CoW any series_latest shard"
+        );
+        visits.store(0, Ordering::Relaxed);
+
+        // 3) Same-winner finish without changing recent order: advances resume target 199 -> 200
+        // in O(1), invalidates `patch_to` (`None`), and still performs zero CoW on `series_latest`.
+        let after_fin = enqueue(v199, 3, 1_000_002);
+        let turn3_visits = visits.swap(0, Ordering::Relaxed);
+        assert!(
+            turn3_visits <= 16,
+            "same-winner finish visited {turn3_visits} progress entries (budget 16)"
+        );
+        assert!(after_fin.reading_patch(after.reading_revision).is_none());
+        assert_eq!(
+            after_fin.series_resume_target(after_fin.series_with_unit(11).unwrap().0),
+            Some(v200)
+        );
+        assert_only_archive_shard_cloned(&after, &after_fin, v199);
+        assert!(
+            after
+                .progress
+                .series_latest
+                .iter()
+                .zip(&after_fin.progress.series_latest)
+                .all(|(a, b)| Arc::ptr_eq(a, b)),
+            "same-winner finish must not CoW any series_latest shard"
         );
     }
 }
