@@ -45,7 +45,7 @@ Linux 官方 Release 仍然只提供服务端。自行分发的 AppImage 只有�
 3. 服务器要求令牌时填上设备令牌。
 4. 名字默认取服务器在控制台设置的书库名，只在这台设备上用。
 
-保存后直接打开那个服务器的网页端。在书库页点左上角的书库名回到服务器列表，可以切换到别的服务器、添加新的，或者点“编辑”修改地址、令牌、名字和删除。切回一个服务器时回到上次离开时的页面。
+保存后直接打开那个服务器的网页端。在书库页点左上角的书库名回到服务器列表，可以切换到别的服务器、添加新的，或者点“编辑”修改地址、令牌、名字和删除。切回一个服务器时回到上次离开时的浏览页（书库、系列目录或详情页；不会把阅读器地址 `/a/[id]/read` 记作恢复页，避免冷启动落入没有返回栈的孤立阅读器）。
 
 下次启动时，如果上次用的服务器在线，客户端直接打开它；不在线时停在服务器列表上，列表里显示每台服务器在不在线。
 
@@ -53,7 +53,7 @@ Linux 官方 Release 仍然只提供服务端。自行分发的 AppImage 只有�
 
 ## Android 离线书架
 
-Android 客户端和服务器网页都更新后，打开一本书的书库详情抽屉、详情页（`/a/[id]`）或阅读器详情面板，点“保存到离线书架”，在客户端确认“下载到本机”。书库要求认证时，用的是这台服务器在客户端保存的设备令牌。CBZ、ZIP 和散图书都能下载；局域网 HTTP 不需要 Service Worker。下载期间保持页面打开：离开下载页或退到后台会触发 `onStop` 取消未完成的下载，全部页面下载成功才会出现在本地书架。
+Android 客户端和服务器网页都更新后，打开一本书的书库详情抽屉、详情页（`/a/[id]`）或阅读器详情面板，点“保存到离线书架”，在客户端确认“下载到本机”。关闭离线下载/阅读界面（或点“取消”）会自动返回原来的在线页面并保留其下方的返回栈，不会覆写该服务器记下的恢复页；如果离线界面打开期间 Android 销毁了 `MainActivity`，启动页本地存储中短时有效、不含令牌的待返回标记会在下次启动页加载时自动恢复到该在线页面（同样不覆写 `lastUrl`）。书库要求认证时，用的是这台服务器在客户端保存的设备令牌。CBZ、ZIP 和散图书都能下载；局域网 HTTP 不需要 Service Worker。下载期间保持页面打开：离开下载页或退到后台会触发 `onStop` 取消未完成的下载，全部页面下载成功才会出现在本地书架。
 
 断网重启 App 后，在启动页点“打开离线书架”。原生阅读器直接打开本机的页面，记住本机最后读到的位置和阅读方向，不向服务器补传进度。可以切换从左到右或从右到左；手机竖屏时实际横向的图按半页看，转正后是竖页的图整张看。不同服务器的同号书分开保存；移除离线卷只清理本机副本和本机阅读记录，不动服务器归档。离线书架不自动更新卷内容，需要重下时先移除再下载。
 
@@ -91,9 +91,9 @@ cd app/src-tauri/gen/android
 外壳的工作方式：
 
 - 窗口先打开 `app/ui/index.html`。服务器、令牌和更新渠道偏好存在这个本地源的 `localStorage` 里，服务器的页面是别的源，读不到它们。
-- Tauri 2 权限能力配置（`app/src-tauri/capabilities/{launcher,android-lan,android-offline}.json` 与 `app/src-tauri/build.rs`）把更新、Android 局域网授权和 Android 离线书架等全部原生 IPC 命令严格限定在主窗口 `main` 的本地启动页，远端书库网页无法调用。
-- 打开服务器时整个窗口跳到服务器的地址。有令牌时先到 `/login?next=<上次的路径>#token=<令牌>&_shuku_server=<服务器 ID>`，网页端的登录页只在存在 `window.shukuApp` 时从片段里取出令牌登录，片段不会发给服务器，也不进服务器日志。打开任意服务器都会把 `_shuku_server=<服务器 ID>` 附进片段以隔离同源多服务器配置；Android 还会给查询串加上 `_shuku_open=<时间戳>` 绕过旧版服务器缓存的入口 HTML（返回启动页时剥离）。
-- 外壳在每个页面加载前运行初始化脚本（`app/src-tauri/src/lib.rs`）：提取 `_shuku_server`（回退读取 `history.state.__shukuServer` 与 `sessionStorage['shuku.serverId']`），包装 `history.pushState`/`replaceState` 在单页导航中保留绑定，把 `?server=<服务器 ID>` 拼进 `home`，并注入冻结对象 `window.shukuApp = Object.freeze({ home, android, offline })`。网页端（`web/src/lib/nativeApp.ts`，交互约定见[网页端文档（英文）](../web.md)）据此把书库页左上角的书库名改成 `home?server=<服务器 ID>&from=<当前地址>` 链接、在 `/login` 启用 `#token=` 登录并显示返回服务器列表链接，并在 `android && offline` 为真时通过 `offlineBookHref` 显示“保存到离线书架”入口。
+- Tauri 2 权限能力配置（`app/src-tauri/capabilities/{launcher,android-lan,android-nav,android-offline}.json` 与 `app/src-tauri/build.rs`）把更新、Android 局域网授权、Android 延迟清理历史和 Android 离线书架等全部原生 IPC 命令严格限定在主窗口 `main` 的本地启动页，远端书库网页无法调用。
+- 打开服务器时按常规方式导航（`location.assign`），Android 端同时为该服务器源登记延迟清栈（`plugin:nav|arm_history_clear`）：只有当目标页确实渲染出 Shuku 界面且仍停留在该服务器的首条历史记录时，才清理身后的启动页与旧服历史。因此打开途中遇到 503 或断网时按返回仍可回到启动页，正常进入书库根页后按返回可直接退出并保留 Android 预测性返回动画。有令牌时先到 `/login?next=<上次的路径>#token=<令牌>&_shuku_server=<服务器 ID>`，网页端的登录页只在存在 `window.shukuApp` 时从片段里取出令牌登录，片段不会发给服务器，也不进服务器日志。打开任意服务器都会把 `_shuku_server=<服务器 ID>` 附进片段以隔离同源多服务器配置；Android 还会给查询串加上 `_shuku_open=<时间戳>` 绕过旧版服务器缓存的入口 HTML（返回启动页时剥离）。保存与读取 `lastUrl` 时都会过滤阅读器路径（`/a/[id]/read`，含百分号编码形式）及畸形编码路径。
+- 外壳在每个页面加载前运行初始化脚本（`app/src-tauri/src/lib.rs`）：提取 `_shuku_server`（回退读取 `history.state.__shukuServer` 与 `sessionStorage['shuku.serverId']`），包装 `history.pushState`/`replaceState` 在单页导航中保留绑定，把 `?server=<服务器 ID>` 拼进 `home`，并仅在启动页或带有 Shuku 服务器上下文的页面挂载冻结对象 `window.shukuApp = Object.freeze({ home, android, offline })`（普通页内外部链接不挂载；原生 IPC 权限由 Tauri capability ACL 独立隔离）。`MainActivity.kt` 为每个 Activity 生命周期维护与 `WebView.canGoBack()` 同步的 `OnBackPressedCallback`，确保同进程重建 Activity（`ActivityRequested`）后返回键不失效，且在根页保留 Android 预测性返回动画。网页端（`web/src/lib/nativeApp.ts`，交互约定见[网页端文档（英文）](../web.md)）据此把书库页左上角的书库名改成 `home?server=<服务器 ID>&from=<当前地址>` 链接、在 `/login` 启用 `#token=` 登录并显示返回服务器列表链接，并在 `android && offline` 为真时通过 `offlineBookHref` 显示“保存到离线书架”入口。
 - Android 发布版（`AndroidManifest.xml`、`build.gradle.kts`）与 macOS 版（`app/src-tauri/Info.plist` 中设置 `NSAllowsArbitraryLoads: true`）均允许明文 HTTP，局域网里的服务器（含 `nas.lan` 等非 IP、非 `.local` 域名）可直接用 `http` 连接。
 
 ### CI 和发布

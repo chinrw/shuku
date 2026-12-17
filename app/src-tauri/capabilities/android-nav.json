@@ -1,0 +1,7 @@
+{
+  "identifier": "android-nav",
+  "description": "Android 自带的服务器列表页切入服务器时可登记延迟清理 WebView 历史栈。",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["nav:allow-arm-history-clear"]
+}

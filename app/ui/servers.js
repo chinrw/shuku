@@ -95,6 +95,56 @@ export function findServerByOrigin(servers, origin, preferredId, strict = false)
 }
 
 /**
+ * Decode a URL pathname the same way SvelteKit routes it; return `null` when percent-encoding
+ * is malformed so callers can reject invalid paths instead of bypassing route checks.
+ * @param {string} pathname
+ * @returns {string | null}
+ */
+function decodePathname(pathname) {
+	try {
+		return decodeURIComponent(pathname);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Return true when a pathname points to the web reader (`/a/:id/read`), including percent-encoded
+ * forms. Returns false for non-reader paths or malformed encodings (use `sanitizeLastUrl` to
+ * reject malformed paths as well).
+ * @param {string} pathname
+ * @returns {boolean}
+ */
+export function isReaderPath(pathname) {
+	const decoded = decodePathname(pathname);
+	return decoded !== null && /^\/a\/[^/]+\/read\/?$/.test(decoded);
+}
+
+/**
+ * Validate and normalize a saved `lastUrl` for `origin`, dropping cross-origin, malformed,
+ * undecodable, or reader URLs and stripping internal handoff parameters.
+ * @param {string | null | undefined} lastUrl
+ * @param {string} origin
+ * @returns {string | null}
+ */
+export function sanitizeLastUrl(lastUrl, origin) {
+	if (!lastUrl) return null;
+	let parsed;
+	try {
+		parsed = new URL(lastUrl);
+	} catch {
+		return null;
+	}
+	const decoded = decodePathname(parsed.pathname);
+	if (parsed.origin !== origin || decoded === null || /^\/a\/[^/]+\/read\/?$/.test(decoded)) {
+		return null;
+	}
+	if (parsed.searchParams.has('_shuku_open')) parsed.searchParams.delete('_shuku_open');
+	parsed.hash = stripHashParam(parsed.hash, '_shuku_server');
+	return parsed.href;
+}
+
+/**
  * 从服务器的网页端回到列表时，记下当时的页面，切回这个服务器时从这里继续。
  * @param {Server[]} servers
  * @param {string} from
@@ -114,12 +164,41 @@ export function rememberPage(servers, from, preferredId, strict = false) {
 	const targetId = strict ? preferredId : boundId ?? preferredId;
 	const match = findServerByOrigin(servers, page.origin, targetId, explicit);
 	if (!match) return { servers, current: null };
-	if (page.searchParams.has('_shuku_open')) page.searchParams.delete('_shuku_open');
-	page.hash = stripHashParam(page.hash, '_shuku_server');
+	const nextLastUrl = sanitizeLastUrl(page.href, match.url) ?? sanitizeLastUrl(match.lastUrl, match.url);
 	return {
-		servers: servers.map((server) => (server === match ? { ...server, lastUrl: page.href } : server)),
+		servers: servers.map((server) => (server === match ? { ...server, lastUrl: nextLastUrl } : server)),
 		current: match.id
 	};
+}
+
+/**
+ * Build a navigation target for a specific same-origin URL on `server` without mutating
+ * `server.lastUrl` (used for both normal server opening and offline-return recovery).
+ * @param {Server} server
+ * @param {string} pageUrl
+ * @param {number} [freshAt]
+ * @returns {string}
+ */
+export function openUrlTarget(server, pageUrl, freshAt) {
+	let parsed = null;
+	try {
+		const candidate = new URL(pageUrl);
+		if (candidate.origin === server.url && decodePathname(candidate.pathname) !== null) {
+			if (candidate.searchParams.has('_shuku_open')) candidate.searchParams.delete('_shuku_open');
+			candidate.hash = stripHashParam(candidate.hash, '_shuku_server');
+			parsed = candidate;
+		}
+	} catch {}
+	const path = parsed ? parsed.pathname + parsed.search + parsed.hash : '/';
+	const target = new URL(server.url + path);
+	if (server.token) {
+		target.pathname = '/login';
+		target.search = new URLSearchParams({ next: path }).toString();
+		target.hash = new URLSearchParams({ token: server.token }).toString();
+	}
+	// 只刷新入口 HTML；图片和带内容指纹的脚本继续用缓存。
+	if (freshAt !== undefined) target.searchParams.set('_shuku_open', String(freshAt));
+	return target.href;
 }
 
 /**
@@ -130,17 +209,8 @@ export function rememberPage(servers, from, preferredId, strict = false) {
  * @returns {string}
  */
 export function openTarget(server, freshAt) {
-	const last = server.lastUrl ? new URL(server.lastUrl) : null;
-	const path = last && last.origin === server.url ? last.pathname + last.search + last.hash : '/';
-	const target = new URL(server.url + path);
-	if (server.token) {
-		target.pathname = '/login';
-		target.search = new URLSearchParams({ next: path }).toString();
-		target.hash = new URLSearchParams({ token: server.token }).toString();
-	}
-	// 只刷新入口 HTML；图片和带内容指纹的脚本继续用缓存。
-	if (freshAt !== undefined) target.searchParams.set('_shuku_open', String(freshAt));
-	return target.href;
+	const safeLast = sanitizeLastUrl(server.lastUrl, server.url);
+	return openUrlTarget(server, safeLast ?? `${server.url}/`, freshAt);
 }
 
 /**
