@@ -393,6 +393,12 @@ export async function search(
 	return result;
 }
 
+export interface UpscaleInfo {
+	enabled: boolean;
+	scale: number;
+	max_edge: number;
+}
+
 /** 不需要令牌的服务器信息。 */
 export interface ServerInfo {
 	/** 控制台设置的书库名，没设置时是“书库”。 */
@@ -400,6 +406,8 @@ export interface ServerInfo {
 	version: string;
 	archives: number;
 	require_token: boolean;
+	/** 服务端按需超分能力；旧服务端省略时视为未启用。 */
+	upscale?: UpscaleInfo;
 }
 
 export function serverInfo(fetch: Fetch): Promise<ServerInfo> {
@@ -587,6 +595,28 @@ export interface PageList {
 
 export function pages(fetch: Fetch, id: number): Promise<PageList> {
 	return request(fetch, `/api/archives/${id}/pages`);
+}
+
+export interface PageUrlOptions {
+	w?: number;
+	upscale?: boolean;
+}
+
+/** 在服务端返回的页面图片地址（通常带 `?v=`）上按需追加缩放宽度或超分参数；均未开启时原样返回。 */
+export function pageUrl(base: string, options: PageUrlOptions = {}): string {
+	const { w, upscale } = options;
+	const hasW = w !== undefined && Number.isSafeInteger(w) && w > 0;
+	if (!hasW && !upscale) return base;
+	const hashIndex = base.indexOf('#');
+	const beforeHash = hashIndex === -1 ? base : base.slice(0, hashIndex);
+	const hash = hashIndex === -1 ? '' : base.slice(hashIndex);
+	const queryIndex = beforeHash.indexOf('?');
+	const path = queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex);
+	const query = new URLSearchParams(queryIndex === -1 ? '' : beforeHash.slice(queryIndex + 1));
+	if (hasW) query.set('w', String(w));
+	if (upscale) query.set('upscale', '1');
+	const suffix = query.size ? `?${query}` : '';
+	return `${path}${suffix}${hash}`;
 }
 
 /** 原始归档文件，响应带 `Content-Disposition: attachment`。 */

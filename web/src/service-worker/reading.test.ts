@@ -109,6 +109,55 @@ it('caches both cold and warm responses even when respondWith consumes the body 
 	}
 });
 
+it('caches verified upscaled pages separately by full query URL and never caches no-store fallbacks', async () => {
+	const { request, network, detail, stores } = await setup();
+	const normalUrl = detail + '/pages/0?v=abc';
+	const upscaledUrl = detail + '/pages/0?v=abc&upscale=1';
+	const pageResponse = (payload: Uint8Array, headers: Record<string, string>) => {
+		const res = new Response(payload, {
+			status: 200,
+			headers: { 'content-length': String(payload.byteLength), ...headers }
+		});
+		Object.defineProperty(res, 'type', { value: 'basic' });
+		return res;
+	};
+
+	// 服务端超分降级回退携带 Cache-Control: no-store：正常返给阅读器，但绝不写入 pages-v1。
+	const fallbackBytes = new Uint8Array([1, 2, 3, 4]);
+	network.mockResolvedValueOnce(
+		pageResponse(fallbackBytes, { 'cache-control': 'no-store', 'x-shuku-upscaled': 'fallback' })
+	);
+	const fallbackRes = await request(upscaledUrl);
+	expect(fallbackRes?.status).toBe(200);
+	expect(new Uint8Array(await fallbackRes!.arrayBuffer())).toEqual(fallbackBytes);
+	expect(stores.get('pages-v1')?.has(upscaledUrl) ?? false).toBe(false);
+
+	// 带 private, no-store 也绝不缓存。
+	network.mockResolvedValueOnce(
+		pageResponse(fallbackBytes, { 'cache-control': 'private, no-store', 'x-shuku-upscaled': 'fallback' })
+	);
+	await request(upscaledUrl);
+	expect(stores.get('pages-v1')?.has(upscaledUrl) ?? false).toBe(false);
+
+	// 后续成功返回带 immutable 的超分结果时按完整地址缓存，并与普通页缓存键完全隔离。
+	const normalBytes = new Uint8Array([10, 11]);
+	const upscaledBytes = new Uint8Array([20, 21, 22, 23, 24]);
+	network.mockResolvedValueOnce(
+		pageResponse(normalBytes, { 'cache-control': 'private, max-age=31536000, immutable' })
+	);
+	network.mockResolvedValueOnce(
+		pageResponse(upscaledBytes, { 'cache-control': 'private, max-age=31536000, immutable', 'x-shuku-upscaled': '1' })
+	);
+	await request(normalUrl);
+	await request(upscaledUrl);
+	expect(stores.get('pages-v1')?.has(normalUrl)).toBe(true);
+	expect(stores.get('pages-v1')?.has(upscaledUrl)).toBe(true);
+
+	// 离线状态下各自命中对应缓存，绝不串图。
+	expect(new Uint8Array(await (await request(normalUrl))!.arrayBuffer())).toEqual(normalBytes);
+	expect(new Uint8Array(await (await request(upscaledUrl))!.arrayBuffer())).toEqual(upscaledBytes);
+});
+
 it('property: overlapping GETs cannot roll back a page list; 404/410 wins until a new read starts', async () => {
 	await forAllAsync(
 		'sw-get-order',

@@ -159,6 +159,7 @@ test('property: activeThemes always resolves valid themes and parseSettings surv
 			expect(['rtl', 'ltr']).toContain(parsed.direction);
 			expect(['screen', 'width']).toContain(parsed.fit);
 			expect(['auto', 'original']).toContain(parsed.quality);
+			expect(typeof parsed.upscale).toBe('boolean');
 			expect(['grid', 'list']).toContain(parsed.view);
 			expect(['system', 'on', 'off']).toContain(parsed.motion);
 			expect(isPageSize(parsed.pageSize)).toBe(true);

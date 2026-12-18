@@ -30,6 +30,7 @@ const DEFAULTS = {
 	spread: true,
 	splitWide: true,
 	quality: 'auto' as Quality,
+	upscale: false,
 	wheelTurn: true,
 	view: 'grid' as LibraryView,
 	groupSeries: true,
@@ -63,6 +64,7 @@ export function parseSettings(raw: string | null): StoredSettings {
 	if (typeof saved.splitWide === 'boolean') result.splitWide = saved.splitWide;
 	if (typeof saved.spread === 'boolean') result.spread = saved.spread;
 	if (saved.quality === 'auto' || saved.quality === 'original') result.quality = saved.quality;
+	if (typeof saved.upscale === 'boolean') result.upscale = saved.upscale;
 	if (typeof saved.wheelTurn === 'boolean') result.wheelTurn = saved.wheelTurn;
 	if (saved.view === 'grid' || saved.view === 'list') result.view = saved.view;
 	if (typeof saved.groupSeries === 'boolean') result.groupSeries = saved.groupSeries;
@@ -112,6 +114,8 @@ class Settings {
 	spread = $state(DEFAULTS.spread);
 	splitWide = $state(DEFAULTS.splitWide);
 	quality = $state<Quality>(DEFAULTS.quality);
+	/** 服务端支持时，对低清页按需请求 2x 超分图。 */
+	upscale = $state(DEFAULTS.upscale);
 	/** 翻页模式里用滚轮翻页。 */
 	wheelTurn = $state(DEFAULTS.wheelTurn);
 	view = $state<LibraryView>(DEFAULTS.view);
