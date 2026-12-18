@@ -341,10 +341,10 @@ impl App {
         Ok(applied(changes_for(&archive, metadata)?))
     }
 
-    fn apply_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
+    fn apply_found(&self, id: i64, provider: Provider, metadata: Metadata) -> Result<Metadata> {
         self.write_metadata(|w, settings| {
             let archive = w.archive(id)?.ok_or_else(Error::not_found)?;
-            apply_in(w, settings, &archive, metadata)
+            apply_in(w, settings, &archive, provider, metadata)
         })
     }
 
@@ -443,6 +443,7 @@ fn apply_in(
     writer: &mut shuku_store::Writer<'_>,
     settings: &Settings,
     archive: &shuku_store::Archive,
+    provider: Provider,
     mut metadata: Metadata,
 ) -> Result<(Metadata, bool)> {
     if !settings.replace_title {
@@ -456,18 +457,24 @@ fn apply_in(
         || edit.source_url.is_some()
         || matches!(&edit.tags, TagEdit::Merge { add, .. } if !add.is_empty());
     if changed || edit.summary.is_some() {
-        edit.apply(writer, archive.id)?;
+        let ref_label = format!("provider:{}", provider.as_str());
+        edit.apply_with_source_evidence(
+            writer,
+            archive.id,
+            shuku_store::SourceEvidenceKind::MetadataFetch,
+            &ref_label,
+        )?;
     }
     Ok((applied(edit), changed))
 }
 
-/// 按书眼下的资料取差集：空串/空白来源视为缺失；先对标签去重再做数量和格式校验。
+/// 按书眼下的资料取差集：空串/空白/历史占位来源视为缺失；先对标签去重再做数量和格式校验。
 fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<ArchiveEdit> {
     let has_source = archive
         .metadata
         .source_url
         .as_deref()
-        .is_some_and(|u| !u.trim().is_empty());
+        .is_some_and(|u| !u.trim().is_empty() && !shuku_store::is_placeholder_source(u));
     let has_summary = !archive.metadata.summary.trim().is_empty();
     let mut edit = edit_from(metadata, has_source, has_summary);
     if let TagEdit::Merge { add, .. } = &mut edit.tags
@@ -862,6 +869,7 @@ mod tests {
         let preview = app
             .finalize_run(
                 11,
+                Provider::Ehentai,
                 false,
                 found("Preview Only"),
                 true,
@@ -888,6 +896,7 @@ mod tests {
         let err = app
             .finalize_run(
                 11,
+                Provider::Ehentai,
                 true,
                 found("Should Not Apply"),
                 true,
@@ -918,6 +927,7 @@ mod tests {
         let confident_preview = app
             .finalize_run(
                 11,
+                Provider::Ehentai,
                 false,
                 found("Confident Preview"),
                 false,
@@ -980,8 +990,12 @@ mod tests {
             .unwrap();
         let changed = || app.0.listing_changed.load(Ordering::Acquire);
         let run = || {
-            app.apply_found(id, app.run_local(id, Provider::Filename).unwrap())
-                .unwrap()
+            app.apply_found(
+                id,
+                Provider::Filename,
+                app.run_local(id, Provider::Filename).unwrap(),
+            )
+            .unwrap()
         };
         assert_eq!(run().tags.len(), 1);
         assert!(changed());
@@ -992,7 +1006,7 @@ mod tests {
             summary: Some("简介".into()),
             ..Metadata::default()
         };
-        app.apply_found(id, summary).unwrap();
+        app.apply_found(id, Provider::Comicinfo, summary).unwrap();
         assert_eq!(
             app.reader()
                 .unwrap()
@@ -1074,5 +1088,122 @@ mod tests {
             Some(Some("https://e-hentai.org/g/1/a/".into()))
         );
         assert!(edit.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn finish_metadata_job_guards_rejected_placeholder_and_competing_leads() {
+        let (_root, app) = test_library().await;
+        let reader = app.reader().unwrap();
+
+        // Create 3 archives: (a) placeholder source_url, (b) empty source_url with unverified lead,
+        // (c) real source_url with rejected candidate matching the incoming found URL.
+        let (a, b, c) = app
+            .write(|w| {
+                let mk = |name: &str, src: Option<&str>| shuku_store::ArchiveMetadata {
+                    path: name.into(),
+                    title: name.into(),
+                    summary: String::new(),
+                    file_size: 100,
+                    mtime: 1,
+                    quick_hash: name.into(),
+                    content_hash: None,
+                    date_added: 1,
+                    source_url: src.map(str::to_owned),
+                    is_new: false,
+                    lrr_id: None,
+                };
+                let a = w.save_archive(None, &mk("a.cbz", Some("nogalleryinehentai")), &[])?;
+                let b = w.save_archive(None, &mk("b.cbz", None), &[])?;
+                w.add_tags(
+                    b,
+                    &[shuku_store::Tag {
+                        namespace: "source".into(),
+                        value: "https://e-hentai.org/g/700/aaaa/".into(),
+                    }],
+                )?;
+                let c = w.save_archive(
+                    None,
+                    &mk(
+                        "c.cbz",
+                        Some("https://www.dlsite.com/maniax/work/=/product_id/RJ9.html"),
+                    ),
+                    &[],
+                )?;
+                w.apply_source_review(
+                    c,
+                    0,
+                    0,
+                    &shuku_store::SourceReviewAction::AddSource {
+                        url_or_gid: "https://exhentai.org/g/200/bbbbbbbbbb/".into(),
+                        role: shuku_store::SourceRole::UnverifiedLead,
+                        status: shuku_store::SourceStatus::Rejected,
+                        set_primary: false,
+                        demote_existing_primary_role: None,
+                        demote_existing_primary_status: None,
+                        note: None,
+                        evidence_kind: None,
+                        evidence_summary: None,
+                        evidence_ref: None,
+                        related_archive_id: None,
+                    },
+                )?;
+                Ok((a, b, c))
+            })
+            .unwrap();
+
+        let incoming = Metadata {
+            title: Some("Found".into()),
+            source_url: Some("https://exhentai.org/g/200/bbbbbbbbbb/".into()),
+            ..Metadata::default()
+        };
+
+        // Even with review=false and incoming needs_review=false, all 3 MUST be held as
+        // `needs_review=true` candidates (placeholder, competing lead without real source, rejected match).
+        for id in [a, b, c] {
+            app.write(|w| Ok(w.request_metadata(id, "ehentai")?))
+                .unwrap();
+            let (qid, ver) = reader
+                .next_queued_metadata_entry("ehentai")
+                .unwrap()
+                .unwrap();
+            assert_eq!(qid, id);
+            assert!(
+                app.finish_metadata_job(Provider::Ehentai, id, ver, incoming.clone(), false, None,)
+                    .unwrap()
+            );
+            let cand = reader.metadata_candidate(id, "ehentai").unwrap().unwrap();
+            let cand_json = routes::candidate_json(&reader, &cand).unwrap();
+            assert_eq!(cand_json["needs_review"], true, "archive {id}");
+        }
+        // None of the three archives had source_url silently overwritten.
+        assert_eq!(
+            reader
+                .archive(a)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .source_url
+                .as_deref(),
+            Some("nogalleryinehentai")
+        );
+        assert!(
+            reader
+                .archive(b)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .source_url
+                .is_none()
+        );
+        assert_eq!(
+            reader
+                .archive(c)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .source_url
+                .as_deref(),
+            Some("https://www.dlsite.com/maniax/work/=/product_id/RJ9.html")
+        );
     }
 }

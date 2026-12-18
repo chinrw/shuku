@@ -161,7 +161,7 @@ pub async fn lookup(
     let domain = if options.exhentai { EX } else { EH };
     let mut slow_down = false;
 
-    // 1. Reliable direct paths: explicit gallery URL, existing E-Hentai `source_url`, or `source:` tag.
+    // 1. Direct paths: explicit gallery URL or authoritative `source_url`.
     if let Some((site, id, token)) =
         resolve_id(lookup.gallery_url, lookup.source_url, parse_gallery_url)?
     {
@@ -172,29 +172,62 @@ pub async fn lookup(
             (id, token),
             has_source,
             false,
+            MatchConfidence::Direct,
+            None,
             options,
             translations,
         )
         .await;
     }
+    // Legacy `source:` tags are unverified leads (often historical/other-translation copies from
+    // old workflows) and MUST NOT masquerade as confirmed current-version `Direct` matches.
     if let Some((site, id, token)) = tag_gallery_url(lookup.tags) {
-        return fetch_direct(http, site, (id, token), false, false, options, translations).await;
+        return fetch_direct(
+            http,
+            site,
+            (id, token),
+            false,
+            false,
+            MatchConfidence::NeedsReview,
+            Some(
+                "命中来自未审核的旧 source: 标签，不能自动当作已确认的当前版本，需人工复核".into(),
+            ),
+            options,
+            translations,
+        )
+        .await;
     }
 
-    // 2. Reliable gallery ID lookup (`source_url`/`source:` tokenless URL, `gid:`/`eh_gid:` tag, or `search_gid`).
-    if let Some(gid_str) = lookup_gid(lookup, options.search_gid)
+    // 2. Gallery ID lookup (`source_url` tokenless URL -> Direct; legacy tag or title `[gid]` -> NeedsReview).
+    if let Some((gid_str, gid_origin)) = lookup_gid_with_origin(lookup, options.search_gid)
         && let Ok(wanted_gid) = gid_str.parse::<u64>()
     {
         let url = gid_search_url(domain, &gid_str);
         let page = parse_search_candidates(&http.get(&url).await?, MAX_CANDIDATES)?;
         slow_down |= page.slow_down;
         if let Some((id, token)) = page.galleries.into_iter().find(|(id, _)| *id == wanted_gid) {
+            let (confidence, reason) = match gid_origin {
+                GidOrigin::SourceUrl => (MatchConfidence::Direct, None),
+                GidOrigin::LegacyTag => (
+                    MatchConfidence::NeedsReview,
+                    Some(
+                        "命中来自未审核的旧来源/GID 标签，不能自动当作已确认的当前版本，需人工复核"
+                            .into(),
+                    ),
+                ),
+                GidOrigin::TitleGid => (
+                    MatchConfidence::NeedsReview,
+                    Some("命中来自标题中的画廊 ID，需人工复核是否为当前版本".into()),
+                ),
+            };
             return fetch_direct(
                 http,
                 domain,
                 (id, token),
                 false,
                 slow_down,
+                confidence,
+                reason,
                 options,
                 translations,
             )
@@ -347,12 +380,18 @@ fn insert_pool_entry(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal direct gallery fetch helper"
+)]
 async fn fetch_direct(
     http: &impl Http,
     site: &'static str,
     gallery: (u64, String),
     has_source: bool,
     slow_down: bool,
+    confidence: MatchConfidence,
+    reason: Option<String>,
     options: &EhOptions,
     translations: Option<&Translations>,
 ) -> Result<Found> {
@@ -380,14 +419,14 @@ async fn fetch_direct(
     Ok(Found {
         metadata,
         slow_down,
-        confidence: MatchConfidence::Direct,
+        confidence,
         match_info: MatchInfo {
-            confidence: MatchConfidence::Direct,
+            confidence,
             candidate_url,
             candidate_title,
             candidate_title_jpn,
             candidate_pages,
-            reason: None,
+            reason,
             signals: None,
         },
     })
@@ -453,12 +492,19 @@ pub fn gallery_id(url: &str) -> Option<(u64, String)> {
     parse_gallery_url(url).map(|(_, id, tok)| (id, tok))
 }
 
-/// Resolve a full `(gid, token)` pair from either `source_url` or a `source:` tag.
-pub fn known_gallery(source_url: Option<&str>, tags: &[Tag]) -> Option<(u64, String)> {
+/// Resolve a full `(gid, token)` pair ONLY from the archive's `source_url` (never from unverified
+/// legacy `source:` tags, which may belong to historical versions or other translations).
+pub fn known_gallery(source_url: Option<&str>, _tags: &[Tag]) -> Option<(u64, String)> {
     source_url
         .and_then(parse_gallery_url)
-        .or_else(|| tag_gallery_url(tags))
         .map(|(_, id, tok)| (id, tok))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GidOrigin {
+    SourceUrl,
+    LegacyTag,
+    TitleGid,
 }
 
 fn tag_gallery_url(tags: &[Tag]) -> Option<(&'static str, u64, String)> {
@@ -484,15 +530,18 @@ fn parse_positive_gid(raw: &str) -> Option<u64> {
         .flatten()
 }
 
-fn lookup_gid(lookup: &Lookup<'_>, search_title_gid: bool) -> Option<String> {
+fn lookup_gid_with_origin(
+    lookup: &Lookup<'_>,
+    search_title_gid: bool,
+) -> Option<(String, GidOrigin)> {
     if let Some(gid) = lookup.source_url.and_then(parse_gallery_gid) {
-        return Some(gid.to_string());
+        return Some((gid.to_string(), GidOrigin::SourceUrl));
     }
     for tag in lookup.tags {
         if tag.namespace.eq_ignore_ascii_case("source")
             && let Some(gid) = parse_gallery_gid(&tag.value)
         {
-            return Some(gid.to_string());
+            return Some((gid.to_string(), GidOrigin::LegacyTag));
         }
     }
     for tag in lookup.tags {
@@ -500,12 +549,17 @@ fn lookup_gid(lookup: &Lookup<'_>, search_title_gid: bool) -> Option<String> {
             || tag.namespace.eq_ignore_ascii_case("eh_gid"))
             && let Some(gid) = parse_positive_gid(&tag.value)
         {
-            return Some(gid.to_string());
+            return Some((gid.to_string(), GidOrigin::LegacyTag));
         }
     }
     search_title_gid
-        .then(|| title_gid(lookup.title).map(str::to_owned))
+        .then(|| title_gid(lookup.title).map(|g| (g.to_owned(), GidOrigin::TitleGid)))
         .flatten()
+}
+
+#[cfg(test)]
+fn lookup_gid(lookup: &Lookup<'_>, search_title_gid: bool) -> Option<String> {
+    lookup_gid_with_origin(lookup, search_title_gid).map(|(g, _)| g)
 }
 
 fn gid_search_url(domain: &str, gid: &str) -> String {
@@ -1047,14 +1101,23 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_source_tags_and_gid_priority() {
-        // Full E-Hentai URL in a `source:` tag hits gdata directly even when `source_url` is another site.
+        // Legacy `source:` tags are unverified leads: `known_gallery` MUST NOT treat them as
+        // confirmed current-version galleries, and `lookup` flags them `NeedsReview`.
         let source_tags = [tag("source", "exhentai.org/g/123/abcdef0123/")];
         assert_eq!(
             known_gallery(
                 Some("https://www.dlsite.com/maniax/work/=/product_id/RJ1.html"),
                 &source_tags
             ),
+            None
+        );
+        assert_eq!(
+            known_gallery(Some("https://exhentai.org/g/123/abcdef0123/"), &[]),
             Some((123, "abcdef0123".into()))
+        );
+        assert_eq!(
+            known_gallery(Some("nogalleryinehentai"), &source_tags),
+            None
         );
         let r = Lookup {
             title: "Other Title",
@@ -1064,7 +1127,10 @@ mod tests {
             ..Default::default()
         };
         let (res, reqs) = run(&[API], &Default::default(), &r, None).await;
-        let m = res.unwrap().metadata;
+        let found = res.unwrap();
+        assert_eq!(found.confidence, MatchConfidence::NeedsReview);
+        assert!(found.match_info.reason.is_some());
+        let m = found.metadata;
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0].contains(r#""gidlist":[[123,"abcdef0123"]]"#));
         assert_eq!(
@@ -1460,7 +1526,8 @@ mod tests {
         assert_eq!(found.confidence, MatchConfidence::Direct);
         assert_eq!(reqs.len(), 1);
 
-        // Verified `gid:` tag only accepts matching gid=777, ignoring wrong first link gid=999.
+        // Legacy `gid:` tag verifies matching gid=777 (ignoring wrong first link gid=999),
+        // AND marks the result `NeedsReview` so an unverified tag never auto-applies as confirmed.
         let gid_tags = [tag("gid", "777")];
         let gid_html = html_rows(&[
             (999, "wrongtoken", "Wrong First Hit"),
@@ -1474,14 +1541,26 @@ mod tests {
             ..Default::default()
         };
         let (res, reqs) = run(&[&gid_html, unrelated_api], &opts, &r_gid, None).await;
-        let found = res.expect("verified gid must succeed directly");
-        assert_eq!(found.confidence, MatchConfidence::Direct);
+        let found = res.expect("verified gid must return a reviewable candidate");
+        assert_eq!(found.confidence, MatchConfidence::NeedsReview);
+        assert!(found.match_info.reason.is_some());
         assert_eq!(
             found.metadata.source_url.as_deref(),
             Some("https://exhentai.org/g/777/abcdef0123/")
         );
         assert_eq!(reqs.len(), 2);
         assert!(reqs[0].contains("gid%3A777"));
+
+        // Tokenless `source_url` (canonical field, not legacy tag) still resolves Direct.
+        let r_src_gid = Lookup {
+            title: "Local Name",
+            source_url: Some("https://exhentai.org/g/777/"),
+            cover_hash: Some("deadbeef"),
+            page_count: Some(12),
+            ..Default::default()
+        };
+        let (res_src, _) = run(&[&gid_html, unrelated_api], &opts, &r_src_gid, None).await;
+        assert_eq!(res_src.unwrap().confidence, MatchConfidence::Direct);
 
         // Unmatched gid search (returns only wrong gid=999) does NOT pass as Direct.
         let wrong_gid_html = html_rows(&[(999, "wrongtoken", "Wrong First Hit")]);

@@ -139,8 +139,17 @@ impl App {
                 return Ok((false, false));
             };
             let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
+            let existing_sources = writer.archive_sources(id)?;
+            let needs_review = needs_review
+                || source_requires_review(
+                    archive.metadata.source_url.as_deref(),
+                    &existing_sources,
+                    found.source_url.as_deref(),
+                );
+
             // Store as a candidate whenever review is enabled, inferred match confidence requires
-            // manual review, or a non-manual job targets an LRR archive.
+            // manual review, an existing placeholder/conflict/rejection blocks silent source writes,
+            // or a non-manual job targets an LRR archive.
             if settings.review(provider)
                 || needs_review
                 || (!manual && archive.metadata.lrr_id.is_some())
@@ -156,7 +165,7 @@ impl App {
                 writer.save_metadata_candidate(id, name, &json, now_ms())?;
                 Ok((true, false))
             } else {
-                let (_, changed) = super::apply_in(writer, settings, &archive, found)?;
+                let (_, changed) = super::apply_in(writer, settings, &archive, provider, found)?;
                 Ok((true, changed))
             }
         })
@@ -265,6 +274,45 @@ impl App {
             tokio::time::sleep(RETRY_DELAY).await;
         }
     }
+}
+
+/// Returns `true` when an automatically fetched `found_source_url` must be held for human review:
+/// - whenever it matches an already `rejected` or confirmed non-current (`other_translation` /
+///   `revision_or_historical`) record on the archive, OR
+/// - whenever the archive has no real non-placeholder `source_url` (so `found_source_url` would be
+///   written) and the archive has a `nogalleryinehentai` placeholder or competing source record.
+pub(super) fn source_requires_review(
+    archive_source_url: Option<&str>,
+    existing_sources: &[shuku_store::ArchiveSourceRecord],
+    found_source_url: Option<&str>,
+) -> bool {
+    let found_norm = found_source_url.and_then(shuku_store::normalize_source_url);
+    let matches_blocked = found_norm.as_ref().is_some_and(|n| {
+        existing_sources.iter().any(|s| {
+            let blocked = s.status == shuku_store::SourceStatus::Rejected
+                || (s.status == shuku_store::SourceStatus::Confirmed && s.role.is_non_current());
+            blocked
+                && (s.url.as_deref() == Some(n.canonical.as_str())
+                    || (n.eh_gid.is_some()
+                        && s.site == shuku_store::SourceSite::Ehentai
+                        && s.external_id.as_deref() == n.external_id.as_deref()))
+        })
+    });
+    if matches_blocked {
+        return true;
+    }
+    let has_placeholder = archive_source_url.is_some_and(shuku_store::is_placeholder_source);
+    let archive_has_real_source = archive_source_url
+        .is_some_and(|u| !u.trim().is_empty() && !shuku_store::is_placeholder_source(u));
+    let has_competing_source = found_norm.as_ref().is_some_and(|n| {
+        existing_sources.iter().any(|s| {
+            s.status != shuku_store::SourceStatus::Rejected
+                && s.url.as_deref() != Some(n.canonical.as_str())
+        })
+    });
+    found_source_url.is_some()
+        && !archive_has_real_source
+        && (has_placeholder || has_competing_source)
 }
 
 fn stops_queue(error: &Error) -> bool {

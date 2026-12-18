@@ -27,6 +27,7 @@ mod scan;
 mod series;
 mod settings;
 mod snapshot;
+mod sources;
 mod version_preview;
 mod watch;
 mod webtoon;

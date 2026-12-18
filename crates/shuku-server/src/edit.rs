@@ -77,11 +77,26 @@ impl ArchiveEdit {
     }
 
     pub(crate) fn apply(&self, writer: &mut shuku_store::Writer<'_>, id: i64) -> Result<()> {
+        self.apply_with_source_evidence(
+            writer,
+            id,
+            shuku_store::SourceEvidenceKind::LegacySourceUrl,
+            "source_url",
+        )
+    }
+
+    pub(crate) fn apply_with_source_evidence(
+        &self,
+        writer: &mut shuku_store::Writer<'_>,
+        id: i64,
+        evidence_kind: shuku_store::SourceEvidenceKind,
+        ref_label: &str,
+    ) -> Result<()> {
         if self.title.is_some() || self.summary.is_some() {
             writer.edit_archive(id, self.title.as_deref(), self.summary.as_deref())?;
         }
         if let Some(url) = &self.source_url {
-            writer.set_source_url(id, url.as_deref())?;
+            writer.set_source_url_with_evidence(id, url.as_deref(), evidence_kind, ref_label)?;
         }
         match &self.tags {
             TagEdit::Keep => {}

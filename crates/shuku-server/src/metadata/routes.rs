@@ -58,7 +58,7 @@ impl App {
                 None => parse_stored_candidate(&candidate.found)?.metadata,
             };
             let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
-            apply_in(writer, settings, &archive, metadata)
+            apply_in(writer, settings, &archive, provider, metadata)
         })
     }
 }
@@ -107,7 +107,7 @@ async fn run(
         ),
     };
     Ok(Json(
-        app.finalize_run(id, body.apply, found, needs_review, match_info)
+        app.finalize_run(id, provider, body.apply, found, needs_review, match_info)
             .await?,
     ))
 }
@@ -116,6 +116,7 @@ impl App {
     pub(super) async fn finalize_run(
         &self,
         id: i64,
+        provider: Provider,
         apply: bool,
         found: Metadata,
         needs_review: bool,
@@ -137,7 +138,7 @@ impl App {
         let applied = self
             .blocking(move |app| {
                 if apply {
-                    app.apply_found(id, found)
+                    app.apply_found(id, provider, found)
                 } else {
                     app.preview_found(id, found)
                 }
