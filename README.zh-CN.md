@@ -6,6 +6,8 @@ Shuku（拼音“书库”）是一个自托管的漫画与同人志书库服务
 
 网页端与客户端界面目前仅提供简体中文。
 
+![Shuku 桌面端与手机端书库界面](docs/assets/desktop-mobile-hero.webp)
+
 ## 快速开始
 
 在 Linux 上，你可以直接下载预编译包、用 Nix 从源码构建（支持 `x86_64-linux` 和 `aarch64-linux`），或在 NixOS 上使用 [NixOS 模块](docs/zh-CN/nixos.md)。正式版发布在 [GitHub Releases](https://github.com/chinrw/shuku/releases)，开发版发布在 [Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)，两者均附带 `SHA256SUMS` 校验文件：
@@ -43,9 +45,24 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 - 把书整理进静态分类，或直接把当前搜索语句保存为动态分类（动态书架）；从 LANraragi 导入的动态分类同样按搜索语句筛选。
 - 按文件夹路径、文件名或 `ComicInfo.xml` 自动把多卷或多话作品归为系列。书库默认按系列折叠为单张卡片，最近阅读按系列归并，读完一卷或一话后会提示进入下一卷。
 - 网页端适配手机、平板和电脑，支持翻页（从右到左或从左到右，横屏双页并排）和纵向滚动模式，支持自动识别条漫、竖屏自动拆跨页以及多套明暗主题。
+- 可选启用按需本地 GPU 2x 超分，不修改原文件即可提升低清漫扫清晰度：自动保留彩页 ICC 色彩配置、将黑白页锁定为纯灰度消除偏色，支持配置阅读器预超分页数与服务端 LRU 缓存上限。运行时不会自动联网下载模型，模型准备与非 Nix 部署见[服务端手册](docs/zh-CN/server.md#按需本地-2x-超分)。
 - 跨设备实时同步阅读进度。另一台设备翻页或标记读完后，打开着的书库页会即时更新；离线设备补传的旧进度不会覆盖更新的进度。
 - 通过 HTTPS（例如 `tailscale serve`）可将网页端安装为 PWA，离线缓存读过的页面、缩略图和书库接口结果。
 - 使用 Windows、macOS、Android 以及源码构建的 Linux 客户端保存并切换多台服务器。客户端支持 Stable 与 Nightly 渠道的签名应用内更新，Android 客户端还可以把整卷下载到本机离线阅读，断网重启后仍可打开。见[客户端手册](docs/zh-CN/clients.md)。
+
+### 界面与 2x 超分预览
+
+| 深浅双主题对比（Catppuccin Latte / Mocha） | 桌面端书库（Catppuccin Mocha） |
+| :---: | :---: |
+| ![深浅双主题对比](docs/assets/theme-split.webp) | ![桌面端深色书库](docs/assets/library-dark.webp) |
+
+| 阅读器与超分设置面板 | 控制台概览 |
+| :---: | :---: |
+| ![阅读器与超分设置](docs/assets/reader-upscale.webp) | ![控制台概览](docs/assets/admin-console.webp) |
+
+![本地 GPU 2x 超分真实前后对比](docs/assets/upscale-compare.webp)
+
+*以上展示封面与内页均采用原创 SFW 漫画插画；2x 对比图为 `560×840` 低清 JPEG 经 `realesrgan-ncnn-vulkan`（`realesr-animevideov3` + `L8` 纯灰度）实机超分效果。*
 
 ## 书库维护与接口
 
