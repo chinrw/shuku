@@ -82,22 +82,27 @@ Per instance (`services.shuku.instances.<name>`):
 | `environment` | `{}` | Extra environment variables such as `HTTPS_PROXY` for E-Hentai. Values enter the Nix store, so do not put secrets here. |
 | `environmentFile` | `null` | systemd `EnvironmentFile` for variables that should not enter the Nix store. |
 | `extraArgs` | `[]` | Extra arguments appended to the `shuku` command line. |
-| `upscale.enable` | `false` | Opt in to on-demand local 2x GPU upscaling for this instance. |
-| `upscale.package` | `pkgs.realesrgan-ncnn-vulkan` | Package providing the upscaler executable (e.g. `pkgs.realesrgan-ncnn-vulkan` or `pkgs.upscayl-ncnn`). |
+| `upscale.enable` | `false` | Opt in to on-demand local 2x upscaling (GPU, CPU, or GPU+CPU hybrid pool) for this instance. |
+| `upscale.gpuEnable` | `true` | Enable the Vulkan GPU upscaler backend. Set to `false` on CPU-only machines without `/dev/dri`. |
+| `upscale.package` | `pkgs.realesrgan-ncnn-vulkan` | Package providing the GPU upscaler executable and default NCNN models (e.g. `pkgs.realesrgan-ncnn-vulkan` or `pkgs.upscayl-ncnn`). |
 | `upscale.binName` | `"realesrgan-ncnn-vulkan"` | Executable name inside `${upscale.package}/bin` (set to `"upscayl-bin"` when using `pkgs.upscayl-ncnn`). |
+| `upscale.cpuEnable` | `true` | Enable the native NCNN CPU upscaler companion (`shuku-upscale-cpu`), allowing live `gpu` / `cpu` / `hybrid` switching in the admin console. |
+| `upscale.cpuPackage` | `shuku.packages.${system}.shuku-upscale-cpu` | Package providing `shuku-upscale-cpu`. |
+| `upscale.cpuThreads` | `4` | CPU inference thread count (`1`–`64`) passed to `--upscale-cpu-threads`. |
+| `upscale.cpuTile` | `96` | CPU tile size (`64`–`512`) passed to `--upscale-cpu-tile`. |
 | `upscale.gpu` | `0` | Vulkan GPU index passed to `--upscale-gpu`. |
-| `upscale.tile` | `512` | Tile size (`64`–`512`) passed to `--upscale-tile`. |
+| `upscale.tile` | `512` | GPU tile size (`64`–`512`) passed to `--upscale-tile`. |
 | `upscale.maxEdge` | `1600` | Source max-edge threshold (`256`–`8192`) passed to `--upscale-max-edge`. |
 | `upscale.model` | `"realesr-animevideov3"` | Model name passed to `--upscale-model`. |
-| `upscale.modelsDir` | `null` | Optional path or Nix derivation containing custom NCNN `.param`/`.bin` models, passed to `--upscale-models-dir`. |
-| `upscale.device` | `"/dev/dri/renderD128"` | DRM render node granted via systemd `DeviceAllow`. |
+| `upscale.modelsDir` | `null` | Optional path or Nix derivation containing custom NCNN `.param`/`.bin` models, passed to `--upscale-models-dir` (defaults to `${upscale.package}/share/models` when CPU backend is enabled). |
+| `upscale.device` | `"/dev/dri/renderD128"` | DRM render node granted via systemd `DeviceAllow` (only used when `upscale.gpuEnable = true`). |
 | `package` | Top-level value | Override the Shuku package for this instance. |
 
-The module asserts that no two enabled instances share the same `port` or `dataDir`, and validates `upscale.binName`, `upscale.model`, and `upscale.device` when `upscale.enable` is true.
+The module asserts that no two enabled instances share the same `port` or `dataDir`, and validates `upscale.model`, backend availability (`gpuEnable || cpuEnable`), plus `upscale.binName` and `upscale.device` when `upscale.gpuEnable` is true.
 
 The service user needs read access to `libraryDir`. Systemd hardening mounts the filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`), leaving only `dataDir` writable (and `libraryDir` when `allowFileDeletion` is enabled). Libraries stored under `/home` remain readable. When `libraryDir` or `dataDir` lives on a network mount, `RequiresMountsFor` waits for the mount before starting the service.
 
-When `upscale.enable = true`, the module passes `--upscale-bin "${upscale.package}/bin/${upscale.binName}"` and the configured flags (including `--upscale-models-dir` when `upscale.modelsDir` is set), switches `PrivateDevices` to `false` with `DevicePolicy = "closed"` and `DeviceAllow = [ "${upscale.device} rw" ]`, adds `SupplementaryGroups = [ "render" ]`, and sets `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"` (which Shuku creates automatically on startup). `ProtectSystem = "strict"` and `MemoryDenyWriteExecute = true` remain enabled (compatible with Mesa RADV ACO). On Linux hosts or Proxmox LXC containers, ensure the DRM render node (such as `/dev/dri/renderD128`) is accessible to the `render` group (for example `root:render`, mode `0660`).
+When `upscale.enable = true`, the module wires the enabled GPU (`--upscale-bin`) and/or native NCNN CPU (`--upscale-cpu-bin`) backends along with `--upscale-models-dir` (falling back to `${upscale.package}/share/models` when `cpuEnable = true` and `modelsDir = null`). When `upscale.gpuEnable = true`, it switches `PrivateDevices` to `false` with `DevicePolicy = "closed"` and `DeviceAllow = [ "${upscale.device} rw" ]`, adds `SupplementaryGroups = [ "render" ]`, and sets `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"`; CPU-only deployments (`gpuEnable = false`) keep `PrivateDevices = true` with no `/dev/dri` requirement. `ProtectSystem = "strict"` and `MemoryDenyWriteExecute = true` remain enabled. On Linux hosts or Proxmox LXC containers using GPU upscaling, ensure the DRM render node (such as `/dev/dri/renderD128`) is accessible to the `render` group (for example `root:render`, mode `0660`).
 
 ```nix
 services.shuku.instances.manga.upscale = {
@@ -122,6 +127,7 @@ Options under `settings` correspond to controls on the admin console settings pa
 | `settings.server.detectWebtoons` | Detect webtoons automatically |
 | `settings.server.allowedHosts` | Allowed `Host` names, e.g. `[ "nas.example.ts.net" ]` |
 | `settings.server.upscaleCacheMaxMb` | Upscale cache disk cap in MiB (`0` to `1048576`; `0` = unlimited) |
+| `settings.server.upscaleMode` | Upscale compute mode (`"gpu"`, `"cpu"`, or `"hybrid"`) |
 
 Metadata sources (E-Hentai cookies, Bangumi tokens, and provider toggles) and the web token gate (`require_token`) stay in the admin console because credentials written into Nix configuration would be stored world-readable in the Nix store.
 
