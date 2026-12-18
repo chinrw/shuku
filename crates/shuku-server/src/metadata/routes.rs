@@ -192,15 +192,19 @@ async fn status(State(app): State<App>) -> Result<Json<Value>> {
             .into_iter()
             .map(|p| {
                 let s = app.queue_status(p, |s| s.clone());
-                (
-                    p.as_str().into(),
-                    json!({
-                        "auto": settings.auto(p), "review": settings.review(p),
-                        "queued": count(&queued, p), "candidates": count(&candidates, p),
-                        "current": s.current, "done": s.done, "failed": s.failed,
-                        "last_error": s.last_error, "paused": s.paused,
-                    }),
-                )
+                let mut entry = json!({
+                    "auto": settings.auto(p), "review": settings.review(p),
+                    "queued": count(&queued, p), "candidates": count(&candidates, p),
+                    "current": s.current, "done": s.done, "failed": s.failed,
+                    "last_error": s.last_error, "paused": s.paused,
+                });
+                if p == Provider::Ehentai
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert("cooldown_until".into(), json!(app.eh_cooldown_until_ms()));
+                    obj.insert("quota".into(), json!(app.eh_quota_status()));
+                }
+                (p.as_str().into(), entry)
             })
             .collect();
         let (entries, error) = if settings.translation.enabled {
