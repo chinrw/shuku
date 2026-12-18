@@ -461,7 +461,7 @@ JSON-RPC 错误码：
 可选参数 `upscale` 接受 `1`/`true` 或 `0`/`false`（不区分大小写，默认 `false`，其他值返回 400）。当 `upscale` 开启时：
 
 - 若服务端未启用超分（未设置 `--upscale-bin`）、页面为动图（GIF、APNG、动画 WebP），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped`。不可读的 `0x0` 坏页仍返回 422。
-- 其余页面由本地 2x 超分器处理（全局单并发 GPU 队列 + singleflight 去重），通过尺寸与像素方差校验后编码为 92 质量 JPEG 缓存至 `<data_dir>/cache/upscale/`（若同时传了小于超分后宽度的 `w`，会再缩放到该宽度并缓存），响应带 `X-Shuku-Upscaled: 1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。
+- 其余页面由本地 2x 超分器处理（全局单并发 GPU 队列 + singleflight 去重），通过尺寸与像素方差校验后，彩页保留源图内嵌 ICC 色彩配置文件、自动识别的黑白/灰度页以纯 `L8` 灰度编码为 92 质量 JPEG 缓存至 `<data_dir>/cache/upscale/`（若同时传了小于超分后宽度的 `w`，会再缩放到该宽度并缓存），响应带 `X-Shuku-Upscaled: 1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。缓存命中时会按 60 秒节流刷新文件修改时间，以便在启用 `upscale_cache_max_mb` 时按 LRU 淘汰。
 - 若超分遇到瞬时故障（超时、非零退出、`-t 256` 重试后仍报 Vulkan 提交/上下文丢失错误、输出尺寸异常或静默纯色/全黑帧），服务端记录警告日志、不写入缓存，并优雅回退为普通页面，带 `Cache-Control: no-store`、不带 `ETag` 且带 `X-Shuku-Upscaled: fallback`。
 
 `GET /api/archives/{id}/thumbnail?v=<图片版本>`
@@ -660,7 +660,8 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
                "read_last_week": 12, "categories": 3, "tankoubons": 0,
                "tags": 41207, "namespaces": 23 },
   "storage": { "database_bytes": 432013312, "wal_bytes": 3250000,
-               "cache_bytes": 2576980378, "cache_files": 18302 },
+               "cache_bytes": 2576980378, "cache_files": 18302,
+               "upscale_cache_bytes": 536870912, "upscale_cache_files": 410 },
   "snapshot": { "built_at": 1761800000000, "archives": 58756, "read_ms": 31, "build_ms": 58 },
   "scan": { "running": true, "started_at": 1761790000000, "finished_at": null,
             "total": 137012, "processed": 61880,
@@ -673,7 +674,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 ```
 
 - `library.tags` 和 `namespaces` 只数至少被一本用到的标签；`read_last_week` 是翻页时间在最近 7 天内的本数。
-- `storage.cache_*` 统计 `数据目录/cache/images` 和 `数据目录/cache/upscale` 里的缓存图片，每分钟最多统计一次。
+- `storage.cache_*` 统计 `数据目录/cache/images` 和 `数据目录/cache/upscale` 里的全部缓存图片，`storage.upscale_cache_*` 单独列出 `数据目录/cache/upscale` 的占用，每分钟最多统计一次。
 - `scan` 是正在进行或服务启动以来最近一次的扫描，`report.skipped` 是不认得、只计数的其他文件。`total` 在遍历完内容目录后才有值；`issues` 是各类问题的数量，明细见下面的接口。`hash` 同理，`total` 是这轮开始时还没有完整指纹的本数。服务重启后两者都从空开始。
 
 `GET /api/admin/issues`
@@ -739,11 +740,11 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 
 ```json
 { "watch": true, "scan_hidden": false, "scan_interval_hours": 0, "extra_skip": ["@eaDir", "*.part"], "series_from_top_dir": false }
-{ "name": "本子", "detect_webtoons": true, "allowed_hosts": ["nas.example.ts.net"] }
+{ "name": "本子", "detect_webtoons": true, "allowed_hosts": ["nas.example.ts.net"], "upscale_cache_max_mb": 2048 }
 ```
 
 - `watch` 为 `true`（默认）时监视内容目录的文件变化并自动触发扫描，修改后立即更新监视状态。`scan_hidden` 为 `true` 时也扫描以 `.` 开头的目录和文件。`scan_interval_hours` 是定时扫描的间隔，从上一次扫描结束算起，0（默认）表示不定时，最大 720。`extra_skip` 是额外跳过的目录或文件名，`*` 通配、不分大小写，不能带路径分隔符；它不作用于文件夹书里的单张图片，要跳过整本就写文件夹的名字。`series_from_top_dir` 为 `true` 时内容目录下每个第一级文件夹是一部作品，见 [server.md](server.md#系列和卷)。
-- `name` 是书库名，最多 100 个字、不能有换行或控制字符，空字符串表示用默认的“书库”；它显示在书库页左上角和 `/api/info` 里。`detect_webtoons` 见页面清单的 `webtoon`。`allowed_hosts` 是除 IP、`localhost`、`*.localhost`、不带点的主机名以外允许的 Host，不带端口和通配。
+- `name` 是书库名，最多 100 个字、不能有换行或控制字符，空字符串表示用默认的“书库”；它显示在书库页左上角和 `/api/info` 里。`detect_webtoons` 见页面清单的 `webtoon`。`allowed_hosts` 是除 IP、`localhost`、`*.localhost`、不带点的主机名以外允许的 Host，不带端口和通配。`upscale_cache_max_mb` 是 `数据目录/cache/upscale` 的磁盘上限（MiB，默认 `2048`，最大 `1048576`，`0` 表示不限制）；超限时在后台按最近最少使用顺序淘汰 `.jpg` 缓存至上限的 90%，通过 `PUT` 调低该值也会立即触发一次后台清理。
 - `PUT` 只需带要改的项，列表整体替换（去掉空白和重复项，最多 100 项）；未知字段或无效值返回 400，响应是改后的这一组设置。
 
 `POST /api/admin/scan`、`POST /api/admin/hash`

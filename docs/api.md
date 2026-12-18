@@ -461,7 +461,7 @@ Returns page `n` (0-based). Without `w` or `upscale`, returns the original bytes
 Optional `upscale` accepts `1`/`true` or `0`/`false` (case-insensitive, default `false`; other values return `400`). When `upscale` is enabled:
 
 - If server upscaling is disabled (`--upscale-bin` unset), the page is animated (GIF, APNG, animated WebP), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips the upscaler and serves the normal page with `X-Shuku-Upscaled: skipped`. Unreadable `0x0` broken pages still return `422`.
-- Otherwise, the server runs the local 2x upscaler (serialized one GPU job at a time with singleflight deduplication), validates output dimensions and pixel variance, encodes a quality-92 JPEG cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`.
+- Otherwise, the server runs the local 2x upscaler (serialized one GPU job at a time with singleflight deduplication), validates output dimensions and pixel variance, preserves embedded ICC profiles on color pages and locks auto-detected grayscale/B&W pages to `L8` grayscale JPEG (quality 92) cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`. Cache hits refresh file modification times (throttled to >60s) for LRU eviction when `upscale_cache_max_mb` is non-zero.
 - On transient upscaler failure (timeout, non-zero exit, Vulkan submit/context-lost error after `-t 256` retry, wrong dimensions, or silent constant/all-black frame), the server logs a warning, discards the bad output without caching, and falls back to the normal page with `Cache-Control: no-store`, no `ETag`, and `X-Shuku-Upscaled: fallback`.
 
 `GET /api/archives/{id}/thumbnail?v=<image-version>`
@@ -660,7 +660,8 @@ Polled by the console every 5 seconds. Reads SQLite counts and the in-memory sna
                "read_last_week": 12, "categories": 3, "tankoubons": 0,
                "tags": 41207, "namespaces": 23 },
   "storage": { "database_bytes": 432013312, "wal_bytes": 3250000,
-               "cache_bytes": 2576980378, "cache_files": 18302 },
+               "cache_bytes": 2576980378, "cache_files": 18302,
+               "upscale_cache_bytes": 536870912, "upscale_cache_files": 410 },
   "snapshot": { "built_at": 1761800000000, "archives": 58756, "read_ms": 31, "build_ms": 58 },
   "scan": { "running": true, "started_at": 1761790000000, "finished_at": null,
             "total": 137012, "processed": 61880,
@@ -673,7 +674,7 @@ Polled by the console every 5 seconds. Reads SQLite counts and the in-memory sna
 ```
 
 - `library.tags` and `namespaces` count only tags used by at least one archive; `read_last_week` counts archives with `client_time` in the last 7 days.
-- `storage.cache_*` measures cached image variants under `<data_dir>/cache/images` and `<data_dir>/cache/upscale`, refreshed at most once per minute.
+- `storage.cache_*` measures total cached image variants across `<data_dir>/cache/images` and `<data_dir>/cache/upscale`, while `storage.upscale_cache_*` breaks out `<data_dir>/cache/upscale` alone; refreshed at most once per minute.
 - `scan` reports the running scan or the last scan since startup; `report.skipped` counts unrecognized files. `total` is set once directory traversal finishes; `issues` summarizes issue counts detailed by `GET /api/admin/issues`. `hash` works the same way, with `total` equal to archives missing a full hash when the run started. Both reset on server restart.
 
 `GET /api/admin/issues`
@@ -739,11 +740,11 @@ Reads or updates console settings stored in SQLite's `setting` table (`scan` and
 
 ```json
 { "watch": true, "scan_hidden": false, "scan_interval_hours": 0, "extra_skip": ["@eaDir", "*.part"], "series_from_top_dir": false }
-{ "name": "Books", "detect_webtoons": true, "allowed_hosts": ["nas.example.ts.net"] }
+{ "name": "Books", "detect_webtoons": true, "allowed_hosts": ["nas.example.ts.net"], "upscale_cache_max_mb": 2048 }
 ```
 
 - `watch`: when `true` (default), watches the content directory for filesystem changes and triggers scans automatically; changing it updates the watcher immediately. `scan_hidden`: when `true`, includes dot-prefixed directories and files. `scan_interval_hours`: periodic scan interval measured from the end of the previous scan (`0` disables, default; max `720`). `extra_skip`: additional directory or filenames to skip (`*` wildcard, case-insensitive, no path separators; applies to whole folder names, not individual images inside a loose-image folder). `series_from_top_dir`: when `true`, treats each top-level directory under the content directory as one series; see [server.md](server.md#series-and-volumes).
-- `name`: library name (max 100 characters, no newlines or control characters; empty string falls back to `"书库"`), shown in the top-left of the library and in `/api/info`. `detect_webtoons`: controls `webtoon` in `GET /api/archives/{id}/pages`. `allowed_hosts`: extra permitted `Host` names beyond IP addresses, `localhost`, `*.localhost`, and dotless hostnames (no ports or wildcards).
+- `name`: library name (max 100 characters, no newlines or control characters; empty string falls back to `"书库"`), shown in the top-left of the library and in `/api/info`. `detect_webtoons`: controls `webtoon` in `GET /api/archives/{id}/pages`. `allowed_hosts`: extra permitted `Host` names beyond IP addresses, `localhost`, `*.localhost`, and dotless hostnames (no ports or wildcards). `upscale_cache_max_mb`: disk budget in MiB for `<data_dir>/cache/upscale` (default `2048`, max `1048576`, `0` = unlimited); when exceeded, an async background LRU pass evicts oldest-accessed `.jpg` files down to 90% of the cap, and lowering it via `PUT` schedules an immediate eviction pass.
 - `PUT` accepts only the fields to change, replacing list fields wholesale (trimmed and deduplicated, max 100 entries). Unknown fields or invalid values return `400`; responses return the updated settings group.
 
 `POST /api/admin/scan` and `POST /api/admin/hash`

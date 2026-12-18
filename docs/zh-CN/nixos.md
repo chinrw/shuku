@@ -83,19 +83,21 @@ Flake 输出：
 | `environmentFile` | `null` | systemd 的 `EnvironmentFile`，放不能进 Nix store 的变量。 |
 | `extraArgs` | `[]` | 追加在 `shuku` 命令行后面的参数。 |
 | `upscale.enable` | `false` | 为该实例启用按需本地 GPU 2x 超分。 |
-| `upscale.package` | `pkgs.realesrgan-ncnn-vulkan` | 提供 `bin/realesrgan-ncnn-vulkan` 的软件包。 |
+| `upscale.package` | `pkgs.realesrgan-ncnn-vulkan` | 提供超分可执行文件的软件包（例如 `pkgs.realesrgan-ncnn-vulkan` 或 `pkgs.upscayl-ncnn`）。 |
+| `upscale.binName` | `"realesrgan-ncnn-vulkan"` | `${upscale.package}/bin` 下的可执行文件名（使用 `pkgs.upscayl-ncnn` 时设为 `"upscayl-bin"`）。 |
 | `upscale.gpu` | `0` | 传给 `--upscale-gpu` 的 Vulkan GPU 编号。 |
 | `upscale.tile` | `512` | 传给 `--upscale-tile` 的分块边长（`64`–`512`）。 |
 | `upscale.maxEdge` | `1600` | 传给 `--upscale-max-edge` 的源图最大边长上限（`256`–`8192`）。 |
 | `upscale.model` | `"realesr-animevideov3"` | 传给 `--upscale-model` 的模型名。 |
+| `upscale.modelsDir` | `null` | 可选的自定义 NCNN `.param`/`.bin` 模型目录（路径字符串或 Nix 派生），传给 `--upscale-models-dir`。 |
 | `upscale.device` | `"/dev/dri/renderD128"` | 通过 systemd `DeviceAllow` 放行的 DRM 渲染节点路径。 |
 | `package` | 上一级的值 | 单独为该实例覆盖软件包。 |
 
-模块通过断言确保启用的各实例之间 `port` 和 `dataDir` 均不重复，并在开启 `upscale.enable` 时校验 `upscale.model` 与 `upscale.device`。
+模块通过断言确保启用的各实例之间 `port` 和 `dataDir` 均不重复，并在开启 `upscale.enable` 时校验 `upscale.binName`、`upscale.model` 与 `upscale.device`。
 
 运行服务的用户需要具备 `libraryDir` 的读权限。systemd 加固配置把整个文件系统设为只读（`ProtectSystem=strict`、`ProtectHome=read-only`），只放开 `dataDir`（以及开启 `allowFileDeletion` 时的 `libraryDir`），所以放在 `/home` 下的书库也能正常读取。`libraryDir` 或 `dataDir` 位于网络盘时，`RequiresMountsFor` 会等挂载完成后再启动服务。
 
-开启 `upscale.enable = true` 时，模块会自动传入 `--upscale-bin "${upscale.package}/bin/realesrgan-ncnn-vulkan"` 及相关参数，将 `PrivateDevices` 改为 `false` 并配合 `DevicePolicy = "closed"` 与 `DeviceAllow = [ "${upscale.device} rw" ]` 仅放行目标渲染节点，添加 `SupplementaryGroups = [ "render" ]`，并设置 `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"`（服务端启动时自动创建该目录）。`ProtectSystem = "strict"` 与 `MemoryDenyWriteExecute = true` 保持开启（与 Mesa RADV ACO 兼容）。在宿主机或 Proxmox LXC 容器上，需要确保 DRM 渲染节点（如 `/dev/dri/renderD128`）对 `render` 组可读写（例如 `root:render`，权限 `0660`）。
+开启 `upscale.enable = true` 时，模块会自动传入 `--upscale-bin "${upscale.package}/bin/${upscale.binName}"` 及相关参数（设置 `upscale.modelsDir` 时一并传入 `--upscale-models-dir`），将 `PrivateDevices` 改为 `false` 并配合 `DevicePolicy = "closed"` 与 `DeviceAllow = [ "${upscale.device} rw" ]` 仅放行目标渲染节点，添加 `SupplementaryGroups = [ "render" ]`，并设置 `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"`（服务端启动时自动创建该目录）。`ProtectSystem = "strict"` 与 `MemoryDenyWriteExecute = true` 保持开启（与 Mesa RADV ACO 兼容）。在宿主机或 Proxmox LXC 容器上，需要确保 DRM 渲染节点（如 `/dev/dri/renderD128`）对 `render` 组可读写（例如 `root:render`，权限 `0660`）。
 
 ```nix
 services.shuku.instances.manga.upscale = {
@@ -119,6 +121,7 @@ services.shuku.instances.manga.upscale = {
 | `settings.server.name` | 书库名 |
 | `settings.server.detectWebtoons` | 自动判断条漫 |
 | `settings.server.allowedHosts` | 允许的域名，例如 `[ "nas.example.ts.net" ]` |
+| `settings.server.upscaleCacheMaxMb` | 超分缓存磁盘上限（MiB，`0` 到 `1048576`，`0` 表示不限制） |
 
 元数据功能（E-Hentai 的 cookie、Bangumi 的令牌及各来源开关）和“网页端也需要令牌”（`require_token`）不放在这里，仍在控制台设置：带凭据的配置写进 Nix 会以全局可读方式进入 Nix store。
 
