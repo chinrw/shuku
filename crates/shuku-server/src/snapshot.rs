@@ -987,6 +987,7 @@ mod tests {
             data_dir: root.path().join("data"),
             web_dir: root.path().join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         std::fs::create_dir(&config.content_dir).unwrap();
         std::fs::create_dir(&config.data_dir).unwrap();
@@ -1078,6 +1079,7 @@ mod tests {
             data_dir: root.path().join("data"),
             web_dir: root.path().join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         std::fs::create_dir(&config.content_dir).unwrap();
         std::fs::create_dir(&config.data_dir).unwrap();

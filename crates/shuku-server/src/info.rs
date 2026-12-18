@@ -19,6 +19,7 @@ pub(crate) async fn info(State(app): State<App>) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "archives": app.snapshot().archive_count(),
         "require_token": app.auth_settings().require_token,
+        "upscale": app.upscale_info(),
     }))
     .into_response();
     // 桌面和 Android 客户端的服务器列表页不在服务器的源上，要跨源读这个接口。内容不需要

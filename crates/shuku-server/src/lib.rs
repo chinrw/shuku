@@ -28,6 +28,7 @@ mod series;
 mod settings;
 mod snapshot;
 mod sources;
+mod upscale;
 mod version_preview;
 mod watch;
 mod webtoon;
@@ -52,6 +53,13 @@ pub use auth::TokenStore;
 pub use hash::HashReport;
 pub use logs::{LogLayer, log_layer};
 pub use scan::ScanReport;
+pub use upscale::{
+    DEFAULT_GPU as DEFAULT_UPSCALE_GPU, DEFAULT_MAX_EDGE as DEFAULT_UPSCALE_MAX_EDGE,
+    DEFAULT_MODEL as DEFAULT_UPSCALE_MODEL, DEFAULT_TILE as DEFAULT_UPSCALE_TILE,
+    DEFAULT_TIMEOUT as DEFAULT_UPSCALE_TIMEOUT, UpscaleConfig,
+    validate_max_edge as validate_upscale_max_edge, validate_model as validate_upscale_model,
+    validate_tile as validate_upscale_tile,
+};
 pub use watch::{ContentWatcher, MAX_DELAY as WATCH_MAX_DELAY, QUIET as WATCH_QUIET};
 
 #[derive(Debug, Clone)]
@@ -60,6 +68,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub web_dir: PathBuf,
     pub listen: SocketAddr,
+    pub upscale: Option<UpscaleConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -210,6 +219,7 @@ struct Inner {
     cache_usage: Mutex<Option<(std::time::Instant, admin::CacheUsage)>>,
     stats_cache: Mutex<Option<admin::StatsCache>>,
     image_cache: images::ImageCache,
+    upscaler: Option<upscale::Upscaler>,
     settings: Mutex<settings::Settings>,
     settings_changed: Arc<Notify>,
     #[cfg(test)]
@@ -239,6 +249,11 @@ impl App {
                 ));
             }
             std::fs::create_dir_all(&config.data_dir)?;
+            let upscaler = config
+                .upscale
+                .clone()
+                .map(|cfg| upscale::Upscaler::new(&config.data_dir, cfg))
+                .transpose()?;
             let database = Arc::new(db::Database::open(&config.data_dir.join("shuku.sqlite"))?);
             let db_stamp = database.stamp()?;
             let reader = database.reader()?;
@@ -262,6 +277,7 @@ impl App {
                 cache_usage: Mutex::new(None),
                 stats_cache: Mutex::new(None),
                 image_cache: images::ImageCache::default(),
+                upscaler,
                 settings: Mutex::new(settings),
                 settings_changed: Arc::new(Notify::new()),
                 #[cfg(test)]
@@ -285,6 +301,21 @@ impl App {
 
     pub fn index(&self) -> Arc<Index> {
         self.snapshot().index.clone()
+    }
+
+    pub(crate) fn upscale_info(&self) -> upscale::UpscaleInfo {
+        match &self.0.upscaler {
+            Some(u) => upscale::UpscaleInfo {
+                enabled: true,
+                scale: upscale::SCALE,
+                max_edge: u.max_edge(),
+            },
+            None => upscale::UpscaleInfo {
+                enabled: false,
+                scale: upscale::SCALE,
+                max_edge: upscale::DEFAULT_MAX_EDGE,
+            },
+        }
     }
 
     fn reader(&self) -> Result<PooledReader<'_>> {

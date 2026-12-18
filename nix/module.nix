@@ -106,6 +106,44 @@ let
           default = [ ];
           description = "追加在 shuku 命令行后面的参数。";
         };
+        upscale = {
+          enable = mkOption {
+            type = types.bool;
+            default = false;
+            description = "启用按需本地 GPU 2x 漫画超分（结果缓存在数据目录，不修改原文件）。";
+          };
+          package = mkOption {
+            type = types.package;
+            default = pkgs.realesrgan-ncnn-vulkan;
+            defaultText = lib.literalExpression "pkgs.realesrgan-ncnn-vulkan";
+            description = "提供 realesrgan-ncnn-vulkan 可执行文件的软件包。";
+          };
+          gpu = mkOption {
+            type = types.ints.unsigned;
+            default = 0;
+            description = "传给 --upscale-gpu 的 Vulkan GPU 编号。";
+          };
+          tile = mkOption {
+            type = types.ints.between 64 512;
+            default = 512;
+            description = "传给 --upscale-tile 的分块边长（64–512，上限 512 以防小规模核显计算超时输出黑图）。";
+          };
+          maxEdge = mkOption {
+            type = types.ints.between 256 8192;
+            default = 1600;
+            description = "传给 --upscale-max-edge 的源图最大边长上限（256–8192），超过时跳过超分。";
+          };
+          model = mkOption {
+            type = types.str;
+            default = "realesr-animevideov3";
+            description = "传给 --upscale-model 的模型名。";
+          };
+          device = mkOption {
+            type = types.str;
+            default = "/dev/dri/renderD128";
+            description = "systemd DeviceAllow 放行的 DRM 渲染节点路径。";
+          };
+        };
         settings = {
           scan = {
             watch = nullOr types.bool "监视内容目录，有变化时自动扫描（控制台的“自动扫描新文件”）。";
@@ -159,6 +197,19 @@ let
       stateDirectory = lib.removePrefix "/var/lib/" instance.dataDir;
       managedState = lib.hasPrefix "/var/lib/" instance.dataDir;
       privilegedPort = instance.port < 1024;
+      inherit (instance) upscale;
+      upscaleArgs = lib.optionals upscale.enable [
+        "--upscale-bin"
+        "${upscale.package}/bin/realesrgan-ncnn-vulkan"
+        "--upscale-gpu"
+        (toString upscale.gpu)
+        "--upscale-tile"
+        (toString upscale.tile)
+        "--upscale-max-edge"
+        (toString upscale.maxEdge)
+        "--upscale-model"
+        upscale.model
+      ];
     in
     {
       description = "Shuku manga library (${name})";
@@ -169,7 +220,11 @@ let
         instance.libraryDir
         instance.dataDir
       ];
-      inherit (instance) environment;
+      environment =
+        lib.optionalAttrs upscale.enable {
+          MESA_SHADER_CACHE_DIR = "${instance.dataDir}/cache/mesa";
+        }
+        // instance.environment;
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (
           [
@@ -183,10 +238,12 @@ let
             "--settings"
             (settingsFile name instance)
           ]
+          ++ upscaleArgs
           ++ instance.extraArgs
         );
         User = instance.user;
         Group = instance.group;
+        SupplementaryGroups = lib.mkIf upscale.enable [ "render" ];
         EnvironmentFile = lib.mkIf (instance.environmentFile != null) instance.environmentFile;
         Restart = "on-failure";
         # shuku 收到 Ctrl-C（SIGINT）时才走正常退出，停掉写队列和后台任务。
@@ -203,7 +260,9 @@ let
         ProtectSystem = "strict";
         ProtectHome = "read-only";
         PrivateTmp = true;
-        PrivateDevices = true;
+        PrivateDevices = !upscale.enable;
+        DevicePolicy = lib.mkIf upscale.enable "closed";
+        DeviceAllow = lib.mkIf upscale.enable [ "${upscale.device} rw" ];
         NoNewPrivileges = true;
         CapabilityBoundingSet = lib.optional privilegedPort "CAP_NET_BIND_SERVICE";
         AmbientCapabilities = lib.optional privilegedPort "CAP_NET_BIND_SERVICE";
@@ -264,6 +323,22 @@ in
         duplicates = values: lib.unique (lib.filter (v: lib.count (x: x == v) values > 1) values);
         ports = duplicates (lib.mapAttrsToList (_: i: i.port) enabled);
         dataDirs = duplicates (lib.mapAttrsToList (_: i: toString i.dataDir) enabled);
+        upscaledInstances = lib.filterAttrs (_: i: i.upscale.enable) enabled;
+        validModel =
+          model:
+          model != ""
+          && builtins.stringLength model <= 128
+          && !(lib.hasPrefix "-" model)
+          && model != "."
+          && model != ".."
+          && !(lib.hasInfix ".." model)
+          && builtins.match "[A-Za-z0-9._-]+" model != null;
+        invalidModels = lib.mapAttrsToList (n: i: "${n}=${i.upscale.model}") (
+          lib.filterAttrs (_: i: !(validModel i.upscale.model)) upscaledInstances
+        );
+        invalidDevices = lib.mapAttrsToList (n: i: "${n}=${i.upscale.device}") (
+          lib.filterAttrs (_: i: !(lib.hasPrefix "/dev/" i.upscale.device)) upscaledInstances
+        );
       in
       [
         {
@@ -273,6 +348,14 @@ in
         {
           assertion = dataDirs == [ ];
           message = "services.shuku.instances 的数据目录重复：${lib.concatStringsSep ", " dataDirs}";
+        }
+        {
+          assertion = invalidModels == [ ];
+          message = "services.shuku.instances.<name>.upscale.model 无效：${lib.concatStringsSep ", " invalidModels}";
+        }
+        {
+          assertion = invalidDevices == [ ];
+          message = "services.shuku.instances.<name>.upscale.device 必须是 /dev/ 下的设备路径：${lib.concatStringsSep ", " invalidDevices}";
         }
       ];
 

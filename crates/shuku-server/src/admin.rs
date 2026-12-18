@@ -275,8 +275,11 @@ impl App {
             .layer(axum::middleware::from_fn(same_origin))
     }
 
-    fn cache_dir(&self) -> std::path::PathBuf {
-        self.0.config.data_dir.join("cache/images")
+    fn cache_dirs(&self) -> [std::path::PathBuf; 2] {
+        [
+            self.0.config.data_dir.join("cache/images"),
+            self.0.config.data_dir.join("cache/upscale"),
+        ]
     }
 
     fn cache_usage(&self) -> Result<CacheUsage> {
@@ -286,11 +289,13 @@ impl App {
         {
             return Ok(usage);
         }
-        let images = cached_images(&self.cache_dir())?;
-        let usage = CacheUsage {
-            bytes: images.iter().map(|(_, s)| s).sum(),
-            files: images.len() as u64,
-        };
+        let mut usage = CacheUsage { bytes: 0, files: 0 };
+        for dir in self.cache_dirs() {
+            for (_, size) in cached_images(&dir)? {
+                usage.bytes += size;
+                usage.files += 1;
+            }
+        }
         *cached = Some((Instant::now(), usage));
         Ok(usage)
     }
@@ -586,14 +591,16 @@ async fn refresh(State(app): State<App>) -> Result<Json<Value>> {
 async fn clear_cache(State(app): State<App>) -> Result<Json<Value>> {
     app.blocking(|app| {
         let mut removed = CacheUsage { bytes: 0, files: 0 };
-        for (path, size) in cached_images(&app.cache_dir())? {
-            match fs::remove_file(path) {
-                Ok(()) => {
-                    removed.bytes += size;
-                    removed.files += 1;
+        for dir in app.cache_dirs() {
+            for (path, size) in cached_images(&dir)? {
+                match fs::remove_file(path) {
+                    Ok(()) => {
+                        removed.bytes += size;
+                        removed.files += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
             }
         }
         *lock(&app.0.cache_usage) = None;
@@ -632,6 +639,7 @@ mod tests {
             data_dir: root.path().join("data"),
             web_dir: root.path().join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         std::fs::create_dir(&config.content_dir).unwrap();
         let app = App::open(config).await.unwrap();
