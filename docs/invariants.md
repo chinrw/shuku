@@ -372,13 +372,13 @@ Both `metadata/routes.rs` (`add_to_queue`) and `scan.rs` (`scan_locked`) call `m
 
 The composite primary key allows at most one queued job per archive and provider. New enqueues assign a fresh monotonic `version`, whereas repeating a manual request marks the existing job manual. `finish_metadata_job` (`queue.rs`) calls `writer.take_metadata_job(id, name, version)?` (`DELETE ... RETURNING` matched by ID, provider, and version); if no row matches, nothing is written. Dequeueing and writing either the candidate or the archive edit happen in the same write transaction. Migration 018 backfills the sequence table on older v17 databases without resetting existing sequences.
 
-#### `INV-Q4` Minimum cooldown between upstream lookups
+#### `INV-Q4` Minimum cooldown between upstream requests and rolling E-Hentai quota
 
-Consecutive external lookups for the same online provider $p$ are separated by at least `cooldown(p, throttled)`, and canceling a manual request mid-flight does not bypass the cooldown.
+Consecutive E-Hentai/ExHentai HTTP requests across the entire server (including multi-step cover, title, and `gdata` requests inside a single book, background queue jobs, and manual calls) are serialized and separated by at least `ehentai.request_interval_secs` (or escalating throttle backoff `120` s / `300` s / `600` s immediately after any throttled HTTP response), and canceling an in-flight request never bypasses the cooldown. Consecutive Bangumi/AniList lookups remain separated by at least `cooldown(p, throttled)`.
 
-`CooldownGuard<'a>` (`crates/shuku-server/src/metadata/network.rs`) is an RAII guard holding the per-provider `MutexGuard` after `sleep_until` finishes and before the HTTP request starts. Whether the lookup returns normally, returns an error, or is dropped when Axum cancels the future, `Drop` writes `*self.next = Some(Instant::now() + cooldown(...))` before releasing the mutex.
-
-**Known architectural boundary**: because `shuku-metadata` has no non-test `tokio` dependency, rate limiting operates per `lookup` call in `shuku-server`. A single E-Hentai lookup (`crates/shuku-metadata/src/ehentai.rs`) still issues up to 3 search GETs plus 1 `api.php` POST internally, and if a search page sets `slow_down = true` before `api.php` fails with a non-`Throttled` error, the early return loses `slow_down`, leaving the next cooldown at 4 s instead of 40 s.
+1. For E-Hentai, `EhPacedHttp` wraps every `Http::get` / `Http::post_json` call with the shared `EhRequestPacer` (`crates/shuku-server/src/metadata/network.rs`). `EhRequestGuard` is an RAII guard created after `sleep_until` finishes and before the HTTP call starts; its `Drop` always writes `next_at` (with immediate throttle/ban detection via `shuku_metadata::ehentai::inspect_response`) even on cancellation or subsequent errors, eliminating the former mid-book burst and lost-`slow_down` early-return boundaries.
+2. E-Hentai's rolling book quota (`EhQuota`, persisted under SQLite setting `ehentai_quota_history`) atomically reserves at most one book slot right before the first HTTP request of a lookup; exhausted windows sleep cleanly in `metadata_worker` and fail fast with HTTP `429` on manual requests without sending HTTP traffic or modifying cooldown state.
+3. For Bangumi and AniList, `CooldownGuard<'a>` holds the per-provider `MutexGuard` across the lookup and writes `*self.next` in `Drop`.
 
 #### `INV-Q5` Fatal upstream errors pause the provider instead of draining the queue
 
