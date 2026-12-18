@@ -16,7 +16,7 @@
 	import PageGrid from '#lib/PageGrid.svelte';
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter, resumePage } from '#lib/progress.ts';
-	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
+	import { ScrollPosition, scrollWindow, upscaleScrollWindow } from '#lib/scroll.ts';
 	import {
 		finishedSeriesEntryLabel,
 		nextSeriesEntryLabel,
@@ -29,7 +29,13 @@
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
-	import { hasPendingUpscale, shouldUpscalePage, upscaleScale } from '#lib/upscale.ts';
+	import {
+		hasPendingUpscale,
+		pagedPrefetchQueue,
+		shouldUpscalePage,
+		upscaleScale,
+		type UpscalePrefetch
+	} from '#lib/upscale.ts';
 	import { WheelTurner } from '#lib/wheelTurn.ts';
 	import { NO_ZOOM, panBy, zoomAt, type Zoom } from '#lib/zoom.ts';
 	import type { PageData } from './$types';
@@ -609,16 +615,15 @@
 	// 原样返回了它，这时两张原图会分着带宽下载，只是下一页晚到一些。翻走时取消还没取完的。
 	$effect(() => {
 		if (mode !== 'paged') return;
-		const activeUpscale = upscaling;
-		const next = spreads[spreadIndex + 1] ?? [];
-		const ahead = variants || (activeUpscale && !paired) ? [2, 3] : [2];
-		const queue = [
-			...next.map((index) => ({ index, decode: true })),
-			...ahead
-				.flatMap((offset) => spreads[spreadIndex + offset] ?? [])
-				.map((index) => ({ index, decode: false })),
-			...(spreads[spreadIndex - 1] ?? []).map((index) => ({ index, decode: false }))
-		];
+		const queue = pagedPrefetchQueue({
+			spreads,
+			spreadIndex,
+			variants,
+			upscaling,
+			upscalePrefetch: prefs.upscalePrefetch,
+			isPageUpscaled: pageUpscaled
+		});
+		if (queue.length === 0) return;
 		let cancelled = false;
 		const started: HTMLImageElement[] = [];
 		let taken = 0;
@@ -641,6 +646,7 @@
 		(async () => {
 			const shown = [...(shownSpread()?.querySelectorAll('img') ?? [])];
 			await Promise.all(shown.map(settled));
+			if (cancelled) return;
 			// 超分任务在服务端串行排队，含超分页时保持单并发顺序预热，优先保证下一页先出图。
 			const allVariants = untrack(() =>
 				queue.every(({ index }) => !pageUpscaled(index) && src(index) !== pages[index].url)
@@ -955,13 +961,19 @@
 	const observed = new Set<number>();
 	let mounted = new Set<number>();
 	function syncImages(center: number) {
-		const next = scrollWindow(observed, center, last);
+		const next = upscaling
+			? upscaleScrollWindow(observed, center, last, prefs.upscalePrefetch)
+			: scrollWindow(observed, center, last);
 		for (const i of mounted) if (!next.has(i)) delete scrollImages[i];
 		for (const i of next) if (!mounted.has(i)) scrollImages[i] = true;
 		mounted = next;
 	}
 	$effect.pre(() => {
-		if (mode === 'scroll') syncImages(current);
+		if (mode === 'scroll') {
+			void upscaling;
+			void prefs.upscalePrefetch;
+			syncImages(current);
+		}
 	});
 
 	let position: ScrollPosition | undefined;
@@ -1049,6 +1061,13 @@
 	const yesNo: readonly [boolean, string][] = [
 		[true, '开'],
 		[false, '关']
+	];
+	const upscalePrefetchOptions: readonly [UpscalePrefetch, string][] = [
+		[0, '关'],
+		[1, '1'],
+		[2, '2'],
+		[3, '3'],
+		[5, '5']
 	];
 	let pagedSettings = $derived([
 		{
@@ -1401,6 +1420,21 @@
 									</div>
 									<p class="setting-hint">仅对长边 ≤ {upscale.max_edge}px 的低清页生效</p>
 								</div>
+								{#if prefs.upscale}
+									<span class="picker-label">预超分页数</span>
+									<div class="setting-stack">
+										<div class="segmented compact" role="group" aria-label="预超分页数">
+											{#each upscalePrefetchOptions as [item, text] (item)}
+												<button
+													class:on={prefs.upscalePrefetch === item}
+													aria-pressed={prefs.upscalePrefetch === item}
+													onclick={() => update(() => (prefs.upscalePrefetch = item))}>{text}</button
+												>
+											{/each}
+										</div>
+										<p class="setting-hint">提前在后台超分后续页数，0 表示仅超分当前页</p>
+									</div>
+								{/if}
 							{/if}
 							<span class="picker-label">配色</span>
 							<ThemePicker />
@@ -1953,6 +1987,15 @@
 	.segmented button.on {
 		background: var(--chip);
 		color: var(--fg);
+	}
+
+	.segmented.compact {
+		max-width: 100%;
+	}
+
+	.segmented.compact button {
+		padding: 0.3rem 0.55rem;
+		white-space: nowrap;
 	}
 
 	.scrim {

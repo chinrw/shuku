@@ -89,6 +89,12 @@
 					<dd>{bytes(status.storage.wal_bytes)}</dd>
 					<dt>图片缓存</dt>
 					<dd>{bytes(status.storage.cache_bytes)} · {count(status.storage.cache_files)} 个文件</dd>
+					<dt>超分缓存</dt>
+					<dd>
+						{bytes(status.storage.upscale_cache_bytes ?? 0)} · {count(
+							status.storage.upscale_cache_files ?? 0
+						)} 个文件
+					</dd>
 					<dt>快照</dt>
 					<dd>
 						{clock(status.snapshot.built_at)} 构建，{status.snapshot.read_ms + status.snapshot.build_ms} ms

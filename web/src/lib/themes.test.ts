@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import { forAll, shrinkString } from './prop.test-util';
 import { isPageSize } from './pages';
+import { isUpscalePrefetch } from './upscale';
 import { parseSettings, settings, WEBTOON_WIDTH } from './settings.svelte';
 import { activeThemes, DEFAULT_DARK, DEFAULT_LIGHT, findTheme, themeGroups, THEMES, TOKENS } from './themes';
 
@@ -160,6 +161,7 @@ test('property: activeThemes always resolves valid themes and parseSettings surv
 			expect(['screen', 'width']).toContain(parsed.fit);
 			expect(['auto', 'original']).toContain(parsed.quality);
 			expect(typeof parsed.upscale).toBe('boolean');
+			expect(isUpscalePrefetch(parsed.upscalePrefetch)).toBe(true);
 			expect(['grid', 'list']).toContain(parsed.view);
 			expect(['system', 'on', 'off']).toContain(parsed.motion);
 			expect(isPageSize(parsed.pageSize)).toBe(true);

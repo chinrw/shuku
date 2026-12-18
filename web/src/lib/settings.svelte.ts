@@ -2,6 +2,7 @@ import type { Order, Sort } from './api';
 import { parseOrder, parseSort } from './libraryUrl';
 import { DEFAULT_PAGE_SIZE, isPageSize, type PageSize } from './pages';
 import { DEFAULT_DARK, DEFAULT_LIGHT, findTheme, type ThemeChoice } from './themes';
+import { DEFAULT_UPSCALE_PREFETCH, isUpscalePrefetch, type UpscalePrefetch } from './upscale';
 
 export type ReaderMode = 'paged' | 'scroll';
 export type Direction = 'rtl' | 'ltr';
@@ -31,6 +32,7 @@ const DEFAULTS = {
 	splitWide: true,
 	quality: 'auto' as Quality,
 	upscale: false,
+	upscalePrefetch: DEFAULT_UPSCALE_PREFETCH as UpscalePrefetch,
 	wheelTurn: true,
 	view: 'grid' as LibraryView,
 	groupSeries: true,
@@ -65,6 +67,7 @@ export function parseSettings(raw: string | null): StoredSettings {
 	if (typeof saved.spread === 'boolean') result.spread = saved.spread;
 	if (saved.quality === 'auto' || saved.quality === 'original') result.quality = saved.quality;
 	if (typeof saved.upscale === 'boolean') result.upscale = saved.upscale;
+	if (isUpscalePrefetch(saved.upscalePrefetch)) result.upscalePrefetch = saved.upscalePrefetch;
 	if (typeof saved.wheelTurn === 'boolean') result.wheelTurn = saved.wheelTurn;
 	if (saved.view === 'grid' || saved.view === 'list') result.view = saved.view;
 	if (typeof saved.groupSeries === 'boolean') result.groupSeries = saved.groupSeries;
@@ -116,6 +119,8 @@ class Settings {
 	quality = $state<Quality>(DEFAULTS.quality);
 	/** 服务端支持时，对低清页按需请求 2x 超分图。 */
 	upscale = $state(DEFAULTS.upscale);
+	/** 开启超分时提前在后台预超分的后续页数（0 表示仅超分当前页）。 */
+	upscalePrefetch = $state<UpscalePrefetch>(DEFAULTS.upscalePrefetch);
 	/** 翻页模式里用滚轮翻页。 */
 	wheelTurn = $state(DEFAULTS.wheelTurn);
 	view = $state<LibraryView>(DEFAULTS.view);

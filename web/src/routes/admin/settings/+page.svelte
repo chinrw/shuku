@@ -44,6 +44,7 @@
 	let skipText = $state('');
 	let hostsText = $state('');
 	let nameText = $state('');
+	let upscaleCacheMaxMb = $state<number | null>(2048);
 	let saving = $state(false);
 	let error = $state<string | null>(null);
 
@@ -66,6 +67,7 @@
 				general = loaded;
 				hostsText = loaded.allowed_hosts.join(', ');
 				nameText = loaded.name;
+				upscaleCacheMaxMb = loaded.upscale_cache_max_mb;
 			})
 			.catch((cause) => (error = message(cause)));
 	});
@@ -93,6 +95,7 @@
 			general = await updateServerSettings(patch);
 			hostsText = general.allowed_hosts.join(', ');
 			nameText = general.name;
+			upscaleCacheMaxMb = general.upscale_cache_max_mb;
 		});
 
 	// 定时扫描是文件监视的后备，默认不开，间隔都比较长。
@@ -274,6 +277,42 @@
 						saving
 					)}
 				</Setting>
+				<Setting
+					label="超分缓存上限"
+					id="upscale-cache-max-mb"
+					help="本地 2x 超分缓存的最大磁盘占用（MiB），超出时自动按最近最少使用顺序清理到 90%。设为 0 表示不限制。"
+				>
+					<form
+						class="field number-field"
+						novalidate
+						onsubmit={(event) => {
+							event.preventDefault();
+							if (
+								typeof upscaleCacheMaxMb !== 'number' ||
+								!Number.isInteger(upscaleCacheMaxMb) ||
+								upscaleCacheMaxMb < 0 ||
+								upscaleCacheMaxMb > 1_048_576
+							) {
+								error = '超分缓存上限必须是 0 到 1048576 之间的整数';
+								return;
+							}
+							changeGeneral({ upscale_cache_max_mb: upscaleCacheMaxMb });
+						}}
+					>
+						<input
+							id="upscale-cache-max-mb"
+							class="adm-input bg"
+							type="number"
+							min="0"
+							max="1048576"
+							step="128"
+							required
+							bind:value={upscaleCacheMaxMb}
+						/>
+						<span class="unit">MiB</span>
+						<button class="adm-button" disabled={saving}>保存</button>
+					</form>
+				</Setting>
 			{/if}
 		</section>
 
@@ -372,5 +411,19 @@
 
 	.field input {
 		flex: 1;
+	}
+
+	.number-field {
+		align-items: center;
+	}
+
+	.number-field input {
+		flex: 0 1 9rem;
+		min-width: 5.5rem;
+	}
+
+	.unit {
+		color: var(--muted);
+		font-size: 0.85rem;
 	}
 </style>
