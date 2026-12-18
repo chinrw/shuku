@@ -20,6 +20,7 @@
 	];
 
 	let status = $state<MetadataStatus | null>(null);
+	let now = $state(Date.now());
 	/** 最近一次刷新状态失败的原因；成功后清空。失败时仍显示上一次的状态，标明已过期。 */
 	let statusError = $state('');
 	let error = $state('');
@@ -28,9 +29,25 @@
 		return cause instanceof ApiError ? cause.message : '网络错误';
 	}
 
+	function formatRemaining(targetMs: number, currentMs: number) {
+		const secs = Math.max(1, Math.ceil((targetMs - currentMs) / 1000));
+		if (secs < 60) return `${secs} 秒`;
+		const mins = Math.ceil(secs / 60);
+		if (mins < 60) return `${mins} 分钟`;
+		const hours = Math.floor(mins / 60);
+		const rem = mins % 60;
+		return rem === 0 ? `${hours} 小时` : `${hours} 小时 ${rem} 分钟`;
+	}
+
+	function formatClock(targetMs: number) {
+		return new Date(targetMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+	}
+
 	async function refreshStatus() {
+		now = Date.now();
 		try {
 			status = await metadataStatus();
+			now = Date.now();
 			statusError = '';
 		} catch (cause) {
 			statusError = describe(cause);
@@ -83,12 +100,24 @@
 					</span>
 				</div>
 				<span class="adm-label"
-					>排队 {queue.queued} 本 · 候选 {queue.candidates} 条 · 本次启动后完成 {queue.done}、失败 {queue.failed}</span
+					>排队 {queue.queued} 本 · 候选 {queue.candidates} 条 · 本次启动后完成 {queue.done}、失败 {queue.failed}{#if queue.quota}
+						· 最近 {queue.quota.window_minutes} 分钟已查 {queue.quota.used}{#if queue.quota.limit > 0}/{queue.quota
+								.limit}{/if} 本{#if queue.quota.limit === 0}（不限）{/if}{/if}</span
 				>
 				{#if queue.paused}
 					<p class="error">已暂停：{queue.paused}</p>
 				{:else if queue.current !== null}
 					<p class="adm-note">正在查 <a href="/a/{queue.current}">#{queue.current}</a></p>
+				{:else if queue.queued > 0 && queue.quota?.reset_at}
+					<p class="adm-note">
+						已达时间窗口配额上限，约 {formatRemaining(queue.quota.reset_at, now)} 后自动继续（{formatClock(
+							queue.quota.reset_at
+						)}）
+					</p>
+				{:else if queue.queued > 0 && queue.cooldown_until && queue.cooldown_until > now}
+					<p class="adm-note">
+						请求冷却中，约 {formatRemaining(queue.cooldown_until, now)} 后继续
+					</p>
 				{/if}
 				{#if queue.last_error}
 					<p class="adm-note">最近一次失败：{queue.last_error}</p>
