@@ -179,6 +179,18 @@ impl Writer<'_> {
         read_archive(self.connection, id)
     }
 
+    pub fn archive_sources(&self, id: i64) -> Result<Vec<crate::ArchiveSourceRecord>> {
+        let rev: Option<i64> = self.opt(
+            "SELECT image_revision FROM archive WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let Some(rev) = rev else {
+            return Ok(Vec::new());
+        };
+        crate::source::load_archive_sources(self.connection, id, rev)
+    }
+
     pub fn request_archive_rescan(&mut self, book: &Archive) -> Result<()> {
         let m = &book.metadata;
         let sql = "UPDATE archive SET rescan_required=1
@@ -279,7 +291,12 @@ impl Writer<'_> {
             }
         }
         if id.is_some() || m.source_url.is_some() {
-            crate::source::sync_archive_sources(self.connection, saved)?;
+            crate::source::sync_after_save_archive(
+                self.connection,
+                saved,
+                id.is_none(),
+                m.source_url.as_deref(),
+            )?;
         }
         Ok(saved)
     }
@@ -304,11 +321,32 @@ impl Writer<'_> {
     }
 
     pub fn set_source_url(&mut self, id: i64, source_url: Option<&str>) -> Result<()> {
+        self.set_source_url_with_evidence(
+            id,
+            source_url,
+            crate::source::SourceEvidenceKind::LegacySourceUrl,
+            "source_url",
+        )
+    }
+
+    pub fn set_source_url_with_evidence(
+        &mut self,
+        id: i64,
+        source_url: Option<&str>,
+        evidence_kind: crate::source::SourceEvidenceKind,
+        ref_label: &str,
+    ) -> Result<()> {
         let sql = "UPDATE archive SET source_url = ?2 WHERE id = ?1";
         if self.exec(sql, params![id, source_url])? == 0 {
             return Err(Error::ArchiveNotFound(id));
         }
-        crate::source::sync_archive_sources(self.connection, id)?;
+        crate::source::sync_after_set_source_url(
+            self.connection,
+            id,
+            source_url,
+            evidence_kind,
+            ref_label,
+        )?;
         Ok(())
     }
 
@@ -326,7 +364,7 @@ impl Writer<'_> {
             .iter()
             .any(|t| crate::source::is_source_tag_namespace(&t.namespace))
         {
-            crate::source::sync_archive_sources(self.connection, id)?;
+            crate::source::sync_after_tag_change(self.connection, id, None)?;
         }
         Ok(())
     }
@@ -351,7 +389,7 @@ impl Writer<'_> {
             .iter()
             .any(|t| crate::source::is_source_tag_namespace(&t.namespace))
         {
-            crate::source::sync_archive_sources(self.connection, id)?;
+            crate::source::sync_after_tag_change(self.connection, id, None)?;
         }
         Ok(())
     }
@@ -404,7 +442,7 @@ impl Writer<'_> {
         }
         self.tag_cache.clear();
         for archive_id in affected_archives {
-            crate::source::sync_archive_sources(self.connection, archive_id)?;
+            crate::source::sync_after_tag_change(self.connection, archive_id, None)?;
         }
         Ok(uses)
     }
@@ -429,13 +467,12 @@ impl Writer<'_> {
         path: Option<&str>,
     ) -> Result<()> {
         let sql = "UPDATE archive SET title=?1, summary=?2, date_added=COALESCE(?3,
-                       (SELECT mtime FROM archive_copy WHERE archive_id=?7 AND path=?8), mtime),
-                       source_url=?4, is_new=?5, lrr_id=?6 WHERE id=?7";
+                       (SELECT mtime FROM archive_copy WHERE archive_id=?6 AND path=?7), mtime),
+                       is_new=?4, lrr_id=?5 WHERE id=?6";
         let p = params![
             lrr.title,
             lrr.summary,
             lrr.date_added,
-            lrr.source_url,
             lrr.is_new,
             lrr.lrr_id,
             id,
@@ -445,7 +482,15 @@ impl Writer<'_> {
             return Err(Error::ArchiveNotFound(id));
         }
         self.cancel_auto_metadata(id)?;
-        self.set_archive_tags(id, &lrr.tags)
+        self.replace_entity_tags(
+            "SELECT tag_id FROM archive_tag WHERE archive_id = ?1",
+            "DELETE FROM archive_tag WHERE archive_id = ?1",
+            "INSERT INTO archive_tag (archive_id, tag_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            id,
+            &lrr.tags,
+        )?;
+        crate::source::sync_after_tag_change(self.connection, id, None)?;
+        crate::source::apply_lrr_sources(self.connection, id, lrr.source_url.as_deref(), &lrr.tags)
     }
 
     pub fn import_lrr_category(&mut self, c: &LrrCategory) -> Result<()> {
@@ -780,7 +825,7 @@ impl Writer<'_> {
             id,
             tags,
         )?;
-        crate::source::sync_archive_sources(self.connection, id)
+        crate::source::sync_after_tag_change(self.connection, id, None)
     }
 
     fn replace_entity_tags(

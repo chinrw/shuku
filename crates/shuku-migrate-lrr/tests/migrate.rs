@@ -803,3 +803,264 @@ fn duplicate_path_preserves_finished_when_older_record_reached_last_page() {
         assert_eq!((p.page, p.client_time, p.finished), (1, 2_000_000, true));
     }
 }
+
+#[test]
+fn preview_and_duplicate_imports_preserve_real_sources_and_reviewed_decisions() {
+    use shuku_migrate_lrr::preview;
+    use shuku_store::{SourceReviewAction, SourceRole, SourceStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shuku.sqlite");
+    let mut store = Store::open(&db).unwrap();
+
+    // 4 scanned archives before LRR migration:
+    // - one: empty source_url, will receive primary + secondary lead from LRR
+    // - two: ALREADY has a real non-placeholder source_url (must NOT be overwritten!)
+    // - three: empty, will receive `nogalleryinehentai` placeholder + `source:example.org/gallery/99` lead
+    // - four: empty, has two duplicate-path LRR entries with competing real sources (neither lost!)
+    let one = add_archive(&mut store, "a/one.cbz", 10);
+    let two = add_archive(&mut store, "b/two.cbz", 10);
+    let three = add_archive(&mut store, "c/three.cbz", 10);
+    let four = add_archive(&mut store, "d/four.cbz", 10);
+    store
+        .write(|w| w.set_source_url(two, Some("https://e-hentai.org/g/300/cccc/")))
+        .unwrap();
+
+    let mut src = MemorySource::default();
+    let f = |p: &str| format!("{PREFIX}/{p}").into_bytes();
+    let d1 = "1111111111111111111111111111111111111111";
+    let d2 = "2222222222222222222222222222222222222222";
+    src.hash(
+        A,
+        &[
+            ("file", &f("a/one.cbz")),
+            ("title", b"One"),
+            (
+                "tags",
+                b"source:exhentai.org/g/100/aaaa/, source:exhentai.org/g/200/bbbb/, gid:200",
+            ),
+        ],
+    );
+    src.hash(
+        B,
+        &[
+            ("file", &f("b/two.cbz")),
+            ("title", b"Two"),
+            ("tags", b"source:exhentai.org/g/301/dddd/"),
+        ],
+    );
+    src.hash(
+        C,
+        &[
+            ("file", &f("c/three.cbz")),
+            ("title", b"Three"),
+            (
+                "tags",
+                b"source:nogalleryinehentai, source:example.org/gallery/99",
+            ),
+        ],
+    );
+    src.hash(
+        d1,
+        &[
+            ("file", &f("d/four.cbz")),
+            ("title", b"FourA"),
+            ("tags", b"source:https://e-hentai.org/g/401/aaaa/"),
+        ],
+    );
+    src.hash(
+        d2,
+        &[
+            ("file", &f("d/four.cbz")),
+            ("title", b"FourB"),
+            ("tags", b"source:https://e-hentai.org/g/402/bbbb/"),
+        ],
+    );
+
+    // 1. Read-only `preview()` reports exact counts, conflicts, and skip reasons without writing.
+    let pre = preview(&mut src, &store, PREFIX).unwrap();
+    assert_eq!(pre.matched_archives, 4);
+    assert_eq!(pre.pending_archives, 0);
+    assert_eq!(pre.primary_sources_to_set, 2); // one + four
+    assert_eq!(pre.source_conflicts, 1); // two already had 300/cccc
+    assert_eq!(
+        pre.skipped_reasons.get("placeholder_nogalleryinehentai"),
+        Some(&1)
+    );
+    assert_eq!(
+        pre.skipped_reasons.get("preserved_existing_primary"),
+        Some(&1)
+    );
+    assert!(pre.secondary_leads_to_add >= 4);
+    assert!(store.archive_sources(one).unwrap().is_empty());
+
+    // 2. First migrate: preserves real source on `two`, records `three`'s placeholder + lead,
+    //    and coalesces `four`'s duplicate-path competing sources.
+    migrate(&mut src, &mut store, PREFIX).unwrap();
+    assert_eq!(
+        get(&store, two).metadata.source_url.as_deref(),
+        Some("https://e-hentai.org/g/300/cccc/")
+    );
+    let two_srcs = store.archive_sources(two).unwrap();
+    assert_eq!(two_srcs.len(), 2);
+    assert!(
+        two_srcs
+            .iter()
+            .any(|s| s.external_id.as_deref() == Some("300") && s.is_primary)
+    );
+    assert!(
+        two_srcs
+            .iter()
+            .any(|s| s.external_id.as_deref() == Some("301") && !s.is_primary)
+    );
+
+    assert_eq!(
+        get(&store, three).metadata.source_url.as_deref(),
+        Some("nogalleryinehentai")
+    );
+    let three_srcs = store.archive_sources(three).unwrap();
+    assert_eq!(three_srcs.len(), 1);
+    assert_eq!(three_srcs[0].key, "https://example.org/gallery/99");
+    assert!(!three_srcs[0].is_primary);
+
+    let four_srcs = store.archive_sources(four).unwrap();
+    assert_eq!(four_srcs.len(), 2);
+    assert!(
+        four_srcs
+            .iter()
+            .any(|s| s.external_id.as_deref() == Some("401") && s.is_primary)
+    );
+    assert!(
+        four_srcs
+            .iter()
+            .any(|s| s.external_id.as_deref() == Some("402") && !s.is_primary)
+    );
+
+    // All imported sources start strictly unverified (zero auto-confirmation).
+    let conn = open_connection(&db).unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM archive_source WHERE status != 'unverified'"
+        ),
+        ["0"]
+    );
+
+    // 3. Duplicate LRR import is strictly idempotent: zero duplicate archive_source/evidence rows!
+    let snap = |c: &Connection| {
+        [
+            "SELECT archive_id, site, kind, canonical_key, role, status, is_primary FROM archive_source ORDER BY archive_id, kind, canonical_key",
+            "SELECT source_id, kind, dedup_key FROM archive_source_evidence ORDER BY source_id, kind, dedup_key",
+            "SELECT id, source_url, source_version FROM archive ORDER BY id",
+        ]
+        .map(|sql| rows(c, sql))
+    };
+    let after_first = snap(&conn);
+    migrate(&mut src, &mut store, PREFIX).unwrap();
+    assert_eq!(snap(&conn), after_first);
+
+    // 4. Human reviews archive `one` (swaps primary 100 -> 200 confirmed, demotes 100 to confirmed
+    //    historical) and rejects competing lead 301 on `two`.
+    let one_srcs = store.archive_sources(one).unwrap();
+    let s200 = one_srcs
+        .iter()
+        .find(|s| s.external_id.as_deref() == Some("200"))
+        .unwrap()
+        .id;
+    let s301 = two_srcs
+        .iter()
+        .find(|s| s.external_id.as_deref() == Some("301"))
+        .unwrap()
+        .id;
+    let one_ver = match store.archive_source_snapshot(one).unwrap() {
+        shuku_store::ArchiveSourceState::Found(s) => s.source_version,
+        _ => unreachable!(),
+    };
+    let two_ver = match store.archive_source_snapshot(two).unwrap() {
+        shuku_store::ArchiveSourceState::Found(s) => s.source_version,
+        _ => unreachable!(),
+    };
+    store
+        .write(|w| {
+            w.apply_source_review(
+                one,
+                0,
+                one_ver,
+                &SourceReviewAction::UpdateSource {
+                    source_id: s200,
+                    role: Some(SourceRole::CurrentVersion),
+                    status: Some(SourceStatus::Confirmed),
+                    set_primary: Some(true),
+                    demote_existing_primary_role: Some(SourceRole::RevisionOrHistorical),
+                    demote_existing_primary_status: Some(SourceStatus::Confirmed),
+                    note: None,
+                    evidence_summary: Some("verified current 200".into()),
+                },
+            )?;
+            w.apply_source_review(
+                two,
+                0,
+                two_ver,
+                &SourceReviewAction::UpdateSource {
+                    source_id: s301,
+                    role: None,
+                    status: Some(SourceStatus::Rejected),
+                    set_primary: Some(false),
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_summary: Some("wrong LRR candidate".into()),
+                },
+            )?;
+            Ok::<_, shuku_store::Error>(())
+        })
+        .unwrap();
+
+    // `preview()` after review reports `preserved_reviewed_decision` and `already_tracked`.
+    let pre_after_review = preview(&mut src, &store, PREFIX).unwrap();
+    assert!(
+        pre_after_review
+            .skipped_reasons
+            .get("preserved_reviewed_decision")
+            .copied()
+            .unwrap_or(0)
+            >= 3
+    );
+    assert!(
+        pre_after_review
+            .skipped_reasons
+            .get("already_tracked")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // 5. Third LRR import + reopening Store (restart) preserves all reviewed decisions & creates zero duplicates!
+    let before_reimport = snap(&conn);
+    migrate(&mut src, &mut store, PREFIX).unwrap();
+    assert_eq!(snap(&conn), before_reimport);
+    drop(store);
+
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(
+        get(&reopened, one).metadata.source_url.as_deref(),
+        Some("https://e-hentai.org/g/200/bbbb/")
+    );
+    let one_final = reopened.archive_sources(one).unwrap();
+    assert!(one_final.iter().any(|s| {
+        s.external_id.as_deref() == Some("200")
+            && s.is_primary
+            && s.status == SourceStatus::Confirmed
+            && s.role == SourceRole::CurrentVersion
+    }));
+    assert!(one_final.iter().any(|s| {
+        s.external_id.as_deref() == Some("100")
+            && !s.is_primary
+            && s.status == SourceStatus::Confirmed
+            && s.role == SourceRole::RevisionOrHistorical
+    }));
+    let two_final = reopened.archive_sources(two).unwrap();
+    assert!(two_final.iter().any(|s| {
+        s.external_id.as_deref() == Some("301") && s.status == SourceStatus::Rejected
+    }));
+}
