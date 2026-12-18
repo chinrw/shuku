@@ -1,5 +1,37 @@
 import { error } from '@sveltejs/kit';
-import { ApiError, archive, categories, categorySummary, pages, search, type Fetch } from './api';
+import {
+	ApiError,
+	archive,
+	categories,
+	categorySummary,
+	pages,
+	search,
+	serverInfo,
+	type Fetch,
+	type UpscaleInfo
+} from './api';
+
+let lastUpscale: UpscaleInfo | null = null;
+
+/** 记住最近一次从 `/api/info` 拿到的超分能力，断网离线打开阅读器时沿用，在线后随时刷新。 */
+export function rememberUpscale(info: UpscaleInfo | undefined): UpscaleInfo | null {
+	lastUpscale = info ?? null;
+	return lastUpscale;
+}
+
+export function clearRememberedUpscale() {
+	lastUpscale = null;
+}
+
+/** 读取服务端超分能力；`/api/info` 不进离线缓存，断网或失败时绝不阻断阅读器打开。 */
+export async function loadUpscale(fetch: Fetch): Promise<UpscaleInfo | null> {
+	try {
+		return rememberUpscale((await serverInfo(fetch)).upscale);
+	} catch (cause) {
+		console.warn('读取服务器信息失败', cause);
+		return lastUpscale;
+	}
+}
 
 export function parseId(raw: string): number {
 	const id = Number(raw);

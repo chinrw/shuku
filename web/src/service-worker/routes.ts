@@ -32,6 +32,14 @@ const API = [
 	/^\/api\/archives\/\d+\/similar$/
 ];
 
+/** 检查 `Cache-Control` 是否含 `no-store` 指令（例如超分降级回退响应，绝不写入离线缓存）。 */
+export function isNoStore(cacheControl: string | null): boolean {
+	if (!cacheControl) return false;
+	return cacheControl
+		.split(',')
+		.some((part) => part.trim().split('=', 1)[0].trim().toLowerCase() === 'no-store');
+}
+
 export function route(
 	request: { method: string; mode: string; url: string },
 	origin: string

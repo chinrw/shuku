@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { forAll } from '../lib/prop.test-util';
-import { route } from './routes';
+import { isNoStore, route } from './routes';
 
 const origin = 'https://shuku.example.ts.net';
 const get = (path: string, mode = 'cors') => ({ method: 'GET', mode, url: origin + path });
@@ -14,10 +14,23 @@ describe('route', () => {
 	it('caches page images and thumbnails only when the URL carries the content hash', () => {
 		expect(route(get('/api/archives/7/pages/3?v=abc', 'no-cors'), origin)).toBe('page');
 		expect(route(get('/api/archives/7/pages/3?v=abc&w=1080', 'no-cors'), origin)).toBe('page');
+		expect(route(get('/api/archives/7/pages/3?v=abc&upscale=1', 'no-cors'), origin)).toBe('page');
+		expect(route(get('/api/archives/7/pages/3?v=abc&w=1440&upscale=1', 'no-cors'), origin)).toBe('page');
 		expect(route(get('/api/archives/7/pages/3/thumbnail?v=abc'), origin)).toBe('thumbnail');
 		expect(route(get('/api/archives/7/thumbnail?v=abc'), origin)).toBe('thumbnail');
 		expect(route(get('/api/archives/7/pages/3'), origin)).toBeNull();
+		expect(route(get('/api/archives/7/pages/3?upscale=1'), origin)).toBeNull();
 		expect(route(get('/api/archives/7/thumbnail'), origin)).toBeNull();
+	});
+
+	it('detects Cache-Control no-store directives accurately', () => {
+		expect(isNoStore('no-store')).toBe(true);
+		expect(isNoStore('private, no-store')).toBe(true);
+		expect(isNoStore('NO-CACHE, No-Store, must-revalidate')).toBe(true);
+		expect(isNoStore('private, max-age=31536000, immutable')).toBe(false);
+		expect(isNoStore('no-store-custom')).toBe(false);
+		expect(isNoStore('')).toBe(false);
+		expect(isNoStore(null)).toBe(false);
 	});
 
 	it('keeps the reading and library JSON for offline use', () => {
@@ -84,7 +97,7 @@ describe('route', () => {
 			'/api/archives/7/thumbnail', '/api/archives/7/pages/3/thumbnail',
 			'/mcp', '/mcp/call', '/a/7/read', '/login', '/_app/immutable/app.js'
 		];
-		const queries = ['', '?v=abc', '?v=abc&w=1080', '?w=1080', '?q=test'];
+		const queries = ['', '?v=abc', '?v=abc&w=1080', '?v=abc&upscale=1', '?v=abc&w=1440&upscale=1', '?w=1080', '?upscale=1', '?q=test'];
 		forAll(
 			'sw-route',
 			(rng) => ({

@@ -4,7 +4,7 @@ import { self } from '$app/service-worker';
 import { immutable, assets } from '$app/manifest';
 import { version } from '$app/env';
 import { BoundedCache } from './bounded.ts';
-import { DETAIL, OFFLINE_CACHES, OFFLINE_HEADER, route } from './routes.ts';
+import { DETAIL, isNoStore, OFFLINE_CACHES, OFFLINE_HEADER, route } from './routes.ts';
 
 const SHELL = `shell-${version}`;
 const SHELL_FILES = ['/index.html', ...[...immutable, ...assets].map(({ path }) => `/${path}`)];
@@ -247,7 +247,7 @@ async function reportProgress(event: FetchEvent): Promise<Response> {
 async function sendProgress(event: FetchEvent, detail: string, manual: boolean, started: number): Promise<Response> {
 	const response = await fetch(event.request);
 	await forgetOnDenied(response, started);
-	if (started === generation && storable(response)) {
+	if (started === generation && okBasic(response)) {
 		const write: Pending = { url: detail, kind: 'write' };
 		pending.add(write);
 		const current = () => generation === started && cleanedGeneration >= generation && !write.stale;
@@ -289,7 +289,9 @@ async function shellFirst(request: Request): Promise<Response> {
 	return (await caches.match(request, { cacheName: SHELL })) ?? fetch(request);
 }
 
-const storable = (response: Response) => response.status === 200 && response.type === 'basic';
+const okBasic = (response: Response) => response.status === 200 && response.type === 'basic';
+const storable = (response: Response) =>
+	okBasic(response) && !isNoStore(response.headers.get('cache-control'));
 
 function store(event: FetchEvent, cache: BoundedCache, started: number, response: Response) {
 	if (started !== generation || !storable(response)) return;
