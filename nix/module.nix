@@ -116,7 +116,17 @@ let
             type = types.package;
             default = pkgs.realesrgan-ncnn-vulkan;
             defaultText = lib.literalExpression "pkgs.realesrgan-ncnn-vulkan";
-            description = "提供 realesrgan-ncnn-vulkan 可执行文件的软件包。";
+            description = "提供超分可执行文件的软件包（默认 pkgs.realesrgan-ncnn-vulkan，也可换成 pkgs.upscayl-ncnn）。";
+          };
+          binName = mkOption {
+            type = types.str;
+            default = "realesrgan-ncnn-vulkan";
+            description = "upscale.package 的 bin/ 下的可执行文件名（例如 realesrgan-ncnn-vulkan 或 upscayl-bin）。";
+          };
+          modelsDir = mkOption {
+            type = types.nullOr (types.either types.str types.path);
+            default = null;
+            description = "可选的自定义模型目录，传给 --upscale-models-dir。";
           };
           gpu = mkOption {
             type = types.ints.unsigned;
@@ -156,6 +166,7 @@ let
             name = nullOr types.str "书库名，显示在书库页左上角和客户端的服务器列表里。";
             detectWebtoons = nullOr types.bool "按页面宽高比自动判断条漫。";
             allowedHosts = nullOr (types.listOf types.str) "除 IP、localhost 和不带点的主机名以外允许的 Host，例如 Tailscale 的完整域名。";
+            upscaleCacheMaxMb = nullOr (types.ints.between 0 1048576) "本地 2x 超分缓存的最大磁盘占用（MiB，0 表示不限制，默认 2048）。";
           };
         };
       };
@@ -178,6 +189,7 @@ let
           inherit (server) name;
           detect_webtoons = server.detectWebtoons;
           allowed_hosts = server.allowedHosts;
+          upscale_cache_max_mb = server.upscaleCacheMaxMb;
         };
       };
     in
@@ -198,18 +210,23 @@ let
       managedState = lib.hasPrefix "/var/lib/" instance.dataDir;
       privilegedPort = instance.port < 1024;
       inherit (instance) upscale;
-      upscaleArgs = lib.optionals upscale.enable [
-        "--upscale-bin"
-        "${upscale.package}/bin/realesrgan-ncnn-vulkan"
-        "--upscale-gpu"
-        (toString upscale.gpu)
-        "--upscale-tile"
-        (toString upscale.tile)
-        "--upscale-max-edge"
-        (toString upscale.maxEdge)
-        "--upscale-model"
-        upscale.model
-      ];
+      upscaleArgs =
+        lib.optionals upscale.enable [
+          "--upscale-bin"
+          "${upscale.package}/bin/${upscale.binName}"
+          "--upscale-gpu"
+          (toString upscale.gpu)
+          "--upscale-tile"
+          (toString upscale.tile)
+          "--upscale-max-edge"
+          (toString upscale.maxEdge)
+          "--upscale-model"
+          upscale.model
+        ]
+        ++ lib.optionals (upscale.enable && upscale.modelsDir != null) [
+          "--upscale-models-dir"
+          (toString upscale.modelsDir)
+        ];
     in
     {
       description = "Shuku manga library (${name})";
@@ -336,6 +353,16 @@ in
         invalidModels = lib.mapAttrsToList (n: i: "${n}=${i.upscale.model}") (
           lib.filterAttrs (_: i: !(validModel i.upscale.model)) upscaledInstances
         );
+        validBinName =
+          binName:
+          binName != ""
+          && binName != "."
+          && binName != ".."
+          && !(lib.hasInfix "/" binName)
+          && !(lib.hasInfix ".." binName);
+        invalidBinNames = lib.mapAttrsToList (n: i: "${n}=${i.upscale.binName}") (
+          lib.filterAttrs (_: i: !(validBinName i.upscale.binName)) upscaledInstances
+        );
         invalidDevices = lib.mapAttrsToList (n: i: "${n}=${i.upscale.device}") (
           lib.filterAttrs (_: i: !(lib.hasPrefix "/dev/" i.upscale.device)) upscaledInstances
         );
@@ -352,6 +379,10 @@ in
         {
           assertion = invalidModels == [ ];
           message = "services.shuku.instances.<name>.upscale.model 无效：${lib.concatStringsSep ", " invalidModels}";
+        }
+        {
+          assertion = invalidBinNames == [ ];
+          message = "services.shuku.instances.<name>.upscale.binName 无效：${lib.concatStringsSep ", " invalidBinNames}";
         }
         {
           assertion = invalidDevices == [ ];

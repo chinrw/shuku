@@ -13,13 +13,30 @@ fn check_pixels(width: u32, height: u32, max_pixels: u64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct DecodedImage {
+    pub(crate) image: DynamicImage,
+    pub(crate) icc_profile: Option<Vec<u8>>,
+}
+
 pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<DynamicImage> {
+    Ok(decode_with_icc(bytes, max_pixels)?.image)
+}
+
+pub(crate) fn decode_with_icc(bytes: &[u8], max_pixels: u64) -> Result<DecodedImage> {
     if is_jxl(bytes) {
         let mut decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))?;
         let (width, height) = decoder.dimensions();
         check_pixels(width, height, max_pixels)?;
         decoder.set_limits(Limits::default())?;
-        return Ok(DynamicImage::from_decoder(decoder)?);
+        let icc_profile = decoder
+            .icc_profile()
+            .ok()
+            .flatten()
+            .filter(|p| !p.is_empty());
+        return Ok(DecodedImage {
+            image: DynamicImage::from_decoder(decoder)?,
+            icc_profile,
+        });
     }
     if image::guess_format(bytes)? != ImageFormat::Avif {
         // 浏览器显示原图时按 EXIF 方向转正，缩出来的 JPEG 不带 EXIF，要在这里转好。
@@ -29,9 +46,14 @@ pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<DynamicImage> {
         let (width, height) = decoder.dimensions();
         check_pixels(width, height, max_pixels)?;
         let orientation = decoder.orientation()?;
+        let icc_profile = decoder
+            .icc_profile()
+            .ok()
+            .flatten()
+            .filter(|p| !p.is_empty());
         let mut image = DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
-        return Ok(image);
+        return Ok(DecodedImage { image, icc_profile });
     }
     // image 的内置 AVIF 解码器需要系统 dav1d；这里使用 Rust 解码器。
     macro_rules! convert {
@@ -47,12 +69,16 @@ pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<DynamicImage> {
             DynamicImage::$variant(buffer)
         }};
     }
-    Ok(match avif_decode::Decoder::from_avif(bytes)?.to_image()? {
+    let image = match avif_decode::Decoder::from_avif(bytes)?.to_image()? {
         avif_decode::Image::Rgb8(pixels) => convert!(pixels, ImageRgb8),
         avif_decode::Image::Rgb16(pixels) => convert!(pixels, ImageRgb16),
         avif_decode::Image::Rgba8(pixels) => convert!(pixels, ImageRgba8),
         avif_decode::Image::Rgba16(pixels) => convert!(pixels, ImageRgba16),
         avif_decode::Image::Gray8(pixels) => convert!(pixels, ImageLuma8),
         avif_decode::Image::Gray16(pixels) => convert!(pixels, ImageLuma16),
+    };
+    Ok(DecodedImage {
+        image,
+        icc_profile: None,
     })
 }

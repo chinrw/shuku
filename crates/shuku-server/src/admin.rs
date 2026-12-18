@@ -143,10 +143,12 @@ pub(crate) struct FileIssue {
     pub(crate) error: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct CacheUsage {
     bytes: u64,
     files: u64,
+    upscale_bytes: u64,
+    upscale_files: u64,
 }
 
 pub(crate) struct StatsCache {
@@ -289,12 +291,17 @@ impl App {
         {
             return Ok(usage);
         }
-        let mut usage = CacheUsage { bytes: 0, files: 0 };
-        for dir in self.cache_dirs() {
-            for (_, size) in cached_images(&dir)? {
-                usage.bytes += size;
-                usage.files += 1;
-            }
+        let mut usage = CacheUsage::default();
+        let [images_dir, upscale_dir] = self.cache_dirs();
+        for (_, size) in cached_images(&images_dir)? {
+            usage.bytes += size;
+            usage.files += 1;
+        }
+        for (_, size) in cached_images(&upscale_dir)? {
+            usage.upscale_bytes += size;
+            usage.upscale_files += 1;
+            usage.bytes += size;
+            usage.files += 1;
         }
         *cached = Some((Instant::now(), usage));
         Ok(usage)
@@ -425,7 +432,14 @@ async fn status(State(app): State<App>) -> Result<Json<Value>> {
                 "read_last_week": snap.read_since(now_ms() - RECENT_READ_WINDOW_MS),
                 "categories": stats.categories, "tankoubons": stats.tankoubons, "tags": tags, "namespaces": namespaces,
             },
-            "storage": { "database_bytes": db_bytes, "wal_bytes": wal_bytes, "cache_bytes": cache.bytes, "cache_files": cache.files },
+            "storage": {
+                "database_bytes": db_bytes,
+                "wal_bytes": wal_bytes,
+                "cache_bytes": cache.bytes,
+                "cache_files": cache.files,
+                "upscale_cache_bytes": cache.upscale_bytes,
+                "upscale_cache_files": cache.upscale_files,
+            },
             "snapshot": snap.timing(), "scan": scan, "hash": hash,
         })))
     })
@@ -567,8 +581,13 @@ async fn write_server_settings(
     State(app): State<App>,
     ValidJson(patch): ValidJson<crate::settings::ServerPatch>,
 ) -> Result<Json<crate::settings::ServerSettings>> {
-    app.blocking(move |app| Ok(Json(app.update_settings(patch, |all| &mut all.server)?)))
-        .await
+    let updated = app
+        .blocking(move |app| app.update_settings(patch, |all| &mut all.server))
+        .await?;
+    if updated.upscale_cache_max_mb > 0 {
+        crate::upscale::schedule_upscale_eviction(&app);
+    }
+    Ok(Json(updated))
 }
 
 async fn start_hash(State(app): State<App>) -> Result<(StatusCode, Json<Value>)> {
@@ -590,7 +609,7 @@ async fn refresh(State(app): State<App>) -> Result<Json<Value>> {
 
 async fn clear_cache(State(app): State<App>) -> Result<Json<Value>> {
     app.blocking(|app| {
-        let mut removed = CacheUsage { bytes: 0, files: 0 };
+        let mut removed = CacheUsage::default();
         for dir in app.cache_dirs() {
             for (path, size) in cached_images(&dir)? {
                 match fs::remove_file(path) {
