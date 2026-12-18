@@ -7,6 +7,8 @@
 		type ScanSettings,
 		type ServerSettings
 	} from '#lib/admin.ts';
+	import type { UpscaleMode } from '#lib/api.ts';
+	import { clearRememberedUpscale } from '#lib/load.ts';
 	import { adminStatus } from '#lib/adminStatus.svelte.ts';
 	import { page } from '$app/state';
 	import CardHead from './CardHead.svelte';
@@ -37,9 +39,26 @@
 		sections.find(([key]) => `#${key}` === page.url.hash)?.[0] ?? 'scan'
 	);
 	let server = $derived(adminStatus.current?.server);
+	let upscaleStatus = $derived(adminStatus.current?.upscale);
 
 	let scan = $state<ScanSettings | null>(null);
 	let general = $state<ServerSettings | null>(null);
+	let activeUpscaleMode = $derived<UpscaleMode>(
+		upscaleStatus?.mode ?? general?.upscale_mode ?? 'gpu'
+	);
+
+	const upscaleModes: readonly [UpscaleMode, string][] = [
+		['gpu', '仅 GPU'],
+		['cpu', '仅 CPU'],
+		['hybrid', 'GPU + CPU 混合']
+	];
+
+	function upscaleModeDisabled(mode: UpscaleMode): boolean {
+		if (saving || !upscaleStatus?.enabled) return true;
+		if (mode === 'gpu') return !upscaleStatus.gpu_available;
+		if (mode === 'cpu') return !upscaleStatus.cpu_available;
+		return !(upscaleStatus.gpu_available && upscaleStatus.cpu_available);
+	}
 	// 逗号分隔的输入框，保存时再拆成列表。
 	let skipText = $state('');
 	let hostsText = $state('');
@@ -96,6 +115,10 @@
 			hostsText = general.allowed_hosts.join(', ');
 			nameText = general.name;
 			upscaleCacheMaxMb = general.upscale_cache_max_mb;
+			if (patch.upscale_mode !== undefined) {
+				clearRememberedUpscale();
+				await adminStatus.refresh();
+			}
 		});
 
 	// 定时扫描是文件监视的后备，默认不开，间隔都比较长。
@@ -276,6 +299,31 @@
 						(detect_webtoons) => changeGeneral({ detect_webtoons }),
 						saving
 					)}
+				</Setting>
+				<Setting
+					label="超分算力模式"
+					help={upscaleStatus?.enabled
+						? `选择按需 2x 超分使用的计算后端：混合模式会由 GPU 与 CPU 并行从任务池领页，立即生效无需重启。${
+								upscaleStatus.gpu_available && upscaleStatus.cpu_available
+									? `当前 GPU 与 CPU（${upscaleStatus.cpu_threads} 线程）均可用。`
+									: upscaleStatus.gpu_available
+										? '当前仅配置了 GPU 超分程序。'
+										: `当前仅配置了 CPU 超分程序（${upscaleStatus.cpu_threads} 线程）。`
+							}`
+						: '当前实例未启用本地超分（需配置 --upscale-bin 或 --upscale-cpu-bin）。'}
+				>
+					<div class="adm-tabs" role="group" aria-label="超分算力模式">
+						{#each upscaleModes as [value, text] (value)}
+							<button
+								class="adm-tab"
+								aria-pressed={upscaleStatus?.enabled && activeUpscaleMode === value}
+								disabled={upscaleModeDisabled(value)}
+								onclick={() => changeGeneral({ upscale_mode: value })}
+							>
+								{text}
+							</button>
+						{/each}
+					</div>
 				</Setting>
 				<Setting
 					label="超分缓存上限"

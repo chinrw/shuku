@@ -88,3 +88,34 @@ export function upscaleScrollWindow(
 	}
 	return next;
 }
+
+/**
+ * 超分开启时的滚动实际挂载集合：
+ * - 当前页总是立即挂载，确保优先拿到 GPU/CPU 算力；
+ * - 无需超分的高清页或已经完成预超分缓存的页直接挂载；
+ * - 未预热完成的后续超分页由滚动预取队列按并发度顺序预热，完成后再无感挂入 DOM，
+ *   避免 `current - 1` 抢占算力锁或同时发出 6+ 请求打满 HTTP/1.1 连接上限。
+ */
+export function upscaleScrollMountWindow(
+	observed: ReadonlySet<number>,
+	current: number,
+	last: number,
+	prefetchAhead: number,
+	isUpscaled: (index: number) => boolean,
+	urlFor: (index: number) => string,
+	settledUrls: ReadonlySet<string>
+) {
+	const window = upscaleScrollWindow(observed, current, last, prefetchAhead);
+	const next = new Set<number>();
+	if (last < 0) return next;
+	const currentReady =
+		current < 0 || current > last || !isUpscaled(current) || settledUrls.has(urlFor(current));
+	for (const i of window) {
+		if (i === current || !isUpscaled(i) || settledUrls.has(urlFor(i))) {
+			next.add(i);
+		} else if (i < current && currentReady) {
+			next.add(i);
+		}
+	}
+	return next;
+}

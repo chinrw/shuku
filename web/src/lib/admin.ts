@@ -5,7 +5,8 @@ import {
 	send,
 	type SourceMigrationPreview,
 	type SourceReviewFilter,
-	type SourceReviewPage
+	type SourceReviewPage,
+	type UpscaleMode
 } from './api';
 
 export interface ScanReport {
@@ -74,6 +75,17 @@ export interface Status {
 		upscale_cache_bytes: number;
 		upscale_cache_files: number;
 	};
+	upscale?: {
+		enabled: boolean;
+		mode: UpscaleMode;
+		configured_mode: UpscaleMode;
+		concurrency: number;
+		gpu_available: boolean;
+		cpu_available: boolean;
+		cpu_threads: number;
+		model: string;
+		max_edge: number;
+	};
 	snapshot: { built_at: number; archives: number; read_ms: number; build_ms: number };
 	scan: ScanTask;
 	hash: HashTask;
@@ -133,7 +145,7 @@ export interface ScanSettings {
 	series_from_top_dir: boolean;
 }
 
-/** 书库名、条漫判断、超分缓存上限和允许的主机名。 */
+/** 书库名、条漫判断、超分缓存上限、超分算力模式和允许的主机名。 */
 export interface ServerSettings {
 	/** 空字符串表示用默认的“书库”。 */
 	name: string;
@@ -141,6 +153,8 @@ export interface ServerSettings {
 	allowed_hosts: string[];
 	/** 本地 2x 超分缓存上限（MiB），0 表示不限制。 */
 	upscale_cache_max_mb: number;
+	/** 本地 2x 超分算力模式：gpu / cpu / hybrid。 */
+	upscale_mode?: UpscaleMode;
 }
 
 export const status = () => call<Status>('/api/admin/status');

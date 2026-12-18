@@ -393,10 +393,16 @@ export async function search(
 	return result;
 }
 
+export type UpscaleMode = 'gpu' | 'cpu' | 'hybrid';
+
 export interface UpscaleInfo {
 	enabled: boolean;
 	scale: number;
 	max_edge: number;
+	mode?: UpscaleMode;
+	concurrency?: number;
+	gpu_available?: boolean;
+	cpu_available?: boolean;
 }
 
 /** 不需要令牌的服务器信息。 */
