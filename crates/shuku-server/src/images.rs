@@ -6,6 +6,7 @@ use axum::{
     response::Response,
 };
 use fast_image_resize::{PixelType, Resizer, images::Image};
+use image::ImageEncoder;
 use serde::Deserialize;
 use shuku_store::{Archive, Page};
 use std::{
@@ -456,7 +457,15 @@ async fn try_serve_cached_upscale(
     let etag = format!("\"{key}\"");
     let matched = etag_matches(headers, &etag)?;
     if matched {
-        let exists = tokio::task::spawn_blocking(move || path.is_file()).await?;
+        let exists = tokio::task::spawn_blocking(move || {
+            if path.is_file() {
+                crate::upscale::touch_lru_if_stale(&path);
+                true
+            } else {
+                false
+            }
+        })
+        .await?;
         if exists {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -476,7 +485,10 @@ async fn try_serve_cached_upscale(
         return Ok(None);
     }
     let bytes = tokio::task::spawn_blocking(move || match fs::read(&path) {
-        Ok(b) => Ok(Some(b)),
+        Ok(b) => {
+            crate::upscale::touch_lru_if_stale(&path);
+            Ok(Some(b))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::from(e)),
     })
@@ -526,12 +538,16 @@ fn serve_upscaled_resized(
     let flight_key = format!("upscale:{key}");
     loop {
         match fs::read(&cache_path) {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                crate::upscale::touch_lru_if_stale(&cache_path);
+                return Ok(bytes);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         let flight = app.0.image_cache.enter_flight(&flight_key);
         if let Ok(bytes) = fs::read(&cache_path) {
+            crate::upscale::touch_lru_if_stale(&cache_path);
             return Ok(bytes);
         }
         if flight.is_none() {
@@ -540,6 +556,7 @@ fn serve_upscaled_resized(
         let bytes = resize_jpeg(upscaled_base, width, crate::upscale::UPSCALE_JPEG_QUALITY)?;
         crate::upscale::persist_atomic(&dir, &cache_path, &bytes)?;
         *lock(&app.0.cache_usage) = None;
+        crate::upscale::schedule_upscale_eviction(app);
         return Ok(bytes);
     }
 }
@@ -903,23 +920,40 @@ fn resize(bytes: &[u8], width: u32) -> Result<Vec<u8>> {
 }
 
 fn resize_jpeg(bytes: &[u8], width: u32, quality: u8) -> Result<Vec<u8>> {
-    let source = crate::decode::decode(bytes, MAX_PIXELS)?.into_rgb8();
-    let (sw, sh) = (source.width(), source.height());
+    let decoded = crate::decode::decode_with_icc(bytes, MAX_PIXELS)?;
+    let (sw, sh) = (decoded.image.width(), decoded.image.height());
     let mut w = width.min(sw).max(1);
     let mut h = (u64::from(sh) * u64::from(w) / u64::from(sw)).max(1) as u32;
     if h > u32::from(u16::MAX) {
         h = u32::from(u16::MAX);
         w = (u64::from(sw) * u64::from(h) / u64::from(sh)).max(1) as u32;
     }
-    let mut target = Image::new(w, h, PixelType::U8x3);
-    Resizer::new().resize(&source, &mut target, None)?;
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode(
-        target.buffer(),
-        w,
-        h,
-        image::ExtendedColorType::Rgb8,
-    )?;
+    if matches!(
+        decoded.image,
+        image::DynamicImage::ImageLuma8(_) | image::DynamicImage::ImageLuma16(_)
+    ) {
+        let source = decoded.image.into_luma8();
+        let mut target = Image::new(w, h, PixelType::U8);
+        Resizer::new().resize(&source, &mut target, None)?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode(
+            target.buffer(),
+            w,
+            h,
+            image::ExtendedColorType::L8,
+        )?;
+    } else {
+        let source = decoded.image.into_rgb8();
+        let mut target = Image::new(w, h, PixelType::U8x3);
+        Resizer::new().resize(&source, &mut target, None)?;
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        if let Some(icc) = decoded.icc_profile
+            && let Err(error) = encoder.set_icc_profile(icc)
+        {
+            tracing::debug!(%error, "缩放 JPEG 忽略不支持的 ICC 色彩配置");
+        }
+        encoder.encode(target.buffer(), w, h, image::ExtendedColorType::Rgb8)?;
+    }
     Ok(out)
 }
 

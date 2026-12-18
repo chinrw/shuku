@@ -9,6 +9,8 @@ use std::{
 };
 
 pub(crate) const MAX_SCAN_INTERVAL_HOURS: u32 = 24 * 30;
+pub(crate) const DEFAULT_UPSCALE_CACHE_MAX_MB: u64 = 2048;
+pub(crate) const MAX_UPSCALE_CACHE_MAX_MB: u64 = 1_048_576;
 const BUSY_RECHECK: Duration = Duration::from_secs(60);
 const MAX_LIST_ITEMS: usize = 100;
 const MAX_ITEM_LEN: usize = 255;
@@ -115,6 +117,7 @@ pub(crate) struct ServerSettings {
     pub(crate) name: String,
     pub(crate) detect_webtoons: bool,
     pub(crate) allowed_hosts: Vec<String>,
+    pub(crate) upscale_cache_max_mb: u64,
 }
 
 impl Default for ServerSettings {
@@ -123,6 +126,7 @@ impl Default for ServerSettings {
             name: String::new(),
             detect_webtoons: true,
             allowed_hosts: Vec::new(),
+            upscale_cache_max_mb: DEFAULT_UPSCALE_CACHE_MAX_MB,
         }
     }
 }
@@ -133,6 +137,7 @@ pub(crate) struct ServerPatch {
     name: Option<String>,
     detect_webtoons: Option<bool>,
     allowed_hosts: Option<Vec<String>>,
+    upscale_cache_max_mb: Option<u64>,
 }
 
 impl Group for ServerSettings {
@@ -160,7 +165,20 @@ impl Group for ServerSettings {
                 })
             })?;
         }
+        if let Some(max_mb) = patch.upscale_cache_max_mb {
+            if max_mb > MAX_UPSCALE_CACHE_MAX_MB {
+                return Err(Error::bad_request(format!(
+                    "upscale_cache_max_mb 必须在 0 到 {MAX_UPSCALE_CACHE_MAX_MB} 之间"
+                )));
+            }
+            u.upscale_cache_max_mb = max_mb;
+        }
         Ok(u)
+    }
+
+    fn normalize(mut self) -> Self {
+        self.upscale_cache_max_mb = self.upscale_cache_max_mb.min(MAX_UPSCALE_CACHE_MAX_MB);
+        self
     }
 }
 
@@ -331,8 +349,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        Group, MAX_SCAN_INTERVAL_HOURS, ScanPatch, ScanSettings, ServerSettings, next_scan_delay,
-        wildcard_match,
+        DEFAULT_UPSCALE_CACHE_MAX_MB, Group, MAX_SCAN_INTERVAL_HOURS, MAX_UPSCALE_CACHE_MAX_MB,
+        ScanPatch, ScanSettings, ServerSettings, next_scan_delay, wildcard_match,
     };
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -359,11 +377,21 @@ mod tests {
         assert!(!s.scan_hidden && s.scan_interval_hours == MAX_SCAN_INTERVAL_HOURS);
         assert_eq!(ScanSettings::load(Ok(None)), ScanSettings::default());
         assert!(ServerSettings::load(Ok(None)).detect_webtoons);
-        assert!(
-            serde_json::from_str::<ServerSettings>(r#"{"allowed_hosts": ["a.b"]}"#)
-                .unwrap()
-                .detect_webtoons
+        assert_eq!(
+            ServerSettings::load(Ok(None)).upscale_cache_max_mb,
+            DEFAULT_UPSCALE_CACHE_MAX_MB
         );
+        let parsed_srv: ServerSettings =
+            serde_json::from_str(r#"{"allowed_hosts": ["a.b"]}"#).unwrap();
+        assert!(parsed_srv.detect_webtoons);
+        assert_eq!(
+            parsed_srv.upscale_cache_max_mb,
+            DEFAULT_UPSCALE_CACHE_MAX_MB
+        );
+        let clamped_srv = ServerSettings::load(Ok(Some(
+            serde_json::from_str(r#"{"upscale_cache_max_mb": 99999999}"#).unwrap(),
+        )));
+        assert_eq!(clamped_srv.upscale_cache_max_mb, MAX_UPSCALE_CACHE_MAX_MB);
     }
 
     #[test]
@@ -427,9 +455,22 @@ mod tests {
         for bad in [
             r#"{"allowed_hosts": ["evil.example:3002"]}"#,
             r#"{"allowed_hosts": ["[a].b"]}"#,
+            r#"{"upscale_cache_max_mb": 1048577}"#,
         ] {
             assert!(srv.apply(serde_json::from_str(bad).unwrap()).is_err());
         }
+        assert_eq!(
+            srv.apply(serde_json::from_str(r#"{"upscale_cache_max_mb": 0}"#).unwrap())
+                .unwrap()
+                .upscale_cache_max_mb,
+            0
+        );
+        assert_eq!(
+            srv.apply(serde_json::from_str(r#"{"upscale_cache_max_mb": 1048576}"#).unwrap())
+                .unwrap()
+                .upscale_cache_max_mb,
+            MAX_UPSCALE_CACHE_MAX_MB
+        );
     }
 
     #[test]

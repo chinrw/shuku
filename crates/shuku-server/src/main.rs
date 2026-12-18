@@ -90,6 +90,13 @@ struct Cli {
         help = "传给超分程序的模型名"
     )]
     upscale_model: String,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_MODELS_DIR",
+        global = true,
+        help = "自定义超分模型目录（传给超分程序的 -m）"
+    )]
+    upscale_models_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -159,6 +166,7 @@ async fn main() -> Result<()> {
         tile: cli.upscale_tile,
         max_edge: cli.upscale_max_edge,
         model: cli.upscale_model,
+        models_dir: cli.upscale_models_dir,
         timeout: DEFAULT_UPSCALE_TIMEOUT,
     });
     let config = Config {

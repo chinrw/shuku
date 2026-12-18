@@ -220,6 +220,7 @@ struct Inner {
     stats_cache: Mutex<Option<admin::StatsCache>>,
     image_cache: images::ImageCache,
     upscaler: Option<upscale::Upscaler>,
+    upscale_evicting: AtomicBool,
     settings: Mutex<settings::Settings>,
     settings_changed: Arc<Notify>,
     #[cfg(test)]
@@ -278,6 +279,7 @@ impl App {
                 stats_cache: Mutex::new(None),
                 image_cache: images::ImageCache::default(),
                 upscaler,
+                upscale_evicting: AtomicBool::new(false),
                 settings: Mutex::new(settings),
                 settings_changed: Arc::new(Notify::new()),
                 #[cfg(test)]
