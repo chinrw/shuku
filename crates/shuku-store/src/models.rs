@@ -235,7 +235,7 @@ impl LibraryArchive {
     fn has_source(&self) -> bool {
         self.source_url
             .as_deref()
-            .is_some_and(|url| !url.trim().is_empty())
+            .is_some_and(|url| !url.trim().is_empty() && !crate::source::is_placeholder_source(url))
     }
 }
 

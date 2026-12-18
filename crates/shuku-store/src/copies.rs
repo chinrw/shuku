@@ -221,17 +221,18 @@ impl Writer<'_> {
                 self.enqueue_metadata(keep, &provider, manual)?;
             }
         }
+        crate::source::transfer_sources_on_copy_merge(self.connection, keep, other)?;
         exec(
             self.connection,
             "UPDATE archive AS a SET copy_stamp=?3, summary=coalesce(nullif(a.summary,''), b.summary),
-                 source_url=coalesce(a.source_url, b.source_url), lrr_id=coalesce(a.lrr_id, b.lrr_id),
+                 lrr_id=coalesce(a.lrr_id, b.lrr_id),
                  series_id=coalesce(a.series_id, b.series_id),
                  volume=CASE WHEN a.series_id IS NULL THEN b.volume ELSE a.volume END
              FROM archive AS b WHERE a.id=?1 AND b.id=?2",
             params![keep, other, target_stamp],
         )?;
         self.delete_archive(other)?;
-        crate::source::sync_archive_sources(self.connection, keep)?;
+        crate::source::sync_after_tag_change(self.connection, keep, None)?;
         self.record_copy(
             keep,
             &source.metadata.path,

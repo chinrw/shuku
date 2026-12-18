@@ -7,6 +7,7 @@ mod page_fingerprint;
 mod pool;
 mod reader;
 pub mod source;
+pub mod source_review;
 mod store;
 
 pub use models::{
@@ -19,9 +20,17 @@ pub use models::{
 pub use pool::{PooledReader, ReaderPool};
 pub use reader::{NearVersionBucket, Reader};
 pub use source::{
-    LookupArchive, NormalizedUrl, PathMatchKind, SourceEvidence, SourceKind, SourceLookupResult,
-    SourceOrigin, detect_source_conflicts, extract_archive_sources, normalize_source_url,
-    parse_positive_gid, sanitize_source_url,
+    ArchiveSourceRecord, CompactSourceRecord, LookupArchive, NormalizedUrl, PLACEHOLDER_NO_EH,
+    ParsedSourceInput, PathMatchKind, SourceEvidence, SourceEvidenceItem, SourceEvidenceKind,
+    SourceKind, SourceLookupResult, SourceOrigin, SourceRole, SourceSite, SourceStatus,
+    detect_source_conflicts, detect_source_record_conflicts, extract_archive_sources,
+    is_placeholder_source, normalize_source_url, parse_positive_gid, parse_source_input,
+    placeholder_source, sanitize_source_url, validate_sanitized_text,
+};
+pub use source_review::{
+    ArchiveSourceSnapshot, ArchiveSourceState, SourceMigrationPreview, SourceMigrationSample,
+    SourceReviewAction, SourceReviewCounts, SourceReviewDiff, SourceReviewFilter, SourceReviewPage,
+    SourceReviewResult,
 };
 pub use store::{Store, Writer};
 
@@ -71,7 +80,11 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (
         include_str!("migrations/019_source_lookup.sql"),
-        Some(source::rebuild_source_index),
+        Some(source::rebuild_source_index_legacy),
+    ),
+    (
+        include_str!("migrations/020_archive_sources.sql"),
+        Some(source::backfill_archive_sources),
     ),
 ];
 
@@ -112,6 +125,10 @@ pub enum Error {
     CategoryKindChange(i64),
     #[error("标签 {0} 不存在")]
     TagNotFound(String),
+    #[error("{0}")]
+    InvalidSourceReview(String),
+    #[error("{0}")]
+    SourceConflict(String),
     #[error("分页快照已变化，请不带 cursor 从头重新分页")]
     StaleCursor,
     #[error("SQLite 已经回滚了整个事务")]
