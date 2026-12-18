@@ -110,23 +110,49 @@ let
           enable = mkOption {
             type = types.bool;
             default = false;
-            description = "启用按需本地 GPU 2x 漫画超分（结果缓存在数据目录，不修改原文件）。";
+            description = "启用按需本地 2x 漫画超分（支持 GPU、CPU 或 GPU + CPU 混合池；结果缓存在数据目录，不修改原文件）。";
+          };
+          gpuEnable = mkOption {
+            type = types.bool;
+            default = true;
+            description = "启用 Vulkan GPU 超分后端。无 GPU 的机器可设为 false 仅使用 CPU 后端。";
           };
           package = mkOption {
             type = types.package;
             default = pkgs.realesrgan-ncnn-vulkan;
             defaultText = lib.literalExpression "pkgs.realesrgan-ncnn-vulkan";
-            description = "提供超分可执行文件的软件包（默认 pkgs.realesrgan-ncnn-vulkan，也可换成 pkgs.upscayl-ncnn）。";
+            description = "提供 GPU 超分可执行文件与默认 NCNN 模型的软件包（默认 pkgs.realesrgan-ncnn-vulkan，也可换成 pkgs.upscayl-ncnn）。";
           };
           binName = mkOption {
             type = types.str;
             default = "realesrgan-ncnn-vulkan";
             description = "upscale.package 的 bin/ 下的可执行文件名（例如 realesrgan-ncnn-vulkan 或 upscayl-bin）。";
           };
+          cpuEnable = mkOption {
+            type = types.bool;
+            default = true;
+            description = "启用原生 NCNN CPU 超分伴生程序（与 GPU 同时启用时可在后台控制台实时切换 gpu / cpu / hybrid 模式）。";
+          };
+          cpuPackage = mkOption {
+            type = types.package;
+            default = self.packages.${pkgs.stdenv.hostPlatform.system}.shuku-upscale-cpu;
+            defaultText = lib.literalExpression "shuku.packages.\${system}.shuku-upscale-cpu";
+            description = "提供 CPU 超分可执行文件（shuku-upscale-cpu）的软件包。";
+          };
+          cpuThreads = mkOption {
+            type = types.ints.between 1 64;
+            default = 4;
+            description = "传给 --upscale-cpu-threads 的 CPU 推理线程数（1–64，默认 4）。";
+          };
+          cpuTile = mkOption {
+            type = types.ints.between 64 512;
+            default = 96;
+            description = "传给 --upscale-cpu-tile 的 CPU 分块边长（64–512，默认 96 以驻留 L3 缓存并避免与核显争抢内存带宽）。";
+          };
           modelsDir = mkOption {
             type = types.nullOr (types.either types.str types.path);
             default = null;
-            description = "可选的自定义模型目录，传给 --upscale-models-dir。";
+            description = "可选的自定义模型目录，传给 --upscale-models-dir。留空且启用 CPU 后端时自动复用 upscale.package/share/models。";
           };
           gpu = mkOption {
             type = types.ints.unsigned;
@@ -136,7 +162,7 @@ let
           tile = mkOption {
             type = types.ints.between 64 512;
             default = 512;
-            description = "传给 --upscale-tile 的分块边长（64–512，上限 512 以防小规模核显计算超时输出黑图）。";
+            description = "传给 --upscale-tile 的 GPU 分块边长（64–512，上限 512 以防小规模核显计算超时输出黑图）。";
           };
           maxEdge = mkOption {
             type = types.ints.between 256 8192;
@@ -151,7 +177,7 @@ let
           device = mkOption {
             type = types.str;
             default = "/dev/dri/renderD128";
-            description = "systemd DeviceAllow 放行的 DRM 渲染节点路径。";
+            description = "systemd DeviceAllow 放行的 DRM 渲染节点路径（仅 gpuEnable 为 true 时生效）。";
           };
         };
         settings = {
@@ -167,6 +193,11 @@ let
             detectWebtoons = nullOr types.bool "按页面宽高比自动判断条漫。";
             allowedHosts = nullOr (types.listOf types.str) "除 IP、localhost 和不带点的主机名以外允许的 Host，例如 Tailscale 的完整域名。";
             upscaleCacheMaxMb = nullOr (types.ints.between 0 1048576) "本地 2x 超分缓存的最大磁盘占用（MiB，0 表示不限制，默认 2048）。";
+            upscaleMode = nullOr (types.enum [
+              "gpu"
+              "cpu"
+              "hybrid"
+            ]) "本地 2x 超分算力模式（gpu / cpu / hybrid）；留空时保留控制台里保存的值。";
           };
         };
       };
@@ -190,6 +221,7 @@ let
           detect_webtoons = server.detectWebtoons;
           allowed_hosts = server.allowedHosts;
           upscale_cache_max_mb = server.upscaleCacheMaxMb;
+          upscale_mode = server.upscaleMode;
         };
       };
     in
@@ -210,22 +242,41 @@ let
       managedState = lib.hasPrefix "/var/lib/" instance.dataDir;
       privilegedPort = instance.port < 1024;
       inherit (instance) upscale;
+      useGpu = upscale.enable && upscale.gpuEnable;
+      useCpu = upscale.enable && upscale.cpuEnable;
+      effectiveModelsDir =
+        if upscale.modelsDir != null then
+          toString upscale.modelsDir
+        else if useCpu then
+          "${upscale.package}/share/models"
+        else
+          null;
       upscaleArgs =
-        lib.optionals upscale.enable [
+        lib.optionals useGpu [
           "--upscale-bin"
           "${upscale.package}/bin/${upscale.binName}"
           "--upscale-gpu"
           (toString upscale.gpu)
           "--upscale-tile"
           (toString upscale.tile)
+        ]
+        ++ lib.optionals useCpu [
+          "--upscale-cpu-bin"
+          (lib.getExe upscale.cpuPackage)
+          "--upscale-cpu-threads"
+          (toString upscale.cpuThreads)
+          "--upscale-cpu-tile"
+          (toString upscale.cpuTile)
+        ]
+        ++ lib.optionals upscale.enable [
           "--upscale-max-edge"
           (toString upscale.maxEdge)
           "--upscale-model"
           upscale.model
         ]
-        ++ lib.optionals (upscale.enable && upscale.modelsDir != null) [
+        ++ lib.optionals (upscale.enable && effectiveModelsDir != null) [
           "--upscale-models-dir"
-          (toString upscale.modelsDir)
+          effectiveModelsDir
         ];
     in
     {
@@ -238,7 +289,7 @@ let
         instance.dataDir
       ];
       environment =
-        lib.optionalAttrs upscale.enable {
+        lib.optionalAttrs useGpu {
           MESA_SHADER_CACHE_DIR = "${instance.dataDir}/cache/mesa";
         }
         // instance.environment;
@@ -260,7 +311,7 @@ let
         );
         User = instance.user;
         Group = instance.group;
-        SupplementaryGroups = lib.mkIf upscale.enable [ "render" ];
+        SupplementaryGroups = lib.mkIf useGpu [ "render" ];
         EnvironmentFile = lib.mkIf (instance.environmentFile != null) instance.environmentFile;
         Restart = "on-failure";
         # shuku 收到 Ctrl-C（SIGINT）时才走正常退出，停掉写队列和后台任务。
@@ -277,9 +328,9 @@ let
         ProtectSystem = "strict";
         ProtectHome = "read-only";
         PrivateTmp = true;
-        PrivateDevices = !upscale.enable;
-        DevicePolicy = lib.mkIf upscale.enable "closed";
-        DeviceAllow = lib.mkIf upscale.enable [ "${upscale.device} rw" ];
+        PrivateDevices = !useGpu;
+        DevicePolicy = lib.mkIf useGpu "closed";
+        DeviceAllow = lib.mkIf useGpu [ "${upscale.device} rw" ];
         NoNewPrivileges = true;
         CapabilityBoundingSet = lib.optional privilegedPort "CAP_NET_BIND_SERVICE";
         AmbientCapabilities = lib.optional privilegedPort "CAP_NET_BIND_SERVICE";
@@ -341,6 +392,10 @@ in
         ports = duplicates (lib.mapAttrsToList (_: i: i.port) enabled);
         dataDirs = duplicates (lib.mapAttrsToList (_: i: toString i.dataDir) enabled);
         upscaledInstances = lib.filterAttrs (_: i: i.upscale.enable) enabled;
+        gpuUpscaledInstances = lib.filterAttrs (_: i: i.upscale.gpuEnable) upscaledInstances;
+        noBackendUpscaled = lib.attrNames (
+          lib.filterAttrs (_: i: !(i.upscale.gpuEnable || i.upscale.cpuEnable)) upscaledInstances
+        );
         validModel =
           model:
           model != ""
@@ -361,10 +416,10 @@ in
           && !(lib.hasInfix "/" binName)
           && !(lib.hasInfix ".." binName);
         invalidBinNames = lib.mapAttrsToList (n: i: "${n}=${i.upscale.binName}") (
-          lib.filterAttrs (_: i: !(validBinName i.upscale.binName)) upscaledInstances
+          lib.filterAttrs (_: i: !(validBinName i.upscale.binName)) gpuUpscaledInstances
         );
         invalidDevices = lib.mapAttrsToList (n: i: "${n}=${i.upscale.device}") (
-          lib.filterAttrs (_: i: !(lib.hasPrefix "/dev/" i.upscale.device)) upscaledInstances
+          lib.filterAttrs (_: i: !(lib.hasPrefix "/dev/" i.upscale.device)) gpuUpscaledInstances
         );
       in
       [
@@ -375,6 +430,10 @@ in
         {
           assertion = dataDirs == [ ];
           message = "services.shuku.instances 的数据目录重复：${lib.concatStringsSep ", " dataDirs}";
+        }
+        {
+          assertion = noBackendUpscaled == [ ];
+          message = "services.shuku.instances.<name>.upscale.enable 开启时，gpuEnable 与 cpuEnable 不能同时为 false：${lib.concatStringsSep ", " noBackendUpscaled}";
         }
         {
           assertion = invalidModels == [ ];
