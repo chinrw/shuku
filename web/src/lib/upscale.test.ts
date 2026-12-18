@@ -3,7 +3,7 @@ import { pageUrl, type UpscaleInfo } from './api';
 import { clearRememberedUpscale, loadUpscale, rememberUpscale } from './load';
 import { forAll } from './prop.test-util';
 import { parseSettings } from './settings.svelte';
-import { readerPageUrl, shouldUpscalePage, upscaleScale } from './upscale';
+import { hasPendingUpscale, readerPageUrl, shouldUpscalePage, upscaleScale } from './upscale';
 
 const enabledCap: UpscaleInfo = { enabled: true, scale: 2, max_edge: 1600 };
 const disabledCap: UpscaleInfo = { enabled: false, scale: 2, max_edge: 1600 };
@@ -111,6 +111,33 @@ describe('pageUrl and readerPageUrl', () => {
 		expect(upscaleScale(enabledCap)).toBe(2);
 		expect(upscaleScale(undefined)).toBe(2);
 		expect(upscaleScale({ enabled: true, scale: 4, max_edge: 1600 })).toBe(4);
+	});
+});
+
+describe('hasPendingUpscale', () => {
+	const urls = [
+		'/api/archives/7/pages/1?v=1&upscale=1',
+		'/api/archives/7/pages/2?v=1&upscale=1',
+		'/api/archives/7/pages/3?v=1'
+	];
+	const isUp = (i: number) => i < 2;
+	const urlFor = (i: number) => urls[i] ?? '';
+
+	it('reports true when any visible upscaled page has not settled yet', () => {
+		const settled = new Set<string>();
+		expect(hasPendingUpscale([0], isUp, urlFor, settled)).toBe(true);
+		expect(hasPendingUpscale([0, 1], isUp, urlFor, settled)).toBe(true);
+		settled.add(urls[0]);
+		expect(hasPendingUpscale([0], isUp, urlFor, settled)).toBe(false);
+		expect(hasPendingUpscale([0, 1], isUp, urlFor, settled)).toBe(true);
+		settled.add(urls[1]);
+		expect(hasPendingUpscale([0, 1], isUp, urlFor, settled)).toBe(false);
+	});
+
+	it('ignores high-res or non-upscaled pages and empty indices', () => {
+		const settled = new Set<string>();
+		expect(hasPendingUpscale([], isUp, urlFor, settled)).toBe(false);
+		expect(hasPendingUpscale([2], isUp, urlFor, settled)).toBe(false);
 	});
 });
 

@@ -36,3 +36,20 @@ export function readerPageUrl(
 	const upscale = shouldUpscalePage(enabled, capability, width, height);
 	return pageUrl(base, { w: variantWidth, upscale });
 }
+
+/**
+ * 当前屏幕可见页中，是否存在已开启超分且对应超分地址尚未完成加载（或回退）的页面。
+ */
+export function hasPendingUpscale(
+	indices: readonly number[],
+	isUpscaled: (index: number) => boolean,
+	urlFor: (index: number) => string,
+	settledUrls: ReadonlySet<string>
+): boolean {
+	for (const index of indices) {
+		if (!isUpscaled(index)) continue;
+		const url = urlFor(index);
+		if (url && !settledUrls.has(url)) return true;
+	}
+	return false;
+}
