@@ -2,7 +2,7 @@ use crate::{App, Error, Result, ValidPath, ValidQuery, lock, to_archive_page};
 use axum::{
     body::Body,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::Response,
 };
 use fast_image_resize::{PixelType, Resizer, images::Image};
@@ -12,14 +12,18 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fs,
-    io::Write,
-    path::Path,
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
 const WIDTHS: [u32; 4] = [720, 1080, 1440, 2160];
 pub(crate) const MAX_PIXELS: u64 = 64_000_000;
+const HEADER_UPSCALED: HeaderName = HeaderName::from_static("x-shuku-upscaled");
+const CC_PUBLIC_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const CC_PRIVATE_IMMUTABLE: &str = "private, max-age=31536000, immutable";
+const CC_NO_STORE: &str = "no-store";
 
 /// 第 0 代沿用旧库已经分发的 URL 和缓存键。
 pub(crate) fn version(quick_hash: &str, revision: i64) -> Cow<'_, str> {
@@ -105,6 +109,22 @@ impl ImageCache {
 pub(crate) struct ImageParams {
     v: String,
     w: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_flag")]
+    upscale: bool,
+}
+
+fn deserialize_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref() {
+        None | Some("") => Ok(false),
+        Some(s) if s.eq_ignore_ascii_case("true") || s == "1" => Ok(true),
+        Some(s) if s.eq_ignore_ascii_case("false") || s == "0" => Ok(false),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "upscale 只能是 1、0、true 或 false：{other}"
+        ))),
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -212,6 +232,11 @@ async fn serve(
     params: ImageParams,
     headers: HeaderMap,
 ) -> Result<Response> {
+    if let Which::Page(n) = which
+        && params.upscale
+    {
+        return serve_upscaled(app, id, n, params, headers).await;
+    }
     let queued = Instant::now();
     app.blocking(move |app| {
         let started = Instant::now();
@@ -233,6 +258,307 @@ async fn serve(
         response
     })
     .await
+}
+
+struct PreparedUpscale {
+    version: String,
+    page: Page,
+    path: PathBuf,
+    verified: VerifiedZip,
+}
+
+enum UpscalePrep {
+    Skipped(Response),
+    Ready(PreparedUpscale),
+}
+
+async fn serve_upscaled(
+    app: App,
+    id: i64,
+    n: usize,
+    params: ImageParams,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let v_param = params.v.clone();
+    let w_param = params.w;
+    let headers_for_prep = headers.clone();
+    let prep = app
+        .blocking(move |app| {
+            let (archive, pages) = app
+                .reader()?
+                .archive_with_pages(id)?
+                .ok_or_else(Error::not_found)?;
+            let version = version(&archive.metadata.quick_hash, archive.image_revision);
+            if v_param != version {
+                return Err(Error::not_found());
+            }
+            let page = pages.into_iter().nth(n).ok_or_else(Error::not_found)?;
+            let (source, mtime) = app.source_file(&archive)?;
+            let path = app.0.config.content_dir.join(source);
+            let mut verified = verify_source(&app, &archive, &page, &path, mtime)?;
+            if page.width == 0 {
+                return Err(broken_page());
+            }
+            let scale_sq = u64::from(crate::upscale::SCALE) * u64::from(crate::upscale::SCALE);
+            let skip = match &app.0.upscaler {
+                None => true,
+                Some(upscaler) => {
+                    page.height == 0
+                        || page.width.max(page.height) > upscaler.max_edge()
+                        || u64::from(page.width)
+                            .saturating_mul(u64::from(page.height))
+                            .saturating_mul(scale_sq)
+                            > MAX_PIXELS
+                }
+            };
+            if skip {
+                let mut resp = respond_verified(
+                    &app,
+                    id,
+                    Which::Page(n),
+                    version.as_ref(),
+                    &page,
+                    &path,
+                    &mut verified,
+                    w_param,
+                    &headers_for_prep,
+                    None,
+                )?;
+                resp.headers_mut()
+                    .insert(HEADER_UPSCALED, HeaderValue::from_static("skipped"));
+                return Ok(UpscalePrep::Skipped(resp));
+            }
+            Ok(UpscalePrep::Ready(PreparedUpscale {
+                version: version.into_owned(),
+                page,
+                path,
+                verified,
+            }))
+        })
+        .await?;
+
+    let prep = match prep {
+        UpscalePrep::Skipped(resp) => return Ok(resp),
+        UpscalePrep::Ready(p) => p,
+    };
+
+    let upscaler = app
+        .0
+        .upscaler
+        .as_ref()
+        .ok_or_else(|| Error::File("超分器未初始化".into()))?;
+    let base_key = upscaler.base_key(id, &prep.version, n);
+
+    // Fast warm-cache hit path (after verify_source has already passed).
+    if let Some(target_w) = params.w {
+        let resized_key = format!("{base_key}-w{target_w}");
+        let resized_path = upscaler.cache_path(&resized_key);
+        if let Some(resp) = try_serve_cached_upscale(resized_path, &resized_key, &headers).await? {
+            return Ok(resp);
+        }
+    } else {
+        let base_path = upscaler.cache_path(&base_key);
+        if let Some(resp) = try_serve_cached_upscale(base_path, &base_key, &headers).await? {
+            return Ok(resp);
+        }
+    }
+
+    let verified_slot = Arc::new(Mutex::new(prep.verified));
+    let read_path = prep.path.clone();
+    let read_page = prep.page.clone();
+    let read_verified = verified_slot.clone();
+    let outcome = upscaler
+        .get_or_upscale(&app, &base_key, move || {
+            let mut v = lock(&read_verified);
+            read_source(&read_path, &read_page, &mut v)
+        })
+        .await?;
+
+    match outcome {
+        crate::upscale::UpscaleOutcome::Skipped(cached_original) => {
+            app.blocking(move |app| {
+                let mut v = lock(&verified_slot);
+                let mut resp = respond_verified(
+                    &app,
+                    id,
+                    Which::Page(n),
+                    &prep.version,
+                    &prep.page,
+                    &prep.path,
+                    &mut v,
+                    params.w,
+                    &headers,
+                    cached_original,
+                )?;
+                resp.headers_mut()
+                    .insert(HEADER_UPSCALED, HeaderValue::from_static("skipped"));
+                Ok(resp)
+            })
+            .await
+        }
+        crate::upscale::UpscaleOutcome::Fallback(cached_original) => {
+            app.blocking(move |app| {
+                let mut v = lock(&verified_slot);
+                respond_normal_fallback(
+                    &app,
+                    id,
+                    n,
+                    &prep.version,
+                    &prep.page,
+                    &prep.path,
+                    &mut v,
+                    params.w,
+                    cached_original,
+                )
+            })
+            .await
+        }
+        crate::upscale::UpscaleOutcome::Upscaled(base_bytes) => {
+            let Some(target_w) = params.w else {
+                return upscaled_response(&base_key, base_bytes, &headers);
+            };
+            let resized_key = format!("{base_key}-w{target_w}");
+            let base_for_resize = base_bytes.clone();
+            let resized_key_owned = resized_key.clone();
+            let chosen = app
+                .blocking(move |app| {
+                    let (up_w, _) =
+                        image::ImageReader::new(Cursor::new(base_for_resize.as_slice()))
+                            .with_guessed_format()?
+                            .into_dimensions()?;
+                    if target_w >= up_w {
+                        return Ok(None);
+                    }
+                    let bytes = serve_upscaled_resized(
+                        &app,
+                        &resized_key_owned,
+                        target_w,
+                        &base_for_resize,
+                    )?;
+                    Ok(Some(bytes))
+                })
+                .await?;
+            match chosen {
+                Some(resized_bytes) => {
+                    upscaled_response(&resized_key, Arc::new(resized_bytes), &headers)
+                }
+                None => upscaled_response(&base_key, base_bytes, &headers),
+            }
+        }
+    }
+}
+
+async fn try_serve_cached_upscale(
+    path: PathBuf,
+    key: &str,
+    headers: &HeaderMap,
+) -> Result<Option<Response>> {
+    let etag = format!("\"{key}\"");
+    let matched = etag_matches(headers, &etag)?;
+    if matched {
+        let exists = tokio::task::spawn_blocking(move || path.is_file()).await?;
+        if exists {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CC_PRIVATE_IMMUTABLE),
+            );
+            response.headers_mut().insert(
+                header::ETAG,
+                HeaderValue::from_str(&etag).map_err(|e| Error::File(e.to_string()))?,
+            );
+            response
+                .headers_mut()
+                .insert(HEADER_UPSCALED, HeaderValue::from_static("1"));
+            return Ok(Some(response));
+        }
+        return Ok(None);
+    }
+    let bytes = tokio::task::spawn_blocking(move || match fs::read(&path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::from(e)),
+    })
+    .await??;
+    match bytes {
+        Some(b) => Ok(Some(upscaled_response(key, Arc::new(b), headers)?)),
+        None => Ok(None),
+    }
+}
+
+fn upscaled_response(key: &str, bytes: Arc<Vec<u8>>, headers: &HeaderMap) -> Result<Response> {
+    let etag = format!("\"{key}\"");
+    let mut response = Response::new(Body::empty());
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(CC_PRIVATE_IMMUTABLE),
+    );
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).map_err(|e| Error::File(e.to_string()))?,
+    );
+    response
+        .headers_mut()
+        .insert(HEADER_UPSCALED, HeaderValue::from_static("1"));
+    if etag_matches(headers, &etag)? {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return Ok(response);
+    }
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    *response.body_mut() = match Arc::try_unwrap(bytes) {
+        Ok(vec) => Body::from(vec),
+        Err(shared) => Body::from((*shared).clone()),
+    };
+    Ok(response)
+}
+
+fn serve_upscaled_resized(
+    app: &App,
+    key: &str,
+    width: u32,
+    upscaled_base: &[u8],
+) -> Result<Vec<u8>> {
+    let dir = app.0.config.data_dir.join("cache/upscale");
+    let cache_path = dir.join(format!("{key}.jpg"));
+    let flight_key = format!("upscale:{key}");
+    loop {
+        match fs::read(&cache_path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let flight = app.0.image_cache.enter_flight(&flight_key);
+        if let Ok(bytes) = fs::read(&cache_path) {
+            return Ok(bytes);
+        }
+        if flight.is_none() {
+            continue;
+        }
+        let bytes = resize_jpeg(upscaled_base, width, crate::upscale::UPSCALE_JPEG_QUALITY)?;
+        crate::upscale::persist_atomic(&dir, &cache_path, &bytes)?;
+        *lock(&app.0.cache_usage) = None;
+        return Ok(bytes);
+    }
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &str) -> Result<bool> {
+    for cond in headers.get_all(header::IF_NONE_MATCH) {
+        if cond
+            .to_str()
+            .map_err(Error::bad_request)?
+            .split(',')
+            .any(|t| {
+                let t = t.trim();
+                t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 type VerifiedZip = Option<(Option<fs::File>, i64)>;
@@ -369,7 +695,6 @@ fn respond(
     headers: HeaderMap,
     verified_at: &mut Option<Instant>,
 ) -> Result<Response> {
-    let thumbnail = !matches!(which, Which::Page(_));
     let (archive, pages) = app
         .reader()?
         .archive_with_pages(id)?
@@ -390,10 +715,48 @@ fn respond(
     if page.width == 0 {
         return Err(broken_page());
     }
+    respond_verified(
+        app,
+        id,
+        match which {
+            Which::Cover => Which::Thumbnail(n),
+            other => other,
+        },
+        version.as_ref(),
+        &page,
+        &path,
+        &mut verified,
+        params.w,
+        &headers,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared verified image response builder for normal and skipped-upscale paths"
+)]
+fn respond_verified(
+    app: &App,
+    id: i64,
+    which: Which,
+    version: &str,
+    page: &Page,
+    path: &Path,
+    verified: &mut VerifiedZip,
+    requested_w: Option<u32>,
+    headers: &HeaderMap,
+    mut cached_original: Option<Vec<u8>>,
+) -> Result<Response> {
+    let thumbnail = !matches!(which, Which::Page(_));
+    let n = match which {
+        Which::Page(n) | Which::Thumbnail(n) => n,
+        Which::Cover => 0,
+    };
     let width = if thumbnail {
         Some(500.min(page.width))
     } else {
-        params.w.filter(|w| *w < page.width)
+        requested_w.filter(|w| *w < page.width)
     };
     if width.is_some() && u64::from(page.width) * u64::from(page.height) > MAX_PIXELS {
         return Err(too_many_pixels());
@@ -408,32 +771,24 @@ fn respond(
     let mut response = Response::new(Body::empty());
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static(CC_PUBLIC_IMMUTABLE),
     );
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&etag).map_err(|e| Error::File(e.to_string()))?,
     );
-    for cond in headers.get_all(header::IF_NONE_MATCH) {
-        if cond
-            .to_str()
-            .map_err(Error::bad_request)?
-            .split(',')
-            .any(|t| {
-                let t = t.trim();
-                t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag
-            })
-        {
-            *response.status_mut() = StatusCode::NOT_MODIFIED;
-            return Ok(response);
-        }
+    if etag_matches(headers, &etag)? {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return Ok(response);
     }
+    let mut read_or_cached = || match cached_original.take() {
+        Some(bytes) => Ok(bytes),
+        None => read_source(path, page, verified),
+    };
     let (bytes, mime) = match width {
-        Some(w) => serve_resized(app, &key, w, thumbnail, || {
-            read_source(&path, &page, &mut verified)
-        })?,
+        Some(w) => serve_resized(app, &key, w, thumbnail, read_or_cached)?,
         None => {
-            let bytes = read_source(&path, &page, &mut verified)?;
+            let bytes = read_or_cached()?;
             let mime = content_type(&bytes)?;
             (bytes, mime)
         }
@@ -442,6 +797,50 @@ fn respond(
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     *response.body_mut() = Body::from(bytes);
+    Ok(response)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fallback response builder reusing verified archive handle"
+)]
+fn respond_normal_fallback(
+    app: &App,
+    id: i64,
+    n: usize,
+    version: &str,
+    page: &Page,
+    path: &Path,
+    verified: &mut VerifiedZip,
+    requested_w: Option<u32>,
+    mut cached_original: Option<Vec<u8>>,
+) -> Result<Response> {
+    let width = requested_w.filter(|w| *w < page.width);
+    let mut read_or_cached = || match cached_original.take() {
+        Some(bytes) => Ok(bytes),
+        None => read_source(path, page, verified),
+    };
+    let (bytes, mime) = match width {
+        Some(w) => {
+            let key = format!("{id}-{version}-{n}-w{w}");
+            serve_resized(app, &key, w, false, read_or_cached)?
+        }
+        None => {
+            let bytes = read_or_cached()?;
+            let mime = content_type(&bytes)?;
+            (bytes, mime)
+        }
+    };
+    let mut response = Response::new(Body::from(bytes));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(CC_NO_STORE));
+    response
+        .headers_mut()
+        .insert(HEADER_UPSCALED, HeaderValue::from_static("fallback"));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     Ok(response)
 }
 
@@ -500,6 +899,10 @@ pub(crate) fn too_many_pixels() -> Error {
 }
 
 fn resize(bytes: &[u8], width: u32) -> Result<Vec<u8>> {
+    resize_jpeg(bytes, width, 85)
+}
+
+fn resize_jpeg(bytes: &[u8], width: u32, quality: u8) -> Result<Vec<u8>> {
     let source = crate::decode::decode(bytes, MAX_PIXELS)?.into_rgb8();
     let (sw, sh) = (source.width(), source.height());
     let mut w = width.min(sw).max(1);
@@ -511,7 +914,7 @@ fn resize(bytes: &[u8], width: u32) -> Result<Vec<u8>> {
     let mut target = Image::new(w, h, PixelType::U8x3);
     Resizer::new().resize(&source, &mut target, None)?;
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode(
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode(
         target.buffer(),
         w,
         h,
@@ -520,7 +923,7 @@ fn resize(bytes: &[u8], width: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn animated(bytes: &[u8]) -> bool {
+pub(crate) fn animated(bytes: &[u8]) -> bool {
     if bytes.starts_with(b"GIF8") {
         return true;
     }
@@ -638,6 +1041,7 @@ mod tests {
             data_dir: root.path().join("data"),
             web_dir: root.path().join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         std::fs::create_dir(&config.content_dir).unwrap();
         let app = App::open(config).await.unwrap();

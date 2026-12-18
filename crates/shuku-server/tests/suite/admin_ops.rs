@@ -428,6 +428,11 @@ fn shuku_cmd() -> Command {
         "SHUKU_WEB_DIR",
         "SHUKU_LISTEN",
         "SHUKU_SETTINGS",
+        "SHUKU_UPSCALE_BIN",
+        "SHUKU_UPSCALE_GPU",
+        "SHUKU_UPSCALE_TILE",
+        "SHUKU_UPSCALE_MAX_EDGE",
+        "SHUKU_UPSCALE_MODEL",
     ];
     for name in vars {
         cmd.env_remove(name);

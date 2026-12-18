@@ -22,6 +22,7 @@ pub mod properties;
 pub mod scan_series;
 pub mod search_api;
 pub mod sources;
+pub mod upscale;
 
 use axum::{
     Router,
@@ -91,6 +92,7 @@ impl Fixture {
             data_dir: p.join("data"),
             web_dir: p.join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         fs::create_dir(&cfg.content_dir).unwrap();
         fs::create_dir(&cfg.web_dir).unwrap();
