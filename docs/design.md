@@ -60,6 +60,14 @@ Legacy LRR libraries placed the first source tag into `source_url` and left alte
 
 Interfaces for downloaders, additional sites, or wrapping `gallery-dl` as a subprocess are left for when they are needed.
 
+## On-demand local 2x upscaling
+
+Local 2x super-resolution is an opt-in derived image pipeline (`--upscale-bin`) targeting low-CU integrated GPUs (such as 2-CU desktop RDNA 2 / RADV) without touching source archives:
+
+- **Default tool and output encoding**: Shuku invokes `realesrgan-ncnn-vulkan -n realesr-animevideov3 -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png` and encodes verified outputs in Rust as quality-92 JPEG under `<data_dir>/cache/upscale/`. Real-CUGAN is avoided as default because dense B&W manga halftone screentones trigger severe artifacts/blur; 4x RRDBNet models are too slow and smear halftones; and NCNN's built-in `-f webp` writes slow lossless WebP. Rust encodes quality-92 JPEG via the existing `image` crate (`image-webp` in `image` 0.25 supports lossless WebP only), keeping zero C image-library dependencies.
+- **Format normalization and temp cleanup**: The server decodes source pages in Rust first (`decode::decode`, supporting JPEG/PNG/WebP/AVIF/JXL/BMP and applying EXIF orientation) and writes a temporary PNG under `<data_dir>/cache/upscale/.tmp/` managed by an RAII `TempDir` guard so cancellation or panics never leak temporary files.
+- **GPU serialization and failure guardrails**: A strict `Semaphore(1)` ensures at most one Vulkan upscaler process runs at a time (concurrent workers reduce throughput and `>= 4` workers hang 2-CU iGPUs), while async singleflight deduplication keyed by `(archive_id, version, page_index, scale, model)` collapses concurrent requests for the same page. Tile size is hard-capped at `512` (exceeding ~2 s per Vulkan submit triggers `amdgpu` compute timeouts). Because NCNN upscalers can swallow `vkQueueSubmit failed -4` / `context is lost`, write an all-black frame, and exit `0`, the worker inspects captured stderr regardless of exit code, retries once with `-t 256` on timeout or Vulkan submit/context-lost errors when `tile > 256`, and checks output dimensions (`±2 px`) plus constant/all-black pixel variance before atomically persisting to `cache/upscale/`. Transient failures serve the normal page with `Cache-Control: no-store` and `X-Shuku-Upscaled: fallback` so un-upscaled fallbacks are never cached immutably.
+
 ## Future scope
 
 Admin features, metadata pipelines, authentication, and copy management are already implemented. Unimplemented areas remain Tankoubon API/UI support and OPDS (including PSE) for generic readers. OpenAPI specs will wait until the HTTP contract settles; the current contract is documented in [api.md](api.md).

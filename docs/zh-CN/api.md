@@ -21,10 +21,16 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 `GET /api/info`：服务器信息，总是不需要令牌，带 `Access-Control-Allow-Origin: *`，桌面和 Android 客户端添加服务器时用它确认地址并看要不要令牌。
 
 ```json
-{ "name": "本子", "version": "0.1.0", "archives": 12804, "require_token": true }
+{
+  "name": "本子",
+  "version": "0.1.0",
+  "archives": 12804,
+  "require_token": true,
+  "upscale": { "enabled": false, "scale": 2, "max_edge": 1600 }
+}
 ```
 
-`name` 是控制台设置的书库名，没设置时是“书库”；`archives` 是书库里的本数。
+`name` 是控制台设置的书库名，没设置时是“书库”；`archives` 是书库里的本数。`upscale` 始终返回本地 2x 页面超分能力：仅当服务端配置了 `--upscale-bin` 时 `enabled` 为 `true`，`scale` 为 `2`，`max_edge` 是允许触发超分的源图最大边长上限（默认 `1600`）。
 
 `GET /api/auth`：`{"require_token": false, "device": {"id": 3, "name": "客厅 iPad"}}`，没登录时 `device` 为 `null`。
 
@@ -448,9 +454,15 @@ JSON-RPC 错误码：
 
 ## 图片
 
-`GET /api/archives/{id}/pages/{n}?v=<图片版本>[&w=<宽度>]`
+`GET /api/archives/{id}/pages/{n}?v=<图片版本>[&w=<宽度>][&upscale=1]`
 
-返回第 `n` 页（从 0 开始）的图片。不带 `w` 时返回原始字节，`Content-Type` 按图片格式设置。带 `w` 时返回缩到该宽度的 JPEG，原图不比 `w` 宽或者是动图（GIF、APNG、动画 WebP）时返回原图；缩放结果缓存在数据目录。`w` 只接受 720、1080、1440、2160 这几档，其他值返回 400，避免同一页缓存过多变体。超过 6400 万像素的图片不缩放，请求 `w` 或缩略图时返回 422。认不出格式的坏页也返回 422。
+返回第 `n` 页（从 0 开始）的图片。不带 `w` 和 `upscale` 时返回原始字节，`Content-Type` 按图片格式设置。带 `w` 时返回缩到该宽度的 JPEG，原图不比 `w` 宽或者是动图（GIF、APNG、动画 WebP）时返回原图；缩放结果缓存在数据目录。`w` 只接受 720、1080、1440、2160 这几档，其他值返回 400，避免同一页缓存过多变体。超过 6400 万像素的图片不缩放，请求 `w` 或缩略图时返回 422。认不出格式的坏页也返回 422。
+
+可选参数 `upscale` 接受 `1`/`true` 或 `0`/`false`（不区分大小写，默认 `false`，其他值返回 400）。当 `upscale` 开启时：
+
+- 若服务端未启用超分（未设置 `--upscale-bin`）、页面为动图（GIF、APNG、动画 WebP），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped`。不可读的 `0x0` 坏页仍返回 422。
+- 其余页面由本地 2x 超分器处理（全局单并发 GPU 队列 + singleflight 去重），通过尺寸与像素方差校验后编码为 92 质量 JPEG 缓存至 `<data_dir>/cache/upscale/`（若同时传了小于超分后宽度的 `w`，会再缩放到该宽度并缓存），响应带 `X-Shuku-Upscaled: 1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。
+- 若超分遇到瞬时故障（超时、非零退出、`-t 256` 重试后仍报 Vulkan 提交/上下文丢失错误、输出尺寸异常或静默纯色/全黑帧），服务端记录警告日志、不写入缓存，并优雅回退为普通页面，带 `Cache-Control: no-store`、不带 `ETag` 且带 `X-Shuku-Upscaled: fallback`。
 
 `GET /api/archives/{id}/thumbnail?v=<图片版本>`
 
@@ -661,7 +673,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 ```
 
 - `library.tags` 和 `namespaces` 只数至少被一本用到的标签；`read_last_week` 是翻页时间在最近 7 天内的本数。
-- `storage.cache_*` 是 `数据目录/cache/images` 里的文件，每分钟最多统计一次。
+- `storage.cache_*` 统计 `数据目录/cache/images` 和 `数据目录/cache/upscale` 里的缓存图片，每分钟最多统计一次。
 - `scan` 是正在进行或服务启动以来最近一次的扫描，`report.skipped` 是不认得、只计数的其他文件。`total` 在遍历完内容目录后才有值；`issues` 是各类问题的数量，明细见下面的接口。`hash` 同理，`total` 是这轮开始时还没有完整指纹的本数。服务重启后两者都从空开始。
 
 `GET /api/admin/issues`
@@ -744,7 +756,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 
 `DELETE /api/admin/cache`
 
-删除图片缓存里的文件，目录本身保留，返回 `{"removed_files": 18302, "removed_bytes": 2576980378}`。图片之后按需重新生成。
+删除 `数据目录/cache/images` 和 `数据目录/cache/upscale` 里的图片缓存文件，目录本身（以及临时文件与 `cache/mesa`）保留，返回 `{"removed_files": 18302, "removed_bytes": 2576980378}`。图片之后按需重新生成。
 
 ## 多来源与人工审核
 
