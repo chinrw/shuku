@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { forAll } from './prop.test-util';
-import { ScrollPosition, scrollWindow, upscaleScrollWindow } from './scroll';
+import { ScrollPosition, scrollWindow, upscaleScrollMountWindow, upscaleScrollWindow } from './scroll';
 
 function reader(heights: number[], clientHeight: number) {
 	const scrollHeight = Math.max(clientHeight, heights.reduce((sum, height) => sum + height, 0));
@@ -185,4 +185,27 @@ it('caps scroll mounting ahead of current strictly to prefetchAhead when upscali
 			}
 		}
 	);
+});
+
+it('gates unsettled upscaled scroll pages so current mounts first and prefetched pages mount once settled', () => {
+	const urlFor = (i: number) => `/api/archives/1/pages/${i}?v=1&upscale=1`;
+	const allUpscaled = () => true;
+	const observed = new Set([3, 4, 5, 6, 7, 8]);
+
+	// While current (5) is unsettled, neither current - 1 (4) nor forward pages (6..10) mount early.
+	expect(upscaleScrollMountWindow(observed, 5, 20, 5, allUpscaled, urlFor, new Set())).toEqual(
+		new Set([5])
+	);
+
+	// Once current (5) and prefetched page 6 settle, behind pages (3, 4) and settled forward page (6) mount;
+	// unsettled forward pages (7..10) remain gated until the ordered prefetch queue finishes them.
+	const settled = new Set([urlFor(5), urlFor(6)]);
+	expect(upscaleScrollMountWindow(observed, 5, 20, 5, allUpscaled, urlFor, settled)).toEqual(
+		new Set([3, 4, 5, 6])
+	);
+
+	// Non-upscaled high-res pages within the window still mount immediately without gating.
+	expect(
+		upscaleScrollMountWindow(observed, 5, 20, 2, (i) => i !== 7, urlFor, new Set())
+	).toEqual(new Set([5, 7]));
 });

@@ -4,6 +4,8 @@
 	import ScanProgress from '#lib/ScanProgress.svelte';
 
 	let status = $derived(adminStatus.current);
+	const upscaleModeLabel = (mode: string) =>
+		mode === 'hybrid' ? 'GPU + CPU 混合' : mode === 'cpu' ? '仅 CPU' : '仅 GPU';
 </script>
 
 <div class="adm-head">
@@ -93,7 +95,9 @@
 					<dd>
 						{bytes(status.storage.upscale_cache_bytes ?? 0)} · {count(
 							status.storage.upscale_cache_files ?? 0
-						)} 个文件
+						)} 个文件{#if status.upscale?.enabled}
+							· {upscaleModeLabel(status.upscale.mode)}（{status.upscale.concurrency} 并发）
+						{/if}
 					</dd>
 					<dt>快照</dt>
 					<dd>

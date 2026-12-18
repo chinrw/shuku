@@ -9,8 +9,11 @@ import {
 	isUpscalePrefetch,
 	pagedPrefetchQueue,
 	readerPageUrl,
+	scrollUpscalePrefetchQueue,
 	shouldUpscalePage,
+	stalePrefetchUrls,
 	UPSCALE_PREFETCH_OPTIONS,
+	upscaleConcurrency,
 	upscaleScale
 } from './upscale';
 
@@ -256,10 +259,13 @@ describe('upscalePrefetch and pagedPrefetchQueue', () => {
 		).toEqual([{ index: 1, decode: false }]);
 	});
 
-	it('caps forward upscale prefetch across dual-page spreads with decode=true only on next spread', () => {
+	it('completes whole dual-page spreads for forward upscale prefetch with decode=true only on next spread', () => {
 		const cases: Record<(typeof UPSCALE_PREFETCH_OPTIONS)[number], { index: number; decode: boolean }[]> = {
 			0: [],
-			1: [{ index: 3, decode: true }],
+			1: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: true }
+			],
 			2: [
 				{ index: 3, decode: true },
 				{ index: 4, decode: true }
@@ -267,14 +273,16 @@ describe('upscalePrefetch and pagedPrefetchQueue', () => {
 			3: [
 				{ index: 3, decode: true },
 				{ index: 4, decode: true },
-				{ index: 5, decode: false }
+				{ index: 5, decode: false },
+				{ index: 6, decode: false }
 			],
 			5: [
 				{ index: 3, decode: true },
 				{ index: 4, decode: true },
 				{ index: 5, decode: false },
 				{ index: 6, decode: false },
-				{ index: 7, decode: false }
+				{ index: 7, decode: false },
+				{ index: 8, decode: false }
 			]
 		};
 		for (const limit of UPSCALE_PREFETCH_OPTIONS) {
@@ -289,7 +297,7 @@ describe('upscalePrefetch and pagedPrefetchQueue', () => {
 				})
 			).toEqual(cases[limit]);
 		}
-		// Previous dual spread keeps only non-upscaled page.
+		// Previous dual spread keeps only non-upscaled page, while forward spread stays intact.
 		expect(
 			pagedPrefetchQueue({
 				spreads: dualSpreads,
@@ -301,8 +309,27 @@ describe('upscalePrefetch and pagedPrefetchQueue', () => {
 			})
 		).toEqual([
 			{ index: 5, decode: true },
+			{ index: 6, decode: true },
 			{ index: 2, decode: false }
 		]);
+	});
+
+	it('derives concurrency, scroll prefetch order, and stale in-flight URLs cleanly', () => {
+		expect(upscaleConcurrency(undefined)).toBe(1);
+		expect(upscaleConcurrency(disabledCap)).toBe(1);
+		expect(upscaleConcurrency(enabledCap)).toBe(1);
+		expect(upscaleConcurrency({ ...enabledCap, mode: 'gpu', concurrency: 1 })).toBe(1);
+		expect(upscaleConcurrency({ ...enabledCap, mode: 'hybrid', concurrency: 2 })).toBe(2);
+		expect(upscaleConcurrency({ ...enabledCap, mode: 'hybrid', concurrency: 9 })).toBe(2);
+
+		expect(scrollUpscalePrefetchQueue(5, 20, 0)).toEqual([]);
+		expect(scrollUpscalePrefetchQueue(5, 20, 5)).toEqual([6, 7, 8, 9, 10]);
+		expect(scrollUpscalePrefetchQueue(18, 20, 5)).toEqual([19, 20]);
+
+		// Keep URLs still in visible or new prefetch queue; abort only truly abandoned URLs.
+		const inFlight = ['/p/1?upscale=1', '/p/2?upscale=1', '/p/10?upscale=1'];
+		const wanted = new Set(['/p/2?upscale=1', '/p/3?upscale=1']);
+		expect(stalePrefetchUrls(inFlight, wanted)).toEqual(['/p/1?upscale=1', '/p/10?upscale=1']);
 	});
 });
 

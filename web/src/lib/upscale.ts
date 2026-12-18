@@ -27,8 +27,9 @@ export interface PagedPrefetchOptions {
 /**
  * 计算翻页模式的预取队列：
  * - 未开启超分时，保持原有前后屏预取策略不变；
- * - 开启超分时，向前严格按总页数上限 `upscalePrefetch` 取页（下一屏可提前解码，其余只下载），
- *   上一屏仅保留未超分的高清页，绝不向后触发 GPU 预超分。
+ * - 开启超分时，向前按 `upscalePrefetch` 取页，并在双页模式下补齐最后一屏的配对页，
+ *   避免翻到双页时只预超了半屏；下一屏可提前解码，其余只下载；
+ *   上一屏仅保留未超分的高清页，绝不向后触发预超分。
  */
 export function pagedPrefetchQueue({
 	spreads,
@@ -56,7 +57,6 @@ export function pagedPrefetchQueue({
 		for (let s = spreadIndex + 1; s < spreads.length && queue.length < upscalePrefetch; s++) {
 			const decode = s === spreadIndex + 1;
 			for (const index of spreads[s]) {
-				if (queue.length >= upscalePrefetch) break;
 				queue.push({ index, decode });
 			}
 		}
@@ -65,6 +65,42 @@ export function pagedPrefetchQueue({
 		if (!isPageUpscaled(index)) queue.push({ index, decode: false });
 	}
 	return queue;
+}
+
+/** 返回服务端允许的超分预取并发度（单后端为 1，GPU+CPU 混合池为 2）。 */
+export function upscaleConcurrency(capability: UpscaleInfo | undefined): number {
+	if (!capability?.enabled) return 1;
+	const raw = capability.concurrency;
+	if (typeof raw !== 'number' || !Number.isFinite(raw)) return 1;
+	return Math.max(1, Math.min(2, Math.floor(raw)));
+}
+
+/** 滚动模式开启超分时的顺序预热队列：严格从 current + 1 向后取最多 `prefetchAhead` 页。 */
+export function scrollUpscalePrefetchQueue(
+	current: number,
+	last: number,
+	prefetchAhead: number
+): number[] {
+	const ahead = Math.max(0, Math.floor(prefetchAhead));
+	if (ahead === 0 || last < 0) return [];
+	const end = Math.min(last, current + ahead);
+	const queue: number[] = [];
+	for (let i = Math.max(0, current + 1); i <= end; i++) {
+		queue.push(i);
+	}
+	return queue;
+}
+
+/** 挑出已经离开当前可见页和预取队列的在途请求地址，供阅读器仅中止真正失效的预取。 */
+export function stalePrefetchUrls(
+	inFlight: Iterable<string>,
+	wanted: ReadonlySet<string>
+): string[] {
+	const stale: string[] = [];
+	for (const url of inFlight) {
+		if (!wanted.has(url)) stale.push(url);
+	}
+	return stale;
 }
 
 /**
