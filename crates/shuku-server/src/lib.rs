@@ -54,9 +54,11 @@ pub use hash::HashReport;
 pub use logs::{LogLayer, log_layer};
 pub use scan::ScanReport;
 pub use upscale::{
-    DEFAULT_GPU as DEFAULT_UPSCALE_GPU, DEFAULT_MAX_EDGE as DEFAULT_UPSCALE_MAX_EDGE,
-    DEFAULT_MODEL as DEFAULT_UPSCALE_MODEL, DEFAULT_TILE as DEFAULT_UPSCALE_TILE,
-    DEFAULT_TIMEOUT as DEFAULT_UPSCALE_TIMEOUT, UpscaleConfig,
+    DEFAULT_CPU_THREADS as DEFAULT_UPSCALE_CPU_THREADS,
+    DEFAULT_CPU_TILE as DEFAULT_UPSCALE_CPU_TILE, DEFAULT_GPU as DEFAULT_UPSCALE_GPU,
+    DEFAULT_MAX_EDGE as DEFAULT_UPSCALE_MAX_EDGE, DEFAULT_MODEL as DEFAULT_UPSCALE_MODEL,
+    DEFAULT_TILE as DEFAULT_UPSCALE_TILE, DEFAULT_TIMEOUT as DEFAULT_UPSCALE_TIMEOUT,
+    UpscaleConfig, UpscaleMode, validate_cpu_threads as validate_upscale_cpu_threads,
     validate_max_edge as validate_upscale_max_edge, validate_model as validate_upscale_model,
     validate_tile as validate_upscale_tile,
 };
@@ -306,18 +308,47 @@ impl App {
     }
 
     pub(crate) fn upscale_info(&self) -> upscale::UpscaleInfo {
+        let requested = self.settings().server.upscale_mode;
         match &self.0.upscaler {
-            Some(u) => upscale::UpscaleInfo {
-                enabled: true,
-                scale: upscale::SCALE,
-                max_edge: u.max_edge(),
-            },
+            Some(u) => u.info(requested),
             None => upscale::UpscaleInfo {
                 enabled: false,
                 scale: upscale::SCALE,
                 max_edge: upscale::DEFAULT_MAX_EDGE,
+                mode: upscale::UpscaleMode::Gpu,
+                concurrency: 0,
+                gpu_available: false,
+                cpu_available: false,
             },
         }
+    }
+
+    pub(crate) fn upscale_admin_status(&self) -> upscale::UpscaleAdminStatus {
+        let requested = self.settings().server.upscale_mode;
+        match &self.0.upscaler {
+            Some(u) => u.admin_status(requested),
+            None => upscale::UpscaleAdminStatus {
+                enabled: false,
+                mode: upscale::UpscaleMode::Gpu,
+                configured_mode: requested,
+                concurrency: 0,
+                gpu_available: false,
+                cpu_available: false,
+                cpu_threads: upscale::DEFAULT_CPU_THREADS,
+                model: upscale::DEFAULT_MODEL.to_owned(),
+                max_edge: upscale::DEFAULT_MAX_EDGE,
+            },
+        }
+    }
+
+    pub fn set_upscale_mode(&self, mode: UpscaleMode) -> Result<()> {
+        if let Some(u) = &self.0.upscaler {
+            u.validate_mode_choice(mode)?;
+        }
+        self.update_settings(settings::ServerPatch::with_upscale_mode(mode), |all| {
+            &mut all.server
+        })?;
+        Ok(())
     }
 
     fn reader(&self) -> Result<PooledReader<'_>> {
