@@ -21,6 +21,7 @@ pub mod prop;
 pub mod properties;
 pub mod scan_series;
 pub mod search_api;
+pub mod sources;
 
 use axum::{
     Router,

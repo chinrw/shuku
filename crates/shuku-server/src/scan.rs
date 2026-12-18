@@ -330,7 +330,12 @@ impl App {
                         if let Some(edit) =
                             plugins.edit_for_new(&path, &title, prepared.comicinfo, replace_title)
                         {
-                            edit.apply(writer, saved)?;
+                            edit.apply_with_source_evidence(
+                                writer,
+                                saved,
+                                shuku_store::SourceEvidenceKind::MetadataFetch,
+                                "provider:local",
+                            )?;
                         }
                         for provider in plugins.queued_providers() {
                             writer.queue_metadata(saved, provider)?;

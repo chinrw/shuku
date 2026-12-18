@@ -397,7 +397,13 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                 source_conflict = true;
             }
         } else if existing_has_source {
-            conflicts.push("existing_source_url_unparseable_preserved".into());
+            if shuku_store::is_placeholder_source(
+                archive.metadata.source_url.as_deref().unwrap_or(""),
+            ) {
+                conflicts.push("existing_source_url_is_placeholder".into());
+            } else {
+                conflicts.push("existing_source_url_unparseable_preserved".into());
+            }
             source_conflict = true;
         }
         if existing_has_eh_gid {
