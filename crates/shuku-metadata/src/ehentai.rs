@@ -579,6 +579,51 @@ pub(crate) struct SearchPage {
     pub(crate) slow_down: bool,
 }
 
+/// Rate-limit or IP-ban signal detected in an E-Hentai/ExHentai HTTP response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamSignal {
+    Ok,
+    Throttled,
+    Banned,
+}
+
+/// Inspect an E-Hentai/ExHentai HTTP response body for throttle or IP-ban signals so callers
+/// can apply per-request backoff before sending any follow-up request.
+///
+/// For `api.php` JSON POST responses (`is_api_post == true`), inspects only top-level and
+/// per-gallery `error` fields when valid JSON is returned (matching `INV-Q5`); non-JSON bodies
+/// and HTML search pages fall back to raw text inspection.
+pub fn inspect_response(is_api_post: bool, body: &str) -> UpstreamSignal {
+    let from_err = |err: &Error| match err {
+        Error::Banned => UpstreamSignal::Banned,
+        Error::Throttled => UpstreamSignal::Throttled,
+        _ => UpstreamSignal::Ok,
+    };
+    if is_api_post {
+        match serde_json::from_str::<Value>(body) {
+            Ok(value) => {
+                if let Err(err) = check_api_error(&value) {
+                    return from_err(&err);
+                }
+                let mut signal = UpstreamSignal::Ok;
+                for entry in json_arr(&value, "gmetadata") {
+                    if let Err(err) = check_api_error(entry) {
+                        match from_err(&err) {
+                            UpstreamSignal::Banned => return UpstreamSignal::Banned,
+                            UpstreamSignal::Throttled => signal = UpstreamSignal::Throttled,
+                            UpstreamSignal::Ok => {}
+                        }
+                    }
+                }
+                signal
+            }
+            Err(_) => ban_or_throttle(body).map_or(UpstreamSignal::Ok, |e| from_err(&e)),
+        }
+    } else {
+        ban_or_throttle(body).map_or(UpstreamSignal::Ok, |e| from_err(&e))
+    }
+}
+
 fn ban_or_throttle(text: &str) -> Option<Error> {
     let lower = text.to_ascii_lowercase();
     if lower.contains("your ip address has been") {
@@ -1853,5 +1898,39 @@ mod tests {
         let dbg = format!("{cookies:?}");
         assert!(!dbg.contains("super-secret-pass-hash") && !dbg.contains("secret-igneous"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn inspect_response_detects_throttles_and_bans_without_title_false_positives() {
+        assert_eq!(
+            inspect_response(false, "<html>ok</html>"),
+            UpstreamSignal::Ok
+        );
+        assert_eq!(
+            inspect_response(false, "You are opening pages too fast!"),
+            UpstreamSignal::Throttled
+        );
+        assert_eq!(
+            inspect_response(false, "Your IP address has been temporarily banned"),
+            UpstreamSignal::Banned
+        );
+        // Valid JSON API response whose gallery title contains ban/throttle phrases is NOT flagged (INV-Q5).
+        let safe_title_json = r#"{"gmetadata":[{"gid":1,"token":"a","title":"Your IP address has been stolen & You are opening doors","tags":[]}]}"#;
+        assert_eq!(inspect_response(true, safe_title_json), UpstreamSignal::Ok);
+        assert_eq!(
+            inspect_response(true, r#"{"error":"You are opening pages too fast"}"#),
+            UpstreamSignal::Throttled
+        );
+        assert_eq!(
+            inspect_response(
+                true,
+                r#"{"gmetadata":[{"gid":1,"error":"Your IP address has been temporarily banned"}]}"#
+            ),
+            UpstreamSignal::Banned
+        );
+        assert_eq!(
+            inspect_response(true, "Your IP address has been temporarily banned"),
+            UpstreamSignal::Banned
+        );
     }
 }

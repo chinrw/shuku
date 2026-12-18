@@ -371,3 +371,127 @@ async fn online_queue_and_candidates_lifecycle() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn ehentai_rate_limit_settings_quota_persistence_and_queue_wait() {
+    let f = Fixture::new();
+    f.archive("Book A.cbz", 4, 6);
+    let e = f.boot_scan().await;
+    let id = e.id("Book A.cbz");
+    let mu = "/api/admin/settings/metadata";
+
+    // Defaults protect ExHentai out of the box.
+    chk!(e.j(mu).await;
+        "ehentai.request_interval_secs" => 10,
+        "ehentai.quota_window_minutes" => 60,
+        "ehentai.quota_max_books" => 30);
+
+    // Out-of-range rate limit / quota patches return 400.
+    e.bad_bodies(
+        "PUT",
+        mu,
+        &[
+            v!({"ehentai": {"request_interval_secs": 0}}),
+            v!({"ehentai": {"request_interval_secs": 1}}),
+            v!({"ehentai": {"request_interval_secs": 301}}),
+            v!({"ehentai": {"quota_window_minutes": 0}}),
+            v!({"ehentai": {"quota_window_minutes": 10081}}),
+            v!({"ehentai": {"quota_max_books": 10001}}),
+        ],
+    )
+    .await;
+
+    let saved = e
+        .set(
+            "metadata",
+            v!({"ehentai": {
+                "request_interval_secs": 15,
+                "quota_window_minutes": 30,
+                "quota_max_books": 2
+            }}),
+        )
+        .await;
+    chk!(saved;
+        "ehentai.request_interval_secs" => 15,
+        "ehentai.quota_window_minutes" => 30,
+        "ehentai.quota_max_books" => 2);
+
+    // Seed two recent E-Hentai timestamps in SQLite and restart to verify persistence across restarts.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    e.store()
+        .write(|w| {
+            w.set_setting(
+                "ehentai_quota_history",
+                &vec![now_ms - 60_000, now_ms - 10_000],
+            )
+        })
+        .unwrap();
+
+    let e = restarted(e).await;
+    chk!(e.j(mu).await;
+        "ehentai.request_interval_secs" => 15,
+        "ehentai.quota_window_minutes" => 30,
+        "ehentai.quota_max_books" => 2);
+
+    let st = e.j("/api/admin/metadata").await;
+    chk!(st;
+        "providers.ehentai.quota.used" => 2,
+        "providers.ehentai.quota.limit" => 2,
+        "providers.ehentai.quota.window_minutes" => 30);
+    assert!(st["providers"]["ehentai"]["quota"]["reset_at"].is_i64());
+    assert!(st["providers"]["bangumi"].get("quota").is_none());
+
+    // Manual lookup returns HTTP 429 when the rolling book quota is full, without hitting the network.
+    let r = e
+        .ms(
+            "POST",
+            &format!("/api/archives/{id}/metadata"),
+            v!({"provider": "ehentai", "apply": false}),
+            S::TOO_MANY_REQUESTS,
+        )
+        .await
+        .parse_json();
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("2/2"),
+        "expected quota details in 429 error: {r}"
+    );
+
+    // Invalid explicit URL still fails validation with 400 before checking quota.
+    e.ms(
+        "POST",
+        &format!("/api/archives/{id}/metadata"),
+        v!({"provider": "ehentai", "url": "https://example.org/g/1/a", "apply": false}),
+        S::BAD_REQUEST,
+    )
+    .await;
+
+    // Background worker keeps queued items waiting cleanly without failing or pausing while quota is full.
+    e.post(
+        "/api/metadata/queue",
+        v!({"provider": "ehentai", "ids": [id]}),
+    )
+    .await;
+    e.app.spawn_metadata_worker();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let st_q = e.j("/api/admin/metadata").await;
+    chk!(st_q;
+        "providers.ehentai.queued" => 1,
+        "providers.ehentai.failed" => 0,
+        "providers.ehentai.done" => 0,
+        "providers.ehentai.current" => null,
+        "providers.ehentai.paused" => null);
+    assert!(st_q["providers"]["ehentai"]["quota"]["reset_at"].is_i64());
+
+    // Raising or disabling the quota immediately clears `reset_at`.
+    e.ds("/api/metadata/queue?provider=ehentai", S::OK).await;
+    e.set("metadata", v!({"ehentai": {"quota_max_books": 0}}))
+        .await;
+    let st_unlimited = e.j("/api/admin/metadata").await;
+    chk!(st_unlimited;
+        "providers.ehentai.quota.used" => 2,
+        "providers.ehentai.quota.limit" => 0,
+        "providers.ehentai.quota.reset_at" => null);
+}
