@@ -1,52 +1,525 @@
 //! 在线查找：E-Hentai（可选译成中文）、Bangumi 和 AniList。每个来源各自限速。
+//!
+//! E-Hentai/ExHentai 采用**逐 HTTP 请求**共享限速器（单本多步搜索、跨本队列与手动查找共用）
+//! 叠加退避与持久化的滑动时间窗口配额，防止短时间连续请求导致 IP 封禁。
 
-use super::{Provider, proposal};
-use crate::{App, Error, Result, lock, to_archive_page};
+use super::{EH_MAX_QUOTA_MAX_BOOKS, EH_MAX_QUOTA_WINDOW_MINUTES, EhRateLimit, Provider, proposal};
+use crate::{App, Error, Result, lock, now_ms, to_archive_page};
+use axum::http::StatusCode;
 use shuku_metadata::{
-    Metadata, anilist, bangumi, ehentai, series::series_query, translate::Translations,
+    Metadata, anilist, bangumi,
+    ehentai::{self, UpstreamSignal},
+    series::series_query,
+    translate::Translations,
 };
 use std::{
     collections::HashMap,
+    future::Future,
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::Notify, time::Instant};
 
 const TRANSLATION_FILE: &str = "db.text.json";
 const TRANSLATION_LIMIT: u64 = 64 * 1024 * 1024;
-/// Minimum spacing between consecutive HTTP calls inside a single multi-step E-Hentai lookup.
-const EH_INTERNAL_PACE: Duration = Duration::from_secs(1);
+const QUOTA_HISTORY_KEY: &str = "ehentai_quota_history";
+const MAX_QUOTA_HISTORY_MS: i64 = (EH_MAX_QUOTA_WINDOW_MINUTES as i64) * 60_000;
+const MAX_QUOTA_HISTORY_LEN: usize = EH_MAX_QUOTA_MAX_BOOKS as usize;
+/// Consecutive throttled E-Hentai responses that trigger automatic queue pause.
+pub(super) const EH_PAUSE_AFTER_THROTTLES: u32 = 3;
+const EH_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+];
+const EH_BAN_BACKOFF: Duration = Duration::from_secs(600);
+const EH_MAX_NORMAL_JITTER: Duration = Duration::from_secs(3);
+const EH_MAX_BACKOFF_JITTER: Duration = Duration::from_secs(10);
 
-struct PacedHttp<H> {
-    inner: H,
-    interval: Duration,
-    next: tokio::sync::Mutex<Option<Instant>>,
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn bounded_jitter(max: Duration) -> Duration {
+    let max_ms = max.as_millis() as u64;
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    Duration::from_millis(z % (max_ms + 1))
 }
 
-impl<H> PacedHttp<H> {
-    fn new(inner: H, interval: Duration) -> Self {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestOutcome {
+    Normal,
+    Throttled,
+    Banned,
+    Error,
+    Cancelled,
+}
+
+#[derive(Default)]
+struct EhPaceState {
+    next_at: Option<Instant>,
+    next_wall_ms: Option<i64>,
+    throttle_streak: u32,
+}
+
+/// Process-wide per-HTTP-request rate limiter for E-Hentai/ExHentai.
+///
+/// Serializes every outgoing E-Hentai HTTP request (including multi-step cover/title/gdata calls
+/// within a single book, background queue jobs, and manual lookups) and enforces both normal
+/// per-request spacing and escalating throttle backoff via an RAII drop guard.
+pub(super) struct EhRequestPacer {
+    in_flight: tokio::sync::Mutex<()>,
+    state: Mutex<EhPaceState>,
+    pub(super) notify: Notify,
+    jitter: bool,
+    backoff: [Duration; 3],
+    ban_backoff: Duration,
+}
+
+impl EhRequestPacer {
+    fn new(jitter: bool, backoff: [Duration; 3], ban_backoff: Duration) -> Self {
+        Self {
+            in_flight: tokio::sync::Mutex::new(()),
+            state: Mutex::new(EhPaceState::default()),
+            notify: Notify::new(),
+            jitter,
+            backoff,
+            ban_backoff,
+        }
+    }
+
+    fn production() -> Self {
+        Self::new(true, EH_BACKOFF, EH_BAN_BACKOFF)
+    }
+
+    fn next_at(&self) -> Option<Instant> {
+        lock(&self.state).next_at
+    }
+
+    pub(super) fn cooldown_until_ms(&self) -> Option<i64> {
+        let state = lock(&self.state);
+        match (state.next_at, state.next_wall_ms) {
+            (Some(at), Some(wall_ms)) if at > Instant::now() => Some(wall_ms),
+            _ => None,
+        }
+    }
+
+    pub(super) fn throttle_streak(&self) -> u32 {
+        lock(&self.state).throttle_streak
+    }
+
+    pub(super) fn clear_throttle_streak(&self) {
+        lock(&self.state).throttle_streak = 0;
+    }
+
+    pub(super) fn on_resume(&self, base: Duration) {
+        let mut state = lock(&self.state);
+        state.throttle_streak = 0;
+        let cap = Instant::now() + base;
+        if state.next_at.is_some_and(|at| at > cap) {
+            state.next_at = Some(cap);
+            state.next_wall_ms = Some(now_ms().saturating_add(base.as_millis() as i64));
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn on_interval_updated(&self, base: Duration) {
+        let mut state = lock(&self.state);
+        if state.throttle_streak == 0 {
+            let cap = Instant::now() + base;
+            if state.next_at.is_some_and(|at| at > cap) {
+                state.next_at = Some(cap);
+                state.next_wall_ms = Some(now_ms().saturating_add(base.as_millis() as i64));
+            }
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn delay_for(&self, base: Duration, outcome: RequestOutcome, streak: u32) -> Duration {
+        let (delay, max_jitter) = match outcome {
+            RequestOutcome::Normal | RequestOutcome::Error | RequestOutcome::Cancelled => {
+                (base, (base / 4).min(EH_MAX_NORMAL_JITTER))
+            }
+            RequestOutcome::Throttled => {
+                let idx = (streak.saturating_sub(1) as usize).min(self.backoff.len() - 1);
+                let backoff = self.backoff[idx].max(base);
+                (backoff, (backoff / 10).min(EH_MAX_BACKOFF_JITTER))
+            }
+            RequestOutcome::Banned => {
+                let backoff = self.ban_backoff.max(base);
+                (backoff, (backoff / 10).min(EH_MAX_BACKOFF_JITTER))
+            }
+        };
+        if self.jitter {
+            delay + bounded_jitter(max_jitter)
+        } else {
+            delay
+        }
+    }
+
+    fn start_request(&self, base: Duration) -> EhRequestGuard<'_> {
+        EhRequestGuard {
+            pacer: self,
+            base,
+            outcome: RequestOutcome::Cancelled,
+        }
+    }
+}
+
+/// RAII per-request cooldown guard: even if an E-Hentai HTTP request is cancelled mid-flight,
+/// dropping this guard writes the next allowed request timestamp before releasing `in_flight`.
+struct EhRequestGuard<'a> {
+    pacer: &'a EhRequestPacer,
+    base: Duration,
+    outcome: RequestOutcome,
+}
+
+impl EhRequestGuard<'_> {
+    fn finish(
+        &mut self,
+        is_api_post: bool,
+        res: &shuku_metadata::Result<String>,
+    ) -> RequestOutcome {
+        self.outcome = match res {
+            Ok(body) => match ehentai::inspect_response(is_api_post, body) {
+                UpstreamSignal::Ok => RequestOutcome::Normal,
+                UpstreamSignal::Throttled => RequestOutcome::Throttled,
+                UpstreamSignal::Banned => RequestOutcome::Banned,
+            },
+            Err(shuku_metadata::Error::Throttled) => RequestOutcome::Throttled,
+            Err(shuku_metadata::Error::Banned) => RequestOutcome::Banned,
+            Err(_) => RequestOutcome::Error,
+        };
+        self.outcome
+    }
+}
+
+impl Drop for EhRequestGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.pacer.state);
+        match self.outcome {
+            RequestOutcome::Throttled => {
+                state.throttle_streak = state.throttle_streak.saturating_add(1);
+            }
+            RequestOutcome::Banned => {
+                state.throttle_streak = state.throttle_streak.max(EH_PAUSE_AFTER_THROTTLES);
+            }
+            RequestOutcome::Normal | RequestOutcome::Error | RequestOutcome::Cancelled => {}
+        }
+        let delay = self
+            .pacer
+            .delay_for(self.base, self.outcome, state.throttle_streak);
+        state.next_at = Some(Instant::now() + delay);
+        state.next_wall_ms = Some(now_ms().saturating_add(delay.as_millis() as i64));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct QuotaStatus {
+    pub(super) used: u32,
+    pub(super) limit: u32,
+    pub(super) window_minutes: u64,
+    pub(super) reset_at: Option<i64>,
+}
+
+/// Rolling-window book quota tracker for E-Hentai, backed by SQLite `setting` for persistence
+/// across restarts.
+pub(super) struct EhQuota {
+    history: Mutex<Vec<i64>>,
+}
+
+impl EhQuota {
+    fn new(mut history: Vec<i64>, now: i64) -> Self {
+        history.sort_unstable();
+        prune_history(&mut history, now);
+        Self {
+            history: Mutex::new(history),
+        }
+    }
+
+    fn load(reader: &shuku_store::Reader) -> Self {
+        let loaded = match reader.setting::<Vec<i64>>(QUOTA_HISTORY_KEY) {
+            Ok(Some(list)) => list,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "读取 E-Hentai 配额历史失败，按空记录重新开始");
+                Vec::new()
+            }
+        };
+        Self::new(loaded, now_ms())
+    }
+
+    pub(super) fn status_at(&self, now: i64, window_minutes: u64, limit: u32) -> QuotaStatus {
+        let history = lock(&self.history);
+        status_from_slice(&history, now, window_minutes, limit)
+    }
+
+    pub(super) fn try_acquire_at(
+        &self,
+        now: i64,
+        window_minutes: u64,
+        limit: u32,
+    ) -> std::result::Result<Vec<i64>, QuotaStatus> {
+        let mut history = lock(&self.history);
+        prune_history(&mut history, now);
+        let status = status_from_slice(&history, now, window_minutes, limit);
+        if status.reset_at.is_some() {
+            return Err(status);
+        }
+        let pos = history.partition_point(|&ts| ts <= now);
+        history.insert(pos, now);
+        if history.len() > MAX_QUOTA_HISTORY_LEN {
+            let excess = history.len() - MAX_QUOTA_HISTORY_LEN;
+            history.drain(..excess);
+        }
+        Ok(history.clone())
+    }
+}
+
+fn prune_history(history: &mut Vec<i64>, now: i64) {
+    let cutoff = now.saturating_sub(MAX_QUOTA_HISTORY_MS);
+    let drop_before = history.partition_point(|&ts| ts <= cutoff);
+    if drop_before > 0 {
+        history.drain(..drop_before);
+    }
+    if history.len() > MAX_QUOTA_HISTORY_LEN {
+        let excess = history.len() - MAX_QUOTA_HISTORY_LEN;
+        history.drain(..excess);
+    }
+}
+
+fn status_from_slice(history: &[i64], now: i64, window_minutes: u64, limit: u32) -> QuotaStatus {
+    let window_ms = (window_minutes.max(1) as i64).saturating_mul(60_000);
+    let cutoff = now.saturating_sub(window_ms);
+    let start = history.partition_point(|&ts| ts <= cutoff);
+    let active = &history[start..];
+    let used = u32::try_from(active.len()).unwrap_or(u32::MAX);
+    let reset_at = if limit > 0 && used >= limit {
+        let idx = (used - limit) as usize;
+        active
+            .get(idx)
+            .map(|&ts| ts.saturating_add(window_ms).max(now.saturating_add(1)))
+    } else {
+        None
+    };
+    QuotaStatus {
+        used,
+        limit,
+        window_minutes,
+        reset_at,
+    }
+}
+
+pub(super) fn quota_exceeded_error(status: &QuotaStatus, now: i64) -> Error {
+    let wait_ms = status
+        .reset_at
+        .map_or(0, |at| at.saturating_sub(now).max(1_000));
+    let wait_text = format_wait(wait_ms);
+    Error::Http {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        message: format!(
+            "E-Hentai 已达到时间窗口配额上限（最近 {} 分钟内已查 {}/{} 本），约 {}后可继续；可加入后台队列自动等待，或在控制台设置中调整配额",
+            status.window_minutes, status.used, status.limit, wait_text
+        ),
+    }
+}
+
+fn format_wait(wait_ms: i64) -> String {
+    let secs = (wait_ms.max(0) as u64).div_ceil(1_000);
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else {
+        let mins = secs.div_ceil(60);
+        if mins < 60 {
+            format!("{mins} 分钟")
+        } else {
+            let hours = mins / 60;
+            let rem = mins % 60;
+            if rem == 0 {
+                format!("{hours} 小时")
+            } else {
+                format!("{hours} 小时 {rem} 分钟")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum EhAbort {
+    QuotaExceeded(QuotaStatus),
+    Stopping,
+}
+
+enum EhRuntime {
+    App(App),
+    #[cfg(test)]
+    Test {
+        rate_limit: Arc<Mutex<EhRateLimit>>,
+        stopping: Arc<AtomicBool>,
+    },
+}
+
+impl EhRuntime {
+    fn rate_limit(&self) -> EhRateLimit {
+        match self {
+            Self::App(app) => app.metadata_settings().ehentai.rate_limit.clone(),
+            #[cfg(test)]
+            Self::Test { rate_limit, .. } => lock(rate_limit).clone(),
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        match self {
+            Self::App(app) => app.0.stopping.load(Ordering::Relaxed),
+            #[cfg(test)]
+            Self::Test { stopping, .. } => stopping.load(Ordering::Relaxed),
+        }
+    }
+
+    async fn persist_quota(&self, snapshot: Vec<i64>) {
+        match self {
+            Self::App(app) => {
+                if let Err(error) = app
+                    .blocking(move |app| {
+                        app.write(|w| Ok(w.set_setting(QUOTA_HISTORY_KEY, &snapshot)?))
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, "持久化 E-Hentai 配额历史失败");
+                }
+            }
+            #[cfg(test)]
+            Self::Test { .. } => {}
+        }
+    }
+}
+
+struct EhPacedHttp<H> {
+    inner: H,
+    pacer: Arc<EhRequestPacer>,
+    quota: Arc<EhQuota>,
+    runtime: EhRuntime,
+    book_slot_acquired: AtomicBool,
+    saw_throttle: AtomicBool,
+    aborted: Mutex<Option<EhAbort>>,
+}
+
+impl<H> EhPacedHttp<H> {
+    fn new(inner: H, app: App) -> Self {
+        let pacer = app.network().eh_pacer.clone();
+        let quota = app.network().eh_quota.clone();
         Self {
             inner,
-            interval,
-            next: tokio::sync::Mutex::new(None),
+            pacer,
+            quota,
+            runtime: EhRuntime::App(app),
+            book_slot_acquired: AtomicBool::new(false),
+            saw_throttle: AtomicBool::new(false),
+            aborted: Mutex::new(None),
         }
     }
 
-    async fn wait(&self) {
-        let mut guard = self.next.lock().await;
-        if let Some(at) = *guard {
-            tokio::time::sleep_until(at).await;
+    #[cfg(test)]
+    fn for_test(
+        inner: H,
+        pacer: Arc<EhRequestPacer>,
+        quota: Arc<EhQuota>,
+        rate_limit: Arc<Mutex<EhRateLimit>>,
+        stopping: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            pacer,
+            quota,
+            runtime: EhRuntime::Test {
+                rate_limit,
+                stopping,
+            },
+            book_slot_acquired: AtomicBool::new(false),
+            saw_throttle: AtomicBool::new(false),
+            aborted: Mutex::new(None),
         }
-        *guard = Some(Instant::now() + self.interval);
+    }
+
+    fn take_abort(&self) -> Option<EhAbort> {
+        lock(&self.aborted).take()
+    }
+
+    fn saw_throttle(&self) -> bool {
+        self.saw_throttle.load(Ordering::Acquire)
+    }
+
+    async fn send_one<F>(&self, is_api_post: bool, send: F) -> shuku_metadata::Result<String>
+    where
+        F: Future<Output = shuku_metadata::Result<String>>,
+    {
+        let _serial = self.pacer.in_flight.lock().await;
+        loop {
+            let notified = self.pacer.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.runtime.is_stopping() {
+                *lock(&self.aborted) = Some(EhAbort::Stopping);
+                return Err(shuku_metadata::Error::Api("服务正在停止".into()));
+            }
+            let Some(at) = self.pacer.next_at().filter(|&at| at > Instant::now()) else {
+                break;
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(at) => {}
+                _ = notified => {}
+            }
+        }
+        if self.runtime.is_stopping() {
+            *lock(&self.aborted) = Some(EhAbort::Stopping);
+            return Err(shuku_metadata::Error::Api("服务正在停止".into()));
+        }
+        let rl = self.runtime.rate_limit();
+        if !self.book_slot_acquired.load(Ordering::Acquire) {
+            match self
+                .quota
+                .try_acquire_at(now_ms(), rl.quota_window_minutes, rl.quota_max_books)
+            {
+                Ok(snapshot) => {
+                    self.book_slot_acquired.store(true, Ordering::Release);
+                    self.runtime.persist_quota(snapshot).await;
+                }
+                Err(status) => {
+                    *lock(&self.aborted) = Some(EhAbort::QuotaExceeded(status));
+                    return Err(shuku_metadata::Error::Throttled);
+                }
+            }
+        }
+        let base = Duration::from_secs(rl.request_interval_secs);
+        let mut guard = self.pacer.start_request(base);
+        let res = send.await;
+        let outcome = guard.finish(is_api_post, &res);
+        if matches!(outcome, RequestOutcome::Throttled | RequestOutcome::Banned) {
+            self.saw_throttle.store(true, Ordering::Release);
+        }
+        drop(guard);
+        res
     }
 }
 
-impl<H: shuku_metadata::http::Http + Sync> shuku_metadata::http::Http for PacedHttp<H> {
+impl<H: shuku_metadata::http::Http + Sync> shuku_metadata::http::Http for EhPacedHttp<H> {
     async fn get(&self, url: &str) -> shuku_metadata::Result<String> {
-        self.wait().await;
-        self.inner.get(url).await
+        self.send_one(false, self.inner.get(url)).await
     }
 
     async fn post_json(
@@ -54,15 +527,12 @@ impl<H: shuku_metadata::http::Http + Sync> shuku_metadata::http::Http for PacedH
         url: &str,
         body: &serde_json::Value,
     ) -> shuku_metadata::Result<String> {
-        self.wait().await;
-        self.inner.post_json(url, body).await
+        self.send_one(true, self.inner.post_json(url, body)).await
     }
 }
 
 fn cooldown(provider: Provider, throttled: bool) -> Duration {
     Duration::from_secs(match (provider, throttled) {
-        (Provider::Ehentai, false) => 4,
-        (Provider::Ehentai, true) => 40,
         (Provider::Bangumi, false) => 1,
         (Provider::Bangumi, true) => 30,
         (Provider::Anilist, false) => 2,
@@ -71,7 +541,7 @@ fn cooldown(provider: Provider, throttled: bool) -> Duration {
     })
 }
 
-/// 限速守卫：即使请求 Future 在联网中途被取消，析构时仍写入冷却时间，避免连发触发封禁。
+/// 限速守卫（Bangumi / AniList）：即使请求 Future 在联网中途被取消，析构时仍写入冷却时间。
 struct CooldownGuard<'a> {
     next: tokio::sync::MutexGuard<'a, Option<Instant>>,
     provider: Provider,
@@ -87,6 +557,8 @@ impl Drop for CooldownGuard<'_> {
 pub(crate) struct MetadataNetwork {
     translations: Mutex<Option<CachedTranslations>>,
     next: HashMap<Provider, tokio::sync::Mutex<Option<Instant>>>,
+    pub(super) eh_pacer: Arc<EhRequestPacer>,
+    pub(super) eh_quota: Arc<EhQuota>,
     pub(super) wake: HashMap<Provider, Notify>,
     pub(super) status: Mutex<HashMap<Provider, QueueStatus>>,
 }
@@ -119,14 +591,16 @@ pub(crate) struct QueueStatus {
     pub(super) generation: u64,
 }
 
-impl Default for MetadataNetwork {
-    fn default() -> Self {
+impl MetadataNetwork {
+    pub(super) fn load(reader: &shuku_store::Reader) -> Self {
         Self {
             translations: Mutex::new(None),
             next: Provider::NETWORK
                 .into_iter()
                 .map(|p| (p, tokio::sync::Mutex::new(None)))
                 .collect(),
+            eh_pacer: Arc::new(EhRequestPacer::production()),
+            eh_quota: Arc::new(EhQuota::load(reader)),
             wake: Provider::NETWORK
                 .into_iter()
                 .map(|p| (p, Notify::new()))
@@ -143,7 +617,7 @@ pub(super) struct NetworkFound {
 }
 
 impl App {
-    fn network(&self) -> &MetadataNetwork {
+    pub(super) fn network(&self) -> &MetadataNetwork {
         &self.0.metadata.network
     }
 
@@ -155,48 +629,139 @@ impl App {
         work(lock(&self.network().status).entry(provider).or_default())
     }
 
+    pub(super) fn eh_quota_status(&self) -> QuotaStatus {
+        let rl = &self.metadata_settings().ehentai.rate_limit;
+        self.network()
+            .eh_quota
+            .status_at(now_ms(), rl.quota_window_minutes, rl.quota_max_books)
+    }
+
+    pub(super) fn eh_cooldown_until_ms(&self) -> Option<i64> {
+        self.network().eh_pacer.cooldown_until_ms()
+    }
+
+    pub(super) fn eh_throttle_streak(&self) -> u32 {
+        self.network().eh_pacer.throttle_streak()
+    }
+
+    pub(super) fn eh_interval_updated(&self, interval: Duration) {
+        self.network().eh_pacer.on_interval_updated(interval);
+    }
+
     pub(super) async fn run_network(
         &self,
         provider: Provider,
         id: i64,
         url: Option<String>,
     ) -> Result<NetworkFound> {
+        let settings = self.metadata_settings();
+        if provider == Provider::Ehentai {
+            if let Some(u) = url.as_deref()
+                && ehentai::gallery_id(u).is_none()
+            {
+                return Err(shuku_metadata::Error::GalleryUrl(u.into()).into());
+            }
+            let use_cover = settings.ehentai.online.options.use_thumbnail && url.is_none();
+            let (archive, page_count, cover_hash) = self
+                .blocking(move |app| {
+                    let reader = app.reader()?;
+                    let (archive, pages) = reader
+                        .archive_with_pages(id)?
+                        .ok_or_else(Error::not_found)?;
+                    drop(reader);
+                    // Fast fail when the rolling book quota is already exhausted so we do not
+                    // hash the cover or wait on the per-request pacer before returning 429.
+                    let now = now_ms();
+                    let rl = &app.metadata_settings().ehentai.rate_limit;
+                    let q = app.network().eh_quota.status_at(
+                        now,
+                        rl.quota_window_minutes,
+                        rl.quota_max_books,
+                    );
+                    if q.reset_at.is_some() {
+                        return Err(quota_exceeded_error(&q, now));
+                    }
+                    let page_count = u32::try_from(pages.len()).ok().filter(|&n| n > 0);
+                    let known = ehentai::known_gallery(
+                        archive.metadata.source_url.as_deref(),
+                        &archive.tags,
+                    )
+                    .is_some();
+                    let cover_hash = match pages.first() {
+                        Some(page) if use_cover && !known => app
+                            .cover_hash(&archive, page)
+                            .inspect_err(
+                                |e| tracing::warn!(id, error = %e, "读不了封面，不用封面搜索"),
+                            )
+                            .ok(),
+                        _ => None,
+                    };
+                    Ok((archive, page_count, cover_hash))
+                })
+                .await?;
+            let translations = if settings.translation.enabled {
+                Some(self.blocking(|app| app.translations()).await?)
+            } else {
+                None
+            };
+            let s = self.metadata_settings();
+            let http = EhPacedHttp::new(ehentai::client(&s.ehentai.cookies)?, self.clone());
+            let result = ehentai::lookup(
+                &http,
+                &s.ehentai.online.options,
+                &ehentai::Lookup {
+                    title: &archive.metadata.title,
+                    tags: &archive.tags,
+                    source_url: archive.metadata.source_url.as_deref(),
+                    gallery_url: url.as_deref(),
+                    cover_hash: cover_hash.as_deref(),
+                    page_count,
+                },
+                translations.as_deref(),
+            )
+            .await;
+            if let Some(abort) = http.take_abort() {
+                return Err(match abort {
+                    EhAbort::QuotaExceeded(status) => quota_exceeded_error(&status, now_ms()),
+                    EhAbort::Stopping => Error::Http {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        message: "服务正在停止".into(),
+                    },
+                });
+            }
+            let clean_response = matches!(&result, Ok(f) if !f.slow_down)
+                || matches!(
+                    &result,
+                    Err(shuku_metadata::Error::NotFound)
+                        | Err(shuku_metadata::Error::Uncertain {
+                            slow_down: false,
+                            ..
+                        })
+                );
+            if !http.saw_throttle() && clean_response {
+                self.network().eh_pacer.clear_throttle_streak();
+            }
+            let found = result?;
+            return Ok(NetworkFound {
+                metadata: proposal(found.metadata, self.metadata_settings().replace_title),
+                needs_review: found.confidence == ehentai::MatchConfidence::NeedsReview,
+                match_info: Some(found.match_info),
+            });
+        }
+
         let limiter = self
             .network()
             .next
             .get(&provider)
             .ok_or_else(|| Error::bad_request(format!("{} 不是在线来源", provider.as_str())))?;
-        let settings = self.metadata_settings();
-        let use_cover = provider == Provider::Ehentai
-            && settings.ehentai.online.options.use_thumbnail
-            && url.is_none();
-        let (archive, page_count, cover_hash, series) = self
+        let (archive, series) = self
             .blocking(move |app| {
                 let reader = app.reader()?;
-                let (archive, pages) = reader
-                    .archive_with_pages(id)?
-                    .ok_or_else(Error::not_found)?;
+                let archive = reader.archive(id)?.ok_or_else(Error::not_found)?;
                 let series = reader.archive_series(id)?.map(|s| s.name);
-                drop(reader);
-                let page_count = u32::try_from(pages.len()).ok().filter(|&n| n > 0);
-                let known =
-                    ehentai::known_gallery(archive.metadata.source_url.as_deref(), &archive.tags)
-                        .is_some();
-                let cover_hash = match pages.first() {
-                    Some(page) if use_cover && !known => app
-                        .cover_hash(&archive, page)
-                        .inspect_err(|e| tracing::warn!(id, error = %e, "读不了封面，不用封面搜索"))
-                        .ok(),
-                    _ => None,
-                };
-                Ok((archive, page_count, cover_hash, series))
+                Ok((archive, series))
             })
             .await?;
-        let translations = if provider == Provider::Ehentai && settings.translation.enabled {
-            Some(self.blocking(|app| app.translations()).await?)
-        } else {
-            None
-        };
         let source = archive.metadata.source_url.as_deref();
         let query = series_query(&archive.metadata.title, &archive.tags, series.as_deref());
         let next = limiter.lock().await;
@@ -210,67 +775,39 @@ impl App {
         };
         let s = self.metadata_settings();
         let result = match provider {
-            Provider::Ehentai => {
-                let http = PacedHttp::new(ehentai::client(&s.ehentai.cookies)?, EH_INTERNAL_PACE);
-                ehentai::lookup(
-                    &http,
-                    &s.ehentai.online.options,
-                    &ehentai::Lookup {
-                        title: &archive.metadata.title,
-                        tags: &archive.tags,
+            Provider::Bangumi => {
+                bangumi::lookup(
+                    &bangumi::client(&s.bangumi.token)?,
+                    &s.bangumi.online.options,
+                    &bangumi::Lookup {
+                        query: query.as_deref(),
                         source_url: source,
-                        gallery_url: url.as_deref(),
-                        cover_hash: cover_hash.as_deref(),
-                        page_count,
+                        subject_url: url.as_deref(),
                     },
-                    translations.as_deref(),
                 )
                 .await
-                .map(|f| {
-                    (
-                        f.metadata,
-                        f.slow_down,
-                        f.confidence == ehentai::MatchConfidence::NeedsReview,
-                        Some(f.match_info),
-                    )
-                })
             }
-            Provider::Bangumi => bangumi::lookup(
-                &bangumi::client(&s.bangumi.token)?,
-                &s.bangumi.online.options,
-                &bangumi::Lookup {
-                    query: query.as_deref(),
-                    source_url: source,
-                    subject_url: url.as_deref(),
-                },
-            )
-            .await
-            .map(|m| (m, false, false, None)),
-            Provider::Anilist => anilist::lookup(
-                &anilist::client()?,
-                &s.anilist.options,
-                &anilist::Lookup {
-                    query: query.as_deref(),
-                    source_url: source,
-                    media_url: url.as_deref(),
-                },
-            )
-            .await
-            .map(|m| (m, false, false, None)),
+            Provider::Anilist => {
+                anilist::lookup(
+                    &anilist::client()?,
+                    &s.anilist.options,
+                    &anilist::Lookup {
+                        query: query.as_deref(),
+                        source_url: source,
+                        media_url: url.as_deref(),
+                    },
+                )
+                .await
+            }
             _ => return Err(Error::bad_request("本地来源不联网")),
         };
-        guard.throttled = match &result {
-            Ok((_, slow, _, _)) => *slow,
-            Err(shuku_metadata::Error::Throttled) => true,
-            Err(shuku_metadata::Error::Uncertain { slow_down, .. }) => *slow_down,
-            Err(_) => false,
-        };
+        guard.throttled = matches!(&result, Err(shuku_metadata::Error::Throttled));
         drop(guard);
-        let (metadata, _, needs_review, match_info) = result?;
+        let metadata = result?;
         Ok(NetworkFound {
             metadata: proposal(metadata, self.metadata_settings().replace_title),
-            needs_review,
-            match_info,
+            needs_review: false,
+            match_info: None,
         })
     }
 
@@ -353,6 +890,44 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shuku_metadata::http::Http;
+
+    struct ScriptedHttp {
+        replies: Mutex<Vec<shuku_metadata::Result<String>>>,
+        times: Mutex<Vec<Instant>>,
+    }
+
+    impl ScriptedHttp {
+        fn new(replies: Vec<shuku_metadata::Result<String>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into_iter().rev().collect()),
+                times: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn times(&self) -> Vec<Instant> {
+            lock(&self.times).clone()
+        }
+
+        fn next_reply(&self) -> shuku_metadata::Result<String> {
+            lock(&self.times).push(Instant::now());
+            lock(&self.replies).pop().expect("unexpected request")
+        }
+    }
+
+    impl Http for ScriptedHttp {
+        async fn get(&self, _url: &str) -> shuku_metadata::Result<String> {
+            self.next_reply()
+        }
+
+        async fn post_json(
+            &self,
+            _url: &str,
+            _body: &serde_json::Value,
+        ) -> shuku_metadata::Result<String> {
+            self.next_reply()
+        }
+    }
 
     #[tokio::test]
     async fn the_cover_hash_works_for_folder_books_and_notices_changes() {
@@ -392,5 +967,264 @@ mod tests {
         assert_eq!(cover().unwrap(), ehentai::image_hash(png.get_ref()));
         std::fs::write(folder.join("3.png"), png.get_ref()).unwrap();
         assert!(cover().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eh_pacer_enforces_per_request_interval_across_same_and_next_book() {
+        let pacer = Arc::new(EhRequestPacer::new(
+            false,
+            [
+                Duration::from_secs(120),
+                Duration::from_secs(300),
+                Duration::from_secs(600),
+            ],
+            Duration::from_secs(600),
+        ));
+        let quota = Arc::new(EhQuota::new(Vec::new(), now_ms()));
+        let rl = Arc::new(Mutex::new(EhRateLimit {
+            request_interval_secs: 10,
+            quota_window_minutes: 60,
+            quota_max_books: 30,
+        }));
+        let stopping = Arc::new(AtomicBool::new(false));
+
+        // Book 1 sends 3 HTTP requests (e.g., cover GET + gdata POST + title GET).
+        let book1 = EhPacedHttp::for_test(
+            ScriptedHttp::new(vec![Ok("ok1".into()), Ok("ok2".into()), Ok("ok3".into())]),
+            pacer.clone(),
+            quota.clone(),
+            rl.clone(),
+            stopping.clone(),
+        );
+        book1.get("https://exhentai.org/?f_shash=1").await.unwrap();
+        book1
+            .post_json("https://api.e-hentai.org/api.php", &serde_json::json!({}))
+            .await
+            .unwrap();
+        book1
+            .get("https://exhentai.org/?f_search=title")
+            .await
+            .unwrap();
+        let t1 = book1.inner.times();
+        assert_eq!(t1.len(), 3);
+        assert!(t1[1].duration_since(t1[0]) >= Duration::from_secs(10));
+        assert!(t1[2].duration_since(t1[1]) >= Duration::from_secs(10));
+
+        // Book 1 consumed only 1 book slot in the rolling quota despite making 3 HTTP requests.
+        assert_eq!(quota.status_at(now_ms(), 60, 30).used, 1);
+
+        // Book 2's first HTTP request also waits at least 10s after Book 1's last HTTP request.
+        let book2 = EhPacedHttp::for_test(
+            ScriptedHttp::new(vec![Ok("ok4".into())]),
+            pacer.clone(),
+            quota.clone(),
+            rl.clone(),
+            stopping.clone(),
+        );
+        book2.get("https://exhentai.org/?f_shash=2").await.unwrap();
+        let t2 = book2.inner.times();
+        assert!(t2[0].duration_since(t1[2]) >= Duration::from_secs(10));
+        assert_eq!(quota.status_at(now_ms(), 60, 30).used, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eh_pacer_escalates_throttle_backoff_immediately_before_next_http_request() {
+        let pacer = Arc::new(EhRequestPacer::new(
+            false,
+            [
+                Duration::from_secs(120),
+                Duration::from_secs(300),
+                Duration::from_secs(600),
+            ],
+            Duration::from_secs(600),
+        ));
+        let quota = Arc::new(EhQuota::new(Vec::new(), now_ms()));
+        let rl = Arc::new(Mutex::new(EhRateLimit {
+            request_interval_secs: 10,
+            quota_window_minutes: 60,
+            quota_max_books: 30,
+        }));
+        let stopping = Arc::new(AtomicBool::new(false));
+
+        // Soft throttle in request 1 forces 120s backoff before request 2 of the SAME book,
+        // and a second throttle escalates to 300s, then 600s.
+        let http = EhPacedHttp::for_test(
+            ScriptedHttp::new(vec![
+                Ok("You are opening pages too fast".into()),
+                Err(shuku_metadata::Error::Throttled),
+                Ok(r#"{"error":"You are opening pages too fast"}"#.into()),
+                Ok("ok".into()),
+            ]),
+            pacer.clone(),
+            quota.clone(),
+            rl.clone(),
+            stopping.clone(),
+        );
+        http.get("https://exhentai.org/?f_shash=1").await.unwrap();
+        assert_eq!(pacer.throttle_streak(), 1);
+        assert!(http.saw_throttle());
+
+        let _ = http.get("https://exhentai.org/?f_search=a").await;
+        assert_eq!(pacer.throttle_streak(), 2);
+
+        http.post_json("https://api.e-hentai.org/api.php", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(pacer.throttle_streak(), 3);
+
+        http.get("https://exhentai.org/?f_search=b").await.unwrap();
+        let times = http.inner.times();
+        assert_eq!(times.len(), 4);
+        assert!(times[1].duration_since(times[0]) >= Duration::from_secs(120));
+        assert!(times[2].duration_since(times[1]) >= Duration::from_secs(300));
+        assert!(times[3].duration_since(times[2]) >= Duration::from_secs(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eh_pacer_enforces_cooldown_when_in_flight_request_is_cancelled() {
+        struct PendingHttp;
+        impl Http for PendingHttp {
+            async fn get(&self, _url: &str) -> shuku_metadata::Result<String> {
+                std::future::pending().await
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body: &serde_json::Value,
+            ) -> shuku_metadata::Result<String> {
+                std::future::pending().await
+            }
+        }
+
+        let pacer = Arc::new(EhRequestPacer::new(false, EH_BACKOFF, EH_BAN_BACKOFF));
+        let quota = Arc::new(EhQuota::new(Vec::new(), now_ms()));
+        let rl = Arc::new(Mutex::new(EhRateLimit {
+            request_interval_secs: 15,
+            quota_window_minutes: 60,
+            quota_max_books: 30,
+        }));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let pending = EhPacedHttp::for_test(
+            PendingHttp,
+            pacer.clone(),
+            quota.clone(),
+            rl.clone(),
+            stopping.clone(),
+        );
+        let t0 = Instant::now();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                pending.get("https://exhentai.org/?f_search=cancel")
+            )
+            .await
+            .is_err()
+        );
+        drop(pending);
+
+        let next = EhPacedHttp::for_test(
+            ScriptedHttp::new(vec![Ok("ok".into())]),
+            pacer.clone(),
+            quota.clone(),
+            rl,
+            stopping,
+        );
+        next.get("https://exhentai.org/?f_search=after")
+            .await
+            .unwrap();
+        let t1 = next.inner.times()[0];
+        assert!(t1.duration_since(t0) >= Duration::from_secs(15));
+    }
+
+    #[test]
+    fn eh_quota_tracks_rolling_window_and_lowered_limit_reset() {
+        let base = 1_700_000_000_000i64;
+        let q = EhQuota::new(Vec::new(), base);
+        assert!(q.try_acquire_at(base, 60, 2).is_ok());
+        assert!(q.try_acquire_at(base + 10_000, 60, 2).is_ok());
+        // Third book within 60 min is blocked until the oldest entry expires.
+        let blocked = q.try_acquire_at(base + 20_000, 60, 2).unwrap_err();
+        assert_eq!(blocked.used, 2);
+        assert_eq!(blocked.limit, 2);
+        assert_eq!(blocked.reset_at, Some(base + 3_600_000));
+
+        // Lowering limit to 1 while 2 entries are active requires BOTH entries to drop below 1
+        // -> reset_at is the 2nd entry's expiration (`base + 10_000 + 3_600_000`).
+        let tightened = q.status_at(base + 20_000, 60, 1);
+        assert_eq!(tightened.used, 2);
+        assert_eq!(tightened.reset_at, Some(base + 10_000 + 3_600_000));
+
+        // Setting limit = 0 disables blocking while still reporting usage.
+        let unlimited = q.status_at(base + 20_000, 60, 0);
+        assert_eq!(unlimited.used, 2);
+        assert_eq!(unlimited.reset_at, None);
+
+        // Once base + 3_600_000 arrives, entry 0 expires strictly and a new slot opens.
+        let open = q.status_at(base + 3_600_000, 60, 2);
+        assert_eq!(open.used, 1);
+        assert_eq!(open.reset_at, None);
+        assert!(q.try_acquire_at(base + 3_600_000, 60, 2).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eh_pacer_resume_and_interval_updates_preserve_backoff_invariants() {
+        let pacer = Arc::new(EhRequestPacer::new(false, EH_BACKOFF, EH_BAN_BACKOFF));
+        let quota = Arc::new(EhQuota::new(Vec::new(), now_ms()));
+        let rl = Arc::new(Mutex::new(EhRateLimit {
+            request_interval_secs: 10,
+            quota_window_minutes: 60,
+            quota_max_books: 30,
+        }));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let http = EhPacedHttp::for_test(
+            ScriptedHttp::new(vec![Err(shuku_metadata::Error::Throttled)]),
+            pacer.clone(),
+            quota.clone(),
+            rl.clone(),
+            stopping.clone(),
+        );
+        assert!(http.get("https://exhentai.org/?f_search=a").await.is_err());
+        assert_eq!(pacer.throttle_streak(), 1);
+        let backoff_at = pacer.next_at().unwrap();
+
+        // Saving unrelated settings while throttled MUST NOT shorten active throttle backoff.
+        pacer.on_interval_updated(Duration::from_secs(5));
+        assert_eq!(pacer.throttle_streak(), 1);
+        assert_eq!(pacer.next_at().unwrap(), backoff_at);
+
+        // Explicit resume resets streak and caps backoff to base interval (never 0).
+        let before_resume = Instant::now();
+        pacer.on_resume(Duration::from_secs(10));
+        assert_eq!(pacer.throttle_streak(), 0);
+        let capped = pacer.next_at().unwrap();
+        assert!(capped >= before_resume + Duration::from_secs(10));
+        assert!(capped < backoff_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eh_pacer_aborts_when_quota_full_without_sending_http_or_setting_cooldown() {
+        let now = now_ms();
+        let pacer = Arc::new(EhRequestPacer::new(false, EH_BACKOFF, EH_BAN_BACKOFF));
+        let quota = Arc::new(EhQuota::new(vec![now - 1_000, now - 500], now));
+        let rl = Arc::new(Mutex::new(EhRateLimit {
+            request_interval_secs: 10,
+            quota_window_minutes: 60,
+            quota_max_books: 2,
+        }));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let http = EhPacedHttp::for_test(
+            ScriptedHttp::new(vec![]),
+            pacer.clone(),
+            quota,
+            rl,
+            stopping,
+        );
+        let err = http.get("https://exhentai.org/?f_search=blocked").await;
+        assert!(err.is_err());
+        assert!(http.inner.times().is_empty());
+        assert!(pacer.next_at().is_none());
+        assert!(
+            matches!(http.take_abort(), Some(EhAbort::QuotaExceeded(st)) if st.used == 2 && st.limit == 2)
+        );
     }
 }

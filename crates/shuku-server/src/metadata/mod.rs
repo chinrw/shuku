@@ -82,11 +82,43 @@ pub(crate) struct OnlineSettings<O> {
     pub(crate) options: O,
 }
 
+pub(crate) const EH_DEFAULT_REQUEST_INTERVAL_SECS: u64 = 10;
+pub(crate) const EH_MIN_REQUEST_INTERVAL_SECS: u64 = 2;
+pub(crate) const EH_MAX_REQUEST_INTERVAL_SECS: u64 = 300;
+pub(crate) const EH_DEFAULT_QUOTA_WINDOW_MINUTES: u64 = 60;
+pub(crate) const EH_MIN_QUOTA_WINDOW_MINUTES: u64 = 1;
+pub(crate) const EH_MAX_QUOTA_WINDOW_MINUTES: u64 = 10_080;
+pub(crate) const EH_DEFAULT_QUOTA_MAX_BOOKS: u32 = 30;
+pub(crate) const EH_MAX_QUOTA_MAX_BOOKS: u32 = 10_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct EhRateLimit {
+    /// Minimum spacing in seconds between consecutive E-Hentai/ExHentai HTTP requests.
+    pub(crate) request_interval_secs: u64,
+    /// Rolling quota window length in minutes.
+    pub(crate) quota_window_minutes: u64,
+    /// Maximum books scraped per rolling window (`0` disables the window cap).
+    pub(crate) quota_max_books: u32,
+}
+
+impl Default for EhRateLimit {
+    fn default() -> Self {
+        Self {
+            request_interval_secs: EH_DEFAULT_REQUEST_INTERVAL_SECS,
+            quota_window_minutes: EH_DEFAULT_QUOTA_WINDOW_MINUTES,
+            quota_max_books: EH_DEFAULT_QUOTA_MAX_BOOKS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct EhSettings {
     #[serde(flatten)]
     pub(crate) online: OnlineSettings<EhOptions>,
+    #[serde(flatten)]
+    pub(crate) rate_limit: EhRateLimit,
     pub(crate) cookies: Cookies,
 }
 
@@ -180,7 +212,7 @@ impl MetadataState {
         let settings = reader.setting::<Settings>(SETTING_KEY)?.unwrap_or_default();
         Ok(Self {
             settings: Mutex::new(Arc::new(settings)),
-            network: MetadataNetwork::default(),
+            network: MetadataNetwork::load(reader),
         })
     }
 }
@@ -353,6 +385,25 @@ impl App {
                 return Err(Error::bad_request(format!("{name} 必须在 0 到 100 之间")));
             }
         }
+        if !(EH_MIN_REQUEST_INTERVAL_SECS..=EH_MAX_REQUEST_INTERVAL_SECS)
+            .contains(&settings.ehentai.rate_limit.request_interval_secs)
+        {
+            return Err(Error::bad_request(format!(
+                "ehentai.request_interval_secs 必须在 {EH_MIN_REQUEST_INTERVAL_SECS} 到 {EH_MAX_REQUEST_INTERVAL_SECS} 之间"
+            )));
+        }
+        if !(EH_MIN_QUOTA_WINDOW_MINUTES..=EH_MAX_QUOTA_WINDOW_MINUTES)
+            .contains(&settings.ehentai.rate_limit.quota_window_minutes)
+        {
+            return Err(Error::bad_request(format!(
+                "ehentai.quota_window_minutes 必须在 {EH_MIN_QUOTA_WINDOW_MINUTES} 到 {EH_MAX_QUOTA_WINDOW_MINUTES} 之间"
+            )));
+        }
+        if settings.ehentai.rate_limit.quota_max_books > EH_MAX_QUOTA_MAX_BOOKS {
+            return Err(Error::bad_request(format!(
+                "ehentai.quota_max_books 必须在 0 到 {EH_MAX_QUOTA_MAX_BOOKS} 之间"
+            )));
+        }
         for (name, value) in [
             (
                 "ehentai.cookies.ipb_member_id",
@@ -376,11 +427,14 @@ impl App {
                 return Err(Error::bad_request(format!("{name} 不能包含换行或控制字符")));
             }
         }
+        let eh_interval =
+            std::time::Duration::from_secs(settings.ehentai.rate_limit.request_interval_secs);
         let settings = Arc::new(settings);
         self.write(|w| Ok(w.set_setting(SETTING_KEY, &*settings)?))?;
         *cached = settings.clone();
         drop(cached);
-        self.resume_metadata(None);
+        self.eh_interval_updated(eh_interval);
+        self.resume_metadata_with_backoff(None, false);
         Ok(settings)
     }
 }
