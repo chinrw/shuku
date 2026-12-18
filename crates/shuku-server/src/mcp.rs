@@ -19,7 +19,8 @@ const RESULT_LIMIT: usize = 200_000;
 const MAX_BATCH: usize = 64;
 const INSTRUCTIONS: &str = "Shuku 是自用的漫画书库。用 search 找书（语法同 LRR：逗号分隔词条，\
 `artist:某某` 匹配标签前缀，末尾加 $ 精确匹配，前面加 - 排除，`pages:>20`、`read:0` 比较页数和已读页），\
-get_archive 看一本书的详情，lookup_archives 按精确 GID/规范化来源 URL/相对路径批量查书，\
+get_archive 看一本书的详情，get_archive_sources 看单本多来源与证据明细，lookup_archives 按精确 GID/规范化来源 URL/相对路径批量查书（区分当前版本与仅历史/不同译本关联），\
+list_source_reviews 与 preview_source_migration 只读查看来源待审核列表和迁移统计，\
 list_archive_files 分页列出主文件与附本，get_archive_pages 和 page_sha256 查页清单和单页原始字节 SHA-256，\
 version_preview 只读预览两个版本的页序与进度迁移冲突。改元数据用 edit_archive，或 batch_edit 一次改很多本。\
 帮忙翻译或整理在线来源查到的元数据时：metadata_candidates 列出待确认的候选，\
@@ -145,6 +146,23 @@ const NEAR_VERSIONS_F: &[Field] = &[
     ("limit", Prop::Lim(100), false),
     ("verify_pages", Prop::Bool, false),
 ];
+const SOURCE_REVIEW_LIST_F: &[Field] = &[
+    (
+        "filter",
+        Prop::Enum(&[
+            "needs_review",
+            "conflicts",
+            "placeholders",
+            "multi_source",
+            "confirmed",
+            "rejected",
+        ]),
+        false,
+    ),
+    ("after", Prop::Int, false),
+    ("limit", Prop::Lim(200), false),
+];
+const MIGRATION_PREVIEW_F: &[Field] = &[("limit", Prop::Lim(200), false)];
 
 #[derive(Clone, Copy)]
 enum Dispatch {
@@ -187,6 +205,9 @@ macro_rules! tools {
 tools! {
     "search" true "搜索书库，返回一页结果（标题、页数、标签、进度）。next_after 不为空时把它作为 after 取下一页。" => [SEARCH_F, SEARCH_EXTRA] => Dispatch::Get("/api/search");
     "get_archive" true "一本书的详情：标题、简介、标签、来源、所在分类、阅读进度。" => [ID_F] => Dispatch::GetId("/api/archives");
+    "get_archive_sources" true "一本书的多来源记录、角色、确认状态、冲突原因与脱敏证据（只读）。" => [ID_F] => Dispatch::GetIdTail("/api/archives", "/sources");
+    "list_source_reviews" true "分页查看待审核、存在冲突、历史占位、多来源或已审核来源的归档（只读，不修改数据）。" => [SOURCE_REVIEW_LIST_F] => Dispatch::Get("/api/admin/sources/review");
+    "preview_source_migration" true "只读统计多来源覆盖、冲突、历史占位与跳过原因（不修改数据库）。" => [MIGRATION_PREVIEW_F] => Dispatch::Get("/api/admin/sources/migration-preview");
     "get_archive_pages" true "一本书的页面清单（页数、尺寸、坏页标记与当前版本号 v，不返回图片字节）。" => [ID_F] => Dispatch::GetIdTail("/api/archives", "/pages");
     "page_sha256" true "按 0 起始页码计算单页原始解压图片字节的 SHA-256（只读，不返回图片或绝对路径）。" => [PAGE_SHA_F] => Dispatch::PageSha256;
     "lookup_archives" true "按已知画廊 GID、规范化来源 URL 或库内相对路径批量精确查书（只读，不联网、不按标题模糊匹配）。" => [LOOKUP_F] => Dispatch::Post("/api/archives/lookup");

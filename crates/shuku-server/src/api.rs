@@ -22,9 +22,13 @@ impl IntoResponse for Error {
                 | shuku_store::Error::TagNotFound(_),
             ) => StatusCode::NOT_FOUND,
             Self::Store(
-                shuku_store::Error::DynamicCategory(_) | shuku_store::Error::CategoryKindChange(_),
+                shuku_store::Error::DynamicCategory(_)
+                | shuku_store::Error::CategoryKindChange(_)
+                | shuku_store::Error::InvalidSourceReview(_),
             ) => StatusCode::BAD_REQUEST,
-            Self::Store(shuku_store::Error::StaleCursor) => StatusCode::CONFLICT,
+            Self::Store(
+                shuku_store::Error::StaleCursor | shuku_store::Error::SourceConflict(_),
+            ) => StatusCode::CONFLICT,
             Self::Metadata(e) => match e {
                 shuku_metadata::Error::NotFound
                 | shuku_metadata::Error::Uncertain { .. }
@@ -98,6 +102,7 @@ fn cached_api_routes(app: &App) -> Router<App> {
                 .route("/api/archives/{id}/progress", put(write_progress))
                 .route("/api/archives/{id}/finished", put(write_finished))
                 .merge(app.edit_router())
+                .merge(app.sources_router())
                 .merge(app.categories_router())
                 .merge(app.saved_tags_router())
                 .merge(app.metadata_router())
@@ -780,6 +785,10 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
     let reader = app.reader()?;
     let archive = require_archive(&reader, id)?;
     let categories = reader.archive_categories(id)?;
+    let source_snapshot = match reader.archive_source_snapshot(id)? {
+        shuku_store::ArchiveSourceState::Found(s) => Some(*s),
+        _ => None,
+    };
     let snap = app.snapshot();
     let series = reader.archive_series(id)?.map(|s| {
         let pos = s.volumes.iter().position(|&v| v == id);
@@ -810,10 +819,42 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
             json!({"path": name, "missing": matches!(crate::files::path_missing(&p), Ok(true)), "deletable": crate::files::can_delete(&p)})
         })
         .collect();
+    let (
+        source_version,
+        source_placeholder,
+        primary_source_id,
+        source_conflict,
+        conflict_reasons,
+        source_records,
+    ) = match source_snapshot {
+        Some(s) => (
+            s.source_version,
+            s.source_placeholder,
+            s.primary_source_id,
+            s.source_conflict,
+            s.conflict_reasons,
+            s.sources,
+        ),
+        None => (
+            0,
+            shuku_store::placeholder_source(archive.metadata.source_url.as_deref()),
+            None,
+            false,
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
     Ok(json!({
         "id": archive.id, "title": archive.metadata.title, "summary": archive.metadata.summary,
         "page_count": archive.page_count, "is_new": archive.metadata.is_new,
         "date_added": archive.metadata.date_added, "source_url": archive.metadata.source_url,
+        "image_revision": archive.image_revision,
+        "source_version": source_version,
+        "source_placeholder": source_placeholder,
+        "primary_source_id": primary_source_id,
+        "source_conflict": source_conflict,
+        "conflict_reasons": conflict_reasons,
+        "source_records": source_records,
         "file_size": archive.metadata.file_size, "path": source, "files": paths,
         "missing": missing, "deletable": crate::files::can_delete(&path),
         "progress": progress_view(archive.progress.as_ref()), "tags": tag_groups(&archive.tags),

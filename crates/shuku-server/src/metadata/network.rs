@@ -662,12 +662,21 @@ impl App {
                 return Err(shuku_metadata::Error::GalleryUrl(u.into()).into());
             }
             let use_cover = settings.ehentai.online.options.use_thumbnail && url.is_none();
-            let (archive, page_count, cover_hash) = self
+            let (
+                archive,
+                page_count,
+                cover_hash,
+                eh_source_url,
+                eh_tags,
+                source_records,
+                force_review,
+            ) = self
                 .blocking(move |app| {
                     let reader = app.reader()?;
                     let (archive, pages) = reader
                         .archive_with_pages(id)?
                         .ok_or_else(Error::not_found)?;
+                    let source_records = reader.archive_sources(id)?;
                     drop(reader);
                     // Fast fail when the rolling book quota is already exhausted so we do not
                     // hash the cover or wait on the per-request pacer before returning 429.
@@ -682,11 +691,47 @@ impl App {
                         return Err(quota_exceeded_error(&q, now));
                     }
                     let page_count = u32::try_from(pages.len()).ok().filter(|&n| n > 0);
-                    let known = ehentai::known_gallery(
-                        archive.metadata.source_url.as_deref(),
-                        &archive.tags,
-                    )
-                    .is_some();
+                    let raw_src = archive.metadata.source_url.as_deref();
+                    let has_placeholder = raw_src.is_some_and(shuku_store::is_placeholder_source);
+                    let conflicts = shuku_store::detect_source_record_conflicts(
+                        raw_src,
+                        archive.image_revision,
+                        &source_records,
+                    );
+                    let has_conflict = !conflicts.is_empty();
+
+                    // Authoritative E-Hentai source for direct lookup: ONLY a confirmed
+                    // current/repacked EH source or a non-conflicting non-placeholder `source_url`
+                    // — never legacy tags, rejected candidates, or confirmed historical/other-translation
+                    // sources.
+                    let confirmed_current_eh = source_records
+                        .iter()
+                        .find(|r| {
+                            r.site == shuku_store::SourceSite::Ehentai
+                                && r.status == shuku_store::SourceStatus::Confirmed
+                                && r.role.can_be_primary()
+                                && r.url.is_some()
+                        })
+                        .and_then(|r| r.url.clone());
+                    let eh_source_url = if has_conflict || has_placeholder {
+                        None
+                    } else {
+                        confirmed_current_eh
+                            .or_else(|| raw_src.filter(|u| !u.trim().is_empty()).map(str::to_owned))
+                    };
+
+                    // Strip source/gid/eh_gid tags that correspond to rejected or confirmed
+                    // non-current (historical / other-translation) sources so they never hijack
+                    // E-Hentai lookups.
+                    let eh_tags: Vec<shuku_store::Tag> = archive
+                        .tags
+                        .iter()
+                        .filter(|t| !tag_is_blocked_for_eh_lookup(t, &source_records))
+                        .cloned()
+                        .collect();
+
+                    let known = !has_conflict
+                        && ehentai::known_gallery(eh_source_url.as_deref(), &[]).is_some();
                     let cover_hash = match pages.first() {
                         Some(page) if use_cover && !known => app
                             .cover_hash(&archive, page)
@@ -696,7 +741,15 @@ impl App {
                             .ok(),
                         _ => None,
                     };
-                    Ok((archive, page_count, cover_hash))
+                    Ok((
+                        archive,
+                        page_count,
+                        cover_hash,
+                        eh_source_url,
+                        eh_tags,
+                        source_records,
+                        has_conflict || has_placeholder,
+                    ))
                 })
                 .await?;
             let translations = if settings.translation.enabled {
@@ -705,14 +758,15 @@ impl App {
                 None
             };
             let s = self.metadata_settings();
+            let explicit_url = url.is_some();
             let http = EhPacedHttp::new(ehentai::client(&s.ehentai.cookies)?, self.clone());
             let result = ehentai::lookup(
                 &http,
                 &s.ehentai.online.options,
                 &ehentai::Lookup {
                     title: &archive.metadata.title,
-                    tags: &archive.tags,
-                    source_url: archive.metadata.source_url.as_deref(),
+                    tags: &eh_tags,
+                    source_url: eh_source_url.as_deref(),
                     gallery_url: url.as_deref(),
                     cover_hash: cover_hash.as_deref(),
                     page_count,
@@ -742,10 +796,21 @@ impl App {
                 self.network().eh_pacer.clear_throttle_streak();
             }
             let found = result?;
+            let mut needs_review = found.confidence == ehentai::MatchConfidence::NeedsReview;
+            let mut match_info = Some(found.match_info);
+            apply_network_source_guard(
+                archive.metadata.source_url.as_deref(),
+                &source_records,
+                explicit_url,
+                force_review,
+                found.metadata.source_url.as_deref(),
+                &mut needs_review,
+                &mut match_info,
+            );
             return Ok(NetworkFound {
                 metadata: proposal(found.metadata, self.metadata_settings().replace_title),
-                needs_review: found.confidence == ehentai::MatchConfidence::NeedsReview,
-                match_info: Some(found.match_info),
+                needs_review,
+                match_info,
             });
         }
 
@@ -754,15 +819,33 @@ impl App {
             .next
             .get(&provider)
             .ok_or_else(|| Error::bad_request(format!("{} 不是在线来源", provider.as_str())))?;
-        let (archive, series) = self
+        let (archive, series, source_records, force_review) = self
             .blocking(move |app| {
                 let reader = app.reader()?;
                 let archive = reader.archive(id)?.ok_or_else(Error::not_found)?;
                 let series = reader.archive_series(id)?.map(|s| s.name);
-                Ok((archive, series))
+                let source_records = reader.archive_sources(id)?;
+                let raw_src = archive.metadata.source_url.as_deref();
+                let has_placeholder = raw_src.is_some_and(shuku_store::is_placeholder_source);
+                let has_conflict = !shuku_store::detect_source_record_conflicts(
+                    raw_src,
+                    archive.image_revision,
+                    &source_records,
+                )
+                .is_empty();
+                Ok((
+                    archive,
+                    series,
+                    source_records,
+                    has_conflict || has_placeholder,
+                ))
             })
             .await?;
-        let source = archive.metadata.source_url.as_deref();
+        let source = archive
+            .metadata
+            .source_url
+            .as_deref()
+            .filter(|u| !shuku_store::is_placeholder_source(u));
         let query = series_query(&archive.metadata.title, &archive.tags, series.as_deref());
         let next = limiter.lock().await;
         if let Some(at) = *next {
@@ -774,6 +857,7 @@ impl App {
             throttled: false,
         };
         let s = self.metadata_settings();
+        let explicit_url = url.is_some();
         let result = match provider {
             Provider::Bangumi => {
                 bangumi::lookup(
@@ -804,10 +888,21 @@ impl App {
         guard.throttled = matches!(&result, Err(shuku_metadata::Error::Throttled));
         drop(guard);
         let metadata = result?;
+        let mut needs_review = false;
+        let mut match_info = None;
+        apply_network_source_guard(
+            archive.metadata.source_url.as_deref(),
+            &source_records,
+            explicit_url,
+            force_review,
+            metadata.source_url.as_deref(),
+            &mut needs_review,
+            &mut match_info,
+        );
         Ok(NetworkFound {
             metadata: proposal(metadata, self.metadata_settings().replace_title),
-            needs_review: false,
-            match_info: None,
+            needs_review,
+            match_info,
         })
     }
 
@@ -885,6 +980,74 @@ impl App {
     pub(super) fn translation_path(&self) -> PathBuf {
         self.0.config.data_dir.join(TRANSLATION_FILE)
     }
+}
+
+fn apply_network_source_guard(
+    archive_source_url: Option<&str>,
+    source_records: &[shuku_store::ArchiveSourceRecord],
+    explicit_url: bool,
+    force_review: bool,
+    found_source_url: Option<&str>,
+    needs_review: &mut bool,
+    match_info: &mut Option<ehentai::MatchInfo>,
+) {
+    if explicit_url {
+        return;
+    }
+    let blocked = force_review
+        || super::queue::source_requires_review(
+            archive_source_url,
+            source_records,
+            found_source_url,
+        );
+    if blocked && !*needs_review {
+        *needs_review = true;
+        if let Some(info) = match_info.as_mut() {
+            info.confidence = ehentai::MatchConfidence::NeedsReview;
+            info.reason.get_or_insert_with(|| {
+                "候选来源与已拒绝记录、历史占位或现有来源线索冲突，不能自动确认主来源，需人工复核"
+                    .into()
+            });
+        }
+    }
+}
+
+/// Returns `true` when a legacy `source:`/`gid:`/`eh_gid:` tag points to a source that has
+/// already been explicitly rejected or confirmed as non-current (`other_translation` /
+/// `revision_or_historical`), so it must not be fed into E-Hentai direct/gid lookup.
+fn tag_is_blocked_for_eh_lookup(
+    tag: &shuku_store::Tag,
+    records: &[shuku_store::ArchiveSourceRecord],
+) -> bool {
+    let is_blocked = |r: &shuku_store::ArchiveSourceRecord| {
+        r.status == shuku_store::SourceStatus::Rejected
+            || (r.status == shuku_store::SourceStatus::Confirmed && r.role.is_non_current())
+    };
+    if tag.namespace.eq_ignore_ascii_case("source") {
+        if shuku_store::is_placeholder_source(&tag.value) {
+            return true;
+        }
+        if let Some(norm) = shuku_store::normalize_source_url(&tag.value) {
+            return records.iter().any(|r| {
+                is_blocked(r)
+                    && (r.url.as_deref() == Some(norm.canonical.as_str())
+                        || (norm.eh_gid.is_some()
+                            && r.site == shuku_store::SourceSite::Ehentai
+                            && r.external_id.as_deref() == norm.external_id.as_deref()))
+            });
+        }
+    } else if (tag.namespace.eq_ignore_ascii_case("gid")
+        || tag.namespace.eq_ignore_ascii_case("eh_gid"))
+        && let Some(gid) = shuku_store::parse_positive_gid(&tag.value)
+    {
+        let gid_str = gid.to_string();
+        return records.iter().any(|r| {
+            is_blocked(r)
+                && r.site == shuku_store::SourceSite::Ehentai
+                && r.external_id.as_deref() == Some(gid_str.as_str())
+        });
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1226,5 +1389,256 @@ mod tests {
         assert!(
             matches!(http.take_abort(), Some(EhAbort::QuotaExceeded(st)) if st.used == 2 && st.limit == 2)
         );
+    }
+
+    #[test]
+    fn eh_lookup_blocks_historical_other_translation_rejected_and_placeholder_tags() {
+        let mk_rec = |id: i64,
+                      url: Option<&str>,
+                      gid: Option<&str>,
+                      role: shuku_store::SourceRole,
+                      status: shuku_store::SourceStatus| {
+            shuku_store::ArchiveSourceRecord {
+                id,
+                archive_id: 18,
+                site: shuku_store::SourceSite::Ehentai,
+                kind: if url.is_some() {
+                    shuku_store::SourceKind::Url
+                } else {
+                    shuku_store::SourceKind::EhGid
+                },
+                key: url
+                    .map(str::to_owned)
+                    .or_else(|| gid.map(str::to_owned))
+                    .unwrap(),
+                url: url.map(str::to_owned),
+                external_id: gid.map(str::to_owned),
+                role,
+                status,
+                is_primary: false,
+                linked_image_revision: Some(1),
+                stale_revision: false,
+                note: String::new(),
+                created_at: 0,
+                updated_at: 0,
+                reviewed_at: None,
+                evidence: Vec::new(),
+                raw_value: None,
+            }
+        };
+        let records = vec![
+            mk_rec(
+                1,
+                Some("https://e-hentai.org/g/999/aaaa/"),
+                Some("999"),
+                shuku_store::SourceRole::CurrentVersion,
+                shuku_store::SourceStatus::Confirmed,
+            ),
+            mk_rec(
+                2,
+                Some("https://e-hentai.org/g/998/bbbb/"),
+                Some("998"),
+                shuku_store::SourceRole::RevisionOrHistorical,
+                shuku_store::SourceStatus::Confirmed,
+            ),
+            mk_rec(
+                3,
+                Some("https://e-hentai.org/g/1234/cccc/"),
+                Some("1234"),
+                shuku_store::SourceRole::OtherTranslation,
+                shuku_store::SourceStatus::Confirmed,
+            ),
+            mk_rec(
+                4,
+                Some("https://e-hentai.org/g/777/dddd/"),
+                Some("777"),
+                shuku_store::SourceRole::UnverifiedLead,
+                shuku_store::SourceStatus::Rejected,
+            ),
+            mk_rec(
+                5,
+                Some("https://e-hentai.org/g/555/eeee/"),
+                Some("555"),
+                shuku_store::SourceRole::UnverifiedLead,
+                shuku_store::SourceStatus::Unverified,
+            ),
+        ];
+        let tag = |ns: &str, v: &str| shuku_store::Tag {
+            namespace: ns.into(),
+            value: v.into(),
+        };
+
+        // Blocked: historical, other_translation, rejected, and placeholder marker.
+        for blocked in [
+            tag("source", "https://exhentai.org/g/998/bbbb/"),
+            tag("gid", "998"),
+            tag("eh_gid", "998"),
+            tag("source", "https://e-hentai.org/g/1234/cccc/"),
+            tag("gid", "1234"),
+            tag("source", "https://e-hentai.org/g/777/dddd/"),
+            tag("eh_gid", "777"),
+            tag("source", "nogalleryinehentai"),
+        ] {
+            assert!(
+                tag_is_blocked_for_eh_lookup(&blocked, &records),
+                "expected blocked: {blocked:?}"
+            );
+        }
+
+        // Not blocked: confirmed current, unverified lead, and non-source tags.
+        for allowed in [
+            tag("source", "https://e-hentai.org/g/999/aaaa/"),
+            tag("gid", "999"),
+            tag("source", "https://e-hentai.org/g/555/eeee/"),
+            tag("gid", "555"),
+            tag("artist", "someone"),
+        ] {
+            assert!(
+                !tag_is_blocked_for_eh_lookup(&allowed, &records),
+                "expected allowed: {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_source_guard_blocks_rejected_non_current_and_competing_leads() {
+        let mk_rec = |id: i64,
+                      url: &str,
+                      gid: Option<&str>,
+                      role: shuku_store::SourceRole,
+                      status: shuku_store::SourceStatus| {
+            shuku_store::ArchiveSourceRecord {
+                id,
+                archive_id: 1,
+                site: if gid.is_some() {
+                    shuku_store::SourceSite::Ehentai
+                } else {
+                    shuku_store::SourceSite::Url
+                },
+                kind: shuku_store::SourceKind::Url,
+                key: url.into(),
+                url: Some(url.into()),
+                external_id: gid.map(str::to_owned),
+                role,
+                status,
+                is_primary: false,
+                linked_image_revision: Some(0),
+                stale_revision: false,
+                note: String::new(),
+                created_at: 0,
+                updated_at: 0,
+                reviewed_at: None,
+                evidence: Vec::new(),
+                raw_value: None,
+            }
+        };
+        let high_info = || {
+            Some(ehentai::MatchInfo {
+                confidence: ehentai::MatchConfidence::High,
+                candidate_url: "https://exhentai.org/g/777/dddd/".into(),
+                candidate_title: Some("T".into()),
+                candidate_title_jpn: None,
+                candidate_pages: None,
+                reason: None,
+                signals: None,
+            })
+        };
+
+        // 1. Incoming matches rejected source -> forces needs_review even when archive has a real source_url.
+        let rejected = vec![mk_rec(
+            1,
+            "https://e-hentai.org/g/777/dddd/",
+            Some("777"),
+            shuku_store::SourceRole::UnverifiedLead,
+            shuku_store::SourceStatus::Rejected,
+        )];
+        let (mut nr, mut info) = (false, high_info());
+        apply_network_source_guard(
+            Some("https://www.dlsite.com/maniax/work/=/product_id/RJ1.html"),
+            &rejected,
+            false,
+            false,
+            Some("https://exhentai.org/g/777/dddd/"),
+            &mut nr,
+            &mut info,
+        );
+        assert!(nr);
+        assert_eq!(
+            info.unwrap().confidence,
+            ehentai::MatchConfidence::NeedsReview
+        );
+
+        // 2. Incoming matches confirmed non-current (`other_translation`) -> forces needs_review.
+        let non_current = vec![mk_rec(
+            2,
+            "https://e-hentai.org/g/778/eeee/",
+            Some("778"),
+            shuku_store::SourceRole::OtherTranslation,
+            shuku_store::SourceStatus::Confirmed,
+        )];
+        let (mut nr, mut info) = (false, high_info());
+        apply_network_source_guard(
+            None,
+            &non_current,
+            false,
+            false,
+            Some("https://exhentai.org/g/778/eeee/"),
+            &mut nr,
+            &mut info,
+        );
+        assert!(nr);
+
+        // 3. Archive has no real source_url + competing unverified lead -> forces needs_review.
+        let lead = vec![mk_rec(
+            3,
+            "https://e-hentai.org/g/800/aaaa/",
+            Some("800"),
+            shuku_store::SourceRole::UnverifiedLead,
+            shuku_store::SourceStatus::Unverified,
+        )];
+        let (mut nr, mut info) = (false, high_info());
+        apply_network_source_guard(
+            None,
+            &lead,
+            false,
+            false,
+            Some("https://exhentai.org/g/777/dddd/"),
+            &mut nr,
+            &mut info,
+        );
+        assert!(nr);
+
+        // 4. Archive already has a real non-placeholder source_url and incoming is NOT rejected -> allowed.
+        let real = vec![mk_rec(
+            4,
+            "https://www.dlsite.com/maniax/work/=/product_id/RJ1.html",
+            None,
+            shuku_store::SourceRole::CurrentVersion,
+            shuku_store::SourceStatus::Unverified,
+        )];
+        let (mut nr, mut info) = (false, high_info());
+        apply_network_source_guard(
+            Some("https://www.dlsite.com/maniax/work/=/product_id/RJ1.html"),
+            &real,
+            false,
+            false,
+            Some("https://exhentai.org/g/777/dddd/"),
+            &mut nr,
+            &mut info,
+        );
+        assert!(!nr);
+
+        // 5. Explicit user-supplied URL (`explicit_url = true`) is not blocked by automatic guard.
+        let (mut nr, mut info) = (false, high_info());
+        apply_network_source_guard(
+            None,
+            &rejected,
+            true,
+            true,
+            Some("https://exhentai.org/g/777/dddd/"),
+            &mut nr,
+            &mut info,
+        );
+        assert!(!nr);
     }
 }
