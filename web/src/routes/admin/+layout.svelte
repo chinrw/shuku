@@ -33,6 +33,7 @@
 		{ href: '/admin', label: '概览', icon: 'overview' },
 		{ href: '/admin/tasks', label: '任务', icon: 'refresh' },
 		{ href: '/admin/issues', label: '问题', icon: 'alert' },
+		{ href: '/admin/sources', label: '来源', icon: 'link' },
 		{ href: '/admin/tags', label: '标签', icon: 'tag' },
 		{ href: '/admin/logs', label: '日志', icon: 'log' },
 		{ href: '/admin/settings', label: '设置', icon: 'settings' }
