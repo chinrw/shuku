@@ -511,7 +511,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
   "source_url": "https://bgm.tv/subject/305429" }
 ```
 
-E-Hentai 的查找顺序：优先走可靠直达路径——显式指定的 `url`、归档已有的 E-Hentai `source_url`、`source:` 标签里的完整画廊地址，以及经画廊 ID 核验的 `gid:<id>` 搜索（来自无 token 的 E-Hentai `source_url`/`source:` 地址、`gid:`/`eh_gid:` 标签，或在开启 `search_gid` 时标题中的 `[数字]`，要求返回结果包含匹配的画廊 ID）。没有可靠来源和画廊 ID 时进入推断多候选路径（单次查找内部相邻 HTTP 请求间隔 1 秒）：先按封面原图 SHA-1 以图搜图（`use_thumbnail`），若未得到精确高置信度且汉化组一致的结果且未被限速，再回退到去除括号修饰后的标题文字搜索（有 ASCII `artist` 标签时一并加入）。每阶段最多去重收集 12 个候选并批量请求 `gdata`，综合原文/日文标题（`title`/`title_jpn`）、作者与社团（标签与方括号名）、卷号/话数（含括号卷号与简体分部）、番外/特典/合集标记、汉化组、页数（`filecount`）、语言和封面来源评分；卷号或番外冲突、页数严重不符、仅靠模糊封面或单作者佐证不足、同语种无重合标题以及相近平局都会返回 422 而不再盲取首条（若最终阶段收到软限速提示，仍返回 422 并保留冷却等待，避免队列死循环重试），跨语言等同作品但缺少标题字面重合（含兼容页差）的候选则标记 `needs_review` 并附带结构化 `match_info` 交人工或外部 Agent 复核。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或 E-Hentai 推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效或对本地来源传 `url` 返回 400；IP 被封或请求太快返回 503；E-Hentai 返回空页面（cookie 没设或过期）、对方出错或网络请求失败返回 502；打开中文翻译但 `db.text.json` 读取或解析失败返回 500。
+E-Hentai 的查找顺序：优先走可靠直达路径——显式指定的 `url`、归档已有的 E-Hentai `source_url`、`source:` 标签里的完整画廊地址，以及经画廊 ID 核验的 `gid:<id>` 搜索（来自无 token 的 E-Hentai `source_url`/`source:` 地址、`gid:`/`eh_gid:` 标签，或在开启 `search_gid` 时标题中的 `[数字]`，要求返回结果包含匹配的画廊 ID）。没有可靠来源和画廊 ID 时进入推断多候选路径：先按封面原图 SHA-1 以图搜图（`use_thumbnail`），若未得到精确高置信度且汉化组一致的结果且未被限速，再回退到去除括号修饰后的标题文字搜索（有 ASCII `artist` 标签时一并加入）。每次向 E-Hentai/ExHentai 发出的 HTTP 请求（包含同一本书的多步封面/标题/`gdata` 请求、后台队列与手动查找）都经过共享的逐请求限速器，相邻请求至少间隔 `ehentai.request_interval_secs`（默认 10 秒，叠加少量随机抖动），任一请求触发慢速提示都会立刻按 `120` 秒 → `300` 秒 → `600` 秒递增退避；同时按持久化的滑动时间窗口配额（`ehentai.quota_window_minutes` 内最多 `ehentai.quota_max_books` 本，默认 60 分钟 30 本，`0` 表示不限制）控制持续刮削总量。每阶段最多去重收集 12 个候选并批量请求 `gdata`，综合原文/日文标题（`title`/`title_jpn`）、作者与社团（标签与方括号名）、卷号/话数（含括号卷号与简体分部）、番外/特典/合集标记、汉化组、页数（`filecount`）、语言和封面来源评分；卷号或番外冲突、页数严重不符、仅靠模糊封面或单作者佐证不足、同语种无重合标题以及相近平局都会返回 422 而不再盲取首条（若最终阶段收到软限速提示，仍返回 422 并保留退避冷却，避免队列死循环重试），跨语言等同作品但缺少标题字面重合（含兼容页差）的候选则标记 `needs_review` 并附带结构化 `match_info` 交人工或外部 Agent 复核。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或 E-Hentai 推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效或对本地来源传 `url` 返回 400；E-Hentai 达到时间窗口配额上限返回 429；IP 被封或请求太快返回 503；E-Hentai 返回空页面（cookie 没设或过期）、对方出错或网络请求失败返回 502；打开中文翻译但 `db.text.json` 读取或解析失败返回 500。
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -547,7 +547,7 @@ E-Hentai 的查找顺序：优先走可靠直达路径——显式指定的 `url
 
 `GET /api/admin/settings/metadata`、`PUT /api/admin/settings/metadata`
 
-读写设置。`PUT` 的请求体是补丁，只写要改的字段，对象逐层合并；不认识的字段、正则编译不过、`anilist.min_tag_rank` 或 `bangumi.tag_limit` 超出 `0..=100`，以及 `ehentai.cookies.*` 或 `bangumi.token` 包含换行或控制字符，都返回 400。两者都返回合并后的完整设置：
+读写设置。`PUT` 的请求体是补丁，只写要改的字段，对象逐层合并；不认识的字段、正则编译不过、`anilist.min_tag_rank` 或 `bangumi.tag_limit` 超出 `0..=100`、`ehentai.request_interval_secs` 超出 `2..=300`、`ehentai.quota_window_minutes` 超出 `1..=10080`、`ehentai.quota_max_books` 超出 `0..=10000`，以及 `ehentai.cookies.*` 或 `bangumi.token` 包含换行或控制字符，都返回 400。两者都返回合并后的完整设置：
 
 ```json
 {
@@ -556,6 +556,7 @@ E-Hentai 的查找顺序：优先走可靠直达路径——显式指定的 `url
   "comicinfo": { "auto": false },
   "ehentai": { "auto": false, "review": false, "exhentai": false, "language": "", "use_thumbnail": true,
                "search_gid": false, "japanese_title": false, "extra_tags": false, "expunged": false,
+               "request_interval_secs": 10, "quota_window_minutes": 60, "quota_max_books": 30,
                "cookies_set": { "ipb_member_id": false, "ipb_pass_hash": false, "star": false, "igneous": false } },
   "translation": { "enabled": false },
   "bangumi": { "auto": false, "review": false, "prefer_chinese": true, "tag_limit": 10, "token_set": false },
@@ -564,17 +565,19 @@ E-Hentai 的查找顺序：优先走可靠直达路径——显式指定的 `url
 }
 ```
 
-登录 cookie 和 Bangumi 的令牌只写不读：读到的 `cookies_set` 和 `token_set` 只说有没有设置；写时用 `{"ehentai": {"cookies": {"ipb_member_id": "…", "ipb_pass_hash": "…"}}}` 和 `{"bangumi": {"token": "…"}}`，写空字符串清除。没有 Bangumi 令牌也能查，但搜不到被标成 NSFW 的条目。`filename.regex` 为空时用默认的同人志格式 `(活动) [作者] 标题 (原作) [语言]`，写法是 Rust 的 regex 语法（字符类里的 `[` 要转义），命名分组的名字就是标签的命名空间，`title` 分组是标题，`tag` 分组是不带命名空间的标签，`artist2` 这样带数字后缀的和 `artist` 是同一个命名空间。翻译数据库固定是数据目录里的 `db.text.json`，路径不能从接口改。打开翻译后，E-Hentai 的标签按 EhTagTranslation 的数据库译成中文，分类写成 `reclass:`，上传者和发布时间写成 `上传者:`、`时间戳:`，和 LRR 的 ETagCN 插件一致；不翻译时是 `category:`、`uploader:`、`timestamp:`。AniList 的 `title` 是 `series:` 用哪种标题（`native`、`romaji`、`english`）。保存设置会让暂停的来源继续。
+登录 cookie 和 Bangumi 的令牌只写不读：读到的 `cookies_set` 和 `token_set` 只说有没有设置；写时用 `{"ehentai": {"cookies": {"ipb_member_id": "…", "ipb_pass_hash": "…"}}}` 和 `{"bangumi": {"token": "…"}}`，写空字符串清除。没有 Bangumi 令牌也能查，但搜不到被标成 NSFW 的条目。`ehentai.request_interval_secs` 限制每次 E-Hentai/ExHentai HTTP 请求之间的最小间隔（附加少量随机抖动）；`ehentai.quota_max_books` 和 `ehentai.quota_window_minutes` 限制滑动时间窗口内最多刮削多少本（`0` 表示不限制，近期记录持久化在 SQLite 里，重启不清空）。`filename.regex` 为空时用默认的同人志格式 `(活动) [作者] 标题 (原作) [语言]`，写法是 Rust 的 regex 语法（字符类里的 `[` 要转义），命名分组的名字就是标签的命名空间，`title` 分组是标题，`tag` 分组是不带命名空间的标签，`artist2` 这样带数字后缀的和 `artist` 是同一个命名空间。翻译数据库固定是数据目录里的 `db.text.json`，路径不能从接口改。打开翻译后，E-Hentai 的标签按 EhTagTranslation 的数据库译成中文，分类写成 `reclass:`，上传者和发布时间写成 `上传者:`、`时间戳:`，和 LRR 的 ETagCN 插件一致；不翻译时是 `category:`、`uploader:`、`timestamp:`。AniList 的 `title` 是 `series:` 用哪种标题（`native`、`romaji`、`english`）。保存设置会让暂停的来源继续（E-Hentai 未暂停时不会清掉正在生效的限速退避）。
 
 `GET /api/admin/metadata`
 
-每个在线来源的队列和运行状态，以及翻译数据库的状态。`queued` 和 `candidates` 是排着的本数和待确认的候选数；`done`、`failed` 和 `last_error` 只数这次启动以来的；`paused` 不为空时这个来源停着，原因是 IP 被封、cookie 或令牌无效、对方出错、网络不通或翻译数据库读不了，那本书留在队列里，别的来源照常。`translation.entries` 是载入的翻译条数。
+每个在线来源的队列和运行状态，以及翻译数据库的状态。`queued` 和 `candidates` 是排着的本数和待确认的候选数；`done`、`failed` 和 `last_error` 只数这次启动以来的；`paused` 不为空时这个来源停着，原因是 IP 被封、E-Hentai 连续多次触发限速、cookie 或令牌无效、对方出错、网络不通或翻译数据库读不了，那本书留在队列里，别的来源照常。`ehentai` 还会附带 `cooldown_until`（下一次允许发 HTTP 请求的 Unix 毫秒，不冷却时为 `null`）与 `quota`（`used`、`limit`、`window_minutes` 和窗口已满时后台队列预计自动恢复的 `reset_at`）。`translation.entries` 是载入的翻译条数。
 
 ```json
 {
   "providers": {
     "ehentai": { "auto": true, "review": false, "queued": 12, "candidates": 0, "current": 4521,
-                 "done": 30, "failed": 2, "last_error": "没有找到匹配的结果", "paused": null },
+                 "done": 30, "failed": 2, "last_error": "没有找到匹配的结果", "paused": null,
+                 "cooldown_until": null,
+                 "quota": { "used": 12, "limit": 30, "window_minutes": 60, "reset_at": null } },
     "bangumi": { "auto": false, "review": true, "queued": 0, "candidates": 5, "current": null,
                  "done": 5, "failed": 0, "last_error": null, "paused": null },
     "anilist": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
