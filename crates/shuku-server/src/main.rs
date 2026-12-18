@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use shuku_server::{App, Config, TokenStore};
+use shuku_server::{
+    App, Config, DEFAULT_UPSCALE_GPU, DEFAULT_UPSCALE_MAX_EDGE, DEFAULT_UPSCALE_MODEL,
+    DEFAULT_UPSCALE_TILE, DEFAULT_UPSCALE_TIMEOUT, TokenStore, UpscaleConfig,
+    validate_upscale_max_edge, validate_upscale_model, validate_upscale_tile,
+};
 use std::{net::SocketAddr, path::PathBuf};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -44,8 +48,60 @@ struct Cli {
         help = "启动时套用的设置文件（JSON），写了的字段覆盖控制台里的值"
     )]
     settings: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_BIN",
+        global = true,
+        help = "外部 2x 漫画超分可执行文件路径（例如 realesrgan-ncnn-vulkan）；设置后启用按需超分"
+    )]
+    upscale_bin: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_GPU",
+        global = true,
+        default_value_t = DEFAULT_UPSCALE_GPU,
+        help = "超分使用的 Vulkan GPU 编号"
+    )]
+    upscale_gpu: u32,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_TILE",
+        global = true,
+        default_value_t = DEFAULT_UPSCALE_TILE,
+        value_parser = parse_upscale_tile,
+        help = "超分分块边长（64–512）"
+    )]
+    upscale_tile: u32,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_MAX_EDGE",
+        global = true,
+        default_value_t = DEFAULT_UPSCALE_MAX_EDGE,
+        value_parser = parse_upscale_max_edge,
+        help = "仅对长边不超过该像素的页面启用超分（256–8192）"
+    )]
+    upscale_max_edge: u32,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_MODEL",
+        global = true,
+        default_value = DEFAULT_UPSCALE_MODEL,
+        value_parser = validate_upscale_model,
+        help = "传给超分程序的模型名"
+    )]
+    upscale_model: String,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+fn parse_upscale_tile(raw: &str) -> std::result::Result<u32, String> {
+    let val: u32 = raw.parse().map_err(|_| "必须是 64 到 512 之间的整数")?;
+    validate_upscale_tile(val)
+}
+
+fn parse_upscale_max_edge(raw: &str) -> std::result::Result<u32, String> {
+    let val: u32 = raw.parse().map_err(|_| "必须是 256 到 8192 之间的整数")?;
+    validate_upscale_max_edge(val)
 }
 
 #[derive(Subcommand)]
@@ -97,6 +153,14 @@ async fn main() -> Result<()> {
         let mut store = TokenStore::open(&data_dir)?;
         return token_command(&mut store, command);
     }
+    let upscale = cli.upscale_bin.map(|bin| UpscaleConfig {
+        bin,
+        gpu: cli.upscale_gpu,
+        tile: cli.upscale_tile,
+        max_edge: cli.upscale_max_edge,
+        model: cli.upscale_model,
+        timeout: DEFAULT_UPSCALE_TIMEOUT,
+    });
     let config = Config {
         content_dir: cli
             .content_dir
@@ -104,6 +168,7 @@ async fn main() -> Result<()> {
         data_dir,
         web_dir: cli.web_dir,
         listen: cli.listen,
+        upscale,
     };
     let app = App::open(config).await?;
     if let Some(path) = &cli.settings {

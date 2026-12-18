@@ -692,6 +692,7 @@ mod tests {
             data_dir: root.path().join("data"),
             web_dir: root.path().join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         std::fs::create_dir(&config.content_dir).unwrap();
         for n in 0..65 {
@@ -744,6 +745,7 @@ mod tests {
             data_dir: root.path().join("data"),
             web_dir: root.path().join("web"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
         };
         let book_dir = config.content_dir.join("folder_book");
         std::fs::create_dir_all(book_dir.join("sub")).unwrap();
