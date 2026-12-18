@@ -16,7 +16,7 @@
 	import PageGrid from '#lib/PageGrid.svelte';
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter, resumePage } from '#lib/progress.ts';
-	import { ScrollPosition, scrollWindow, upscaleScrollWindow } from '#lib/scroll.ts';
+	import { ScrollPosition, scrollWindow, upscaleScrollMountWindow } from '#lib/scroll.ts';
 	import {
 		finishedSeriesEntryLabel,
 		nextSeriesEntryLabel,
@@ -32,7 +32,10 @@
 	import {
 		hasPendingUpscale,
 		pagedPrefetchQueue,
+		scrollUpscalePrefetchQueue,
 		shouldUpscalePage,
+		stalePrefetchUrls,
+		upscaleConcurrency,
 		upscaleScale,
 		type UpscalePrefetch
 	} from '#lib/upscale.ts';
@@ -163,13 +166,17 @@
 	// 书库抽屉的“详情”按钮打开阅读器时直接弹出详情面板；`panel=detail` 作为一次性入口参数立即从底层地址剥离，
 	// 避免从编辑/详情返回或刷新时再次强行弹开面板。
 	onMount(() => {
-		if (!untrack(() => data.detail)) return;
-		const clean = new URL(location.href);
-		if (clean.searchParams.has('panel')) {
-			clean.searchParams.delete('panel');
-			history.replaceState(history.state, '', clean.pathname + clean.search + clean.hash);
+		if (untrack(() => data.detail)) {
+			const clean = new URL(location.href);
+			if (clean.searchParams.has('panel')) {
+				clean.searchParams.delete('panel');
+				history.replaceState(history.state, '', clean.pathname + clean.search + clean.hash);
+			}
+			if (!route.state.panel) openPanel('detail');
 		}
-		if (!route.state.panel) openPanel('detail');
+		return () => {
+			for (const url of [...inFlightPrefetch.keys()]) abortInFlight(url);
+		};
 	});
 
 	// 手机上详情面板分成三页（页面、信息、相似），一次只显示一块；宽屏上三块同时显示。
@@ -606,13 +613,48 @@
 	 */
 	const PREDECODE_PIXELS = 12_000_000;
 
+	// 跨翻页复用仍在目标窗口里的预取请求，避免翻页把服务端已算了一半的超分连接中断。
+	const inFlightPrefetch = new Map<string, HTMLImageElement>();
+
+	function abortInFlight(url: string) {
+		const image = inFlightPrefetch.get(url);
+		if (!image) return;
+		inFlightPrefetch.delete(url);
+		if (!image.complete) image.src = '';
+	}
+
+	function pruneInFlight(wanted: ReadonlySet<string>) {
+		for (const url of stalePrefetchUrls(inFlightPrefetch.keys(), wanted)) {
+			abortInFlight(url);
+		}
+	}
+
+	async function loadPrefetchImage(index: number, url: string): Promise<HTMLImageElement> {
+		let image = inFlightPrefetch.get(url);
+		if (!image) {
+			image = new Image();
+			inFlightPrefetch.set(url, image);
+			image.src = url;
+		}
+		try {
+			await settled(image);
+		} finally {
+			if (inFlightPrefetch.get(url) === image && image.complete) {
+				inFlightPrefetch.delete(url);
+			}
+		}
+		if (image.naturalWidth > 0 && pageUpscaled(index)) {
+			settledUpscaleUrls.add(url);
+		}
+		return image;
+	}
+
 	// 预取后两屏和前一屏，翻页时直接从 HTTP 缓存取图。原图可能有二十几 MB，一起下载会和
-	// 当前这屏抢带宽，所以等当前这屏加载完，再一张一张地取；下一屏不太大的图下载完顺便解码，
+	// 当前这屏抢带宽，所以等当前这屏加载完，再按并发度取；下一屏不太大的图下载完顺便解码，
 	// 翻过去马上能显示，其余的只下载不解码，免得手机上同时占着几张大图解码后的内存。
 	// 解码不等，下一张接着下载：等解码完再下载会让网络空着，大图上能把速率拉低一半以上。
-	// 按屏幕取的图只有一两 MB，但服务端第一次生成每张要 0.2 到 0.4 秒，所以多取一屏；
-	// 要取的全是缩小的图时同时取两张，服务端的几个核一起生成。动图要下载完才知道服务端
-	// 原样返回了它，这时两张原图会分着带宽下载，只是下一页晚到一些。翻走时取消还没取完的。
+	// 开启超分时按服务端算力并发度预热（单后端 1 并发、GPU+CPU 混合 2 并发），翻页只中止
+	// 离开新窗口与新队列的旧请求，仍在需要的在途预超分无缝继续。
 	$effect(() => {
 		if (mode !== 'paged') return;
 		const queue = pagedPrefetchQueue({
@@ -623,17 +665,19 @@
 			upscalePrefetch: prefs.upscalePrefetch,
 			isPageUpscaled: pageUpscaled
 		});
+		const wanted = new Set<string>([
+			...visible.map((index) => src(index)),
+			...queue.map(({ index }) => src(index))
+		]);
+		pruneInFlight(wanted);
 		if (queue.length === 0) return;
 		let cancelled = false;
-		const started: HTMLImageElement[] = [];
 		let taken = 0;
 		const worker = async () => {
 			while (!cancelled && taken < queue.length) {
 				const { index, decode } = queue[taken++];
-				const image = new Image();
-				started.push(image);
-				image.src = src(index);
-				await settled(image);
+				const url = untrack(() => src(index));
+				const image = await loadPrefetchImage(index, url);
 				if (cancelled) return;
 				measurePage(index, image);
 				// 按下载到的图算：缩小的长条图和服务端原样返回的动图也可能很大。
@@ -647,16 +691,17 @@
 			const shown = [...(shownSpread()?.querySelectorAll('img') ?? [])];
 			await Promise.all(shown.map(settled));
 			if (cancelled) return;
-			// 超分任务在服务端串行排队，含超分页时保持单并发顺序预热，优先保证下一页先出图。
-			const allVariants = untrack(() =>
-				queue.every(({ index }) => !pageUpscaled(index) && src(index) !== pages[index].url)
-			);
-			await Promise.all(Array.from({ length: allVariants ? 2 : 1 }, worker));
+			const workers = upscaling
+				? upscaleConcurrency(upscale)
+				: untrack(() =>
+							queue.every(({ index }) => !pageUpscaled(index) && src(index) !== pages[index].url)
+						)
+					? 2
+					: 1;
+			await Promise.all(Array.from({ length: workers }, worker));
 		})();
 		return () => {
 			cancelled = true;
-			// 清掉 src 让浏览器停止还没下载完的请求。
-			for (const image of started) if (!image.complete) image.src = '';
 		};
 	});
 
@@ -962,7 +1007,15 @@
 	let mounted = new Set<number>();
 	function syncImages(center: number) {
 		const next = upscaling
-			? upscaleScrollWindow(observed, center, last, prefs.upscalePrefetch)
+			? upscaleScrollMountWindow(
+					observed,
+					center,
+					last,
+					prefs.upscalePrefetch,
+					pageUpscaled,
+					src,
+					settledUpscaleUrls
+				)
 			: scrollWindow(observed, center, last);
 		for (const i of mounted) if (!next.has(i)) delete scrollImages[i];
 		for (const i of next) if (!mounted.has(i)) scrollImages[i] = true;
@@ -974,6 +1027,47 @@
 			void prefs.upscalePrefetch;
 			syncImages(current);
 		}
+	});
+
+	// 滚动模式开启超分时，先等当前页出图，再按服务端并发度顺序预热后续页，完成后自动挂入 DOM。
+	$effect(() => {
+		if (mode !== 'scroll') return;
+		if (!upscaling) {
+			pruneInFlight(new Set());
+			return;
+		}
+		const queue = scrollUpscalePrefetchQueue(current, last, prefs.upscalePrefetch);
+		const wanted = new Set<string>([
+			...(pages[current] ? [src(current)] : []),
+			...queue.map((index) => src(index))
+		]);
+		pruneInFlight(wanted);
+		if (queue.length === 0) return;
+		let cancelled = false;
+		let taken = 0;
+		const worker = async () => {
+			while (!cancelled && taken < queue.length) {
+				const index = queue[taken++];
+				if (!untrack(() => pageUpscaled(index))) continue;
+				const url = untrack(() => src(index));
+				if (untrack(() => settledUpscaleUrls.has(url))) continue;
+				const image = await loadPrefetchImage(index, url);
+				if (cancelled) return;
+				measurePage(index, image);
+			}
+		};
+		(async () => {
+			const currentImg = scroller?.querySelector<HTMLImageElement>(
+				`img[data-index="${current}"]`
+			);
+			if (currentImg) await settled(currentImg);
+			if (cancelled) return;
+			const workers = upscaleConcurrency(upscale);
+			await Promise.all(Array.from({ length: workers }, worker));
+		})();
+		return () => {
+			cancelled = true;
+		};
 	});
 
 	let position: ScrollPosition | undefined;
