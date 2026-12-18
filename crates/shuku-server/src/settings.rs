@@ -118,6 +118,7 @@ pub(crate) struct ServerSettings {
     pub(crate) detect_webtoons: bool,
     pub(crate) allowed_hosts: Vec<String>,
     pub(crate) upscale_cache_max_mb: u64,
+    pub(crate) upscale_mode: crate::upscale::UpscaleMode,
 }
 
 impl Default for ServerSettings {
@@ -127,6 +128,7 @@ impl Default for ServerSettings {
             detect_webtoons: true,
             allowed_hosts: Vec::new(),
             upscale_cache_max_mb: DEFAULT_UPSCALE_CACHE_MAX_MB,
+            upscale_mode: crate::upscale::UpscaleMode::Gpu,
         }
     }
 }
@@ -138,6 +140,16 @@ pub(crate) struct ServerPatch {
     detect_webtoons: Option<bool>,
     allowed_hosts: Option<Vec<String>>,
     upscale_cache_max_mb: Option<u64>,
+    pub(crate) upscale_mode: Option<crate::upscale::UpscaleMode>,
+}
+
+impl ServerPatch {
+    pub(crate) fn with_upscale_mode(mode: crate::upscale::UpscaleMode) -> Self {
+        Self {
+            upscale_mode: Some(mode),
+            ..Self::default()
+        }
+    }
 }
 
 impl Group for ServerSettings {
@@ -172,6 +184,9 @@ impl Group for ServerSettings {
                 )));
             }
             u.upscale_cache_max_mb = max_mb;
+        }
+        if let Some(mode) = patch.upscale_mode {
+            u.upscale_mode = mode;
         }
         Ok(u)
     }

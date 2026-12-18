@@ -1,9 +1,12 @@
-//! On-demand local 2x manga page upscaling via an external Vulkan upscaler (e.g. `realesrgan-ncnn-vulkan`).
+//! On-demand local 2x manga page upscaling via external GPU (`realesrgan-ncnn-vulkan` /
+//! `upscayl-bin`) and/or native NCNN CPU (`shuku-upscale-cpu`) workers.
 //!
-//! Empirical guardrails for low-CU integrated GPUs (2-CU RDNA 2 / RADV):
-//! - Strictly serialize GPU subprocesses (`Semaphore(1)`), because concurrent workers degrade
-//!   throughput and >= 4 workers trigger `amdgpu` compute timeouts (`vkQueueSubmit failed -4`).
-//! - Cap tile size at `512` (retry once with `256` on timeout or Vulkan submit/context-lost errors).
+//! Empirical guardrails for low-CU integrated GPUs (2-CU RDNA 2 / RADV) and hybrid pools:
+//! - Strictly serialize GPU subprocesses (`gpu_gate: Semaphore(1)`) and CPU subprocesses
+//!   (`cpu_gate: Semaphore(1)`). In `hybrid` mode both run in parallel as a shared page pool.
+//! - Once a worker permit is acquired, inference runs in a detached task so turning pages does
+//!   not `SIGKILL` an in-progress upscale; requests still waiting in queue remain cancellable.
+//! - Cap tile size at `512` (GPU retries once with `256` on timeout or Vulkan submit/context-lost).
 //! - Reject runs whose stderr reports `vkQueueSubmit failed` or `context is lost` even on exit `0`,
 //!   and reject silent all-black / constant-color frames before committing to the derived cache.
 
@@ -15,25 +18,33 @@ use image::{
         png::{CompressionType, FilterType, PngEncoder},
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, atomic::Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 
 pub const SCALE: u32 = 2;
 pub const DEFAULT_GPU: u32 = 0;
 pub const DEFAULT_TILE: u32 = 512;
+pub const DEFAULT_CPU_TILE: u32 = 96;
+pub const DEFAULT_CPU_THREADS: u32 = 4;
+pub const MIN_CPU_THREADS: u32 = 1;
+pub const MAX_CPU_THREADS: u32 = 64;
 pub const MIN_TILE: u32 = 64;
 pub const MAX_TILE: u32 = 512;
 pub const RETRY_TILE: u32 = 256;
@@ -50,11 +61,48 @@ const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 /// High-quality JPEG encoding for derived 2x pages (`image-webp` in `image` 0.25 is lossless-only).
 pub(crate) const UPSCALE_JPEG_QUALITY: u8 = 92;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpscaleMode {
+    #[default]
+    Gpu,
+    Cpu,
+    Hybrid,
+}
+
+impl UpscaleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+impl FromStr for UpscaleMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpu" => Ok(Self::Gpu),
+            "cpu" => Ok(Self::Cpu),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(format!(
+                "超分模式无效（{other}），只能是 gpu、cpu 或 hybrid"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpscaleConfig {
-    pub bin: PathBuf,
+    pub bin: Option<PathBuf>,
+    pub cpu_bin: Option<PathBuf>,
     pub gpu: u32,
     pub tile: u32,
+    pub cpu_tile: u32,
+    pub cpu_threads: u32,
     pub max_edge: u32,
     pub model: String,
     pub models_dir: Option<PathBuf>,
@@ -64,9 +112,42 @@ pub struct UpscaleConfig {
 impl UpscaleConfig {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
         Self {
-            bin: bin.into(),
+            bin: Some(bin.into()),
+            cpu_bin: None,
             gpu: DEFAULT_GPU,
             tile: DEFAULT_TILE,
+            cpu_tile: DEFAULT_CPU_TILE,
+            cpu_threads: DEFAULT_CPU_THREADS,
+            max_edge: DEFAULT_MAX_EDGE,
+            model: DEFAULT_MODEL.to_owned(),
+            models_dir: None,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    pub fn new_cpu(cpu_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: None,
+            cpu_bin: Some(cpu_bin.into()),
+            gpu: DEFAULT_GPU,
+            tile: DEFAULT_TILE,
+            cpu_tile: DEFAULT_CPU_TILE,
+            cpu_threads: DEFAULT_CPU_THREADS,
+            max_edge: DEFAULT_MAX_EDGE,
+            model: DEFAULT_MODEL.to_owned(),
+            models_dir: None,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    pub fn new_hybrid(bin: impl Into<PathBuf>, cpu_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: Some(bin.into()),
+            cpu_bin: Some(cpu_bin.into()),
+            gpu: DEFAULT_GPU,
+            tile: DEFAULT_TILE,
+            cpu_tile: DEFAULT_CPU_TILE,
+            cpu_threads: DEFAULT_CPU_THREADS,
             max_edge: DEFAULT_MAX_EDGE,
             model: DEFAULT_MODEL.to_owned(),
             models_dir: None,
@@ -75,29 +156,24 @@ impl UpscaleConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.bin.is_none() && self.cpu_bin.is_none() {
+            return Err(Error::Config(
+                "至少需要配置 --upscale-bin 或 --upscale-cpu-bin".into(),
+            ));
+        }
         validate_tile(self.tile).map_err(Error::Config)?;
+        validate_tile(self.cpu_tile).map_err(Error::Config)?;
+        validate_cpu_threads(self.cpu_threads).map_err(Error::Config)?;
         validate_max_edge(self.max_edge).map_err(Error::Config)?;
         validate_model(&self.model).map_err(Error::Config)?;
         if self.timeout.is_zero() {
             return Err(Error::Config("超分超时时间必须大于 0".into()));
         }
-        let meta = fs::metadata(&self.bin)
-            .map_err(|e| Error::Config(format!("超分程序 {} 不可用：{e}", self.bin.display())))?;
-        if !meta.is_file() {
-            return Err(Error::Config(format!(
-                "超分程序 {} 不是可执行文件",
-                self.bin.display()
-            )));
+        if let Some(bin) = &self.bin {
+            validate_executable(bin, "GPU 超分程序")?;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                return Err(Error::Config(format!(
-                    "超分程序 {} 缺少执行权限",
-                    self.bin.display()
-                )));
-            }
+        if let Some(cpu_bin) = &self.cpu_bin {
+            validate_executable(cpu_bin, "CPU 超分程序")?;
         }
         if let Some(dir) = &self.models_dir {
             let dir_meta = fs::metadata(dir).map_err(|e| {
@@ -114,12 +190,44 @@ impl UpscaleConfig {
     }
 }
 
+fn validate_executable(path: &Path, label: &str) -> Result<()> {
+    let meta = fs::metadata(path)
+        .map_err(|e| Error::Config(format!("{label} {} 不可用：{e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::Config(format!(
+            "{label} {} 不是可执行文件",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(Error::Config(format!(
+                "{label} {} 缺少执行权限",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_tile(tile: u32) -> std::result::Result<u32, String> {
     if (MIN_TILE..=MAX_TILE).contains(&tile) {
         Ok(tile)
     } else {
         Err(format!(
             "--upscale-tile 必须在 {MIN_TILE} 到 {MAX_TILE} 之间"
+        ))
+    }
+}
+
+pub fn validate_cpu_threads(threads: u32) -> std::result::Result<u32, String> {
+    if (MIN_CPU_THREADS..=MAX_CPU_THREADS).contains(&threads) {
+        Ok(threads)
+    } else {
+        Err(format!(
+            "--upscale-cpu-threads 必须在 {MIN_CPU_THREADS} 到 {MAX_CPU_THREADS} 之间"
         ))
     }
 }
@@ -158,6 +266,23 @@ pub(crate) struct UpscaleInfo {
     pub(crate) enabled: bool,
     pub(crate) scale: u32,
     pub(crate) max_edge: u32,
+    pub(crate) mode: UpscaleMode,
+    pub(crate) concurrency: u32,
+    pub(crate) gpu_available: bool,
+    pub(crate) cpu_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct UpscaleAdminStatus {
+    pub(crate) enabled: bool,
+    pub(crate) mode: UpscaleMode,
+    pub(crate) configured_mode: UpscaleMode,
+    pub(crate) concurrency: u32,
+    pub(crate) gpu_available: bool,
+    pub(crate) cpu_available: bool,
+    pub(crate) cpu_threads: u32,
+    pub(crate) model: String,
+    pub(crate) max_edge: u32,
 }
 
 #[derive(Clone)]
@@ -174,34 +299,65 @@ pub(crate) enum UpscaleOutcome {
     Fallback(Option<Vec<u8>>),
 }
 
+type FlightRx = watch::Receiver<Option<FlightOutcome>>;
+type FlightMap = Arc<Mutex<HashMap<String, FlightRx>>>;
+
+enum FlightRole {
+    Leader(LeaderGuard, FlightRx),
+    Follower(FlightRx),
+}
+
 pub(crate) struct Upscaler {
-    config: UpscaleConfig,
+    config: Arc<UpscaleConfig>,
     cache_dir: PathBuf,
     tmp_dir: PathBuf,
     gpu_gate: Arc<Semaphore>,
-    flights: Mutex<HashMap<String, watch::Receiver<Option<FlightOutcome>>>>,
+    cpu_gate: Arc<Semaphore>,
+    gpu_ema_ms: Arc<AtomicU64>,
+    cpu_ema_ms: Arc<AtomicU64>,
+    flights: FlightMap,
 }
 
-struct LeaderGuard<'a> {
-    upscaler: &'a Upscaler,
+struct LeaderGuard {
+    flights: FlightMap,
     key: String,
     tx: watch::Sender<Option<FlightOutcome>>,
     finished: bool,
 }
 
-impl LeaderGuard<'_> {
+impl LeaderGuard {
     fn finish(mut self, outcome: FlightOutcome) {
         self.finished = true;
-        lock(&self.upscaler.flights).remove(&self.key);
+        lock(&self.flights).remove(&self.key);
         let _ = self.tx.send(Some(outcome));
     }
 }
 
-impl Drop for LeaderGuard<'_> {
+impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.finished {
-            lock(&self.upscaler.flights).remove(&self.key);
+            lock(&self.flights).remove(&self.key);
             let _ = self.tx.send(Some(FlightOutcome::Cancelled));
+        }
+    }
+}
+
+enum WorkerSlot {
+    Gpu(
+        #[allow(dead_code, reason = "permit held for RAII GPU concurrency bounding")]
+        OwnedSemaphorePermit,
+    ),
+    Cpu(
+        #[allow(dead_code, reason = "permit held for RAII CPU concurrency bounding")]
+        OwnedSemaphorePermit,
+    ),
+}
+
+impl WorkerSlot {
+    const fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Gpu(_) => "gpu",
+            Self::Cpu(_) => "cpu",
         }
     }
 }
@@ -219,10 +375,21 @@ impl AttemptError {
     }
 }
 
+fn discover_sibling_models_dir(bin: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let candidate = resolved.parent()?.parent()?.join("share/models");
+    candidate.is_dir().then_some(candidate)
+}
+
 impl Upscaler {
     pub(crate) fn new(data_dir: &Path, mut config: UpscaleConfig) -> Result<Self> {
         config.validate()?;
-        config.bin = std::path::absolute(&config.bin)?;
+        if let Some(bin) = config.bin.take() {
+            config.bin = Some(std::path::absolute(&bin)?);
+        }
+        if let Some(cpu_bin) = config.cpu_bin.take() {
+            config.cpu_bin = Some(std::path::absolute(&cpu_bin)?);
+        }
         if let Some(dir) = config.models_dir.take() {
             config.models_dir = Some(std::path::absolute(&dir)?);
         }
@@ -233,12 +400,80 @@ impl Upscaler {
         // Ensure Mesa shader cache dir exists before any RADV child process runs under ProtectSystem=strict.
         fs::create_dir_all(data_dir.join("cache/mesa"))?;
         Ok(Self {
-            config,
+            config: Arc::new(config),
             cache_dir,
             tmp_dir,
             gpu_gate: Arc::new(Semaphore::new(1)),
-            flights: Mutex::new(HashMap::new()),
+            cpu_gate: Arc::new(Semaphore::new(1)),
+            gpu_ema_ms: Arc::new(AtomicU64::new(0)),
+            cpu_ema_ms: Arc::new(AtomicU64::new(0)),
+            flights: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub(crate) fn has_gpu(&self) -> bool {
+        self.config.bin.is_some()
+    }
+
+    pub(crate) fn has_cpu(&self) -> bool {
+        self.config.cpu_bin.is_some()
+    }
+
+    pub(crate) fn effective_mode(&self, requested: UpscaleMode) -> UpscaleMode {
+        match (self.has_gpu(), self.has_cpu(), requested) {
+            (true, true, m) => m,
+            (true, false, _) => UpscaleMode::Gpu,
+            (false, true, _) => UpscaleMode::Cpu,
+            (false, false, m) => m,
+        }
+    }
+
+    pub(crate) fn concurrency(&self, requested: UpscaleMode) -> u32 {
+        match self.effective_mode(requested) {
+            UpscaleMode::Hybrid => 2,
+            UpscaleMode::Gpu | UpscaleMode::Cpu => 1,
+        }
+    }
+
+    pub(crate) fn validate_mode_choice(&self, requested: UpscaleMode) -> Result<()> {
+        match requested {
+            UpscaleMode::Gpu if !self.has_gpu() => Err(Error::bad_request(
+                "未配置 GPU 超分程序，无法切换到仅 GPU 模式",
+            )),
+            UpscaleMode::Cpu if !self.has_cpu() => Err(Error::bad_request(
+                "未配置 CPU 超分程序，无法切换到仅 CPU 模式",
+            )),
+            UpscaleMode::Hybrid if !(self.has_gpu() && self.has_cpu()) => Err(Error::bad_request(
+                "需要同时配置 GPU 与 CPU 超分程序，才能切换到混合模式",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn info(&self, requested: UpscaleMode) -> UpscaleInfo {
+        UpscaleInfo {
+            enabled: true,
+            scale: SCALE,
+            max_edge: self.config.max_edge,
+            mode: self.effective_mode(requested),
+            concurrency: self.concurrency(requested),
+            gpu_available: self.has_gpu(),
+            cpu_available: self.has_cpu(),
+        }
+    }
+
+    pub(crate) fn admin_status(&self, requested: UpscaleMode) -> UpscaleAdminStatus {
+        UpscaleAdminStatus {
+            enabled: true,
+            mode: self.effective_mode(requested),
+            configured_mode: requested,
+            concurrency: self.concurrency(requested),
+            gpu_available: self.has_gpu(),
+            cpu_available: self.has_cpu(),
+            cpu_threads: self.config.cpu_threads,
+            model: self.config.model.clone(),
+            max_edge: self.config.max_edge,
+        }
     }
 
     pub(crate) fn max_edge(&self) -> u32 {
@@ -256,26 +491,82 @@ impl Upscaler {
         self.cache_dir.join(format!("{key}.jpg"))
     }
 
-    fn enter_flight(
-        &self,
-        key: &str,
-    ) -> std::result::Result<LeaderGuard<'_>, watch::Receiver<Option<FlightOutcome>>> {
+    fn enter_flight(&self, key: &str) -> FlightRole {
         let mut flights = lock(&self.flights);
         if let Some(existing) = flights.get(key) {
-            return Err(existing.clone());
+            return FlightRole::Follower(existing.clone());
         }
         let (tx, rx) = watch::channel(None);
-        flights.insert(key.to_owned(), rx);
-        Ok(LeaderGuard {
-            upscaler: self,
-            key: key.to_owned(),
-            tx,
-            finished: false,
-        })
+        flights.insert(key.to_owned(), rx.clone());
+        FlightRole::Leader(
+            LeaderGuard {
+                flights: self.flights.clone(),
+                key: key.to_owned(),
+                tx,
+                finished: false,
+            },
+            rx,
+        )
     }
 
-    /// Return the 2x upscaled JPEG bytes for `base_key`, running the external GPU upscaler at most
-    /// once per key (singleflight) and strictly one GPU job at a time (`Semaphore(1)`).
+    async fn acquire_worker_slot(&self, mode: UpscaleMode) -> Result<WorkerSlot> {
+        match mode {
+            UpscaleMode::Gpu => self
+                .gpu_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map(WorkerSlot::Gpu)
+                .map_err(|_| Error::File("GPU 超分队列已关闭".into())),
+            UpscaleMode::Cpu => self
+                .cpu_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map(WorkerSlot::Cpu)
+                .map_err(|_| Error::File("CPU 超分队列已关闭".into())),
+            UpscaleMode::Hybrid => {
+                let gpu_ms = self.gpu_ema_ms.load(Ordering::Relaxed);
+                let cpu_ms = self.cpu_ema_ms.load(Ordering::Relaxed);
+                let prefer_cpu = gpu_ms > 0 && cpu_ms > 0 && cpu_ms < gpu_ms;
+                if prefer_cpu {
+                    if let Ok(permit) = self.cpu_gate.clone().try_acquire_owned() {
+                        return Ok(WorkerSlot::Cpu(permit));
+                    }
+                    if let Ok(permit) = self.gpu_gate.clone().try_acquire_owned() {
+                        return Ok(WorkerSlot::Gpu(permit));
+                    }
+                } else {
+                    if let Ok(permit) = self.gpu_gate.clone().try_acquire_owned() {
+                        return Ok(WorkerSlot::Gpu(permit));
+                    }
+                    if let Ok(permit) = self.cpu_gate.clone().try_acquire_owned() {
+                        return Ok(WorkerSlot::Cpu(permit));
+                    }
+                }
+                let gpu_gate = self.gpu_gate.clone();
+                let cpu_gate = self.cpu_gate.clone();
+                tokio::select! {
+                    biased;
+                    gpu = gpu_gate.acquire_owned() => gpu
+                        .map(WorkerSlot::Gpu)
+                        .map_err(|_| Error::File("GPU 超分队列已关闭".into())),
+                    cpu = cpu_gate.acquire_owned() => cpu
+                        .map(WorkerSlot::Cpu)
+                        .map_err(|_| Error::File("CPU 超分队列已关闭".into())),
+                }
+            }
+        }
+    }
+
+    /// Return the 2x upscaled JPEG bytes for `base_key`, deduplicating concurrent requests via
+    /// singleflight and dispatching to the configured GPU / CPU / hybrid worker pool.
+    ///
+    /// Cancellation contract:
+    /// - Waiting in the worker queue is cancellable if the HTTP client disconnects (preventing
+    ///   stale prefetch buildup when flipping quickly).
+    /// - Once a GPU or CPU permit is acquired, inference runs in a detached task to completion
+    ///   and commits to disk cache so page turns never kill and waste an in-progress upscale.
     pub(crate) async fn get_or_upscale<F>(
         &self,
         app: &App,
@@ -291,22 +582,12 @@ impl Upscaler {
             if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
                 return Ok(UpscaleOutcome::Upscaled(Arc::new(bytes)));
             }
-            let guard = match self.enter_flight(base_key) {
-                Ok(guard) => guard,
-                Err(mut rx) => {
-                    let outcome = rx
-                        .wait_for(|v| v.is_some())
-                        .await
-                        .ok()
-                        .and_then(|v| v.clone())
-                        .unwrap_or(FlightOutcome::Cancelled);
-                    match outcome {
-                        FlightOutcome::Ready(bytes) => return Ok(UpscaleOutcome::Upscaled(bytes)),
-                        FlightOutcome::Skipped => return Ok(UpscaleOutcome::Skipped(None)),
-                        FlightOutcome::Fallback => return Ok(UpscaleOutcome::Fallback(None)),
-                        FlightOutcome::Cancelled => continue,
-                    }
-                }
+            let (guard, mut rx) = match self.enter_flight(base_key) {
+                FlightRole::Leader(guard, rx) => (guard, rx),
+                FlightRole::Follower(mut rx) => match wait_flight(&mut rx).await {
+                    Some(outcome) => return Ok(outcome),
+                    None => continue,
+                },
             };
             // Double-check disk cache once we own the singleflight slot.
             if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
@@ -314,62 +595,173 @@ impl Upscaler {
                 guard.finish(FlightOutcome::Ready(shared.clone()));
                 return Ok(UpscaleOutcome::Upscaled(shared));
             }
+            // Wait for an available GPU/CPU worker permit; cancellable while queued.
+            let mode = self.effective_mode(app.settings().server.upscale_mode);
+            let slot = self.acquire_worker_slot(mode).await?;
+
+            // Re-check disk cache after waiting for a worker permit.
+            if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
+                drop(slot);
+                let shared = Arc::new(bytes);
+                guard.finish(FlightOutcome::Ready(shared.clone()));
+                return Ok(UpscaleOutcome::Upscaled(shared));
+            }
+
             let reader = read_slot
                 .take()
                 .ok_or_else(|| Error::File("无法重复读取超分原图".into()))?;
-            let original = tokio::task::spawn_blocking(reader).await??;
-
-            if crate::images::animated(&original) {
-                guard.finish(FlightOutcome::Skipped);
-                return Ok(UpscaleOutcome::Skipped(Some(original)));
-            }
-
-            // Acquire strict single-concurrency GPU permit before decoding or touching temp files.
-            let _permit = self
-                .gpu_gate
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::File("超分队列已关闭".into()))?;
-
-            // Prepare temp dir + decoded input PNG (RAII TempDir cleans up on drop/cancel/panic).
-            let tmp_root = self.tmp_dir.clone();
-            let max_edge = self.config.max_edge;
-            let original_for_prep = original.clone();
-            let prepared = tokio::task::spawn_blocking(move || {
-                prepare_input(&tmp_root, &original_for_prep, max_edge)
-            })
-            .await?;
-
-            let PreparedInput {
-                job_dir,
-                in_path,
-                width: in_w,
-                height: in_h,
-                constant: input_constant,
-                all_black: input_all_black,
-                grayscale: input_grayscale,
-                icc_profile,
-            } = match prepared {
-                PrepareResult::Ready(p) => p,
-                PrepareResult::Skipped => {
-                    guard.finish(FlightOutcome::Skipped);
-                    return Ok(UpscaleOutcome::Skipped(Some(original)));
-                }
-                PrepareResult::Fallback(reason) => {
-                    tracing::warn!(key = base_key, %reason, "超分输入准备失败，回退原图");
-                    guard.finish(FlightOutcome::Fallback);
-                    return Ok(UpscaleOutcome::Fallback(Some(original)));
-                }
+            let config = self.config.clone();
+            let cache_dir = self.cache_dir.clone();
+            let tmp_dir = self.tmp_dir.clone();
+            let persist_path = cache_path.clone();
+            let key_owned = base_key.to_owned();
+            let app_owned = app.clone();
+            let ema_ms = match &slot {
+                WorkerSlot::Gpu(_) => self.gpu_ema_ms.clone(),
+                WorkerSlot::Cpu(_) => self.cpu_ema_ms.clone(),
             };
 
-            let out_path = job_dir.path().join("out.png");
-            let attempt = run_and_verify_attempt(
-                &self.config,
+            // Detach execution once the worker permit is held so client disconnect never kills
+            // an in-progress GPU/CPU job or discards its cache write.
+            tokio::spawn(async move {
+                run_detached_job(
+                    app_owned,
+                    config,
+                    cache_dir,
+                    tmp_dir,
+                    persist_path,
+                    key_owned,
+                    slot,
+                    ema_ms,
+                    guard,
+                    reader,
+                )
+                .await;
+            });
+
+            match wait_flight(&mut rx).await {
+                Some(outcome) => return Ok(outcome),
+                None => continue,
+            }
+        }
+    }
+}
+
+async fn wait_flight(rx: &mut watch::Receiver<Option<FlightOutcome>>) -> Option<UpscaleOutcome> {
+    let outcome = rx
+        .wait_for(|v| v.is_some())
+        .await
+        .ok()
+        .and_then(|v| v.clone())
+        .unwrap_or(FlightOutcome::Cancelled);
+    match outcome {
+        FlightOutcome::Ready(bytes) => Some(UpscaleOutcome::Upscaled(bytes)),
+        FlightOutcome::Skipped => Some(UpscaleOutcome::Skipped(None)),
+        FlightOutcome::Fallback => Some(UpscaleOutcome::Fallback(None)),
+        FlightOutcome::Cancelled => None,
+    }
+}
+
+fn record_ema_ms(slot: &AtomicU64, elapsed_ms: u64) {
+    let sample = elapsed_ms.max(1);
+    let old = slot.load(Ordering::Relaxed);
+    let next = if old == 0 {
+        sample
+    } else {
+        old.saturating_mul(3).saturating_add(sample) / 4
+    };
+    slot.store(next, Ordering::Relaxed);
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "detached task bundles owned execution state for singleflight completion"
+)]
+async fn run_detached_job<F>(
+    app: App,
+    config: Arc<UpscaleConfig>,
+    cache_dir: PathBuf,
+    tmp_dir: PathBuf,
+    cache_path: PathBuf,
+    base_key: String,
+    slot: WorkerSlot,
+    ema_ms: Arc<AtomicU64>,
+    guard: LeaderGuard,
+    read_original: F,
+) where
+    F: FnOnce() -> Result<Vec<u8>> + Send + 'static,
+{
+    let backend = slot.backend_name();
+    let started = Instant::now();
+    let original = match tokio::task::spawn_blocking(read_original).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            tracing::warn!(key = base_key, backend, %error, "读取超分原图失败，回退原图");
+            drop(slot);
+            guard.finish(FlightOutcome::Fallback);
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(key = base_key, backend, %error, "读取超分原图任务中断，回退原图");
+            drop(slot);
+            guard.finish(FlightOutcome::Fallback);
+            return;
+        }
+    };
+
+    if crate::images::animated(&original) {
+        drop(slot);
+        guard.finish(FlightOutcome::Skipped);
+        return;
+    }
+
+    let max_edge = config.max_edge;
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_input(&tmp_dir, &original, max_edge))
+            .await
+        {
+            Ok(p) => p,
+            Err(error) => {
+                tracing::warn!(key = base_key, backend, %error, "准备超分输入任务中断，回退原图");
+                drop(slot);
+                guard.finish(FlightOutcome::Fallback);
+                return;
+            }
+        };
+
+    let PreparedInput {
+        job_dir,
+        in_path,
+        width: in_w,
+        height: in_h,
+        constant: input_constant,
+        all_black: input_all_black,
+        grayscale: input_grayscale,
+        icc_profile,
+    } = match prepared {
+        PrepareResult::Ready(p) => p,
+        PrepareResult::Skipped => {
+            drop(slot);
+            guard.finish(FlightOutcome::Skipped);
+            return;
+        }
+        PrepareResult::Fallback(reason) => {
+            tracing::warn!(key = base_key, backend, %reason, "超分输入准备失败，回退原图");
+            drop(slot);
+            guard.finish(FlightOutcome::Fallback);
+            return;
+        }
+    };
+
+    let out_path = job_dir.path().join("out.png");
+    let jpeg_result = match &slot {
+        WorkerSlot::Gpu(_) => {
+            let attempt = run_gpu_attempt(
+                &config,
                 job_dir.path(),
                 &in_path,
                 &out_path,
-                self.config.tile,
+                config.tile,
                 in_w,
                 in_h,
                 input_constant,
@@ -378,20 +770,20 @@ impl Upscaler {
                 icc_profile.as_deref(),
             )
             .await;
-
-            let jpeg_result = match attempt {
+            match attempt {
                 Ok(bytes) => Ok(bytes),
-                Err(AttemptError::Retryable(reason)) if self.config.tile > RETRY_TILE => {
+                Err(AttemptError::Retryable(reason)) if config.tile > RETRY_TILE => {
                     tracing::warn!(
                         key = base_key,
-                        tile = self.config.tile,
+                        backend,
+                        tile = config.tile,
                         retry_tile = RETRY_TILE,
                         %reason,
-                        "超分首次尝试触发可重试故障，改用小分块重试"
+                        "GPU 超分首次尝试触发可重试故障，改用小分块重试"
                     );
                     let _ = fs::remove_file(&out_path);
-                    run_and_verify_attempt(
-                        &self.config,
+                    run_gpu_attempt(
+                        &config,
                         job_dir.path(),
                         &in_path,
                         &out_path,
@@ -406,37 +798,55 @@ impl Upscaler {
                     .await
                 }
                 Err(err) => Err(err),
-            };
+            }
+        }
+        WorkerSlot::Cpu(_) => {
+            run_cpu_attempt(
+                &config,
+                job_dir.path(),
+                &in_path,
+                &out_path,
+                in_w,
+                in_h,
+                input_constant,
+                input_all_black,
+                input_grayscale,
+                icc_profile.as_deref(),
+            )
+            .await
+        }
+    };
 
-            // TempDir drops right after this scope (before waking waiters), ensuring cleanup.
-            drop(job_dir);
-            drop(_permit);
+    // TempDir and worker permit drop right after inference (before waking waiters).
+    drop(job_dir);
+    drop(slot);
 
-            match jpeg_result {
-                Ok(bytes) => {
-                    let cache_dir = self.cache_dir.clone();
-                    let persist_path = cache_path.clone();
-                    let to_write = bytes.clone();
-                    let persisted = tokio::task::spawn_blocking(move || {
-                        persist_atomic(&cache_dir, &persist_path, &to_write)
-                    })
-                    .await?;
-                    if let Err(error) = persisted {
-                        tracing::warn!(key = base_key, %error, "写入超分缓存失败，本次仍返回超分结果");
-                    } else {
-                        *lock(&app.0.cache_usage) = None;
-                        schedule_upscale_eviction(app);
-                    }
-                    let shared = Arc::new(bytes);
-                    guard.finish(FlightOutcome::Ready(shared.clone()));
-                    return Ok(UpscaleOutcome::Upscaled(shared));
+    match jpeg_result {
+        Ok(bytes) => {
+            record_ema_ms(&ema_ms, started.elapsed().as_millis() as u64);
+            let persist_path = cache_path.clone();
+            let to_write = bytes.clone();
+            let persisted = tokio::task::spawn_blocking(move || {
+                persist_atomic(&cache_dir, &persist_path, &to_write)
+            })
+            .await;
+            match persisted {
+                Ok(Ok(())) => {
+                    *lock(&app.0.cache_usage) = None;
+                    schedule_upscale_eviction(&app);
                 }
-                Err(err) => {
-                    tracing::warn!(key = base_key, error = %err.message(), "超分失败，回退原图");
-                    guard.finish(FlightOutcome::Fallback);
-                    return Ok(UpscaleOutcome::Fallback(Some(original)));
+                Ok(Err(error)) => {
+                    tracing::warn!(key = base_key, backend, %error, "写入超分缓存失败，本次仍返回超分结果");
+                }
+                Err(error) => {
+                    tracing::warn!(key = base_key, backend, %error, "写入超分缓存任务中断，本次仍返回超分结果");
                 }
             }
+            guard.finish(FlightOutcome::Ready(Arc::new(bytes)));
+        }
+        Err(err) => {
+            tracing::warn!(key = base_key, backend, error = %err.message(), "超分失败，回退原图");
+            guard.finish(FlightOutcome::Fallback);
         }
     }
 }
@@ -545,9 +955,9 @@ fn resolve_models_arg(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "single internal helper keeping attempt validation self-contained"
+    reason = "single internal helper keeping GPU attempt validation self-contained"
 )]
-async fn run_and_verify_attempt(
+async fn run_gpu_attempt(
     config: &UpscaleConfig,
     job_dir: &Path,
     in_path: &Path,
@@ -560,7 +970,11 @@ async fn run_and_verify_attempt(
     input_grayscale: bool,
     icc_profile: Option<&[u8]>,
 ) -> std::result::Result<Vec<u8>, AttemptError> {
-    let mut cmd = Command::new(&config.bin);
+    let bin = config
+        .bin
+        .as_ref()
+        .ok_or_else(|| AttemptError::Fatal("GPU 超分程序未配置".into()))?;
+    let mut cmd = Command::new(bin);
     cmd.arg("-i")
         .arg(in_path)
         .arg("-o")
@@ -571,7 +985,7 @@ async fn run_and_verify_attempt(
         let models_arg = resolve_models_arg(dir, job_dir)?;
         cmd.arg("-m").arg(models_arg);
     }
-    if is_upscayl_bin(&config.bin) {
+    if is_upscayl_bin(bin) {
         cmd.arg("-z").arg(SCALE.to_string());
     }
     cmd.arg("-s")
@@ -589,13 +1003,111 @@ async fn run_and_verify_attempt(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    execute_and_verify(
+        cmd,
+        config.timeout,
+        out_path,
+        in_w,
+        in_h,
+        input_constant,
+        input_all_black,
+        input_grayscale,
+        icc_profile,
+        true,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single internal helper keeping CPU attempt validation self-contained"
+)]
+async fn run_cpu_attempt(
+    config: &UpscaleConfig,
+    job_dir: &Path,
+    in_path: &Path,
+    out_path: &Path,
+    in_w: u32,
+    in_h: u32,
+    input_constant: bool,
+    input_all_black: bool,
+    input_grayscale: bool,
+    icc_profile: Option<&[u8]>,
+) -> std::result::Result<Vec<u8>, AttemptError> {
+    let cpu_bin = config
+        .cpu_bin
+        .as_ref()
+        .ok_or_else(|| AttemptError::Fatal("CPU 超分程序未配置".into()))?;
+    let mut cmd = Command::new(cpu_bin);
+    cmd.arg("-i")
+        .arg(in_path)
+        .arg("-o")
+        .arg(out_path)
+        .arg("-n")
+        .arg(&config.model);
+    let models_dir = config
+        .models_dir
+        .clone()
+        .or_else(|| config.bin.as_deref().and_then(discover_sibling_models_dir));
+    if let Some(dir) = &models_dir {
+        let models_arg = resolve_models_arg(dir, job_dir)?;
+        cmd.arg("-m").arg(models_arg);
+    }
+    cmd.arg("-s")
+        .arg(SCALE.to_string())
+        .arg("-t")
+        .arg(config.cpu_tile.to_string())
+        .arg("-j")
+        .arg(config.cpu_threads.to_string())
+        .arg("-f")
+        .arg("png")
+        // Short spin (~few µs) prevents libgomp's default 300k spin-wait convoy under preemption
+        // while avoiding PASSIVE/0's 100k+ futex wakeups on L3-sized tiles.
+        .env("GOMP_SPINCOUNT", "5000")
+        .env_remove("OMP_WAIT_POLICY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    execute_and_verify(
+        cmd,
+        config.timeout,
+        out_path,
+        in_w,
+        in_h,
+        input_constant,
+        input_all_black,
+        input_grayscale,
+        icc_profile,
+        false,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared subprocess execution and output verification helper"
+)]
+async fn execute_and_verify(
+    mut cmd: Command,
+    timeout: Duration,
+    out_path: &Path,
+    in_w: u32,
+    in_h: u32,
+    input_constant: bool,
+    input_all_black: bool,
+    input_grayscale: bool,
+    icc_profile: Option<&[u8]>,
+    check_vulkan_errors: bool,
+) -> std::result::Result<Vec<u8>, AttemptError> {
     let mut child = cmd
         .spawn()
         .map_err(|e| AttemptError::Fatal(format!("启动超分程序失败：{e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let timed = tokio::time::timeout(config.timeout, async {
+    let timed = tokio::time::timeout(timeout, async {
         tokio::join!(
             child.wait(),
             read_capped(stdout, MAX_CAPTURE_BYTES),
@@ -611,7 +1123,7 @@ async fn run_and_verify_attempt(
             let _ = child.kill().await;
             return Err(AttemptError::Retryable(format!(
                 "超分进程超时（超过 {}ms）",
-                config.timeout.as_millis()
+                timeout.as_millis()
             )));
         }
     };
@@ -620,7 +1132,7 @@ async fn run_and_verify_attempt(
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
 
-    if has_vulkan_error(&stderr_text) || has_vulkan_error(&stdout_text) {
+    if check_vulkan_errors && (has_vulkan_error(&stderr_text) || has_vulkan_error(&stdout_text)) {
         return Err(AttemptError::Retryable(format!(
             "检测到 Vulkan 提交/上下文丢失错误：{}",
             log_snippet(&stderr_text, &stdout_text)
