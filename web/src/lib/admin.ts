@@ -175,6 +175,9 @@ export interface MetadataSettings {
 		japanese_title: boolean;
 		extra_tags: boolean;
 		expunged: boolean;
+		request_interval_secs: number;
+		quota_window_minutes: number;
+		quota_max_books: number;
 		cookies_set: Record<CookieName, boolean>;
 	};
 	translation: { enabled: boolean };
@@ -211,6 +214,14 @@ export interface MetadataPatch {
 	anilist?: Partial<MetadataSettings['anilist']>;
 }
 
+export interface ProviderQuota {
+	used: number;
+	limit: number;
+	window_minutes: number;
+	/** Unix 毫秒；达到窗口上限时非空，表示最早一条记录滑出窗口、可继续的时间。 */
+	reset_at: number | null;
+}
+
 export interface ProviderStatus {
 	auto: boolean;
 	review: boolean;
@@ -221,6 +232,9 @@ export interface ProviderStatus {
 	failed: number;
 	last_error: string | null;
 	paused: string | null;
+	/** Unix 毫秒；下一次允许发起 HTTP 请求的时间（仅在冷却中时非空）。 */
+	cooldown_until?: number | null;
+	quota?: ProviderQuota;
 }
 
 export interface MetadataStatus {

@@ -155,13 +155,15 @@
 				<span class="adm-sub"
 					>自动 {onOff(form.ehentai.auto)} · 先放候选 {onOff(form.ehentai.review)} · 译中文 {onOff(
 						form.translation.enabled
-					)}</span
+					)} · 每次间隔 {form.ehentai.request_interval_secs} 秒 · {form.ehentai.quota_max_books > 0
+						? `${form.ehentai.quota_max_books} 本/${form.ehentai.quota_window_minutes} 分钟`
+						: '不限本数'}</span
 				>
 			</summary>
 			<Check
 				bind:checked={form.ehentai.auto}
 				label="新书放进后台队列"
-				help="按单本画廊查（优先用来源地址或 source: 标签里的画廊链接，其次按画廊 ID、封面图或标题），加标签和来源地址，打开“用找到的标题替换原标题”时也会改标题。每本之间隔 4 秒。"
+				help="按单本画廊查（优先用来源地址或 source: 标签里的画廊链接，其次按画廊 ID、封面图或标题），加标签和来源地址，打开“用找到的标题替换原标题”时也会改标题。每次 HTTP 请求（含同一本书的多步搜索）都按下方间隔限速，达到时间窗口配额上限后后台队列会自动等待恢复。"
 			/>
 			<Check
 				bind:checked={form.ehentai.review}
@@ -198,6 +200,51 @@
 						</span>
 					</label>
 				{/each}
+			</div>
+			<h4>限速与配额</h4>
+			<div class="limits">
+				<Setting
+					label="每次请求间隔（秒）"
+					id="eh-request-interval"
+					help="每次向 E-Hentai/ExHentai 发 HTTP 请求之间的最小间隔（2 到 300 秒，包含同一本书的封面/标题/API 多步请求），实际会叠加少量随机抖动。建议 ExHentai 保持 10 秒以上。"
+				>
+					<input
+						id="eh-request-interval"
+						class="adm-input"
+						type="number"
+						min="2"
+						max="300"
+						bind:value={form.ehentai.request_interval_secs}
+					/>
+				</Setting>
+				<Setting
+					label="配额时间窗口（分钟）"
+					id="eh-quota-window"
+					help="滑动统计窗口长度（1 到 10080 分钟）。例如 60 表示最近 1 小时，1440 表示最近 24 小时。"
+				>
+					<input
+						id="eh-quota-window"
+						class="adm-input"
+						type="number"
+						min="1"
+						max="10080"
+						bind:value={form.ehentai.quota_window_minutes}
+					/>
+				</Setting>
+				<Setting
+					label="窗口内最多刮削（本）"
+					id="eh-quota-max"
+					help="上方时间窗口内最多允许刮削多少本（0 到 10000，0 表示不限制）。计数会持久化保存，重启不清空；达到上限后后台队列会自动等待释放。"
+				>
+					<input
+						id="eh-quota-max"
+						class="adm-input"
+						type="number"
+						min="0"
+						max="10000"
+						bind:value={form.ehentai.quota_max_books}
+					/>
+				</Setting>
 			</div>
 			<details class="adm-advanced">
 				<summary>高级</summary>
@@ -321,7 +368,8 @@
 		min-width: 0;
 	}
 
-	.cookies {
+	.cookies,
+	.limits {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
 		gap: 0.6rem;
