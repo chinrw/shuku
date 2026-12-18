@@ -71,6 +71,24 @@ describe('tagRows', () => {
 		expect(rowsWith('example.com/g/2').href).toBe('https://example.com/g/2');
 		expect(rowsWith('javascript:alert(1)').href).toBeNull();
 	});
+
+	it('renders nogalleryinehentai placeholder as non-clickable text while keeping source leads', () => {
+		const sourceValues = tagRows({
+			...item,
+			source_url: 'nogalleryinehentai',
+			tags: [{ namespace: 'source', values: ['NoGalleryInEHentai', 'example.org/gallery/99'] }]
+		}).find((row) => row.label === 'Source')!.values;
+		expect(sourceValues).toEqual([
+			{ text: 'NoGalleryInEHentai', href: null, external: false, tag: null },
+			{
+				text: 'example.org/gallery/99',
+				href: 'https://example.org/gallery/99',
+				external: true,
+				tag: null
+			},
+			{ text: 'nogalleryinehentai', href: null, external: false, tag: null }
+		]);
+	});
 });
 
 describe('tagLine', () => {

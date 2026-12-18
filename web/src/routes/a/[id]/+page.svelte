@@ -5,6 +5,7 @@
 	import { onDestroy } from 'svelte';
 	import { ApiError, deleteArchive, downloadUrl } from '#lib/api.ts';
 	import ArchiveEditor from '#lib/ArchiveEditor.svelte';
+	import ArchiveSources from '#lib/ArchiveSources.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import DeleteBook from '#lib/DeleteBook.svelte';
 	import { membersOf } from '#lib/membership.svelte.ts';
@@ -14,6 +15,7 @@
 	import { relatedQueries } from '#lib/related.ts';
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { nextSeriesEntryLabel } from '#lib/series.ts';
+	import { snapshotFromDetail } from '#lib/sources.ts';
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 
@@ -28,6 +30,14 @@
 	let categoryList = $derived(data.categories);
 	let memberCategories = $derived(
 		categoryList.filter((category) => currentMembers.includes(category.id))
+	);
+	let sourceSnapshot = $derived(snapshotFromDetail(book));
+	let sourcesExpandedByDefault = $derived(
+		Boolean(
+			book.source_conflict ||
+				book.source_placeholder ||
+				(book.source_records && book.source_records.length > 0)
+		)
 	);
 
 	// 每次点开编辑是一个新对象，换到另一本书时编辑框自动收起。保存返回前可能已经
@@ -172,6 +182,20 @@
 		{/if}
 	{/if}
 
+	<div class="sources">
+		{#key book.id}
+			<ArchiveSources
+				archiveId={book.id}
+				initialSnapshot={sourceSnapshot}
+				collapsible
+				defaultOpen={sourcesExpandedByDefault}
+				onApplied={async () => {
+					await refreshAll();
+				}}
+			/>
+		{/key}
+	</div>
+
 	{#if !book.missing && data.pages.length}
 		<div class="pages">
 			<PageGrid archive={book.id} pages={data.pages} current={book.progress ? resumePage : null} />
@@ -197,6 +221,7 @@
 			'categories categories'
 			'tags tags'
 			'summary summary'
+			'sources sources'
 			'pages pages'
 			'related related';
 		gap: 1rem;
@@ -208,13 +233,14 @@
 	@media (min-width: 720px) {
 		main {
 			grid-template-columns: 280px minmax(0, 1fr);
-			grid-template-rows: auto auto auto auto 1fr auto auto;
+			grid-template-rows: auto auto auto auto 1fr auto auto auto;
 			grid-template-areas:
 				'cover head'
 				'cover missing'
 				'cover categories'
 				'cover tags'
 				'cover summary'
+				'sources sources'
 				'pages pages'
 				'related related';
 			column-gap: 1.75rem;
@@ -301,6 +327,11 @@
 	.summary {
 		grid-area: summary;
 		line-height: 1.7;
+	}
+
+	.sources {
+		grid-area: sources;
+		min-width: 0;
 	}
 
 	.pages {
