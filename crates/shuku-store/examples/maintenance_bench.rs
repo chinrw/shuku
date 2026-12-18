@@ -1,12 +1,20 @@
-//! Synthetic 138,000-book maintenance benchmark: measures indexed GID/URL/path batch lookup,
-//! `EXPLAIN QUERY PLAN`, >500-group stable duplicates pagination, and bounded near-version grouping.
+//! Synthetic 138,000-book maintenance & multi-source benchmark: measures indexed GID/URL/path
+//! batch lookup, migration-019 & migration-020 `EXPLAIN QUERY PLAN`, 138k `library()` load,
+//! `source_review_page`, `source_migration_preview`, >500-group duplicates pagination, and
+//! bounded near-version grouping.
 
-use shuku_store::{ArchiveMetadata, DuplicatesCursor, Store, Tag, open_connection};
+use shuku_store::{
+    ArchiveMetadata, DuplicatesCursor, SourceReviewAction, SourceReviewFilter, SourceRole,
+    SourceStatus, Store, Tag, open_connection,
+};
 use std::{collections::BTreeSet, time::Instant};
 
 const TOTAL_BOOKS: usize = 138_000;
 const DISTINCT_GIDS: usize = 110_559;
 const DUP_GROUPS: usize = 650;
+const MULTI_SOURCE_CONFLICTS: usize = 282;
+const PLACEHOLDER_BOOKS: usize = 120;
+const REVIEWED_BOOKS: usize = 50;
 
 fn main() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -14,8 +22,10 @@ fn main() {
     let t_build = Instant::now();
     let mut store = Store::open(&path).expect("open");
 
-    // Populate 138,000 books in batched transactions to mirror the ~138k library scale.
+    // Populate 138,000 books in batched transactions to mirror the ~138k library scale,
+    // including 282 multi-source conflicts, 120 `nogalleryinehentai` placeholders, and 50 reviewed books.
     let mut created = 0usize;
+    let mut review_targets: Vec<i64> = Vec::with_capacity(REVIEWED_BOOKS);
     while created < TOTAL_BOOKS {
         let batch_end = (created + 5_000).min(TOTAL_BOOKS);
         store
@@ -27,6 +37,15 @@ fn main() {
                     } else {
                         Some(format!("uniq_hash_{i:06}"))
                     };
+                    let is_placeholder = (20_000..20_000 + PLACEHOLDER_BOOKS * 10).contains(&i)
+                        && (i - 20_000) % 10 == 0;
+                    let source_url = if is_placeholder {
+                        Some("nogalleryinehentai".into())
+                    } else if i % 5 != 0 || i < MULTI_SOURCE_CONFLICTS + REVIEWED_BOOKS {
+                        Some(format!("https://exhentai.org/g/{gid}/abcdef0123/"))
+                    } else {
+                        None
+                    };
                     let meta = ArchiveMetadata {
                         path: format!("sub{:03}/book_{i:06}.cbz", i % 200),
                         title: format!("Book {i}"),
@@ -36,13 +55,34 @@ fn main() {
                         quick_hash: format!("q{i:06}"),
                         content_hash: hash,
                         date_added: 1_700_000_000,
-                        source_url: (i % 5 != 0)
-                            .then(|| format!("https://exhentai.org/g/{gid}/abcdef0123/")),
+                        source_url,
                         is_new: false,
                         lrr_id: None,
                     };
                     let id = w.save_archive(None, &meta, &[])?;
-                    if i % 5 == 0 && i < DISTINCT_GIDS {
+                    if is_placeholder {
+                        w.add_tags(
+                            id,
+                            &[Tag {
+                                namespace: "source".into(),
+                                value: format!("example.org/gallery/{i}"),
+                            }],
+                        )?;
+                    } else if i < MULTI_SOURCE_CONFLICTS + REVIEWED_BOOKS {
+                        w.add_tags(
+                            id,
+                            &[Tag {
+                                namespace: "source".into(),
+                                value: format!(
+                                    "https://exhentai.org/g/{}/1122334455/",
+                                    gid + 500_000
+                                ),
+                            }],
+                        )?;
+                        if i < REVIEWED_BOOKS {
+                            review_targets.push(id);
+                        }
+                    } else if i % 5 == 0 && i < DISTINCT_GIDS {
                         w.add_tags(
                             id,
                             &[Tag {
@@ -60,6 +100,55 @@ fn main() {
             .expect("seed batch");
         created = batch_end;
     }
+    // Apply human review decisions on 50 multi-source books (confirmed current + confirmed historical/rejected).
+    store
+        .write(|w| {
+            for (idx, &aid) in review_targets.iter().enumerate() {
+                let srcs = w.archive_sources(aid)?;
+                let primary = srcs.iter().find(|s| s.is_primary).unwrap().id;
+                let secondary = srcs.iter().find(|s| !s.is_primary).unwrap().id;
+                let (r1, _) = w.apply_source_review(
+                    aid,
+                    0,
+                    1,
+                    &SourceReviewAction::UpdateSource {
+                        source_id: primary,
+                        role: Some(SourceRole::CurrentVersion),
+                        status: Some(SourceStatus::Confirmed),
+                        set_primary: Some(true),
+                        demote_existing_primary_role: None,
+                        demote_existing_primary_status: None,
+                        note: None,
+                        evidence_summary: None,
+                    },
+                )?;
+                let (role, status) = if idx % 5 == 0 {
+                    (None, Some(SourceStatus::Rejected))
+                } else {
+                    (
+                        Some(SourceRole::OtherTranslation),
+                        Some(SourceStatus::Confirmed),
+                    )
+                };
+                w.apply_source_review(
+                    aid,
+                    0,
+                    r1.after.source_version,
+                    &SourceReviewAction::UpdateSource {
+                        source_id: secondary,
+                        role,
+                        status,
+                        set_primary: Some(false),
+                        demote_existing_primary_role: None,
+                        demote_existing_primary_status: None,
+                        note: None,
+                        evidence_summary: None,
+                    },
+                )?;
+            }
+            Ok::<_, shuku_store::Error>(())
+        })
+        .expect("seed reviews");
     // Seed page_fingerprint on all 138k rows (including 10 repacked-same-page pairs) so the
     // covering-index plan of `near_version_buckets` is exercised at full scale.
     {
@@ -76,11 +165,11 @@ fn main() {
     }
     let seed_s = t_build.elapsed().as_secs_f64();
 
-    // 1. Verify EXPLAIN QUERY PLAN for indexed lookup paths.
+    // 1. Verify EXPLAIN QUERY PLAN for migration-019 & migration-020 indexed lookup paths.
     let conn = open_connection(&path).expect("reopen");
-    println!("=== Synthetic 138k Maintenance Benchmark ===");
+    println!("=== Synthetic 138k Maintenance & Multi-Source Benchmark ===");
     println!(
-        "books={TOTAL_BOOKS}, distinct_gids={DISTINCT_GIDS}, dup_groups={}, seed_s={seed_s:.2}",
+        "books={TOTAL_BOOKS}, distinct_gids={DISTINCT_GIDS}, dup_groups={}, multi_conflicts={MULTI_SOURCE_CONFLICTS}, placeholders={PLACEHOLDER_BOOKS}, reviewed={REVIEWED_BOOKS}, seed_s={seed_s:.2}",
         DUP_GROUPS + 50
     );
     for (label, sql) in [
@@ -108,6 +197,34 @@ fn main() {
             "near_pf_cover",
             "SELECT page_fingerprint FROM archive WHERE missing = 0 AND page_fingerprint IS NOT NULL GROUP BY page_fingerprint HAVING count(*) > 1",
         ),
+        (
+            "m020_source_by_archive",
+            "SELECT id, site, kind, canonical_key FROM archive_source WHERE archive_id IN (1, 2)",
+        ),
+        (
+            "m020_source_needs_review",
+            "SELECT DISTINCT archive_id FROM archive_source WHERE status = 'unverified' AND is_primary = 0 AND archive_id > 0 ORDER BY archive_id",
+        ),
+        (
+            "m020_source_reviewed_status",
+            "SELECT DISTINCT archive_id FROM archive_source WHERE status != 'unverified' AND status = 'confirmed' AND archive_id > 0 ORDER BY archive_id",
+        ),
+        (
+            "m020_source_confirmed_rev",
+            "SELECT DISTINCT s.archive_id FROM archive_source s JOIN archive a ON a.id = s.archive_id WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL AND s.linked_image_revision != a.image_revision AND s.archive_id > 0 ORDER BY s.archive_id",
+        ),
+        (
+            "m020_source_confirmed_conflicts",
+            "SELECT DISTINCT s.archive_id FROM archive_source s WHERE s.status != 'unverified' AND s.status = 'confirmed' AND s.archive_id > 0 AND EXISTS (SELECT 1 FROM archive_source o WHERE o.archive_id = s.archive_id AND o.id != s.id AND o.status != 'rejected' AND (o.status = 'unverified' OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site))) ORDER BY s.archive_id",
+        ),
+        (
+            "m020_source_placeholders",
+            "SELECT id FROM archive WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > 0 ORDER BY id",
+        ),
+        (
+            "m020_evidence_by_source",
+            "SELECT id, kind FROM archive_source_evidence WHERE source_id IN (1, 2)",
+        ),
     ] {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let plans: Vec<String> = stmt
@@ -118,7 +235,17 @@ fn main() {
         println!("plan[{label}]: {}", plans.join(" | "));
     }
 
-    // 2. Single-item vs 500-item batch lookup timings (raw index query vs full lookup_sources).
+    // 2. Full 138k default `library()` snapshot load (must stay lean — no source_records/evidence join).
+    let t_lib = Instant::now();
+    let lib = store.library().unwrap();
+    let lib_ms = t_lib.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "library_138k: {lib_ms:.2} ms (archives={}, tags={})",
+        lib.archives.len(),
+        lib.tags.len()
+    );
+
+    // 3. Single-item vs 500-item batch lookup timings (raw index query vs full lookup_sources).
     let gids_1 = vec!["100042".to_owned()];
     let gids_500: Vec<String> = (0..500).map(|i| (100_000 + i * 200).to_string()).collect();
     let urls_100: Vec<String> = (0..100)
@@ -163,7 +290,52 @@ fn main() {
         rmix.archives.len()
     );
 
-    // 3. Paginate all 700 duplicate groups (>500) in pages of 200, verifying 0 duplicates / 0 missing.
+    // 4. Multi-source review pagination & read-only migration preview at 138k scale.
+    let t_nr = Instant::now();
+    let page_nr = store
+        .source_review_page(SourceReviewFilter::NeedsReview, 0, 50)
+        .unwrap();
+    let nr_ms = t_nr.elapsed().as_secs_f64() * 1000.0;
+
+    let t_ph = Instant::now();
+    let page_ph = store
+        .source_review_page(SourceReviewFilter::Placeholders, 0, 50)
+        .unwrap();
+    let ph_ms = t_ph.elapsed().as_secs_f64() * 1000.0;
+
+    let t_cf = Instant::now();
+    let page_cf = store
+        .source_review_page(SourceReviewFilter::Conflicts, 0, 50)
+        .unwrap();
+    let cf_ms = t_cf.elapsed().as_secs_f64() * 1000.0;
+
+    let t_mp = Instant::now();
+    let mig_prev = store.source_migration_preview(50).unwrap();
+    let mp_ms = t_mp.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "source_review_page[needs_review]: {nr_ms:.2} ms (items={}, more={}, unverified_leads={}) | [placeholders]: {ph_ms:.2} ms (items={}, total_ph={}) | [conflicts]: {cf_ms:.2} ms (items={}, more={})",
+        page_nr.items.len(),
+        page_nr.more,
+        page_nr.counts.unverified_leads,
+        page_ph.items.len(),
+        page_ph.counts.placeholders,
+        page_cf.items.len(),
+        page_cf.more
+    );
+    println!(
+        "source_migration_preview: {mp_ms:.2} ms (primary={}, multi={}, placeholders={}, unverified_leads={}, confirmed={}, rejected={}, conflicts={}, samples={})",
+        mig_prev.with_primary_source,
+        mig_prev.with_multiple_sources,
+        mig_prev.with_placeholder_source,
+        mig_prev.with_unverified_leads,
+        mig_prev.with_confirmed_sources,
+        mig_prev.with_rejected_sources,
+        mig_prev.with_conflicts,
+        mig_prev.conflict_samples.len()
+    );
+
+    // 5. Paginate all 700 duplicate groups (>500) in pages of 200, verifying 0 duplicates / 0 missing.
     let t_dup = Instant::now();
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
@@ -188,7 +360,7 @@ fn main() {
         seen.len()
     );
 
-    // 4. Bounded near-version buckets on 138k books (single book + paginated page).
+    // 6. Bounded near-version buckets on 138k books (single book + paginated page).
     let t_nv1 = Instant::now();
     let (_, nv1_total, nv1_buckets) = store.near_version_buckets(Some(1), 0, 20, 24).unwrap();
     let nv1_us = t_nv1.elapsed().as_micros();

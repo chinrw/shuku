@@ -9,10 +9,13 @@
 
 mod redis_source;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub use redis_source::RedisSource;
-use shuku_store::{LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Store, Tag};
+use shuku_store::{
+    LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Reader, SourceStatus, Store, Tag,
+    is_placeholder_source, normalize_source_url,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -55,15 +58,30 @@ pub struct Report {
     pub missing_members: usize,
 }
 
+/// Read-only preview of an LRR import: counts, source conflicts, and skip reasons.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MigrationPreview {
+    pub matched_archives: usize,
+    pub pending_archives: usize,
+    pub unmatched_paths: usize,
+    pub categories: usize,
+    pub tankoubons: usize,
+    pub missing_members: usize,
+    pub primary_sources_to_set: usize,
+    pub secondary_leads_to_add: usize,
+    pub source_conflicts: usize,
+    pub skipped_reasons: BTreeMap<String, usize>,
+}
+
 struct Record {
     path: String,
     archive: LrrArchive,
     progress: Option<(u32, i64)>,
 }
 
-struct Coalesced<'a> {
-    path: &'a str,
-    archive: &'a LrrArchive,
+struct Coalesced {
+    path: String,
+    archive: LrrArchive,
     cats: Vec<String>,
     tanks: Vec<(String, u32)>,
     progress: Option<(u32, i64)>,
@@ -76,12 +94,15 @@ struct Group<T> {
     members: Vec<String>,
 }
 
-/// `lrr_content_dir` 是 LRR 看到的内容目录。LRR 跑在 Docker 里时它和本机路径不同。
-pub fn migrate(
-    source: &mut impl Source,
-    store: &mut Store,
-    lrr_content_dir: &str,
-) -> Result<Report> {
+struct Prepared {
+    merged: Vec<Coalesced>,
+    by_lrr: HashMap<String, usize>,
+    categories: Vec<Group<LrrCategory>>,
+    tankoubons: Vec<Group<LrrTankoubon>>,
+    report: Report,
+}
+
+fn prepare_coalesced(source: &mut impl Source, lrr_content_dir: &str) -> Result<Prepared> {
     if lrr_content_dir.trim().is_empty() {
         return Err(invalid(
             "--lrr-content-dir",
@@ -91,7 +112,6 @@ pub fn migrate(
     }
     let prefix = lrr_content_dir.trim_end_matches('/');
     let mut report = Report::default();
-    // 先把 LRR 的数据全部读进内存：暂存还没扫描到的归档时要带上它所属的分类和 Tankoubon。
     let mut records = read_archives(source, prefix, &mut report)?;
     records.sort_by(|a, b| a.archive.lrr_id.cmp(&b.archive.lrr_id));
     let categories = read_categories(source)?;
@@ -100,35 +120,87 @@ pub fn migrate(
     report.categories = categories.len();
     report.tankoubons = tankoubons.len();
 
-    // 先按规范路径归并。最后一个 LRR ID 提供元数据；进度取最新一次，另保留读到过的最高页。
-    let mut merged = Vec::new();
-    let mut by_path = HashMap::new();
-    let mut by_lrr = HashMap::with_capacity(records.len());
-    for record in &records {
-        let i = *by_path.entry(record.path.as_str()).or_insert_with(|| {
+    // Coalesce duplicate-path records without letting import order silently drop real sources.
+    let mut merged: Vec<Coalesced> = Vec::new();
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+    let mut by_lrr: HashMap<String, usize> = HashMap::with_capacity(records.len());
+    for record in records {
+        let lrr_id = record.archive.lrr_id.clone();
+        if let Some(&i) = by_path.get(&record.path) {
+            by_lrr.insert(lrr_id, i);
+            let item = &mut merged[i];
+            let prev_source = item.archive.source_url.clone();
+            let prev_source_tags: Vec<Tag> = item
+                .archive
+                .tags
+                .iter()
+                .filter(|t| shuku_store::source::is_source_tag_namespace(&t.namespace))
+                .cloned()
+                .collect();
+            let next = record.archive;
+            let mut combined = next;
+            // Preserve earlier real source_url if incoming is absent/placeholder or differs;
+            // retain distinct alternate sources as `source:` tags so zero provenance is lost.
+            match (&prev_source, &combined.source_url) {
+                (Some(prev), None) => combined.source_url = Some(prev.clone()),
+                (Some(prev), Some(curr))
+                    if !is_placeholder_source(prev) && is_placeholder_source(curr) =>
+                {
+                    combined.source_url = Some(prev.clone());
+                }
+                (Some(prev), Some(curr))
+                    if !is_placeholder_source(prev)
+                        && !is_placeholder_source(curr)
+                        && normalize_source_url(prev).map(|n| n.canonical)
+                            != normalize_source_url(curr).map(|n| n.canonical) =>
+                {
+                    let extra = Tag {
+                        namespace: "source".into(),
+                        value: curr.clone(),
+                    };
+                    if !combined
+                        .tags
+                        .iter()
+                        .any(|t| t.full_name() == extra.full_name())
+                    {
+                        combined.tags.push(extra);
+                    }
+                    combined.source_url = Some(prev.clone());
+                }
+                _ => {}
+            }
+            for tag in prev_source_tags {
+                if !combined
+                    .tags
+                    .iter()
+                    .any(|t| t.full_name() == tag.full_name())
+                {
+                    combined.tags.push(tag);
+                }
+            }
+            item.archive = combined;
+            if let Some((page, ts)) = record.progress {
+                if item.progress.is_none_or(|(p, t)| (ts, page) > (t, p)) {
+                    item.progress = Some((page, ts));
+                }
+                item.max_page = Some(item.max_page.map_or(page, |m| m.max(page)));
+            }
+        } else {
+            let i = merged.len();
+            by_path.insert(record.path.clone(), i);
+            by_lrr.insert(lrr_id, i);
+            let max_page = record.progress.map(|(p, _)| p);
             merged.push(Coalesced {
-                path: &record.path,
-                archive: &record.archive,
+                path: record.path,
+                archive: record.archive,
                 cats: Vec::new(),
                 tanks: Vec::new(),
-                progress: None,
-                max_page: None,
+                progress: record.progress,
+                max_page,
             });
-            merged.len() - 1
-        });
-        by_lrr.insert(record.archive.lrr_id.as_str(), i);
-        let item = &mut merged[i];
-        item.archive = &record.archive;
-        if let Some((page, ts)) = record.progress {
-            if item.progress.is_none_or(|(p, t)| (ts, page) > (t, p)) {
-                item.progress = Some((page, ts));
-            }
-            item.max_page = Some(item.max_page.map_or(page, |m| m.max(page)));
         }
     }
-    drop(by_path);
 
-    // 同一分组连续处理，多条记录指向同一路径时只记一次，合集取首次出现的位置。
     for category in &categories {
         for member in &category.members {
             let Some(&i) = by_lrr.get(member.as_str()) else {
@@ -157,11 +229,142 @@ pub fn migrate(
         }
     }
 
+    Ok(Prepared {
+        merged,
+        by_lrr,
+        categories,
+        tankoubons,
+        report,
+    })
+}
+
+/// Read-only preview of migrating LRR records into an existing Shuku library.
+/// Never writes to SQLite or modifies any archive, progress, or reviewed decision.
+pub fn preview(
+    source: &mut impl Source,
+    reader: &Reader,
+    lrr_content_dir: &str,
+) -> Result<MigrationPreview> {
+    let Prepared {
+        merged,
+        categories,
+        tankoubons,
+        report,
+        ..
+    } = prepare_coalesced(source, lrr_content_dir)?;
+    let mut out = MigrationPreview {
+        unmatched_paths: report.unmatched.len(),
+        categories: categories.len(),
+        tankoubons: tankoubons.len(),
+        missing_members: report.missing_members,
+        ..MigrationPreview::default()
+    };
+    let bump = |map: &mut BTreeMap<String, usize>, reason: &str| {
+        *map.entry(reason.to_owned()).or_insert(0) += 1;
+    };
+
+    for item in &merged {
+        let Some(id) = reader.find_by_path(&item.path)? else {
+            out.pending_archives += 1;
+            continue;
+        };
+        out.matched_archives += 1;
+        let existing = reader.archive(id)?;
+        let existing_sources = reader.archive_sources(id)?;
+        let existing_url = existing
+            .as_ref()
+            .and_then(|a| a.metadata.source_url.as_deref());
+        let existing_has_real_url =
+            existing_url.is_some_and(|u| !u.trim().is_empty() && !is_placeholder_source(u));
+        let has_reviewed = existing_sources
+            .iter()
+            .any(|s| s.status != SourceStatus::Unverified);
+
+        if let Some(raw_lrr) = item.archive.source_url.as_deref() {
+            if is_placeholder_source(raw_lrr) {
+                bump(&mut out.skipped_reasons, "placeholder_nogalleryinehentai");
+            } else if let Some(norm) = normalize_source_url(raw_lrr) {
+                if let Some(found) = existing_sources
+                    .iter()
+                    .find(|s| s.url.as_deref() == Some(norm.canonical.as_str()))
+                {
+                    if found.status != SourceStatus::Unverified {
+                        bump(&mut out.skipped_reasons, "preserved_reviewed_decision");
+                    } else {
+                        bump(&mut out.skipped_reasons, "already_tracked");
+                    }
+                } else if existing_has_real_url || has_reviewed {
+                    out.secondary_leads_to_add += 1;
+                    out.source_conflicts += 1;
+                    bump(&mut out.skipped_reasons, "preserved_existing_primary");
+                } else {
+                    out.primary_sources_to_set += 1;
+                }
+            } else {
+                bump(&mut out.skipped_reasons, "invalid_source_url");
+            }
+        }
+        for tag in &item.archive.tags {
+            if tag.namespace.eq_ignore_ascii_case("source") {
+                if is_placeholder_source(&tag.value) {
+                    bump(&mut out.skipped_reasons, "placeholder_nogalleryinehentai");
+                } else if let Some(norm) = normalize_source_url(&tag.value) {
+                    if let Some(found) = existing_sources
+                        .iter()
+                        .find(|s| s.url.as_deref() == Some(norm.canonical.as_str()))
+                    {
+                        if found.status != SourceStatus::Unverified {
+                            bump(&mut out.skipped_reasons, "preserved_reviewed_decision");
+                        } else {
+                            bump(&mut out.skipped_reasons, "already_tracked");
+                        }
+                    } else {
+                        out.secondary_leads_to_add += 1;
+                    }
+                } else {
+                    bump(&mut out.skipped_reasons, "invalid_source_tag");
+                }
+            } else if tag.namespace.eq_ignore_ascii_case("gid")
+                || tag.namespace.eq_ignore_ascii_case("eh_gid")
+            {
+                if let Some(gid) = shuku_store::parse_positive_gid(&tag.value) {
+                    let g = gid.to_string();
+                    if existing_sources
+                        .iter()
+                        .any(|s| s.external_id.as_deref() == Some(g.as_str()))
+                    {
+                        bump(&mut out.skipped_reasons, "already_tracked");
+                    } else {
+                        out.secondary_leads_to_add += 1;
+                    }
+                } else {
+                    bump(&mut out.skipped_reasons, "invalid_source_tag");
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `lrr_content_dir` 是 LRR 看到的内容目录。LRR 跑在 Docker 里时它和本机路径不同。
+pub fn migrate(
+    source: &mut impl Source,
+    store: &mut Store,
+    lrr_content_dir: &str,
+) -> Result<Report> {
+    let Prepared {
+        merged,
+        by_lrr,
+        categories,
+        tankoubons,
+        mut report,
+    } = prepare_coalesced(source, lrr_content_dir)?;
+
     // 匹配路径、更新分组与重建暂存必须在同一事务内，避免在线扫描抢先认领。
     let (archives, pending, undated) = store.write(|writer| -> Result<(usize, usize, usize)> {
         let ids = merged
             .iter()
-            .map(|item| writer.find_by_path(item.path))
+            .map(|item| writer.find_by_path(&item.path))
             .collect::<shuku_store::Result<Vec<_>>>()?;
         let id_of = |member: &String| by_lrr.get(member.as_str()).and_then(|&i| ids[i]);
         for mut c in categories {
@@ -179,17 +382,17 @@ pub fn migrate(
 
         let (mut archives, mut pending, mut undated) = (0, 0, 0);
         for (item, id) in merged.into_iter().zip(ids) {
-            let archive = item.archive;
+            let archive = &item.archive;
             undated += usize::from(archive.date_added.is_none());
             if let Some(id) = id {
-                writer.import_lrr_archive_from(id, archive, Some(item.path))?;
+                writer.import_lrr_archive_from(id, archive, Some(&item.path))?;
                 if item.progress.is_some() {
                     writer.write_lrr_progress(id, item.progress, item.max_page)?;
                 }
                 archives += 1;
             } else {
                 writer.stage_lrr_pending(
-                    item.path,
+                    &item.path,
                     &LrrPending {
                         archive: archive.clone(),
                         progress: item.progress,
@@ -356,7 +559,9 @@ fn archive(lrr_id: &str, fields: &HashMap<String, Vec<u8>>) -> Result<LrrArchive
                 .map_err(|_| invalid(lrr_id, "tags", tag.value))?;
             archive.date_added = Some(seconds);
         } else if tag.namespace.eq_ignore_ascii_case("source") && archive.source_url.is_none() {
-            if !tag.value.chars().any(char::is_whitespace) && tag.value.chars().count() <= 2000 {
+            let valid_url =
+                !tag.value.chars().any(char::is_whitespace) && tag.value.chars().count() <= 2000;
+            if valid_url {
                 archive.source_url = Some(tag.value);
             }
         } else if within_tag_limit(&tag) {

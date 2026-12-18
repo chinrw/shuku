@@ -2,8 +2,8 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const CURRENT_VERSION: i64 = 19;
-const MIGRATIONS: [&str; 17] = [
+const CURRENT_VERSION: i64 = 20;
+const MIGRATIONS: [&str; 19] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
     concat!(
@@ -24,6 +24,8 @@ const MIGRATIONS: [&str; 17] = [
     include_str!("../../src/migrations/015_page_fingerprint.sql"),
     include_str!("../../src/migrations/016_rescan_required.sql"),
     include_str!("../../src/migrations/017_perf_indexes.sql"),
+    include_str!("../../src/migrations/018_library.sql"),
+    include_str!("../../src/migrations/019_source_lookup.sql"),
 ];
 
 fn apply_up_to(conn: &Connection, version: usize) {
@@ -93,6 +95,8 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
         "archive",
         "archive_copy",
         "archive_redirect",
+        "archive_source",
+        "archive_source_evidence",
         "archive_source_index",
         "archive_tag",
         "category",
@@ -368,6 +372,30 @@ fn migrations_pack_pages_keep_categories_and_upgrade_queue() {
             "SELECT archive_id, kind, key, origin FROM archive_source_index WHERE archive_id IN (1, 2)",
             "archive_source_index_by_archive",
         ),
+        (
+            "SELECT id, site, kind, canonical_key FROM archive_source WHERE archive_id IN (1, 2)",
+            "archive_source_by_archive",
+        ),
+        (
+            "SELECT DISTINCT archive_id FROM archive_source WHERE status = 'unverified' AND is_primary = 0 AND archive_id > 0",
+            "archive_source_needs_review",
+        ),
+        (
+            "SELECT DISTINCT archive_id FROM archive_source WHERE status != 'unverified' AND status = 'confirmed' AND archive_id > 0",
+            "archive_source_reviewed_by_status",
+        ),
+        (
+            "SELECT DISTINCT s.archive_id FROM archive_source s WHERE s.status != 'unverified' AND s.status = 'confirmed' AND s.archive_id > 0 AND EXISTS (SELECT 1 FROM archive_source o WHERE o.archive_id = s.archive_id AND o.id != s.id AND o.status != 'rejected' AND (o.status = 'unverified' OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site))) ORDER BY s.archive_id",
+            "archive_source_reviewed_by_status",
+        ),
+        (
+            "SELECT id FROM archive WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > 0",
+            "archive_placeholder_source",
+        ),
+        (
+            "SELECT id, kind FROM archive_source_evidence WHERE source_id IN (1, 2)",
+            "archive_source_evidence_by_source",
+        ),
     ];
     for (sql, index) in cases {
         let mut stmt = upgraded
@@ -500,4 +528,111 @@ fn device_tokens_are_found_by_hash_touched_and_revoked() {
         .map(|t| t.id)
         .collect();
     assert_eq!(ids, [second]);
+}
+
+#[test]
+fn migration_019_to_020_backfills_sources_safely_and_idempotently() {
+    use shuku_store::{ArchiveSourceState, SourceRole, SourceStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v19.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    apply_up_to(&conn, 19);
+    conn.execute_batch(
+        "INSERT INTO archive (id, path, title, summary, page_count, file_size, mtime, quick_hash, date_added, source_url, is_new)
+         VALUES
+             (1, 'real.cbz', 'Real', '', 10, 100, 1, 'q1', 1, 'exhentai.org/g/123/testa/', 0),
+             (2, 'marker.cbz', 'Marker', '', 10, 100, 1, 'q2', 1, 'nogalleryinehentai', 0),
+             (3, 'empty.cbz', 'Empty', '', 10, 100, 1, 'q3', 1, NULL, 0);
+         INSERT INTO tag (id, namespace, value, full)
+         VALUES
+             (1, 'source', 'e-hentai.org/g/1234/testb/', 'source:e-hentai.org/g/1234/testb/'),
+             (2, 'source', 'example.org/gallery/99', 'source:example.org/gallery/99'),
+             (3, 'gid', '998', 'gid:998');
+         INSERT INTO archive_tag (archive_id, tag_id) VALUES (1, 1), (2, 2), (3, 3);",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening runs migration 020 backfill.
+    let store = Store::open(&path).unwrap();
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
+    // Zero auto-confirmations during backfill!
+    assert_eq!(
+        scalar::<i64>(
+            &conn,
+            "SELECT count(*) FROM archive_source WHERE status != 'unverified'"
+        ),
+        0
+    );
+
+    // Book 1: primary 123 (current_version/unverified) + secondary 1234 (unverified_lead/unverified).
+    let ArchiveSourceState::Found(s1) = store.archive_source_snapshot(1).unwrap() else {
+        panic!("book 1 missing");
+    };
+    assert_eq!(s1.sources.len(), 2);
+    assert!(s1.primary_source_id.is_some());
+    assert!(s1.source_conflict);
+    assert!(s1.sources.iter().any(|r| {
+        r.external_id.as_deref() == Some("123")
+            && r.is_primary
+            && r.role == SourceRole::CurrentVersion
+            && r.status == SourceStatus::Unverified
+    }));
+    assert!(s1.sources.iter().any(|r| {
+        r.external_id.as_deref() == Some("1234")
+            && !r.is_primary
+            && r.role == SourceRole::UnverifiedLead
+            && r.status == SourceStatus::Unverified
+    }));
+
+    // Book 2: `nogalleryinehentai` placeholder is NOT turned into an archive_source row;
+    // `example.org/gallery/99` is preserved as an unverified lead.
+    let ArchiveSourceState::Found(s2) = store.archive_source_snapshot(2).unwrap() else {
+        panic!("book 2 missing");
+    };
+    assert_eq!(s2.source_placeholder.as_deref(), Some("nogalleryinehentai"));
+    assert!(s2.primary_source_id.is_none());
+    assert_eq!(s2.sources.len(), 1);
+    assert_eq!(s2.sources[0].key, "https://example.org/gallery/99");
+    assert!(!s2.sources[0].is_primary);
+
+    // Book 3: empty source_url with bare `gid:998` tag stays non-primary unverified lead.
+    let ArchiveSourceState::Found(s3) = store.archive_source_snapshot(3).unwrap() else {
+        panic!("book 3 missing");
+    };
+    assert!(s3.primary_source_id.is_none());
+    assert_eq!(s3.sources.len(), 1);
+    assert_eq!(s3.sources[0].external_id.as_deref(), Some("998"));
+    assert!(!s3.sources[0].is_primary);
+
+    // Lookup index was rebuilt cleanly from backfilled records.
+    let lu = store
+        .lookup_sources(
+            &["123".into(), "1234".into(), "998".into()],
+            &["https://example.org/gallery/99".into()],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(lu.by_gid["123"][0].0, 1);
+    assert_eq!(lu.by_gid["1234"][0].0, 1);
+    assert_eq!(lu.by_gid["998"][0].0, 3);
+    assert_eq!(lu.by_url["https://example.org/gallery/99"][0].0, 2);
+
+    // Reopening is strictly idempotent (zero duplicate rows).
+    let src_count_before = scalar::<i64>(&conn, "SELECT count(*) FROM archive_source");
+    let ev_count_before = scalar::<i64>(&conn, "SELECT count(*) FROM archive_source_evidence");
+    drop(store);
+    drop(conn);
+    let _reopened = Store::open(&path).unwrap();
+    let conn2 = open_connection(&path).unwrap();
+    assert_eq!(
+        scalar::<i64>(&conn2, "SELECT count(*) FROM archive_source"),
+        src_count_before
+    );
+    assert_eq!(
+        scalar::<i64>(&conn2, "SELECT count(*) FROM archive_source_evidence"),
+        ev_count_before
+    );
 }
