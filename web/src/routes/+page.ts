@@ -23,7 +23,7 @@ import {
 	parseTags
 } from '#lib/libraryUrl.ts';
 import { savedTagStore } from '#lib/savedTags.svelte.ts';
-import { loadLibraryCounts } from '#lib/load.ts';
+import { loadLibraryCounts, rememberUpscale } from '#lib/load.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import type { PageLoad } from './$types';
 
@@ -84,7 +84,10 @@ export const load: PageLoad = async ({ fetch, url }) => {
 				}),
 				// 左上角的书库名，取不到时显示默认的“书库”。
 				serverInfo(fetch).then(
-					(info) => info.name,
+					(info) => {
+						rememberUpscale(info.upscale);
+						return info.name;
+					},
 					(error) => {
 						shellOk = false;
 						console.warn('读取服务器信息失败', error);

@@ -5,7 +5,7 @@
 	import { beforeNavigate, goto, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { downloadUrl, putProgress } from '#lib/api.ts';
+	import { downloadUrl, pageUrl, putProgress } from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import FinishedButton from '#lib/FinishedButton.svelte';
@@ -29,6 +29,7 @@
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
+	import { shouldUpscalePage, upscaleScale } from '#lib/upscale.ts';
 	import { WheelTurner } from '#lib/wheelTurn.ts';
 	import { NO_ZOOM, panBy, zoomAt, type Zoom } from '#lib/zoom.ts';
 	import type { PageData } from './$types';
@@ -40,6 +41,9 @@
 	const prefs = settings();
 	const book = untrack(() => data.archive);
 	const pages = untrack(() => data.pages);
+	const upscale = untrack(() => data.upscale ?? undefined);
+	const upscaleFactor = upscaleScale(upscale);
+	let upscaling = $derived(prefs.upscale && Boolean(upscale?.enabled));
 	const bookTagRows = tagRows(book);
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
@@ -432,19 +436,39 @@
 		return `${Math.floor(displayWidth(index, size, spreads, pageToSpread) / (splitPage(index) ? 2 : 1))}px`;
 	}
 
+	function pageUpscaled(index: number): boolean {
+		const page = pages[index];
+		return page ? shouldUpscalePage(prefs.upscale, upscale, page.width, page.height) : false;
+	}
+
+	/** 这一页按当前超分开关该取的全尺寸图地址；高清页或未开超分时保持原地址。 */
+	function fullUrl(index: number): string {
+		const page = pages[index];
+		return pageUrl(page.url, { upscale: pageUpscaled(index) });
+	}
+
 	/** 按屏幕该取的缩小的图；不该缩（电脑、设成原图、图本来就不大、坏页）时是 null。 */
 	function variantUrl(index: number): string | null {
 		const page = pages[index];
 		if (!variants || page.width === 0) return null;
-		if (page.width * page.height > MAX_VARIANT_PIXELS) return null;
+		const isUpscaled = pageUpscaled(index);
+		const scale = isUpscaled ? upscaleFactor : 1;
+		const effectiveWidth = page.width * scale;
+		const effectiveHeight = page.height * scale;
+		if (effectiveWidth * effectiveHeight > MAX_VARIANT_PIXELS) return null;
 		const needed = displayWidth(index, page, fileSpreads, filePageToSpread) * window.devicePixelRatio;
 		const width = VARIANT_WIDTHS.find((tier) => tier >= needed);
-		return width && width < page.width ? `${page.url}&w=${width}` : null;
+		return width && width < effectiveWidth ? pageUrl(page.url, { w: width, upscale: isUpscaled }) : null;
 	}
 
 	function src(index: number) {
-		return (!upgraded.has(index) && variantUrl(index)) || pages[index].url;
+		return (!upgraded.has(index) && variantUrl(index)) || fullUrl(index);
 	}
+
+	$effect(() => {
+		void upscaling;
+		keepVariant.clear();
+	});
 
 	// 两指放大（viewport 的缩放）时把眼前的页换成原图；换 src 时旧图一直显示到新图加载完，
 	// 翻页模式下缩小的图还垫在背景里，原图解码完之前不会空。放大着点两侧翻页时新的一屏也换。
@@ -489,9 +513,10 @@
 			keepVariant.add(index);
 			return;
 		}
+		const full = fullUrl(index);
 		const width = JPEG_WIDTHS.find((tier) => tier < page.width);
-		const jpeg = width ? `${page.url}&w=${width}` : null;
-		const next = [page.url, variant, jpeg].find((url) => url && !failed.has(url));
+		const jpeg = width ? pageUrl(page.url, { w: width }) : null;
+		const next = [full, page.url, variant, jpeg].find((url) => url && !failed.has(url));
 		if (next) image.src = next;
 	}
 
@@ -501,7 +526,8 @@
 			.filter((index) => pages[index])
 				.map((index) => {
 					const { width, height } = originalDimensions(pages[index], pageSize(index));
-					return `${width}×${height} · ${bytes(pages[index].size)}`;
+					const badge = pageUpscaled(index) ? ` · 超分 ${upscaleFactor}x` : '';
+					return `${width}×${height} · ${bytes(pages[index].size)}${badge}`;
 				})
 			.join(' | ')
 	);
@@ -570,8 +596,9 @@
 	// 原样返回了它，这时两张原图会分着带宽下载，只是下一页晚到一些。翻走时取消还没取完的。
 	$effect(() => {
 		if (mode !== 'paged') return;
+		const activeUpscale = upscaling;
 		const next = spreads[spreadIndex + 1] ?? [];
-		const ahead = variants ? [2, 3] : [2];
+		const ahead = variants || (activeUpscale && !paired) ? [2, 3] : [2];
 		const queue = [
 			...next.map((index) => ({ index, decode: true })),
 			...ahead
@@ -601,7 +628,10 @@
 		(async () => {
 			const shown = [...(shownSpread()?.querySelectorAll('img') ?? [])];
 			await Promise.all(shown.map(settled));
-			const allVariants = untrack(() => queue.every(({ index }) => src(index) !== pages[index].url));
+			// 超分任务在服务端串行排队，含超分页时保持单并发顺序预热，优先保证下一页先出图。
+			const allVariants = untrack(() =>
+				queue.every(({ index }) => !pageUpscaled(index) && src(index) !== pages[index].url)
+			);
 			await Promise.all(Array.from({ length: allVariants ? 2 : 1 }, worker));
 		})();
 		return () => {
@@ -867,6 +897,7 @@
 		await image.decode().catch(() => {});
 		if (image.src !== requested || !image.isConnected || image.closest('[inert]')) return;
 		const index = Number(image.dataset.index);
+		delete image.dataset.failed;
 		measurePage(index, image);
 		if (index === current && splitPortrait && image.naturalWidth) {
 			// 倒翻进入尚未预取的横图时从后半张开始；竖图不保留旧的 half=2。
@@ -1193,7 +1224,11 @@
 							<img
 								data-index={index}
 								src={src(index)}
-								onload={(event) => measurePage(index, event.currentTarget as HTMLImageElement)}
+								onload={(event) => {
+									const image = event.currentTarget as HTMLImageElement;
+									delete image.dataset.failed;
+									measurePage(index, image);
+								}}
 								onerror={(event) => fallback(event, index)}
 								decoding="async"
 								width={page.width}
@@ -1301,6 +1336,21 @@
 									prefs.quality,
 									(q) => update(() => (prefs.quality = q))
 								)}
+							{/if}
+							{#if upscale?.enabled}
+								<span class="picker-label">超分 {upscaleFactor}x</span>
+								<div class="setting-stack">
+									<div class="segmented" role="group" aria-label="超分 {upscaleFactor}x">
+										{#each yesNo as [item, text] (item)}
+											<button
+												class:on={prefs.upscale === item}
+												aria-pressed={prefs.upscale === item}
+												onclick={() => update(() => (prefs.upscale = item))}>{text}</button
+											>
+										{/each}
+									</div>
+									<p class="setting-hint">仅对长边 ≤ {upscale.max_edge}px 的低清页生效</p>
+								</div>
 							{/if}
 							<span class="picker-label">配色</span>
 							<ThemePicker />
@@ -1735,6 +1785,20 @@
 	.picker-label {
 		align-self: start;
 		padding-top: 0.35rem;
+	}
+
+	.setting-stack {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		min-width: 0;
+	}
+
+	.setting-hint {
+		margin: 0;
+		font-size: 0.78rem;
+		line-height: 1.4;
+		color: var(--muted);
 	}
 
 	/* 竖屏时条漫总是占满宽度，这个宽度只在横屏生效。 */
