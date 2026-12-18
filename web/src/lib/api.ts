@@ -76,6 +76,192 @@ export interface TagGroup {
 	values: string[];
 }
 
+export type SourceSite = 'ehentai' | '18comic' | 'bangumi' | 'anilist' | 'nhentai' | 'url';
+export type SourceKind = 'eh_gid' | 'url';
+export type SourceRole =
+	| 'current_version'
+	| 'repacked_same_pages'
+	| 'other_translation'
+	| 'revision_or_historical'
+	| 'unverified_lead';
+export type SourceStatus = 'unverified' | 'confirmed' | 'rejected';
+export type SourceEvidenceKind =
+	| 'legacy_source_url'
+	| 'tag_source'
+	| 'tag_gid'
+	| 'tag_eh_gid'
+	| 'lrr_import'
+	| 'metadata_fetch'
+	| 'copy_merge'
+	| 'human_review'
+	| 'external_report';
+
+export interface SourceEvidenceItem {
+	id: number;
+	kind: SourceEvidenceKind;
+	/** Unix 毫秒。 */
+	created_at: number;
+	image_revision: number | null;
+	related_archive_id: number | null;
+	ref_label: string | null;
+	summary: string | null;
+}
+
+export interface ArchiveSourceRecord {
+	id: number;
+	archive_id: number;
+	site: SourceSite;
+	kind: SourceKind;
+	key: string;
+	url: string | null;
+	external_id: string | null;
+	role: SourceRole;
+	status: SourceStatus;
+	is_primary: boolean;
+	linked_image_revision: number | null;
+	stale_revision: boolean;
+	note: string;
+	/** Unix 毫秒。 */
+	created_at: number;
+	/** Unix 毫秒。 */
+	updated_at: number;
+	/** Unix 毫秒。 */
+	reviewed_at: number | null;
+	evidence: SourceEvidenceItem[];
+}
+
+export interface ArchiveSourceSnapshot {
+	archive_id: number;
+	title: string;
+	path: string;
+	page_count: number;
+	file_size: number;
+	missing: boolean;
+	rescan_required: boolean;
+	image_revision: number;
+	source_version: number;
+	source_url: string | null;
+	source_placeholder: string | null;
+	primary_source_id: number | null;
+	source_conflict: boolean;
+	conflict_reasons: string[];
+	sources: ArchiveSourceRecord[];
+}
+
+export type SourceReviewAction =
+	| {
+			type: 'add_source';
+			url_or_gid: string;
+			role?: SourceRole;
+			status?: SourceStatus;
+			set_primary?: boolean;
+			demote_existing_primary_role?: SourceRole | null;
+			demote_existing_primary_status?: SourceStatus | null;
+			note?: string | null;
+			evidence_kind?: SourceEvidenceKind | null;
+			evidence_summary?: string | null;
+			evidence_ref?: string | null;
+			related_archive_id?: number | null;
+	  }
+	| {
+			type: 'update_source';
+			source_id: number;
+			role?: SourceRole | null;
+			status?: SourceStatus | null;
+			set_primary?: boolean | null;
+			demote_existing_primary_role?: SourceRole | null;
+			demote_existing_primary_status?: SourceStatus | null;
+			note?: string | null;
+			evidence_summary?: string | null;
+	  }
+	| {
+			type: 'clear_primary';
+			demote_role?: SourceRole | null;
+			note?: string | null;
+	  }
+	| {
+			type: 'clear_placeholder';
+			note?: string | null;
+	  };
+
+export interface SourceReviewRequest {
+	expected_image_revision: number;
+	expected_source_version: number;
+	apply: boolean;
+	action: SourceReviewAction;
+}
+
+export interface SourceReviewDiff {
+	source_url_changed: boolean;
+	old_source_url: string | null;
+	new_source_url: string | null;
+	primary_source_changed: boolean;
+	old_primary_source_id: number | null;
+	new_primary_source_id: number | null;
+	changes: string[];
+	untouched: string[];
+}
+
+export interface SourceReviewResult {
+	applied: boolean;
+	archive_id: number;
+	image_revision: number;
+	before: ArchiveSourceSnapshot;
+	after: ArchiveSourceSnapshot;
+	diff: SourceReviewDiff;
+}
+
+export type SourceReviewFilter =
+	| 'needs_review'
+	| 'conflicts'
+	| 'placeholders'
+	| 'multi_source'
+	| 'confirmed'
+	| 'rejected';
+
+export interface SourceReviewCounts {
+	with_sources: number;
+	multi_source: number;
+	unverified_leads: number;
+	confirmed: number;
+	rejected: number;
+	placeholders: number;
+}
+
+export interface SourceReviewPage {
+	data_version: number;
+	filter: SourceReviewFilter;
+	next_after: number | null;
+	more: boolean;
+	counts: SourceReviewCounts;
+	items: ArchiveSourceSnapshot[];
+}
+
+export interface SourceMigrationSample {
+	archive_id: number;
+	title: string;
+	source_placeholder: string | null;
+	source_count: number;
+	conflict_reasons: string[];
+}
+
+export interface SourceMigrationPreview {
+	read_only: boolean;
+	data_version: number;
+	total_archives: number;
+	with_primary_source: number;
+	with_multiple_sources: number;
+	with_placeholder_source: number;
+	with_unverified_leads: number;
+	with_confirmed_sources: number;
+	with_rejected_sources: number;
+	with_conflicts: number;
+	missing_primary_with_leads: number;
+	would_create_sources: number;
+	skipped_reasons: Record<string, number>;
+	conflict_samples: SourceMigrationSample[];
+}
+
 export interface ArchiveDetail extends Omit<ArchiveItem, 'series'> {
 	/** 所属系列和前后两本的 ID，阅读器读完一本时接着打开下一本。 */
 	series: {
@@ -94,6 +280,13 @@ export interface ArchiveDetail extends Omit<ArchiveItem, 'series'> {
 	missing: boolean;
 	/** 服务能写原文件所在的目录，可以连文件一起删除。书库只读挂载时为 false。 */
 	deletable: boolean;
+	image_revision?: number;
+	source_version?: number;
+	source_placeholder?: string | null;
+	primary_source_id?: number | null;
+	source_conflict?: boolean;
+	conflict_reasons?: string[];
+	source_records?: ArchiveSourceRecord[];
 }
 
 export interface PageInfo {
@@ -423,6 +616,19 @@ export async function editArchive(id: number, edit: ArchiveEdit): Promise<Archiv
 	const detail = await request<ArchiveDetail>(fetch, `/api/archives/${id}`, jsonInit('PATCH', edit));
 	reconcileMembers(detail.id, detail.categories, mark);
 	return detail;
+}
+
+/** 读取单本归档的完整多来源快照、证据与冲突诊断。 */
+export function archiveSources(fetch: Fetch, id: number): Promise<ArchiveSourceSnapshot> {
+	return request(fetch, `/api/archives/${id}/sources`);
+}
+
+/** 预览（apply: false）或事务性写入（apply: true）单本归档的来源审核操作。 */
+export function reviewArchiveSources(
+	id: number,
+	req: SourceReviewRequest
+): Promise<SourceReviewResult> {
+	return request(fetch, `/api/archives/${id}/sources/review`, jsonInit('POST', req));
 }
 
 /** 删除文件已经不在的记录，文件还在时服务端返回 409。`file` 为真时连原文件一起删除，

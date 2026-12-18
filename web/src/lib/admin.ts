@@ -1,5 +1,12 @@
 // 控制台的接口，格式见仓库的 docs/api.md 的“控制台”一节。
-import { jsonInit, request, send } from './api';
+import {
+	jsonInit,
+	request,
+	send,
+	type SourceMigrationPreview,
+	type SourceReviewFilter,
+	type SourceReviewPage
+} from './api';
 
 export interface ScanReport {
 	added: number;
@@ -252,3 +259,23 @@ export const resumeMetadataQueue = async (provider: OnlineProvider) => {
 };
 export const clearMetadataQueue = (provider: OnlineProvider) =>
 	call<{ removed: number }>(`/api/metadata/queue?provider=${provider}`, { method: 'DELETE' });
+
+/** 控制台来源审核列表，按归档 ID 键集分页。 */
+export const sourceReviews = (
+	filter: SourceReviewFilter = 'needs_review',
+	after = 0,
+	limit = 50
+) =>
+	call<SourceReviewPage>(
+		`/api/admin/sources/review?${new URLSearchParams({
+			filter,
+			after: String(after),
+			limit: String(limit)
+		})}`
+	);
+
+/** 只读来源迁移与冲突审计预览，不修改数据库。 */
+export const sourceMigrationPreview = (limit = 50) =>
+	call<SourceMigrationPreview>(
+		`/api/admin/sources/migration-preview?${new URLSearchParams({ limit: String(limit) })}`
+	);

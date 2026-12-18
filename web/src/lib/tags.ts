@@ -1,6 +1,6 @@
 import type { TagGroup } from './api';
 import { tagTerm } from './query';
-import { httpUrl } from './url';
+import { safeSourceHref } from './sources';
 
 // 标签的分组、排序和显示照搬 LRR（public/js/mod/common.js 的 buildTagsDiv 和 colorCodeTags）。
 
@@ -27,8 +27,8 @@ export function formatDate(seconds: number): string {
 }
 
 function sourceValue(raw: string): TagValue {
-	const href = httpUrl(/^https?:\/\//.test(raw) ? raw : `https://${raw}`);
-	return { text: raw, href, external: true, tag: null };
+	const href = safeSourceHref(raw);
+	return { text: raw, href, external: href !== null, tag: null };
 }
 
 function tagValue(namespace: string, value: string): TagValue {
