@@ -440,6 +440,7 @@ async fn status(State(app): State<App>) -> Result<Json<Value>> {
                 "upscale_cache_bytes": cache.upscale_bytes,
                 "upscale_cache_files": cache.upscale_files,
             },
+            "upscale": app.upscale_admin_status(),
             "snapshot": snap.timing(), "scan": scan, "hash": hash,
         })))
     })
@@ -581,6 +582,9 @@ async fn write_server_settings(
     State(app): State<App>,
     ValidJson(patch): ValidJson<crate::settings::ServerPatch>,
 ) -> Result<Json<crate::settings::ServerSettings>> {
+    if let (Some(mode), Some(upscaler)) = (patch.upscale_mode, &app.0.upscaler) {
+        upscaler.validate_mode_choice(mode)?;
+    }
     let updated = app
         .blocking(move |app| app.update_settings(patch, |all| &mut all.server))
         .await?;

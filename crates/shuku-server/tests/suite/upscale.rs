@@ -120,10 +120,18 @@ async fn info_reports_upscale_capability_and_cli_validates_flags() {
     let info = e.j("/api/info").await;
     assert_eq!(
         info["upscale"],
-        json!({"enabled": false, "scale": 2, "max_edge": 1600})
+        json!({
+            "enabled": false,
+            "scale": 2,
+            "max_edge": 1600,
+            "mode": "gpu",
+            "concurrency": 0,
+            "gpu_available": false,
+            "cpu_available": false
+        })
     );
 
-    // Enabled via Config
+    // Enabled via Config (GPU only)
     let mut f = Fixture::new();
     let good = f.root.path().join("good.png");
     fs::write(&good, varied_png(64, 96, 1)).unwrap();
@@ -134,7 +142,15 @@ async fn info_reports_upscale_capability_and_cli_validates_flags() {
     let e2 = f.boot().await;
     assert_eq!(
         e2.j("/api/info").await["upscale"],
-        json!({"enabled": true, "scale": 2, "max_edge": 1200})
+        json!({
+            "enabled": true,
+            "scale": 2,
+            "max_edge": 1200,
+            "mode": "gpu",
+            "concurrency": 1,
+            "gpu_available": true,
+            "cpu_available": false
+        })
     );
     assert!(e2.config.data_dir.join("cache/mesa").is_dir());
 
@@ -148,8 +164,12 @@ async fn info_reports_upscale_capability_and_cli_validates_flags() {
             "SHUKU_LISTEN",
             "SHUKU_SETTINGS",
             "SHUKU_UPSCALE_BIN",
+            "SHUKU_UPSCALE_CPU_BIN",
+            "SHUKU_UPSCALE_MODE",
             "SHUKU_UPSCALE_GPU",
             "SHUKU_UPSCALE_TILE",
+            "SHUKU_UPSCALE_CPU_TILE",
+            "SHUKU_UPSCALE_CPU_THREADS",
             "SHUKU_UPSCALE_MAX_EDGE",
             "SHUKU_UPSCALE_MODEL",
             "SHUKU_UPSCALE_MODELS_DIR",
@@ -163,6 +183,11 @@ async fn info_reports_upscale_capability_and_cli_validates_flags() {
         &["scan", "--upscale-tile", "513"][..],
         &["scan", "--upscale-tile", "1024"],
         &["scan", "--upscale-tile", "32"],
+        &["scan", "--upscale-cpu-tile", "32"],
+        &["scan", "--upscale-cpu-tile", "513"],
+        &["scan", "--upscale-cpu-threads", "0"],
+        &["scan", "--upscale-cpu-threads", "65"],
+        &["scan", "--upscale-mode", "npu"],
         &["scan", "--upscale-max-edge", "100"],
         &["scan", "--upscale-max-edge", "9000"],
         &["scan", "--upscale-model", "../evil"],
@@ -698,48 +723,66 @@ async fn upscale_preserves_cache_control_under_require_token_and_cleans_up_on_ca
         "private, max-age=31536000, immutable"
     );
 
-    // Client cancellation mid-flight cleans up RAII temp dir and allows subsequent upscale
+    // Detached execution & queued cancellation contract:
+    // 1) Once a job acquires its worker permit, client disconnect does NOT kill the in-progress
+    //    upscale — it finishes, commits to cache, cleans up `.tmp`, and a subsequent request joins
+    //    the same singleflight without spawning a duplicate subprocess.
+    // 2) A second page still waiting in the queue when its client disconnects IS cancelled before
+    //    acquiring the permit and never spawns a subprocess.
     let mut f2 = Fixture::new();
-    f2.zip("book.cbz", CompressionMethod::Stored, &[("01.png", &orig)]);
+    let orig2 = varied_png(64, 96, 81);
+    f2.zip(
+        "book.cbz",
+        CompressionMethod::Stored,
+        &[("01.png", &orig), ("02.png", &orig2)],
+    );
     let good2 = f2.root.path().join("good.png");
     fs::write(&good2, varied_png(128, 192, 90)).unwrap();
-    let marker = f2.root.path().join("first-run.marker");
+    let started_marker = f2.root.path().join("started.marker");
     let fake2 = standard_fake(
         f2.root.path(),
         &good2,
-        &format!(
-            r#"
-if [ ! -f '{}' ]; then
-    touch '{}'
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-    exec sleep 5
-fi
-"#,
-            marker.display(),
-            marker.display()
-        ),
+        &format!("touch '{}'\nsleep 0.45\n", started_marker.display()),
     );
     f2.config.upscale = Some(UpscaleConfig::new(&fake2.bin));
     let e2 = f2.boot_scan().await;
-    let u2 = format!("{}&upscale=1", e2.page0_url(e2.id("book.cbz")).await);
+    let pages2 = e2
+        .j(&format!("/api/archives/{}/pages", e2.id("book.cbz")))
+        .await;
+    let u2_p0 = format!("{}&upscale=1", pages2["pages"][0]["url"].as_str().unwrap());
+    let u2_p1 = format!("{}&upscale=1", pages2["pages"][1]["url"].as_str().unwrap());
 
-    // Abort first request once subprocess has started
-    let cancelled = tokio::time::timeout(Duration::from_millis(250), e2.g(&u2)).await;
+    // Start p0 (acquires GPU permit) and cancel client once subprocess has started.
+    let cancelled_p0 = tokio::time::timeout(Duration::from_millis(200), e2.g(&u2_p0)).await;
     assert!(
-        cancelled.is_err(),
-        "expected first request to time out and drop"
+        cancelled_p0.is_err(),
+        "expected first p0 request to time out while subprocess is still running"
     );
+    assert!(started_marker.exists(), "p0 subprocess should have started");
+
+    // Queue p1 behind busy GPU permit and cancel it BEFORE p0 releases the permit.
+    let cancelled_p1 = tokio::time::timeout(Duration::from_millis(80), e2.g(&u2_p1)).await;
+    assert!(
+        cancelled_p1.is_err(),
+        "expected queued p1 request to time out and cancel while waiting"
+    );
+
+    // Subsequent p0 request joins the detached in-flight job (or hits its cache) with only 1 total run.
+    let r2 = e2.gs(&u2_p0, S::OK).await;
+    assert_eq!(r2.headers["x-shuku-upscaled"], "1");
+    assert_eq!(dims(&r2.bytes), (128, 192));
+    assert_eq!(
+        fake2.invocations().len(),
+        1,
+        "detached p0 must not restart and cancelled queued p1 must never run"
+    );
+    assert!(!fake2.had_concurrency_violation());
     assert_eq!(
         fs::read_dir(e2.config.data_dir.join("cache/upscale/.tmp"))
             .unwrap()
             .count(),
         0
     );
-
-    // Subsequent request succeeds cleanly
-    let r2 = e2.gs(&u2, S::OK).await;
-    assert_eq!(r2.headers["x-shuku-upscaled"], "1");
-    assert_eq!(dims(&r2.bytes), (128, 192));
 }
 
 fn read_icc_and_color(bytes: &[u8]) -> (Option<Vec<u8>>, ColorType) {
@@ -1106,4 +1149,181 @@ async fn upscale_cache_max_mb_triggers_lru_eviction_and_reports_upscale_storage_
     assert!(tmp_guard_file.exists(), ".tmp files must never be evicted");
     assert_eq!(final_st["storage"]["upscale_cache_files"], 2);
     assert!(final_st["storage"]["upscale_cache_bytes"].as_u64().unwrap() <= 1024 * 1024 * 9 / 10);
+}
+
+#[tokio::test]
+async fn upscale_supports_cpu_only_and_hybrid_gpu_cpu_pool_with_live_mode_switching() {
+    let mut f = Fixture::new();
+    let pages: Vec<(String, Vec<u8>)> = (0..4)
+        .map(|i| (format!("{:02}.png", i + 1), varied_png(64, 96, 10 + i)))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = pages
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    f.zip("book.cbz", CompressionMethod::Stored, &refs);
+
+    let good = f.root.path().join("good-2x.png");
+    fs::write(&good, varied_png(128, 192, 55)).unwrap();
+
+    let gpu_dir = f.root.path().join("gpu-worker");
+    let cpu_dir = f.root.path().join("cpu-worker");
+    fs::create_dir_all(&gpu_dir).unwrap();
+    fs::create_dir_all(&cpu_dir).unwrap();
+
+    let gpu_active = f.root.path().join("gpu.active");
+    let cpu_active = f.root.path().join("cpu.active");
+    let hybrid_overlap = f.root.path().join("hybrid.overlap");
+    let cpu_env_log = f.root.path().join("cpu.env");
+
+    let gpu_fake = standard_fake(
+        &gpu_dir,
+        &good,
+        &format!(
+            r#"
+touch '{ga}'
+sleep 0.25
+if [ -f '{ca}' ]; then
+    echo "OVERLAP" >> '{ov}'
+fi
+sleep 0.1
+rm -f '{ga}'
+"#,
+            ga = gpu_active.display(),
+            ca = cpu_active.display(),
+            ov = hybrid_overlap.display()
+        ),
+    );
+    let cpu_fake = standard_fake(
+        &cpu_dir,
+        &good,
+        &format!(
+            r#"
+printf 'OMP=%s GOMP=%s\n' "${{OMP_WAIT_POLICY:-}}" "${{GOMP_SPINCOUNT:-}}" >> '{env}'
+touch '{ca}'
+sleep 0.25
+if [ -f '{ga}' ]; then
+    echo "OVERLAP" >> '{ov}'
+fi
+sleep 0.1
+rm -f '{ca}'
+"#,
+            env = cpu_env_log.display(),
+            ca = cpu_active.display(),
+            ga = gpu_active.display(),
+            ov = hybrid_overlap.display()
+        ),
+    );
+
+    let mut ucfg = UpscaleConfig::new_hybrid(&gpu_fake.bin, &cpu_fake.bin);
+    ucfg.cpu_threads = 3;
+    ucfg.cpu_tile = 192;
+    f.config.upscale = Some(ucfg);
+    let e = f.boot_scan().await;
+
+    let list = e
+        .j(&format!("/api/archives/{}/pages", e.id("book.cbz")))
+        .await;
+    let urls: Vec<String> = arr(&list, "pages")
+        .iter()
+        .map(|p| format!("{}&upscale=1", p["url"].as_str().unwrap()))
+        .collect();
+
+    // Default mode is GPU only (concurrency 1), both backends reported available
+    let info = e.j("/api/info").await;
+    assert_eq!(info["upscale"]["mode"], "gpu");
+    assert_eq!(info["upscale"]["concurrency"], 1);
+    assert_eq!(info["upscale"]["gpu_available"], true);
+    assert_eq!(info["upscale"]["cpu_available"], true);
+    let st = e.j("/api/admin/status").await;
+    assert_eq!(st["upscale"]["mode"], "gpu");
+    assert_eq!(st["upscale"]["cpu_threads"], 3);
+
+    // Page 0 runs strictly on GPU
+    let r0 = e.gs(&urls[0], S::OK).await;
+    assert_eq!(r0.headers["x-shuku-upscaled"], "1");
+    assert_eq!(gpu_fake.invocations().len(), 1);
+    assert_eq!(cpu_fake.invocations().len(), 0);
+
+    // Live switch to CPU-only mode via admin settings (no restart)
+    e.set("server", json!({"upscale_mode": "cpu"})).await;
+    let info_cpu = e.j("/api/info").await;
+    assert_eq!(info_cpu["upscale"]["mode"], "cpu");
+    assert_eq!(info_cpu["upscale"]["concurrency"], 1);
+
+    let r1 = e.gs(&urls[1], S::OK).await;
+    assert_eq!(r1.headers["x-shuku-upscaled"], "1");
+    assert_eq!(gpu_fake.invocations().len(), 1);
+    assert_eq!(cpu_fake.invocations().len(), 1);
+    let cpu_args = &cpu_fake.invocations()[0];
+    assert!(
+        cpu_args.contains("-t 192"),
+        "expected cpu_tile 192: {cpu_args}"
+    );
+    assert!(
+        cpu_args.contains("-j 3"),
+        "expected cpu_threads 3: {cpu_args}"
+    );
+    let env_text = fs::read_to_string(&cpu_env_log).unwrap();
+    assert!(env_text.contains("OMP= GOMP=5000"), "env: {env_text}");
+
+    // Live switch to Hybrid mode -> concurrency 2 -> pages 2 and 3 run simultaneously on GPU + CPU
+    e.set("server", json!({"upscale_mode": "hybrid"})).await;
+    let info_hyb = e.j("/api/info").await;
+    assert_eq!(info_hyb["upscale"]["mode"], "hybrid");
+    assert_eq!(info_hyb["upscale"]["concurrency"], 2);
+
+    let (r2, r3) = tokio::join!(e.gs(&urls[2], S::OK), e.gs(&urls[3], S::OK));
+    assert_eq!(r2.headers["x-shuku-upscaled"], "1");
+    assert_eq!(r3.headers["x-shuku-upscaled"], "1");
+    assert_eq!(gpu_fake.invocations().len(), 2);
+    assert_eq!(cpu_fake.invocations().len(), 2);
+    assert!(
+        hybrid_overlap.exists(),
+        "expected GPU and CPU workers to overlap in hybrid mode"
+    );
+    assert!(!gpu_fake.had_concurrency_violation());
+    assert!(!cpu_fake.had_concurrency_violation());
+
+    // CPU-only server configuration degrades effective_mode to cpu and rejects gpu/hybrid switch
+    let mut f_cpu = Fixture::new();
+    f_cpu.zip(
+        "book.cbz",
+        CompressionMethod::Stored,
+        &[("01.png", &pages[0].1)],
+    );
+    let good_cpu = f_cpu.root.path().join("good-cpu.png");
+    fs::write(&good_cpu, varied_png(128, 192, 66)).unwrap();
+    let cpu_only_fake = standard_fake(f_cpu.root.path(), &good_cpu, "");
+    f_cpu.config.upscale = Some(UpscaleConfig::new_cpu(&cpu_only_fake.bin));
+    let e_cpu = f_cpu.boot_scan().await;
+
+    let cpu_info = e_cpu.j("/api/info").await;
+    assert_eq!(cpu_info["upscale"]["enabled"], true);
+    assert_eq!(cpu_info["upscale"]["mode"], "cpu");
+    assert_eq!(cpu_info["upscale"]["concurrency"], 1);
+    assert_eq!(cpu_info["upscale"]["gpu_available"], false);
+    assert_eq!(cpu_info["upscale"]["cpu_available"], true);
+
+    e_cpu
+        .ms(
+            "PUT",
+            "/api/admin/settings/server",
+            json!({"upscale_mode": "gpu"}),
+            S::BAD_REQUEST,
+        )
+        .await;
+    e_cpu
+        .ms(
+            "PUT",
+            "/api/admin/settings/server",
+            json!({"upscale_mode": "hybrid"}),
+            S::BAD_REQUEST,
+        )
+        .await;
+
+    let u_cpu = format!("{}&upscale=1", e_cpu.page0_url(e_cpu.id("book.cbz")).await);
+    let r_cpu = e_cpu.gs(&u_cpu, S::OK).await;
+    assert_eq!(r_cpu.headers["x-shuku-upscaled"], "1");
+    assert_eq!(cpu_only_fake.invocations().len(), 1);
 }

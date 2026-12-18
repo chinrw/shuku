@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use shuku_server::{
-    App, Config, DEFAULT_UPSCALE_GPU, DEFAULT_UPSCALE_MAX_EDGE, DEFAULT_UPSCALE_MODEL,
-    DEFAULT_UPSCALE_TILE, DEFAULT_UPSCALE_TIMEOUT, TokenStore, UpscaleConfig,
+    App, Config, DEFAULT_UPSCALE_CPU_THREADS, DEFAULT_UPSCALE_CPU_TILE, DEFAULT_UPSCALE_GPU,
+    DEFAULT_UPSCALE_MAX_EDGE, DEFAULT_UPSCALE_MODEL, DEFAULT_UPSCALE_TILE, DEFAULT_UPSCALE_TIMEOUT,
+    TokenStore, UpscaleConfig, UpscaleMode, validate_upscale_cpu_threads,
     validate_upscale_max_edge, validate_upscale_model, validate_upscale_tile,
 };
 use std::{net::SocketAddr, path::PathBuf};
@@ -52,9 +53,23 @@ struct Cli {
         long,
         env = "SHUKU_UPSCALE_BIN",
         global = true,
-        help = "外部 2x 漫画超分可执行文件路径（例如 realesrgan-ncnn-vulkan）；设置后启用按需超分"
+        help = "外部 GPU 2x 漫画超分可执行文件路径（例如 realesrgan-ncnn-vulkan）；与 --upscale-cpu-bin 任设其一即启用按需超分"
     )]
     upscale_bin: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_CPU_BIN",
+        global = true,
+        help = "外部 CPU 2x 漫画超分可执行文件路径（例如 shuku-upscale-cpu）；可单独使用或与 GPU 组成混合池"
+    )]
+    upscale_cpu_bin: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_MODE",
+        global = true,
+        help = "超分算力模式（gpu / cpu / hybrid）；省略时保留控制台保存的设置"
+    )]
+    upscale_mode: Option<UpscaleMode>,
     #[arg(
         long,
         env = "SHUKU_UPSCALE_GPU",
@@ -69,9 +84,27 @@ struct Cli {
         global = true,
         default_value_t = DEFAULT_UPSCALE_TILE,
         value_parser = parse_upscale_tile,
-        help = "超分分块边长（64–512）"
+        help = "GPU 超分分块边长（64–512）"
     )]
     upscale_tile: u32,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_CPU_TILE",
+        global = true,
+        default_value_t = DEFAULT_UPSCALE_CPU_TILE,
+        value_parser = parse_upscale_tile,
+        help = "CPU 超分分块边长（64–512）"
+    )]
+    upscale_cpu_tile: u32,
+    #[arg(
+        long,
+        env = "SHUKU_UPSCALE_CPU_THREADS",
+        global = true,
+        default_value_t = DEFAULT_UPSCALE_CPU_THREADS,
+        value_parser = parse_upscale_cpu_threads,
+        help = "CPU 超分使用的推理线程数（1–64）"
+    )]
+    upscale_cpu_threads: u32,
     #[arg(
         long,
         env = "SHUKU_UPSCALE_MAX_EDGE",
@@ -104,6 +137,11 @@ struct Cli {
 fn parse_upscale_tile(raw: &str) -> std::result::Result<u32, String> {
     let val: u32 = raw.parse().map_err(|_| "必须是 64 到 512 之间的整数")?;
     validate_upscale_tile(val)
+}
+
+fn parse_upscale_cpu_threads(raw: &str) -> std::result::Result<u32, String> {
+    let val: u32 = raw.parse().map_err(|_| "必须是 1 到 64 之间的整数")?;
+    validate_upscale_cpu_threads(val)
 }
 
 fn parse_upscale_max_edge(raw: &str) -> std::result::Result<u32, String> {
@@ -160,15 +198,19 @@ async fn main() -> Result<()> {
         let mut store = TokenStore::open(&data_dir)?;
         return token_command(&mut store, command);
     }
-    let upscale = cli.upscale_bin.map(|bin| UpscaleConfig {
-        bin,
-        gpu: cli.upscale_gpu,
-        tile: cli.upscale_tile,
-        max_edge: cli.upscale_max_edge,
-        model: cli.upscale_model,
-        models_dir: cli.upscale_models_dir,
-        timeout: DEFAULT_UPSCALE_TIMEOUT,
-    });
+    let upscale =
+        (cli.upscale_bin.is_some() || cli.upscale_cpu_bin.is_some()).then_some(UpscaleConfig {
+            bin: cli.upscale_bin,
+            cpu_bin: cli.upscale_cpu_bin,
+            gpu: cli.upscale_gpu,
+            tile: cli.upscale_tile,
+            cpu_tile: cli.upscale_cpu_tile,
+            cpu_threads: cli.upscale_cpu_threads,
+            max_edge: cli.upscale_max_edge,
+            model: cli.upscale_model,
+            models_dir: cli.upscale_models_dir,
+            timeout: DEFAULT_UPSCALE_TIMEOUT,
+        });
     let config = Config {
         content_dir: cli
             .content_dir
@@ -179,6 +221,10 @@ async fn main() -> Result<()> {
         upscale,
     };
     let app = App::open(config).await?;
+    if let Some(mode) = cli.upscale_mode {
+        app.set_upscale_mode(mode)
+            .with_context(|| format!("套用超分模式 {} 失败", mode.as_str()))?;
+    }
     if let Some(path) = &cli.settings {
         app.apply_settings_file(path)
             .with_context(|| format!("套用设置文件 {} 失败", path.display()))?;
