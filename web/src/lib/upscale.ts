@@ -2,6 +2,71 @@ import { pageUrl, type UpscaleInfo } from './api';
 
 export const DEFAULT_UPSCALE_SCALE = 2;
 
+export const UPSCALE_PREFETCH_OPTIONS = [0, 1, 2, 3, 5] as const;
+export type UpscalePrefetch = (typeof UPSCALE_PREFETCH_OPTIONS)[number];
+export const DEFAULT_UPSCALE_PREFETCH: UpscalePrefetch = 2;
+
+export function isUpscalePrefetch(value: unknown): value is UpscalePrefetch {
+	return typeof value === 'number' && UPSCALE_PREFETCH_OPTIONS.includes(value as UpscalePrefetch);
+}
+
+export interface PrefetchEntry {
+	index: number;
+	decode: boolean;
+}
+
+export interface PagedPrefetchOptions {
+	spreads: readonly (readonly number[])[];
+	spreadIndex: number;
+	variants: boolean;
+	upscaling: boolean;
+	upscalePrefetch: UpscalePrefetch;
+	isPageUpscaled: (index: number) => boolean;
+}
+
+/**
+ * 计算翻页模式的预取队列：
+ * - 未开启超分时，保持原有前后屏预取策略不变；
+ * - 开启超分时，向前严格按总页数上限 `upscalePrefetch` 取页（下一屏可提前解码，其余只下载），
+ *   上一屏仅保留未超分的高清页，绝不向后触发 GPU 预超分。
+ */
+export function pagedPrefetchQueue({
+	spreads,
+	spreadIndex,
+	variants,
+	upscaling,
+	upscalePrefetch,
+	isPageUpscaled
+}: PagedPrefetchOptions): PrefetchEntry[] {
+	const next = spreads[spreadIndex + 1] ?? [];
+	const prev = spreads[spreadIndex - 1] ?? [];
+	if (!upscaling) {
+		const ahead = variants ? [2, 3] : [2];
+		return [
+			...next.map((index) => ({ index, decode: true })),
+			...ahead
+				.flatMap((offset) => spreads[spreadIndex + offset] ?? [])
+				.map((index) => ({ index, decode: false })),
+			...prev.map((index) => ({ index, decode: false }))
+		];
+	}
+
+	const queue: PrefetchEntry[] = [];
+	if (upscalePrefetch > 0) {
+		for (let s = spreadIndex + 1; s < spreads.length && queue.length < upscalePrefetch; s++) {
+			const decode = s === spreadIndex + 1;
+			for (const index of spreads[s]) {
+				if (queue.length >= upscalePrefetch) break;
+				queue.push({ index, decode });
+			}
+		}
+	}
+	for (const index of prev) {
+		if (!isPageUpscaled(index)) queue.push({ index, decode: false });
+	}
+	return queue;
+}
+
 /**
  * 仅在用户开启、服务端启用、页面尺寸有效且长边不超过服务端上限时启用超分。
  * 高分辨率页保持原始地址，避免缓存碎片和无效的 GPU 调用。

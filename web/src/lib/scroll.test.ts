@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { forAll } from './prop.test-util';
-import { ScrollPosition, scrollWindow } from './scroll';
+import { ScrollPosition, scrollWindow, upscaleScrollWindow } from './scroll';
 
 function reader(heights: number[], clientHeight: number) {
 	const scrollHeight = Math.max(clientHeight, heights.reduce((sum, height) => sum + height, 0));
@@ -143,6 +143,46 @@ it('mounts precisely the observer window plus the four-page buffer, even after a
 			const pages = Array.from({ length: last + 1 }, (_, i) => i);
 			const expected = pages.filter((i) => Math.abs(i - current) <= 4 || observed.includes(i));
 			expect(scrollWindow(new Set(observed), current, last)).toEqual(new Set(expected));
+		}
+	);
+});
+
+it('caps scroll mounting ahead of current strictly to prefetchAhead when upscaling is active', () => {
+	const wideObserved = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+	expect(upscaleScrollWindow(wideObserved, 5, 20, 0)).toEqual(new Set([3, 4, 5]));
+	expect(upscaleScrollWindow(wideObserved, 5, 20, 1)).toEqual(new Set([3, 4, 5, 6]));
+	expect(upscaleScrollWindow(wideObserved, 5, 20, 2)).toEqual(new Set([3, 4, 5, 6, 7]));
+	expect(upscaleScrollWindow(wideObserved, 5, 20, 3)).toEqual(new Set([3, 4, 5, 6, 7, 8]));
+	expect(upscaleScrollWindow(wideObserved, 5, 20, 5)).toEqual(new Set([3, 4, 5, 6, 7, 8, 9, 10]));
+	// Without observed behind pages, still keeps current - 1 and current..current+prefetchAhead.
+	expect(upscaleScrollWindow(new Set(), 5, 20, 2)).toEqual(new Set([4, 5, 6, 7]));
+	// Clamps cleanly at book boundaries.
+	expect(upscaleScrollWindow(new Set([0, 1, 2, 3]), 0, 10, 0)).toEqual(new Set([0]));
+	expect(upscaleScrollWindow(new Set([7, 8, 9, 10]), 10, 10, 5)).toEqual(new Set([8, 9, 10]));
+
+	forAll(
+		'upscale-scroll-window',
+		(rng) => {
+			const last = rng.int(0, 100);
+			return {
+				last,
+				current: rng.int(0, last),
+				prefetchAhead: rng.pick([0, 1, 2, 3, 5]),
+				observed: rng.array(0, 25, (r) => r.int(0, last))
+			};
+		},
+		({ last, current, prefetchAhead, observed }) => {
+			const result = upscaleScrollWindow(new Set(observed), current, last, prefetchAhead);
+			expect(result.has(current)).toBe(true);
+			if (current > 0) expect(result.has(current - 1)).toBe(true);
+			for (let i = current; i <= Math.min(last, current + prefetchAhead); i++) {
+				expect(result.has(i)).toBe(true);
+			}
+			for (const i of result) {
+				expect(i).toBeGreaterThanOrEqual(Math.max(0, current - 2));
+				expect(i).toBeLessThanOrEqual(Math.min(last, current + prefetchAhead));
+				if (i === current - 2) expect(observed).toContain(i);
+			}
 		}
 	);
 });
