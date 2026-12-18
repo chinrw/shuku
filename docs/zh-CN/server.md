@@ -13,7 +13,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Shuku 不修改也不重新打包内容目录里的文件，只在网页端明确连文件删除一本书时删掉它的原文件；内容目录可以只读挂载，这时网页端不提供删除文件。数据目录不存在时会自动创建，不能与内容目录相同或互相包含。数据库保存在 `shuku.sqlite`（运行时另有 `shuku.sqlite-wal`、`shuku.sqlite-shm`），图片变体保存在 `cache/images/`，可选的 EhTagTranslation 翻译库放在 `db.text.json`。
+Shuku 不修改也不重新打包内容目录里的文件，只在网页端明确连文件删除一本书时删掉它的原文件；内容目录可以只读挂载，这时网页端不提供删除文件。数据目录不存在时会自动创建，不能与内容目录相同或互相包含。数据库保存在 `shuku.sqlite`（运行时另有 `shuku.sqlite-wal`、`shuku.sqlite-shm`），缩放图片变体保存在 `cache/images/`，可选的 2x 超分缓存保存在 `cache/upscale/`（启用超分时另建 `cache/mesa/` 存放 Vulkan 着色器缓存），可选的 EhTagTranslation 翻译库放在 `db.text.json`。
 
 扫描递归遍历普通文件，不跟随符号链接，只认三种书：扩展名是 `.zip` 或 `.cbz` 的 ZIP、改成图片扩展名但按魔数是 ZIP 的文件，以及散放图片的文件夹（7z、RAR、PDF 以后再加）。其他文件不读，只在扫描结果里计为“其他文件”，不列进问题页。
 
@@ -30,7 +30,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 
 默认监听 `0.0.0.0:3002`。启动先从 SQLite 构建索引，再开始监听并在后台扫描。启动日志中的 `count`、`read_ms` 和 `elapsed_ms` 分别是索引本数、从 SQLite 读取耗时，以及读取加建索引的总耗时。后台扫描结束后换入新索引，正在使用旧快照的请求可以继续完成。
 
-所有参数都支持环境变量，命令行参数优先。全部 5 个参数都是全局参数，可以放在 `scan` 或 `token` 子命令前后：
+所有参数都支持环境变量，命令行参数优先。所有参数都是全局参数，可以放在 `scan` 或 `token` 子命令前后：
 
 | 参数 | 环境变量 | 默认值 |
 | --- | --- | --- |
@@ -39,6 +39,11 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 | `--web-dir` | `SHUKU_WEB_DIR` | `web/build` |
 | `--listen` | `SHUKU_LISTEN` | `0.0.0.0:3002` |
 | `--settings` | `SHUKU_SETTINGS` | 不用 |
+| `--upscale-bin` | `SHUKU_UPSCALE_BIN` | 不用（设置后启用按需 2x 超分，例如 `realesrgan-ncnn-vulkan`） |
+| `--upscale-gpu` | `SHUKU_UPSCALE_GPU` | `0`（非负 Vulkan GPU 编号） |
+| `--upscale-tile` | `SHUKU_UPSCALE_TILE` | `512`（范围 `64`–`512`，上限 512 以免核显计算超时） |
+| `--upscale-max-edge` | `SHUKU_UPSCALE_MAX_EDGE` | `1600`（范围 `256`–`8192`，超过该边长的页面跳过超分） |
+| `--upscale-model` | `SHUKU_UPSCALE_MODEL` | `realesr-animevideov3`（仅允许 ASCII 字母、数字、`-`、`_`、`.`，不能以 `-` 开头或含 `..`） |
 
 `--settings` 指向一个 JSON 文件，启动时把其中写到的控制台设置套用并存进数据库，没写的项保持控制台里的值。格式和控制台设置接口的请求相同，例如：
 
@@ -101,7 +106,7 @@ tailscale serve --bg 3002
 
 以 `.` 开头的目录和文件默认不扫描，它们通常是下载工具的临时目录，常常只有那个程序自己能读；需要时在控制台设置页打开。设置页的“额外跳过”可以再列一些目录或文件名（逗号分隔，可用 `*`，例如 `@eaDir, *.part`）；按设置跳过的地方已入库的书保持原样，不当作失踪。
 
-只有书库目录、数据目录、网页目录、监听地址和 `--settings` 路径是启动参数。其余设置在控制台设置页里改（其中扫描和服务项也可以用 `--settings` 文件在启动时设定），存在数据库的 `setting` 表里，所有设备共用、立即生效：文件监视开关（`watch`）、扫描隐藏条目（`scan_hidden`）、额外跳过的名字（`extra_skip`）、定时扫描间隔（`scan_interval_hours`，从上一次扫描结束算起，默认 0 表示不定时，作为文件监视的后备；服务启动总会扫描一次）、第一级目录是否为一部作品（`series_from_top_dir`，见[系列和卷](#系列和卷)）、书库名（`name`）、条漫自动判断（`detect_webtoons`）和允许的域名（`allowed_hosts`）。
+只有命令行启动参数（`--content-dir`、`--data-dir`、`--web-dir`、`--listen`、`--settings` 以及可选的 `--upscale-*` 参数）通过命令行或环境变量配置。其余设置在控制台设置页里改（其中扫描和服务项也可以用 `--settings` 文件在启动时设定），存在数据库的 `setting` 表里，所有设备共用、立即生效：文件监视开关（`watch`）、扫描隐藏条目（`scan_hidden`）、额外跳过的名字（`extra_skip`）、定时扫描间隔（`scan_interval_hours`，从上一次扫描结束算起，默认 0 表示不定时，作为文件监视的后备；服务启动总会扫描一次）、第一级目录是否为一部作品（`series_from_top_dir`，见[系列和卷](#系列和卷)）、书库名（`name`）、条漫自动判断（`detect_webtoons`）和允许的域名（`allowed_hosts`）。
 
 扫描确认文件缺失后，这本书从书库、搜索、最近阅读、系列和推荐中隐藏。旧链接仍可查看详情、进度和分类，控制台的“问题 → 文件丢失”可以手动删除记录。把文件放回原处，或在内容目录内找到相同快速指纹的新文件，下次扫描会恢复原 ID。已有书库的内容根目录为空时，扫描报错并保留上次状态，避免网络盘未挂载时隐藏整库。旧记录已有完整指纹时，还要核对完整指纹才能按移动认回。
 
@@ -116,6 +121,8 @@ tailscale serve --bg 3002
 同一秒内等长改写的 ZIP 也会在读图时返回 409。旧库还没记过高精度文件标识的 ZIP，只在请求图片时核对首尾快速指纹；发现不符就让下次扫描重建这一本的页面清单，不必为升级重读整库。
 
 JPEG、PNG、GIF、WebP、AVIF、JXL 和 BMP 都可以读取原图并生成 JPEG 变体。AVIF 和 JXL 使用额外的 Rust 解码器；Nix 环境中的 NASM 只用于编译 AVIF 解码器的 x86 汇编，不需要系统图像库。
+
+配置 `--upscale-bin` 后，带 `upscale=1` 的页面请求会先在 Rust 侧解码原图（套用 EXIF 方向并兼容上述全部 7 种格式），将临时 PNG 写入 `<data_dir>/cache/upscale/.tmp/`（即使请求取消或崩溃也由 RAII 自动清理），并经由全局单并发 GPU 信号量与 singleflight 去重调用 `<upscale-bin> -i <in> -o <out.png> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png`。若首次执行超时或 stderr 出现 Vulkan 提交/上下文丢失错误（`vkQueueSubmit failed` / `context is lost`）且 `tile > 256`，会自动改用 `-t 256` 重试一次。校验输出尺寸（允许 ±2 像素容差）并拒绝静默纯色/全黑帧后，结果以 92 质量 JPEG 原子写入 `<data_dir>/cache/upscale/`；瞬时失败则以 `Cache-Control: no-store` 回退返回原图。源文件永不修改，`DELETE /api/admin/cache` 会一并清理 `cache/images/` 与 `cache/upscale/`。
 
 搜索的 `limit` 范围为 1 到 200，超出范围返回 400。未知 API 路径返回 JSON 404；只有 `/api` 以外的路径才使用网页端的 `index.html` 回退。
 

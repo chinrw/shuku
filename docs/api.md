@@ -21,10 +21,16 @@ Non-safe requests (`PUT`, `POST`, `DELETE`) on authentication endpoints undergo 
 `GET /api/info` returns server information. It never requires a token and includes `Access-Control-Allow-Origin: *` so desktop and Android clients can verify a server address and check whether a token is needed.
 
 ```json
-{ "name": "Books", "version": "0.1.0", "archives": 12804, "require_token": true }
+{
+  "name": "Books",
+  "version": "0.1.0",
+  "archives": 12804,
+  "require_token": true,
+  "upscale": { "enabled": false, "scale": 2, "max_edge": 1600 }
+}
 ```
 
-`name` is the library name configured in the console (defaults to `"书库"` when unset); `archives` is the number of archives in the library.
+`name` is the library name configured in the console (defaults to `"书库"` when unset); `archives` is the number of archives in the library. `upscale` always reports local 2x page upscaling capability: `enabled` is `true` only when `--upscale-bin` is configured on the server, `scale` is `2`, and `max_edge` is the maximum source edge length eligible for upscaling (default `1600`).
 
 `GET /api/auth` returns `{"require_token": false, "device": {"id": 3, "name": "Living room iPad"}}`. `device` is `null` when unauthenticated.
 
@@ -448,9 +454,15 @@ Category and `finished` updates take effect immediately; tag changes refresh the
 
 ## Images
 
-`GET /api/archives/{id}/pages/{n}?v=<image-version>[&w=<width>]`
+`GET /api/archives/{id}/pages/{n}?v=<image-version>[&w=<width>][&upscale=1]`
 
-Returns page `n` (0-based). Without `w`, returns the original bytes with the image's `Content-Type`. With `w`, returns a JPEG scaled down to that width and cached in the data directory, or the original bytes if the image is no wider than `w` or is animated (GIF, APNG, animated WebP). `w` must be `720`, `1080`, `1440`, or `2160` (`400` otherwise) to bound cache variants. Images over 64,000,000 pixels are not resized; requesting `w` or a thumbnail returns `422`. Unreadable broken pages also return `422`.
+Returns page `n` (0-based). Without `w` or `upscale`, returns the original bytes with the image's `Content-Type`. With `w`, returns a JPEG scaled down to that width and cached in the data directory, or the original bytes if the image is no wider than `w` or is animated (GIF, APNG, animated WebP). `w` must be `720`, `1080`, `1440`, or `2160` (`400` otherwise) to bound cache variants. Images over 64,000,000 pixels are not resized; requesting `w` or a thumbnail returns `422`. Unreadable broken pages also return `422`.
+
+Optional `upscale` accepts `1`/`true` or `0`/`false` (case-insensitive, default `false`; other values return `400`). When `upscale` is enabled:
+
+- If server upscaling is disabled (`--upscale-bin` unset), the page is animated (GIF, APNG, animated WebP), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips the upscaler and serves the normal page with `X-Shuku-Upscaled: skipped`. Unreadable `0x0` broken pages still return `422`.
+- Otherwise, the server runs the local 2x upscaler (serialized one GPU job at a time with singleflight deduplication), validates output dimensions and pixel variance, encodes a quality-92 JPEG cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`.
+- On transient upscaler failure (timeout, non-zero exit, Vulkan submit/context-lost error after `-t 256` retry, wrong dimensions, or silent constant/all-black frame), the server logs a warning, discards the bad output without caching, and falls back to the normal page with `Cache-Control: no-store`, no `ETag`, and `X-Shuku-Upscaled: fallback`.
 
 `GET /api/archives/{id}/thumbnail?v=<image-version>`
 
@@ -661,7 +673,7 @@ Polled by the console every 5 seconds. Reads SQLite counts and the in-memory sna
 ```
 
 - `library.tags` and `namespaces` count only tags used by at least one archive; `read_last_week` counts archives with `client_time` in the last 7 days.
-- `storage.cache_*` measures `<data_dir>/cache/images`, refreshed at most once per minute.
+- `storage.cache_*` measures cached image variants under `<data_dir>/cache/images` and `<data_dir>/cache/upscale`, refreshed at most once per minute.
 - `scan` reports the running scan or the last scan since startup; `report.skipped` counts unrecognized files. `total` is set once directory traversal finishes; `issues` summarizes issue counts detailed by `GET /api/admin/issues`. `hash` works the same way, with `total` equal to archives missing a full hash when the run started. Both reset on server restart.
 
 `GET /api/admin/issues`
@@ -744,7 +756,7 @@ Rebuilds the in-memory snapshot from SQLite immediately and returns `{"snapshot"
 
 `DELETE /api/admin/cache`
 
-Removes cached image files while keeping the cache directory, returning `{"removed_files": 18302, "removed_bytes": 2576980378}`. Images regenerate on demand.
+Removes cached image files under `<data_dir>/cache/images` and `<data_dir>/cache/upscale` while keeping the cache directories (and temporary files or `cache/mesa`), returning `{"removed_files": 18302, "removed_bytes": 2576980378}`. Images regenerate on demand.
 
 ## Multi-source provenance and review
 

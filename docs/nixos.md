@@ -82,11 +82,28 @@ Per instance (`services.shuku.instances.<name>`):
 | `environment` | `{}` | Extra environment variables such as `HTTPS_PROXY` for E-Hentai. Values enter the Nix store, so do not put secrets here. |
 | `environmentFile` | `null` | systemd `EnvironmentFile` for variables that should not enter the Nix store. |
 | `extraArgs` | `[]` | Extra arguments appended to the `shuku` command line. |
+| `upscale.enable` | `false` | Opt in to on-demand local 2x GPU upscaling for this instance. |
+| `upscale.package` | `pkgs.realesrgan-ncnn-vulkan` | Package providing `bin/realesrgan-ncnn-vulkan`. |
+| `upscale.gpu` | `0` | Vulkan GPU index passed to `--upscale-gpu`. |
+| `upscale.tile` | `512` | Tile size (`64`–`512`) passed to `--upscale-tile`. |
+| `upscale.maxEdge` | `1600` | Source max-edge threshold (`256`–`8192`) passed to `--upscale-max-edge`. |
+| `upscale.model` | `"realesr-animevideov3"` | Model name passed to `--upscale-model`. |
+| `upscale.device` | `"/dev/dri/renderD128"` | DRM render node granted via systemd `DeviceAllow`. |
 | `package` | Top-level value | Override the Shuku package for this instance. |
 
-The module asserts that no two enabled instances share the same `port` or `dataDir`.
+The module asserts that no two enabled instances share the same `port` or `dataDir`, and validates `upscale.model` and `upscale.device` when `upscale.enable` is true.
 
 The service user needs read access to `libraryDir`. Systemd hardening mounts the filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`), leaving only `dataDir` writable (and `libraryDir` when `allowFileDeletion` is enabled). Libraries stored under `/home` remain readable. When `libraryDir` or `dataDir` lives on a network mount, `RequiresMountsFor` waits for the mount before starting the service.
+
+When `upscale.enable = true`, the module passes `--upscale-bin "${upscale.package}/bin/realesrgan-ncnn-vulkan"` and the configured flags, switches `PrivateDevices` to `false` with `DevicePolicy = "closed"` and `DeviceAllow = [ "${upscale.device} rw" ]`, adds `SupplementaryGroups = [ "render" ]`, and sets `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"` (which Shuku creates automatically on startup). `ProtectSystem = "strict"` and `MemoryDenyWriteExecute = true` remain enabled (compatible with Mesa RADV ACO). On Linux hosts or Proxmox LXC containers, ensure the DRM render node (such as `/dev/dri/renderD128`) is accessible to the `render` group (for example `root:render`, mode `0660`).
+
+```nix
+services.shuku.instances.manga.upscale = {
+  enable = true;
+  tile = 512;
+  maxEdge = 1600;
+};
+```
 
 ## Declaring admin console settings
 
