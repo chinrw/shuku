@@ -6,6 +6,8 @@ Shuku is a self-hosted manga and doujinshi library. Point it at your collection,
 
 The web interface and client apps are currently in Simplified Chinese only.
 
+![Shuku desktop and mobile library](docs/assets/desktop-mobile-hero.webp)
+
 ## Getting started
 
 Run Shuku on Linux from a prebuilt package, build it from source with Nix (`x86_64-linux` and `aarch64-linux`), or deploy it with the [NixOS module](docs/nixos.md). Stable builds are published on [GitHub Releases](https://github.com/chinrw/shuku/releases) and development builds under [nightly releases](https://github.com/chinrw/shuku/releases/tag/nightly), both with a `SHA256SUMS` file:
@@ -43,9 +45,24 @@ Open [http://localhost:3002](http://localhost:3002) on the server machine. By de
 - Organize books into static categories, or save any search query directly as a dynamic category (dynamic shelf). Dynamic categories imported from LANraragi work the same way.
 - Group multi-volume and multi-chapter works into series from folder paths, filenames, or `ComicInfo.xml`. The library collapses each series into a single card, recent reads group by series, and the reader offers the next volume or chapter when you finish one.
 - Read on a phone, tablet, or computer in page-by-page (right-to-left or left-to-right, two pages side by side in landscape) or vertical scroll mode. Shuku detects webtoons automatically, splits wide spreads in portrait view, and includes multiple light and dark themes.
+- Optionally enable on-demand local 2x GPU upscaling for low-resolution scans without modifying source files. Outputs preserve color ICC profiles and lock B&W manga pages to pure grayscale, with configurable reader lookahead prefetch and an automatic LRU disk cache cap. Neither Shuku nor the upscaler downloads models at runtime; see the [server guide](docs/server.md#on-demand-local-2x-upscaling) for model setup and non-Nix deployment.
 - Sync reading progress across devices in real time. Open library pages update when another device turns a page or marks a book finished, and an older position sent later from an offline device will not overwrite a newer one.
 - Install the web interface as a PWA over HTTPS (for example via `tailscale serve`) to cache viewed pages, thumbnails, and library responses for offline reading.
 - Save and switch between multiple servers using the Windows, macOS, Android, and source-built Linux clients. Clients check for signed in-app updates on either the Stable or Nightly channel, and the Android app downloads full volumes for offline reading even after restarting. See the [client guide](docs/clients.md).
+
+### Interface and 2x upscaling preview
+
+| Light & Dark Themes (Catppuccin Latte / Mocha) | Desktop Library (Catppuccin Mocha) |
+| :---: | :---: |
+| ![Light and dark theme comparison](docs/assets/theme-split.webp) | ![Desktop dark library view](docs/assets/library-dark.webp) |
+
+| Reader & 2x Upscale Controls | Admin Console Overview |
+| :---: | :---: |
+| ![Reader with 2x upscaling settings](docs/assets/reader-upscale.webp) | ![Admin console overview](docs/assets/admin-console.webp) |
+
+![Authentic 2x local GPU upscaling comparison](docs/assets/upscale-compare.webp)
+
+*All showcase covers and pages above use original SFW illustrations; the 2x comparison shows genuine `realesrgan-ncnn-vulkan` (`realesr-animevideov3` + `L8` grayscale) output on a `560×840` JPEG scan.*
 
 ## Library maintenance and API
 

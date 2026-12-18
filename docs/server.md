@@ -125,6 +125,31 @@ JPEG, PNG, GIF, WebP, AVIF, JXL, and BMP can all be served as originals and tran
 
 When `--upscale-bin` is configured, page requests with `upscale=1` decode the source page in Rust (applying EXIF orientation, extracting any embedded ICC color profile, and supporting all seven image formats), write a temporary PNG under `<data_dir>/cache/upscale/.tmp/` (cleaned automatically even on cancellation or panic), and run `<upscale-bin> -i <in> -o <out.png> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png` behind a single-concurrency GPU semaphore and singleflight deduplicator (passing `-z 2 -s 2` when the binary name starts with `upscayl`, and `-m <models_dir>` when `--upscale-models-dir` is set, transparently symlinking a `models` path inside the job temp dir if the path does not contain `"models"`). On timeout or Vulkan submit/context-lost errors (`vkQueueSubmit failed` / `context is lost`), Shuku retries once with `-t 256` if `tile > 256`. Verified 2x outputs (matching `2×` dimensions within ±2 px and passing constant/all-black frame checks) are encoded as quality-92 JPEG—pure `L8` grayscale for auto-detected B&W/grayscale pages (eliminating model color tint) or `Rgb8` preserving the source ICC profile for color pages—and stored atomically under `<data_dir>/cache/upscale/`; transient failures fall back to serving the normal page with `Cache-Control: no-store`. Cache hits refresh file modification times (throttled to >60s), and when total size exceeds `upscale_cache_max_mb` (default `2048` MiB; `0` disables), a debounced background task evicts oldest-`mtime` `.jpg` files down to 90% of the cap. Source archives are never modified, and `DELETE /api/admin/cache` clears both `cache/images/` and `cache/upscale/`.
 
+### On-demand local 2x upscaling
+
+Neither Shuku nor external NCNN upscalers (`realesrgan-ncnn-vulkan`, `upscayl-bin`) download model weights at runtime:
+
+- **Built-in default model (zero extra download)**: Both the Nixpkgs `realesrgan-ncnn-vulkan` package and official GitHub release archives already bundle `models/realesr-animevideov3-x2.{param,bin}`. Passing `--upscale-bin /path/to/realesrgan-ncnn-vulkan` works immediately with the default `--upscale-model realesr-animevideov3`.
+- **Custom 2x models**: To use a community NCNN model (such as `2x_AniScale2S_Compact` or `2x_Ani4Kv2_G6i2_Compact`), place the `.param` and `.bin` files in a local directory and pass `--upscale-models-dir /path/to/models --upscale-model <model-name>`.
+
+To deploy upscaling outside NixOS (using the static Linux release tarball on Debian, Ubuntu, Arch, or containers):
+
+1. Install Vulkan userspace drivers (for example `mesa-vulkan-drivers` for AMD/Intel GPUs, or the NVIDIA driver) and ensure the user running `shuku` can read and write `/dev/dri/renderD128` (typically via membership in the `render` or `video` group).
+2. Download and unpack `realesrgan-ncnn-vulkan` (keep its bundled `models/` directory next to the binary) or install it from your distribution's package manager.
+3. Start `shuku` with `--upscale-bin` (or `SHUKU_UPSCALE_BIN`); set `MESA_SHADER_CACHE_DIR` inside `<data_dir>` if running under a hardened systemd unit:
+
+```bash
+MESA_SHADER_CACHE_DIR=/path/to/shuku-data/cache/mesa \
+./shuku \
+  --content-dir /path/to/comics \
+  --data-dir /path/to/shuku-data \
+  --upscale-bin /opt/realesrgan/realesrgan-ncnn-vulkan \
+  --upscale-tile 512 \
+  --upscale-max-edge 1600
+```
+
+In Docker or Podman, forward the DRM render node with `--device /dev/dri/renderD128:/dev/dri/renderD128` and mount the upscaler binary and models directory. Without `--upscale-bin`, the static Linux `shuku` binary has no Vulkan or model requirements at all.
+
 Search `limit` is 1 to 200 (`400` outside that range). Unknown `/api` paths return JSON `404`; only paths outside `/api` fall back to `index.html`.
 
 ## Series and volumes

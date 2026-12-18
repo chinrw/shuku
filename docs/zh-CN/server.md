@@ -125,6 +125,31 @@ JPEG、PNG、GIF、WebP、AVIF、JXL 和 BMP 都可以读取原图并生成 JPEG
 
 配置 `--upscale-bin` 后，带 `upscale=1` 的页面请求会先在 Rust 侧解码原图（套用 EXIF 方向、提取内嵌 ICC 色彩配置文件并兼容上述全部 7 种格式），将临时 PNG 写入 `<data_dir>/cache/upscale/.tmp/`（即使请求取消或崩溃也由 RAII 自动清理），并经由全局单并发 GPU 信号量与 singleflight 去重调用 `<upscale-bin> -i <in> -o <out.png> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png`（可执行文件名以 `upscayl` 开头时同时传 `-z 2 -s 2`；配置了 `--upscale-models-dir` 时传入 `-m <目录>`，若路径不含 `"models"` 会在任务临时目录内透明建立 `models` 符号链接）。若首次执行超时或 stderr 出现 Vulkan 提交/上下文丢失错误（`vkQueueSubmit failed` / `context is lost`）且 `tile > 256`，会自动改用 `-t 256` 重试一次。校验输出尺寸（允许 ±2 像素容差）并拒绝静默纯色/全黑帧后，自动识别的黑白/灰度页以纯 `L8` 灰度 92 质量 JPEG 编码（消除模型引入的偏色），彩页以 `Rgb8` 92 质量 JPEG 编码并保留原图 ICC 配置文件，原子写入 `<data_dir>/cache/upscale/`；瞬时失败则以 `Cache-Control: no-store` 回退返回原图。缓存命中按 60 秒节流刷新文件修改时间；总大小超过 `upscale_cache_max_mb`（默认 `2048` MiB，`0` 表示不限制）时，后台防抖任务按最旧修改时间顺序淘汰 `.jpg` 文件至上限的 90%。源文件永不修改，`DELETE /api/admin/cache` 会一并清理 `cache/images/` 与 `cache/upscale/`。
 
+### 按需本地 2x 超分
+
+Shuku 与外部 NCNN 超分程序（`realesrgan-ncnn-vulkan`、`upscayl-bin`）都不会在运行时联网自动下载模型权重：
+
+- **默认内置模型（无需额外下载）**：Nixpkgs 的 `realesrgan-ncnn-vulkan` 包与官方 GitHub Release 压缩包均已内置 `models/realesr-animevideov3-x2.{param,bin}`。传入 `--upscale-bin /path/to/realesrgan-ncnn-vulkan` 后，配合默认的 `--upscale-model realesr-animevideov3` 即可直接使用。
+- **自定义 2x 模型**：如需使用社区 NCNN 模型（例如 `2x_AniScale2S_Compact` 或 `2x_Ani4Kv2_G6i2_Compact`），将 `.param` 与 `.bin` 文件放入本地目录，再传入 `--upscale-models-dir /path/to/models --upscale-model <模型名>`。
+
+在非 NixOS 的 Linux 环境（Debian、Ubuntu、Arch 或容器配合静态发布包）中启用超分只需几步：
+
+1. 安装系统 Vulkan 驱动（AMD/Intel 核显通常为 `mesa-vulkan-drivers`，NVIDIA 安装闭源驱动），并确保运行 `shuku` 的用户对 `/dev/dri/renderD128` 具备读写权限（一般加入 `render` 或 `video` 组）。
+2. 下载解压 `realesrgan-ncnn-vulkan`（保持压缩包自带的 `models/` 目录与可执行文件同级），或通过发行版包管理器安装。
+3. 启动 `shuku` 时加上 `--upscale-bin`（或环境变量 `SHUKU_UPSCALE_BIN`）；在只读加固的 systemd 服务里建议将 `MESA_SHADER_CACHE_DIR` 指向数据目录：
+
+```bash
+MESA_SHADER_CACHE_DIR=/path/to/shuku-data/cache/mesa \
+./shuku \
+  --content-dir /path/to/comics \
+  --data-dir /path/to/shuku-data \
+  --upscale-bin /opt/realesrgan/realesrgan-ncnn-vulkan \
+  --upscale-tile 512 \
+  --upscale-max-edge 1600
+```
+
+在 Docker 或 Podman 中，通过 `--device /dev/dri/renderD128:/dev/dri/renderD128` 映射渲染节点并挂载超分程序与模型目录即可。不传 `--upscale-bin` 时，Linux 静态发布包完全不依赖 Vulkan 或任何模型文件。
+
 搜索的 `limit` 范围为 1 到 200，超出范围返回 400。未知 API 路径返回 JSON 404；只有 `/api` 以外的路径才使用网页端的 `index.html` 回退。
 
 ## 系列和卷
