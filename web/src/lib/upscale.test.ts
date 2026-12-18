@@ -3,7 +3,16 @@ import { pageUrl, type UpscaleInfo } from './api';
 import { clearRememberedUpscale, loadUpscale, rememberUpscale } from './load';
 import { forAll } from './prop.test-util';
 import { parseSettings } from './settings.svelte';
-import { hasPendingUpscale, readerPageUrl, shouldUpscalePage, upscaleScale } from './upscale';
+import {
+	DEFAULT_UPSCALE_PREFETCH,
+	hasPendingUpscale,
+	isUpscalePrefetch,
+	pagedPrefetchQueue,
+	readerPageUrl,
+	shouldUpscalePage,
+	UPSCALE_PREFETCH_OPTIONS,
+	upscaleScale
+} from './upscale';
 
 const enabledCap: UpscaleInfo = { enabled: true, scale: 2, max_edge: 1600 };
 const disabledCap: UpscaleInfo = { enabled: false, scale: 2, max_edge: 1600 };
@@ -141,14 +150,181 @@ describe('hasPendingUpscale', () => {
 	});
 });
 
+describe('upscalePrefetch and pagedPrefetchQueue', () => {
+	const singleSpreads = Array.from({ length: 10 }, (_, i) => [i]);
+	const dualSpreads = [[0], [1, 2], [3, 4], [5, 6], [7, 8], [9]];
+
+	it('accepts only allowed upscalePrefetch values', () => {
+		for (const value of UPSCALE_PREFETCH_OPTIONS) expect(isUpscalePrefetch(value)).toBe(true);
+		for (const bad of [-1, 4, 6, 10, 1.5, Number.NaN, '2', true, null, undefined]) {
+			expect(isUpscalePrefetch(bad)).toBe(false);
+		}
+		expect(DEFAULT_UPSCALE_PREFETCH).toBe(2);
+	});
+
+	it('preserves exact non-upscaling paged prefetch behavior for both original and variant modes', () => {
+		expect(
+			pagedPrefetchQueue({
+				spreads: singleSpreads,
+				spreadIndex: 2,
+				variants: false,
+				upscaling: false,
+				upscalePrefetch: 0,
+				isPageUpscaled: () => true
+			})
+		).toEqual([
+			{ index: 3, decode: true },
+			{ index: 4, decode: false },
+			{ index: 1, decode: false }
+		]);
+		expect(
+			pagedPrefetchQueue({
+				spreads: singleSpreads,
+				spreadIndex: 2,
+				variants: true,
+				upscaling: false,
+				upscalePrefetch: 0,
+				isPageUpscaled: () => true
+			})
+		).toEqual([
+			{ index: 3, decode: true },
+			{ index: 4, decode: false },
+			{ index: 5, decode: false },
+			{ index: 1, decode: false }
+		]);
+		expect(
+			pagedPrefetchQueue({
+				spreads: dualSpreads,
+				spreadIndex: 1,
+				variants: false,
+				upscaling: false,
+				upscalePrefetch: 0,
+				isPageUpscaled: () => true
+			})
+		).toEqual([
+			{ index: 3, decode: true },
+			{ index: 4, decode: true },
+			{ index: 5, decode: false },
+			{ index: 6, decode: false },
+			{ index: 0, decode: false }
+		]);
+	});
+
+	it('caps forward upscale prefetch strictly to 0/1/2/3/5 pages in single-page mode and skips upscaled prev pages', () => {
+		const cases: Record<(typeof UPSCALE_PREFETCH_OPTIONS)[number], { index: number; decode: boolean }[]> = {
+			0: [],
+			1: [{ index: 3, decode: true }],
+			2: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: false }
+			],
+			3: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: false },
+				{ index: 5, decode: false }
+			],
+			5: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: false },
+				{ index: 5, decode: false },
+				{ index: 6, decode: false },
+				{ index: 7, decode: false }
+			]
+		};
+		for (const limit of UPSCALE_PREFETCH_OPTIONS) {
+			expect(
+				pagedPrefetchQueue({
+					spreads: singleSpreads,
+					spreadIndex: 2,
+					variants: true,
+					upscaling: true,
+					upscalePrefetch: limit,
+					isPageUpscaled: () => true
+				})
+			).toEqual(cases[limit]);
+		}
+		// Previous spread still prefetches only non-upscaled (high-res) pages.
+		expect(
+			pagedPrefetchQueue({
+				spreads: singleSpreads,
+				spreadIndex: 2,
+				variants: false,
+				upscaling: true,
+				upscalePrefetch: 0,
+				isPageUpscaled: (i) => i !== 1
+			})
+		).toEqual([{ index: 1, decode: false }]);
+	});
+
+	it('caps forward upscale prefetch across dual-page spreads with decode=true only on next spread', () => {
+		const cases: Record<(typeof UPSCALE_PREFETCH_OPTIONS)[number], { index: number; decode: boolean }[]> = {
+			0: [],
+			1: [{ index: 3, decode: true }],
+			2: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: true }
+			],
+			3: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: true },
+				{ index: 5, decode: false }
+			],
+			5: [
+				{ index: 3, decode: true },
+				{ index: 4, decode: true },
+				{ index: 5, decode: false },
+				{ index: 6, decode: false },
+				{ index: 7, decode: false }
+			]
+		};
+		for (const limit of UPSCALE_PREFETCH_OPTIONS) {
+			expect(
+				pagedPrefetchQueue({
+					spreads: dualSpreads,
+					spreadIndex: 1,
+					variants: false,
+					upscaling: true,
+					upscalePrefetch: limit,
+					isPageUpscaled: () => true
+				})
+			).toEqual(cases[limit]);
+		}
+		// Previous dual spread keeps only non-upscaled page.
+		expect(
+			pagedPrefetchQueue({
+				spreads: dualSpreads,
+				spreadIndex: 2,
+				variants: false,
+				upscaling: true,
+				upscalePrefetch: 1,
+				isPageUpscaled: (i) => i !== 2
+			})
+		).toEqual([
+			{ index: 5, decode: true },
+			{ index: 2, decode: false }
+		]);
+	});
+});
+
 describe('upscale settings and capability loading', () => {
-	it('defaults upscale to false and parses only boolean values from stored settings', () => {
+	it('defaults upscale and upscalePrefetch and ignores invalid stored values', () => {
 		expect(parseSettings(null).upscale).toBe(false);
 		expect(parseSettings('{}').upscale).toBe(false);
 		expect(parseSettings('{"upscale":true}').upscale).toBe(true);
 		expect(parseSettings('{"upscale":false}').upscale).toBe(false);
 		expect(parseSettings('{"upscale":"true"}').upscale).toBe(false);
 		expect(parseSettings('{"upscale":1}').upscale).toBe(false);
+
+		expect(parseSettings(null).upscalePrefetch).toBe(DEFAULT_UPSCALE_PREFETCH);
+		expect(parseSettings('{}').upscalePrefetch).toBe(DEFAULT_UPSCALE_PREFETCH);
+		for (const value of UPSCALE_PREFETCH_OPTIONS) {
+			expect(parseSettings(JSON.stringify({ upscalePrefetch: value })).upscalePrefetch).toBe(value);
+		}
+		for (const invalid of [-1, 4, 6, '2', null, true]) {
+			expect(parseSettings(JSON.stringify({ upscalePrefetch: invalid })).upscalePrefetch).toBe(
+				DEFAULT_UPSCALE_PREFETCH
+			);
+		}
 	});
 
 	it('loads server upscale info, tolerates missing field, and falls back to last seen capability offline', async () => {
