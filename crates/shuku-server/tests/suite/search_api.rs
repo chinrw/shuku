@@ -558,7 +558,7 @@ async fn recent_categories_webtoons_and_allowed_hosts() {
     let srv = e3.set("server", b).await;
     assert_eq!(
         srv,
-        v!({"name": "", "detect_webtoons": true, "allowed_hosts": ["books.example.ts.net"]})
+        v!({"name": "", "detect_webtoons": true, "allowed_hosts": ["books.example.ts.net"], "upscale_cache_max_mb": 2048})
     );
     for host in ["evil.example", "evil.example:3002"] {
         for uri in ["/api/search", "/", "/api/admin/status"] {

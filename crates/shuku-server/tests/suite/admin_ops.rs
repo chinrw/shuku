@@ -433,6 +433,7 @@ fn shuku_cmd() -> Command {
         "SHUKU_UPSCALE_TILE",
         "SHUKU_UPSCALE_MAX_EDGE",
         "SHUKU_UPSCALE_MODEL",
+        "SHUKU_UPSCALE_MODELS_DIR",
     ];
     for name in vars {
         cmd.env_remove(name);

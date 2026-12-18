@@ -1,8 +1,9 @@
 use super::{Env, Fixture, arr};
 use axum::http::StatusCode as S;
 use image::{
-    Delay, DynamicImage, Frame, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage,
-    codecs::gif::GifEncoder,
+    ColorType, Delay, DynamicImage, Frame, GenericImageView, GrayImage, ImageDecoder, ImageEncoder,
+    ImageFormat, ImageReader, Luma, Rgb, RgbImage, Rgba, RgbaImage,
+    codecs::{gif::GifEncoder, jpeg::JpegEncoder},
 };
 use serde_json::json;
 use shuku_server::UpscaleConfig;
@@ -12,7 +13,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use zip::CompressionMethod;
 
@@ -151,6 +152,7 @@ async fn info_reports_upscale_capability_and_cli_validates_flags() {
             "SHUKU_UPSCALE_TILE",
             "SHUKU_UPSCALE_MAX_EDGE",
             "SHUKU_UPSCALE_MODEL",
+            "SHUKU_UPSCALE_MODELS_DIR",
         ] {
             cmd.env_remove(var);
         }
@@ -180,6 +182,18 @@ async fn info_reports_upscale_capability_and_cli_validates_flags() {
     let missing = e2.root.path().join("does-not-exist");
     let out = shuku()
         .args(["scan", "--upscale-bin"])
+        .arg(&missing)
+        .env("SHUKU_CONTENT_DIR", &e2.config.content_dir)
+        .env("SHUKU_DATA_DIR", &e2.config.data_dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    // Non-existent --upscale-models-dir fails cleanly on startup
+    let out = shuku()
+        .args(["scan", "--upscale-bin"])
+        .arg(&fake.bin)
+        .arg("--upscale-models-dir")
         .arg(&missing)
         .env("SHUKU_CONTENT_DIR", &e2.config.content_dir)
         .env("SHUKU_DATA_DIR", &e2.config.data_dir)
@@ -726,4 +740,370 @@ fi
     let r2 = e2.gs(&u2, S::OK).await;
     assert_eq!(r2.headers["x-shuku-upscaled"], "1");
     assert_eq!(dims(&r2.bytes), (128, 192));
+}
+
+fn read_icc_and_color(bytes: &[u8]) -> (Option<Vec<u8>>, ColorType) {
+    let mut dec = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .unwrap()
+        .into_decoder()
+        .unwrap();
+    let color = dec.color_type();
+    let icc = dec.icc_profile().unwrap();
+    (icc, color)
+}
+
+#[tokio::test]
+async fn upscale_and_resize_preserve_icc_profile() {
+    let icc_payload = b"SHUKU-TEST-DISPLAY-P3-ICC-PROFILE-0123456789ABCDEF".to_vec();
+    let color_img = RgbImage::from_fn(800, 600, |x, y| {
+        Rgb([
+            ((x * 3) % 256) as u8,
+            ((y * 5) % 256) as u8,
+            (((x + y) * 7) % 256) as u8,
+        ])
+    });
+    let mut jpg = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut jpg, 95);
+    enc.set_icc_profile(icc_payload.clone()).unwrap();
+    enc.encode(color_img.as_raw(), 800, 600, image::ExtendedColorType::Rgb8)
+        .unwrap();
+
+    let mut f = Fixture::new();
+    f.zip("color.cbz", CompressionMethod::Stored, &[("01.jpg", &jpg)]);
+    let good_2x = f.root.path().join("good-2x.png");
+    fs::write(&good_2x, varied_png(1600, 1200, 21)).unwrap();
+    let fake = standard_fake(f.root.path(), &good_2x, "");
+    f.config.upscale = Some(UpscaleConfig::new(&fake.bin));
+
+    let e = f.boot_scan().await;
+    let url = e.page0_url(e.id("color.cbz")).await;
+
+    // 1. Normal ?w=720 resize preserves ICC profile
+    let resized = e.gs(&format!("{url}&w=720"), S::OK).await;
+    assert_eq!(dims(&resized.bytes), (720, 540));
+    let (resized_icc, resized_color) = read_icc_and_color(&resized.bytes);
+    assert_eq!(resized_color, ColorType::Rgb8);
+    assert_eq!(resized_icc.as_deref(), Some(icc_payload.as_slice()));
+
+    // 2. 2x upscaled JPEG preserves ICC profile
+    let up = e.gs(&format!("{url}&upscale=1"), S::OK).await;
+    assert_eq!(up.headers["x-shuku-upscaled"], "1");
+    assert_eq!(dims(&up.bytes), (1600, 1200));
+    let (up_icc, up_color) = read_icc_and_color(&up.bytes);
+    assert_eq!(up_color, ColorType::Rgb8);
+    assert_eq!(up_icc.as_deref(), Some(icc_payload.as_slice()));
+
+    // 3. Downscaled 2x upscaled JPEG (?upscale=1&w=720) preserves ICC profile too
+    let up_w = e.gs(&format!("{url}&upscale=1&w=720"), S::OK).await;
+    assert_eq!(up_w.headers["x-shuku-upscaled"], "1");
+    assert_eq!(dims(&up_w.bytes), (720, 540));
+    let (up_w_icc, up_w_color) = read_icc_and_color(&up_w.bytes);
+    assert_eq!(up_w_color, ColorType::Rgb8);
+    assert_eq!(up_w_icc.as_deref(), Some(icc_payload.as_slice()));
+}
+
+#[tokio::test]
+async fn upscale_locks_grayscale_pages_to_l8_and_preserves_small_color_stamps() {
+    // Page 0: Luma8 grayscale PNG
+    let luma_img = GrayImage::from_fn(100, 100, |x, y| Luma([((x * 2 + y) % 250) as u8]));
+    let mut luma_png = Cursor::new(Vec::new());
+    DynamicImage::ImageLuma8(luma_img)
+        .write_to(&mut luma_png, ImageFormat::Png)
+        .unwrap();
+
+    // Page 1: Near-gray Rgb8 manga scan (subtle scanner chroma <= 3)
+    let near_gray = RgbImage::from_fn(100, 100, |x, y| {
+        let v = ((x * 3 + y * 2) % 240) as u8;
+        Rgb([v, v.saturating_add(2), v.saturating_add(3)])
+    });
+    let mut near_gray_png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(near_gray.clone())
+        .write_to(&mut near_gray_png, ImageFormat::Png)
+        .unwrap();
+
+    // Page 2: B&W Rgb8 manga scan with a small 6x6 bright red stamp (0.36% >= 0.05%)
+    let mut stamped = near_gray;
+    for y in 10..16 {
+        for x in 10..16 {
+            stamped.put_pixel(x, y, Rgb([245, 20, 20]));
+        }
+    }
+    let mut stamped_png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(stamped)
+        .write_to(&mut stamped_png, ImageFormat::Png)
+        .unwrap();
+
+    // Fake upscaler writes a strongly green/magenta-tinted 200x200 RGB PNG
+    let tinted_2x = RgbImage::from_fn(200, 200, |x, y| {
+        let base = ((x + y) % 180) as u8;
+        if (x + y) % 2 == 0 {
+            Rgb([base, base.saturating_add(65), base])
+        } else {
+            Rgb([base.saturating_add(60), base, base.saturating_add(60)])
+        }
+    });
+    let mut tinted_png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(tinted_2x)
+        .write_to(&mut tinted_png, ImageFormat::Png)
+        .unwrap();
+
+    let mut f = Fixture::new();
+    f.zip(
+        "bw.cbz",
+        CompressionMethod::Stored,
+        &[
+            ("01.png", luma_png.get_ref()),
+            ("02.png", near_gray_png.get_ref()),
+            ("03.png", stamped_png.get_ref()),
+        ],
+    );
+    let tinted_path = f.root.path().join("tinted-2x.png");
+    fs::write(&tinted_path, tinted_png.into_inner()).unwrap();
+    let fake = standard_fake(f.root.path(), &tinted_path, "");
+    f.config.upscale = Some(UpscaleConfig::new(&fake.bin));
+
+    let e = f.boot_scan().await;
+    let pages = e.pages(e.id("bw.cbz")).await;
+    let urls: Vec<_> = arr(&pages, "pages")
+        .iter()
+        .map(|p| format!("{}&upscale=1", p["url"].as_str().unwrap()))
+        .collect();
+
+    // Luma8 input -> pure L8 JPEG (zero chroma, no RGB ICC)
+    let r0 = e.gs(&urls[0], S::OK).await;
+    assert_eq!(r0.headers["x-shuku-upscaled"], "1");
+    assert_eq!(dims(&r0.bytes), (200, 200));
+    let (icc0, color0) = read_icc_and_color(&r0.bytes);
+    assert_eq!(color0, ColorType::L8);
+    assert!(icc0.is_none());
+
+    // Near-gray Rgb8 input -> pure L8 JPEG (strong tint completely eliminated!)
+    let r1 = e.gs(&urls[1], S::OK).await;
+    assert_eq!(r1.headers["x-shuku-upscaled"], "1");
+    let (icc1, color1) = read_icc_and_color(&r1.bytes);
+    assert_eq!(color1, ColorType::L8);
+    assert!(icc1.is_none());
+    let rgb1 = image::load_from_memory(&r1.bytes).unwrap().into_rgb8();
+    assert!(
+        rgb1.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]),
+        "grayscale-locked output must have zero chroma"
+    );
+
+    // B&W page with small bright red stamp stays Rgb8
+    let r2 = e.gs(&urls[2], S::OK).await;
+    assert_eq!(r2.headers["x-shuku-upscaled"], "1");
+    let (_, color2) = read_icc_and_color(&r2.bytes);
+    assert_eq!(color2, ColorType::Rgb8);
+}
+
+#[tokio::test]
+async fn upscale_passes_models_dir_symlink_and_upscayl_z_flag() {
+    let orig = varied_png(64, 96, 42);
+
+    // Case 1: models_dir WITHOUT "models" in path + upscayl-bin filename
+    let mut f = Fixture::new();
+    f.zip("book.cbz", CompressionMethod::Stored, &[("01.png", &orig)]);
+    let weights_dir = f.root.path().join("custom-weights");
+    fs::create_dir_all(&weights_dir).unwrap();
+    fs::write(weights_dir.join("sentinel.param"), b"ok").unwrap();
+
+    let good_2x = f.root.path().join("good-2x.png");
+    fs::write(&good_2x, varied_png(128, 192, 43)).unwrap();
+    let upscayl_bin = f.root.path().join("upscayl-bin");
+    let log_file = f.root.path().join("upscayl.log");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+OUT=""
+MDIR=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) OUT="$2"; shift 2 ;;
+        -m) MDIR="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+test -f "$MDIR/sentinel.param"
+cp '{}' "$OUT"
+"#,
+        log_file.display(),
+        good_2x.display(),
+    );
+    write_executable(&upscayl_bin, &script);
+
+    let mut ucfg = UpscaleConfig::new(&upscayl_bin);
+    ucfg.models_dir = Some(weights_dir.clone());
+    f.config.upscale = Some(ucfg);
+
+    let e = f.boot_scan().await;
+    let url = format!("{}&upscale=1", e.page0_url(e.id("book.cbz")).await);
+    let r = e.gs(&url, S::OK).await;
+    assert_eq!(r.headers["x-shuku-upscaled"], "1");
+    assert_eq!(dims(&r.bytes), (128, 192));
+    // Verify -z 2 -s 2 and -m <job_dir>/models were passed, and job_dir symlink cleaned up
+    let logged = fs::read_to_string(&log_file).unwrap();
+    assert!(logged.contains("-z 2 -s 2"), "{logged}");
+    assert!(logged.contains("-m "), "{logged}");
+    let m_arg = logged
+        .split_whitespace()
+        .skip_while(|a| *a != "-m")
+        .nth(1)
+        .unwrap();
+    assert!(m_arg.contains("models"), "{m_arg}");
+    assert_ne!(Path::new(m_arg), weights_dir.as_path());
+    assert_eq!(
+        fs::read_dir(e.config.data_dir.join("cache/upscale/.tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Case 2: models_dir WITH "models" in path + standard realesrgan binary name
+    let mut f2 = Fixture::new();
+    f2.zip("book.cbz", CompressionMethod::Stored, &[("01.png", &orig)]);
+    let models_dir = f2.root.path().join("my-models");
+    fs::create_dir_all(&models_dir).unwrap();
+    let good2 = f2.root.path().join("good-2x.png");
+    fs::write(&good2, varied_png(128, 192, 44)).unwrap();
+    let fake2 = standard_fake(f2.root.path(), &good2, "");
+    let mut ucfg2 = UpscaleConfig::new(&fake2.bin);
+    ucfg2.models_dir = Some(models_dir.clone());
+    f2.config.upscale = Some(ucfg2);
+
+    let e2 = f2.boot_scan().await;
+    let u2 = format!("{}&upscale=1", e2.page0_url(e2.id("book.cbz")).await);
+    let r2 = e2.gs(&u2, S::OK).await;
+    assert_eq!(r2.headers["x-shuku-upscaled"], "1");
+    let call = &fake2.invocations()[0];
+    assert!(
+        call.contains(&format!("-m {}", models_dir.display())),
+        "{call}"
+    );
+    assert!(!call.contains("-z "), "{call}");
+}
+
+#[tokio::test]
+async fn upscale_cache_max_mb_triggers_lru_eviction_and_reports_upscale_storage_metrics() {
+    let mut f = Fixture::new();
+    let orig = varied_png(64, 96, 51);
+    f.zip("book.cbz", CompressionMethod::Stored, &[("01.png", &orig)]);
+    let good_2x = f.root.path().join("good-2x.png");
+    fs::write(&good_2x, varied_png(128, 192, 52)).unwrap();
+    let fake = standard_fake(f.root.path(), &good_2x, "");
+    f.config.upscale = Some(UpscaleConfig::new(&fake.bin));
+
+    let e = f.boot_scan().await;
+    let id = e.id("book.cbz");
+    let cover_url = e.book(id).await["cover_url"].as_str().unwrap().to_owned();
+    let url = e.page0_url(id).await;
+
+    // Default upscale_cache_max_mb is 2048; validation rejects > 1_048_576
+    assert_eq!(
+        e.j("/api/admin/settings/server").await["upscale_cache_max_mb"],
+        2048
+    );
+    e.ms(
+        "PUT",
+        "/api/admin/settings/server",
+        json!({"upscale_cache_max_mb": 1_048_577}),
+        S::BAD_REQUEST,
+    )
+    .await;
+
+    // Create 1 normal thumbnail cache file (cache/images) + 1 upscaled cache file (cache/upscale)
+    e.gs(&cover_url, S::OK).await;
+    let up_url = format!("{url}&upscale=1");
+    let up_resp = e.gs(&up_url, S::OK).await;
+    assert_eq!(up_resp.headers["x-shuku-upscaled"], "1");
+    let up_etag = up_resp.headers["etag"].to_str().unwrap().to_owned();
+
+    // Verify storage metrics report upscale_cache_* separately alongside total cache_*
+    let st = e.j("/api/admin/status").await;
+    assert_eq!(st["storage"]["cache_files"], 2);
+    assert_eq!(st["storage"]["upscale_cache_files"], 1);
+    assert!(
+        st["storage"]["cache_bytes"].as_u64().unwrap()
+            > st["storage"]["upscale_cache_bytes"].as_u64().unwrap()
+    );
+    assert!(st["storage"]["upscale_cache_bytes"].as_u64().unwrap() > 0);
+
+    // Locate the real upscaled cache file (~15 KiB) and age it to 600s ago
+    let upscale_dir = e.config.data_dir.join("cache/upscale");
+    let real_up_file = fs::read_dir(&upscale_dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|entry| entry.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "jpg"))
+        .unwrap();
+    let now = SystemTime::now();
+    fs::File::options()
+        .write(true)
+        .open(&real_up_file)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(600))
+        .unwrap();
+
+    // Hit real_up_file via 304 Not Modified so touch_lru_if_stale refreshes its mtime to now
+    e.gh(&up_url, &[("if-none-match", &up_etag)])
+        .await
+        .is(S::NOT_MODIFIED);
+
+    // Seed two additional 550 KiB cached files (one stale, one newer) + a .tmp file
+    let stale_file = upscale_dir.join("stale-old.jpg");
+    let newer_file = upscale_dir.join("recent-new.jpg");
+    fs::write(&stale_file, vec![1u8; 550 * 1024]).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stale_file)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(400))
+        .unwrap();
+    fs::write(&newer_file, vec![2u8; 550 * 1024]).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&newer_file)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(10))
+        .unwrap();
+    let tmp_guard_file = upscale_dir.join(".tmp/keep.png");
+    fs::write(&tmp_guard_file, vec![3u8; 200 * 1024]).unwrap();
+
+    // Setting upscale_cache_max_mb = 0 disables eviction (keeps all 3 upscale files)
+    e.set("server", json!({"upscale_cache_max_mb": 0})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(stale_file.exists() && newer_file.exists() && real_up_file.exists());
+
+    // Lowering upscale_cache_max_mb = 1 (1 MiB, 90% watermark = 943_718 B) triggers async LRU eviction:
+    // total ~1115 KiB > 1024 KiB -> evicts only stale_file (550 KiB), leaving ~565 KiB <= 921 KiB
+    e.set("server", json!({"upscale_cache_max_mb": 1})).await;
+    let started = Instant::now();
+    loop {
+        if !stale_file.exists() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "expected stale upscale cache file to be evicted by LRU"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Wait briefly for cache_usage invalidation to settle
+    let mut final_st = e.j("/api/admin/status").await;
+    while final_st["storage"]["upscale_cache_files"] != 2
+        && started.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        final_st = e.j("/api/admin/status").await;
+    }
+    assert!(!stale_file.exists());
+    assert!(
+        real_up_file.exists(),
+        "recently 304-touched file must be kept"
+    );
+    assert!(newer_file.exists(), "newer file must be kept");
+    assert!(tmp_guard_file.exists(), ".tmp files must never be evicted");
+    assert_eq!(final_st["storage"]["upscale_cache_files"], 2);
+    assert!(final_st["storage"]["upscale_cache_bytes"].as_u64().unwrap() <= 1024 * 1024 * 9 / 10);
 }
