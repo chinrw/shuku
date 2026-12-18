@@ -13,7 +13,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Shuku does not modify or repack files in the content directory. It deletes source files only when you explicitly delete a book with its file from the detail page. Mounting the content directory read-only works, and the web client hides file deletion in that case. The data directory is created automatically if it does not exist, and must not equal or overlap the content directory. The database lives at `shuku.sqlite` (alongside `shuku.sqlite-wal` and `shuku.sqlite-shm` while running), cached image variants live under `cache/images/`, and an optional EhTagTranslation database goes at `db.text.json`.
+Shuku does not modify or repack files in the content directory. It deletes source files only when you explicitly delete a book with its file from the detail page. Mounting the content directory read-only works, and the web client hides file deletion in that case. The data directory is created automatically if it does not exist, and must not equal or overlap the content directory. The database lives at `shuku.sqlite` (alongside `shuku.sqlite-wal` and `shuku.sqlite-shm` while running), resized image variants live under `cache/images/`, optional 2x upscaled pages live under `cache/upscale/` (alongside `cache/mesa/` for Vulkan shader caching when upscaling is enabled), and an optional EhTagTranslation database goes at `db.text.json`.
 
 Scanning walks regular files recursively without following symlinks and recognizes three kinds of books: `.zip` and `.cbz` archives, files with an image extension whose leading bytes match ZIP magic, and subdirectories that directly contain image files (7z, RAR, and PDF are planned for later). Other files are not read; they are counted as skipped files and do not appear on the issues page.
 
@@ -30,7 +30,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 
 The server listens on `0.0.0.0:3002` by default. At startup it builds the in-memory index from SQLite, starts listening, and runs a background scan. The startup log reports `count` (indexed archives), `read_ms` (SQLite read time), and `elapsed_ms` (total read and index build time). When the background scan finishes, it swaps in a new snapshot while in-flight requests finish on the previous one.
 
-All CLI flags have environment variable equivalents, with CLI flags taking precedence. All five flags are global and can be placed before or after `scan` or `token`:
+All CLI flags have environment variable equivalents, with CLI flags taking precedence. All flags are global and can be placed before or after `scan` or `token`:
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
@@ -39,6 +39,11 @@ All CLI flags have environment variable equivalents, with CLI flags taking prece
 | `--web-dir` | `SHUKU_WEB_DIR` | `web/build` |
 | `--listen` | `SHUKU_LISTEN` | `0.0.0.0:3002` |
 | `--settings` | `SHUKU_SETTINGS` | None |
+| `--upscale-bin` | `SHUKU_UPSCALE_BIN` | None (setting it enables on-demand 2x upscaling, e.g. `realesrgan-ncnn-vulkan`) |
+| `--upscale-gpu` | `SHUKU_UPSCALE_GPU` | `0` (non-negative Vulkan GPU index) |
+| `--upscale-tile` | `SHUKU_UPSCALE_TILE` | `512` (range `64`–`512`; capped at `512` to prevent iGPU compute timeouts) |
+| `--upscale-max-edge` | `SHUKU_UPSCALE_MAX_EDGE` | `1600` (range `256`–`8192`; pages exceeding this edge skip upscaling) |
+| `--upscale-model` | `SHUKU_UPSCALE_MODEL` | `realesr-animevideov3` (ASCII letters, digits, `-`, `_`, `.`; no leading `-` or `..`) |
 
 `--settings` points to a JSON file whose fields are applied and persisted into SQLite on startup. Omitted fields keep their existing values from the admin console. The format matches the admin settings API:
 
@@ -101,7 +106,7 @@ Once hashing finishes, the task automatically groups exact duplicate ZIP copies 
 
 Directories and files starting with `.` are skipped by default because download tools often leave restricted temporary directories around. You can enable scanning hidden entries in admin settings, and configure "Extra skip" patterns (comma-separated, `*` wildcard, such as `@eaDir, *.part`). Already-imported books inside skipped locations stay untouched and are not marked missing.
 
-Only the five CLI options (`--content-dir`, `--data-dir`, `--web-dir`, `--listen`, `--settings`) are startup parameters. All other settings live in the database `setting` table, take effect immediately across devices, and can also be overridden at startup through `--settings`: file watcher (`watch`), hidden-entry scanning (`scan_hidden`), extra skip patterns (`extra_skip`), scheduled scan interval (`scan_interval_hours`, measured from the end of the previous scan, 0 by default as a fallback to file watching; startup always scans once), top-level directory series mode (`series_from_top_dir`, see [Series and volumes](#series-and-volumes)), library display name (`name`), automatic webtoon detection (`detect_webtoons`), and allowed hosts (`allowed_hosts`).
+Only the startup CLI options (`--content-dir`, `--data-dir`, `--web-dir`, `--listen`, `--settings`, and optional `--upscale-*` flags) are configured on the command line or via environment variables. All other settings live in the database `setting` table, take effect immediately across devices, and can also be overridden at startup through `--settings`: file watcher (`watch`), hidden-entry scanning (`scan_hidden`), extra skip patterns (`extra_skip`), scheduled scan interval (`scan_interval_hours`, measured from the end of the previous scan, 0 by default as a fallback to file watching; startup always scans once), top-level directory series mode (`series_from_top_dir`, see [Series and volumes](#series-and-volumes)), library display name (`name`), automatic webtoon detection (`detect_webtoons`), and allowed hosts (`allowed_hosts`).
 
 When a scan confirms a file is gone, the book is hidden from search, recent reads, series, and recommendations. Existing URLs still show its detail page, progress, and categories, and you can delete the record from "Issues -> Missing files" in the admin console. Putting the file back or moving it elsewhere inside the content directory restores the original ID on the next scan via quick hash (and full BLAKE3 when already hashed). If the content root becomes empty on an existing library, scanning aborts with an error and preserves prior state so an unmounted network share does not hide the library.
 
@@ -116,6 +121,8 @@ Clients should use image URLs returned by [api.md](api.md) as-is. Image requests
 Same-second equal-length overwrites of a ZIP also return `409` on image requests. Legacy ZIP records without a high-resolution file stamp verify their quick hash on image read and schedule a rescan on mismatch so upgrades do not have to re-read the entire library.
 
 JPEG, PNG, GIF, WebP, AVIF, JXL, and BMP can all be served as originals and transcoded to JPEG variants. AVIF and JXL use Rust decoders; NASM in the Nix dev shell compiles x86 assembly for the AVIF decoder without needing system image libraries.
+
+When `--upscale-bin` is configured, page requests with `upscale=1` decode the source page in Rust (applying EXIF orientation and supporting all seven image formats), write a temporary PNG under `<data_dir>/cache/upscale/.tmp/` (cleaned automatically even on cancellation or panic), and run `<upscale-bin> -i <in> -o <out.png> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png` behind a single-concurrency GPU semaphore and singleflight deduplicator. On timeout or Vulkan submit/context-lost errors (`vkQueueSubmit failed` / `context is lost`), Shuku retries once with `-t 256` if `tile > 256`. Verified 2x outputs (matching `2×` dimensions within ±2 px and passing constant/all-black frame checks) are encoded as quality-92 JPEG and stored atomically under `<data_dir>/cache/upscale/`; transient failures fall back to serving the normal page with `Cache-Control: no-store`. Source archives are never modified, and `DELETE /api/admin/cache` clears both `cache/images/` and `cache/upscale/`.
 
 Search `limit` is 1 to 200 (`400` outside that range). Unknown `/api` paths return JSON `404`; only paths outside `/api` fall back to `index.html`.
 
