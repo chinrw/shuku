@@ -29,7 +29,7 @@
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
-	import { shouldUpscalePage, upscaleScale } from '#lib/upscale.ts';
+	import { hasPendingUpscale, shouldUpscalePage, upscaleScale } from '#lib/upscale.ts';
 	import { WheelTurner } from '#lib/wheelTurn.ts';
 	import { NO_ZOOM, panBy, zoomAt, type Zoom } from '#lib/zoom.ts';
 	import type { PageData } from './$types';
@@ -44,6 +44,7 @@
 	const upscale = untrack(() => data.upscale ?? undefined);
 	const upscaleFactor = upscaleScale(upscale);
 	let upscaling = $derived(prefs.upscale && Boolean(upscale?.enabled));
+	const settledUpscaleUrls = new SvelteSet<string>();
 	const bookTagRows = tagRows(book);
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
@@ -504,7 +505,9 @@
 		const image = event.currentTarget as HTMLImageElement;
 		const page = pages[index];
 		const failed = new Set(image.dataset.failed?.split('\n'));
-		failed.add(image.getAttribute('src') ?? '');
+		const failedSrc = image.getAttribute('src') ?? '';
+		if (failedSrc) settledUpscaleUrls.add(failedSrc);
+		failed.add(failedSrc);
 		image.dataset.failed = [...failed].join('\n');
 		const variant = variantUrl(index);
 		// 放大时换的原图失败了，退回缩小的图：去掉标记后 src() 重新算出它的地址。
@@ -530,6 +533,16 @@
 					return `${width}×${height} · ${bytes(pages[index].size)}${badge}`;
 				})
 			.join(' | ')
+	);
+
+	let currentUpscaling = $derived(
+		upscaling &&
+			hasPendingUpscale(
+				mode === 'paged' ? visible : [current],
+				pageUpscaled,
+				src,
+				settledUpscaleUrls
+			)
 	);
 
 	let stage = $state<HTMLElement>();
@@ -894,8 +907,10 @@
 	// 放大换上的原图解码完后也撤掉垫在背景里的缩小的图，免得透过透明的地方露出来。
 	async function reveal(image: HTMLImageElement) {
 		const requested = image.src;
+		const attrSrc = image.getAttribute('src') ?? '';
 		await image.decode().catch(() => {});
 		if (image.src !== requested || !image.isConnected || image.closest('[inert]')) return;
+		if (attrSrc) settledUpscaleUrls.add(attrSrc);
 		const index = Number(image.dataset.index);
 		delete image.dataset.failed;
 		measurePage(index, image);
@@ -909,9 +924,30 @@
 		if (image.classList.contains('upgraded')) image.classList.add('sharp');
 	}
 
-	// 预取过、插进来时已经下载完的图不会再触发 load。
+	function imageLoaded(image: HTMLImageElement): boolean {
+		return (
+			image.complete &&
+			image.naturalWidth > 0 &&
+			(!image.currentSrc || image.currentSrc === image.src)
+		);
+	}
+
+	// 预取过、插进来时已经下载完（或切换超分命中浏览器缓存）的图不会再触发 load。
 	function showIfCached(image: HTMLImageElement) {
-		if (image.complete && image.naturalWidth > 0) reveal(image);
+		const index = Number(image.dataset.index);
+		if (pages[index]) void src(index);
+		if (imageLoaded(image)) reveal(image);
+	}
+
+	function settleScrollImage(image: HTMLImageElement) {
+		const attrSrc = image.getAttribute('src') ?? '';
+		if (attrSrc) settledUpscaleUrls.add(attrSrc);
+	}
+
+	function showScrollIfCached(image: HTMLImageElement) {
+		const index = Number(image.dataset.index);
+		if (pages[index]) void src(index);
+		if (imageLoaded(image)) settleScrollImage(image);
 	}
 
 	// 每个占位元素只订阅自己的开关。翻页时不让整本书跟着 current 和观察器重算。
@@ -1226,10 +1262,12 @@
 								src={src(index)}
 								onload={(event) => {
 									const image = event.currentTarget as HTMLImageElement;
+									settleScrollImage(image);
 									delete image.dataset.failed;
 									measurePage(index, image);
 								}}
 								onerror={(event) => fallback(event, index)}
+								{@attach showScrollIfCached}
 								decoding="async"
 								width={page.width}
 								height={page.height}
@@ -1238,6 +1276,18 @@
 						{/if}
 					</div>
 				{/each}
+			</div>
+		{/if}
+		{#if currentUpscaling}
+			<div
+				class="upscale-badge"
+				class:above-zoom={mode === 'paged' && zoomed}
+				class:above-bar={immersive && overlay}
+				role="status"
+				aria-live="polite"
+			>
+				<span class="upscale-spinner" aria-hidden="true"></span>
+				<span>正在超分 {upscaleFactor}x</span>
 			</div>
 		{/if}
 	</div>
@@ -1633,6 +1683,80 @@
 	.zoom-badge :global(svg) {
 		width: 1rem;
 		height: 1rem;
+	}
+
+	.upscale-badge {
+		--upscale-offset: 0rem;
+		position: absolute;
+		right: max(0.75rem, env(safe-area-inset-right));
+		bottom: calc(max(0.75rem, env(safe-area-inset-bottom)) + var(--upscale-offset));
+		z-index: 2;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.45rem;
+		padding: 0.35rem 0.7rem 0.35rem 0.55rem;
+		border: 1px solid rgb(255 255 255 / 0.14);
+		border-radius: 999px;
+		background: rgb(0 0 0 / 0.62);
+		backdrop-filter: blur(8px);
+		-webkit-backdrop-filter: blur(8px);
+		color: rgb(255 255 255 / 0.92);
+		font-size: 0.8rem;
+		line-height: 1.2;
+		letter-spacing: 0.01em;
+		pointer-events: none;
+		user-select: none;
+		opacity: 0;
+		animation: upscale-badge-in 180ms ease-out 180ms forwards;
+	}
+
+	.upscale-badge.above-zoom {
+		--upscale-offset: 2.6rem;
+	}
+
+	.upscale-badge.above-bar {
+		--upscale-offset: 3.75rem;
+	}
+
+	.upscale-badge.above-zoom.above-bar {
+		--upscale-offset: 6.1rem;
+	}
+
+	.upscale-spinner {
+		width: 0.85rem;
+		height: 0.85rem;
+		border: 2px solid rgb(255 255 255 / 0.28);
+		border-top-color: #fff;
+		border-radius: 50%;
+		animation: upscale-spin 0.85s linear infinite;
+	}
+
+	@keyframes upscale-badge-in {
+		from {
+			opacity: 0;
+			transform: translateY(4px);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0);
+		}
+	}
+
+	@keyframes upscale-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.upscale-badge {
+			animation: none;
+			opacity: 1;
+		}
+		.upscale-spinner {
+			animation: none;
+			border-color: rgb(255 255 255 / 0.75);
+		}
 	}
 
 	/* 从右往左读时，第一页放在右边。 */
