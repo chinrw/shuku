@@ -60,13 +60,15 @@ A few tools expose a subset of their corresponding `/api` parameters: `search` o
 | Tools | Corresponding `/api` scope |
 | --- | --- |
 | `search`, `random_archive`, `recent`, `tag_facets`, `suggest_tags` | Search, random pick, recent reads, tag facets, autocomplete |
-| `get_archive`, `get_archive_pages`, `page_sha256`, `get_series`, `list_categories` | Archive detail, page manifest, 0-based page raw-byte SHA-256, series, category list |
-| `lookup_archives`, `list_archive_files`, `version_preview` | Exact batch source/path lookup, paginated primary/copy file list, read-only version/progress preview |
+| `get_archive`, `get_archive_sources`, `get_archive_pages`, `page_sha256`, `get_series`, `list_categories` | Archive detail, multi-source provenance/evidence (read-only), page manifest, 0-based page raw-byte SHA-256, series, category list |
+| `lookup_archives`, `list_source_reviews`, `preview_source_migration`, `list_archive_files`, `version_preview` | Exact batch source/path lookup v2, paginated source review queue (read-only), source migration/audit preview (read-only), paginated primary/copy file list, read-only version/progress preview |
 | `list_duplicates`, `near_versions`, `preview_18comic_metadata` | Stable duplicates pagination, bounded local near-version report, embedded `18comic_metadata.json` preview |
 | `edit_archive`, `batch_edit`, `rename_tag` | Archive edits, batch edits, tag rename |
 | `create_category`, `set_category_member` | Create category, add or remove static category member |
 | `fetch_metadata`, `metadata_status`, `metadata_queue`, `queue_metadata` | Run provider, provider status, background queue |
 | `metadata_candidates`, `get_metadata_candidate`, `update_metadata_candidate`, `approve_metadata_candidate`, `reject_metadata_candidate` | List, fetch, edit, approve, and reject candidates |
+
+Multi-source review introduces **three read-only MCP tools** (`get_archive_sources`, `list_source_reviews`, and `preview_source_migration`, all with `readOnlyHint: true`) and **zero new MCP write tools**: `POST /api/archives/{id}/sources/review` is intentionally not exposed over MCP so source confirmation, primary reassignment, and rejection stay gated on explicit human review.
 
 To have an agent translate metadata fetched from an online provider, enable `review` for that provider in the console, enqueue archives with `queue_metadata`, and let the agent inspect results via `metadata_candidates`, write translated tags and summaries back with `update_metadata_candidate`, and commit them with `approve_metadata_candidate`.
 
@@ -105,7 +107,7 @@ To have an agent translate metadata fetched from an online provider, enable `rev
 
 `series` holds the archive's series, sort number, total member count, and display `unit` (`"volume"`, `"chapter"`, or `null` for bare numbers, unnumbered entries, or mixed volume/chapter series); it is `null` if the archive is not in a series. `volume` is the series sort number: a volume or chapter number (fractional for entries like `第10.2話`), `10000 + n` for extras (`番外` is `10000`, `番外2` is `10002`), or `20000` for unrecognized names under a top-level-directory series. A single-item series is not treated as a series and reports `null`. Scanning detects series from paths; see [server.md](server.md#series-and-volumes).
 
-List items carry all tags, `date_added`, and `source_url` so the web UI can render list rows and tag popovers without fetching archive detail per item. LRR stored `date_added` and `source` as tags; Shuku stores them in columns on the archive table and the web UI displays them alongside tags. `tags` uses the same grouped format as archive detail.
+List items carry all tags, `date_added`, and the projected primary `source_url` so the web UI can render list rows and tag popovers without fetching archive detail per item. Default `GET /api/search` (along with `/api/recent`, `/api/series/{id}`, and `/api/archives/{id}/similar`) stays lean and never embeds `source_records` or provenance evidence; inspect multi-source provenance via `GET /api/archives/{id}`, `GET /api/archives/{id}/sources`, `GET /api/admin/sources/review`, or `POST /api/archives/lookup`. LRR stored `date_added` and `source` as tags; Shuku stores them in columns on the archive table and the web UI displays them alongside tags. `tags` uses the same grouped format as archive detail.
 
 Clients must use `cover_url` and page URLs verbatim instead of constructing them. The `v` query parameter is an opaque image version that cannot be derived from `quick_hash`. When a rescan bumps the version, old URLs return `404` on origin fetch and the client should reload the page list.
 
@@ -116,7 +118,7 @@ Clients must use `cover_url` and page URLs verbatim instead of constructing them
 - `q`: LRR-style search query (see [Search query syntax](#search-query-syntax)). Empty returns all archives.
 - `category`: category ID, intersected with `q`. Static categories filter by membership; dynamic categories apply their saved query (an unparseable dynamic query yields empty results). Returns `400` if the category does not exist.
 - `tag`: repeatable exact tag filter (`artist:someone`, or just the value when unnamespaced; trimmed around the first `:` and matched case-insensitively). Multiple `tag` parameters are ANDed. Used by saved-tag chips on the library filter bar because unnamespaced terms in `q` always perform substring matching. `GET /api/random` also accepts `tag=`, and `POST /api/batch` accepts `"tags": [...]` inside `search`.
-- `filter`: comma-separated quick filters, all ANDed: `new` (`is_new` is `true` and no progress), `unread` (no progress), `reading` (currently before the last page, including re-reads of finished archives), `finished` (ever reached the last page), `unfinished` (never finished, including unread; used by the "hide finished" toggle), `untagged` (no tags), and `missing_source` (`source_url` is null, empty, or whitespace-only, regardless of tags). Other values return `400`.
+- `filter`: comma-separated quick filters, all ANDed: `new` (`is_new` is `true` and no progress), `unread` (no progress), `reading` (currently before the last page, including re-reads of finished archives), `finished` (ever reached the last page), `unfinished` (never finished, including unread; used by the "hide finished" toggle), `untagged` (no tags), and `missing_source` (`source_url` is null, empty, whitespace-only, or the legacy placeholder `nogalleryinehentai`, regardless of tags). Other values return `400`.
 - `sort`: `title` (default, natural order), `date` (date added), `pages` (page count), or `ns:<namespace>` (natural order by tag value in that namespace, such as `ns:artist`). When sorting by namespace, an archive with multiple values uses its natural-order minimum; archives without that namespace sort last in ascending order, with ties broken by title. Reversing `order` reverses the entire ordering, placing archives without that namespace first and reversing title tie-breaks. The first sort by a given namespace computes and caches the order (~60 ms on 300,000 synthetic archives) until the next snapshot rebuild. Other values return `400`.
 - `order`: `asc` or `desc`. Defaults to newest-first for `date` and ascending for all other sorts.
 - `after`: `next_after` from the previous page; omit on the first page.
@@ -263,7 +265,44 @@ All three statuses return HTTP `200`. `pending_archives` counts registered non-m
   "page_count": 180,
   "is_new": false,
   "date_added": 1700000000,
-  "source_url": null,
+  "source_url": "https://e-hentai.org/g/123456/abcdef0123/",
+  "image_revision": 0,
+  "source_version": 2,
+  "source_placeholder": null,
+  "primary_source_id": 7,
+  "source_conflict": false,
+  "conflict_reasons": [],
+  "source_records": [
+    {
+      "id": 7,
+      "archive_id": 42,
+      "site": "ehentai",
+      "kind": "url",
+      "key": "https://e-hentai.org/g/123456/abcdef0123/",
+      "url": "https://e-hentai.org/g/123456/abcdef0123/",
+      "external_id": "123456",
+      "role": "current_version",
+      "status": "confirmed",
+      "is_primary": true,
+      "linked_image_revision": 0,
+      "stale_revision": false,
+      "note": "",
+      "created_at": 1761800000000,
+      "updated_at": 1761800100000,
+      "reviewed_at": 1761800100000,
+      "evidence": [
+        {
+          "id": 11,
+          "kind": "legacy_source_url",
+          "created_at": 1761800000000,
+          "image_revision": 0,
+          "related_archive_id": null,
+          "ref_label": "source_url",
+          "summary": null
+        }
+      ]
+    }
+  ],
   "file_size": 123456789,
   "path": "Series Name/Series Name Vol. 1.cbz",
   "files": [
@@ -281,6 +320,8 @@ All three statuses return HTTP `200`. `pending_archives` counts registered non-m
   "series": { "id": 3, "name": "Series Name", "previous": 41, "next": 43, "unit": "volume" }
 }
 ```
+
+`GET /api/archives/{id}` adds seven multi-source fields while keeping `source_url` backward-compatible with legacy clients: `image_revision` (current archive file/page revision), `source_version` (monotonic revision bumped on every source change), `source_placeholder` (`"nogalleryinehentai"` when `source_url` holds that legacy placeholder, otherwise `null`), `primary_source_id` (ID of the single `is_primary: true` record, or `null`), `source_conflict` (boolean), `conflict_reasons` (array of machine-readable codes), and `source_records` (full `ArchiveSourceRecord` array including sanitized `evidence`). Unlike archive detail, default `GET /api/search` omits all seven fields and keeps only `source_url`. See [Multi-source provenance and review](#multi-source-provenance-and-review) for record fields, conflict codes, and review workflows.
 
 `tags` is grouped by namespace and sorted by namespace name; unnamespaced tags sit in the group with `namespace: ""`.
 
@@ -326,7 +367,7 @@ Updates any supplied subset of title, summary, source URL, and tags, returning t
 ```
 
 - `title`: non-empty after trimming, max 1,000 characters. `summary`: max 20,000 characters, stored verbatim.
-- `source_url`: empty after trimming clears the field; no URL scheme is required (LRR sources often look like `exhentai.org/g/...`). Cannot contain whitespace; max 2,000 characters.
+- `source_url`: empty after trimming clears the field; no URL scheme is required (LRR sources often look like `exhentai.org/g/...`). Cannot contain whitespace; max 2,000 characters. Editing `source_url` atomically reconciles `archive_source`, `archive.source_version`, and `archive_source_index`: setting a valid URL promotes or creates the single `is_primary: true` record (never auto-confirming: new rows start as `current_version` + `unverified`, existing `confirmed` rows keep `confirmed` only when their role does not change, and promoting a confirmed non-current `other_translation`/`revision_or_historical` row or reviving a `rejected` row resets `status` to `unverified` and clears `linked_image_revision` and `reviewed_at`), while changing or clearing `source_url` demotes the old primary without deleting reviewed (`confirmed`/`rejected`) or tag/import-evidenced secondary sources. Editing `source:`, `gid:`, or `eh_gid:` tags updates tag-derived `unverified_lead` evidence without altering reviewed decisions or the designated primary.
 - Tags are formatted `namespace:value`, split on the first colon (no colon means no namespace), with whitespace trimmed around the tag and colon. Values cannot be empty; tags cannot contain ASCII commas (used as separators by LRR and the web editor) or control characters; max 500 characters each. Deduplicated case-insensitively while preserving the casing of the first stored tag; use the rename endpoint to change display casing.
 - `tags` replaces all tags. `add_tags` and `remove_tags` add or remove specific tags without touching others and cannot be combined with `tags`. Max 1,000 items per array.
 - Unknown fields or validation errors return `400`; missing archive returns `404`.
@@ -492,7 +533,7 @@ Returns recently read archives ordered by `progress.client_time` descending, bre
 
 ## Metadata
 
-Built-in providers include local `filename` and `comicinfo`, plus online `ehentai` (E-Hentai/ExHentai, with optional Chinese tag translation replacing LRR's ETagCN), `bangumi`, and `anilist`. Providers add tags without removing existing ones; title replacement obeys `replace_title` (Bangumi and AniList look up series and do not set archive titles); `source_url` and `summary` are written only when currently empty. Changes to title, source URL, or tags schedule a delayed snapshot refresh. Non-safe methods enforce the same-origin check.
+Built-in providers include local `filename` and `comicinfo`, plus online `ehentai` (E-Hentai/ExHentai, with optional Chinese tag translation replacing LRR's ETagCN), `bangumi`, and `anilist`. Providers add tags without removing existing ones; title replacement obeys `replace_title` (Bangumi and AniList look up series and do not set archive titles); `source_url` and `summary` are written only when currently empty (the legacy placeholder `nogalleryinehentai` counts as empty for `source_url`). Changes to title, source URL, or tags schedule a delayed snapshot refresh. Non-safe methods enforce the same-origin check.
 
 When a scan adds a new archive (neither imported from LRR nor moved from an existing path), auto-enabled local providers write inside the scan transaction and auto-enabled online providers enqueue the archive in their SQLite-backed background queues. Queues resume after restart. Each online provider enforces its own rate limit: at least 4 seconds between E-Hentai requests (40 seconds when throttled), 1 second for Bangumi (30 seconds when throttled), and 2 seconds for AniList (60 seconds when throttled). Queued items are processed regardless of whether `auto` is still enabled; `auto` only controls automatic enqueueing on scan. Only the HTTP server drains queues; `shuku scan` never uses the network.
 
@@ -511,7 +552,7 @@ Manually runs one provider against an archive. Body: `{"provider": "filename"}` 
   "source_url": "https://bgm.tv/subject/305429" }
 ```
 
-E-Hentai lookup order: reliable direct sources first — explicit `url`, existing E-Hentai `source_url`, a full gallery URL in a `source:` tag, or verified gallery ID lookup (`gid:<id>` from a tokenless E-Hentai `source_url`/`source:` URL, a `gid:`/`eh_gid:` tag, or `[digits]` in the title when `search_gid` is enabled, requiring the returned gallery ID to match). When no reliable source or gallery ID resolves, Shuku runs an inferred multi-candidate search: cover original-image SHA-1 lookup (`use_thumbnail`) followed, unless an exact high-confidence match with matching scanlator is already found or throttled, by bracket-stripped title text search (including ASCII `artist` tags when present). Every outgoing E-Hentai/ExHentai HTTP request (including multi-step cover, title, and `gdata` requests within the same book, background queue jobs, and manual calls) passes through a shared per-request limiter spaced by at least `ehentai.request_interval_secs` (default `10` s, plus bounded random jitter), with immediate escalating backoff (`120` s → `300` s → `600` s) on any throttle notice; in addition, a persisted rolling-window quota (`ehentai.quota_max_books` per `ehentai.quota_window_minutes`, default `30` books per `60` minutes, `0` = unlimited) caps sustained scraping volume. Up to 12 deduplicated candidates per stage are fetched via batched `gdata` requests and evaluated across `title`/`title_jpn`, creator (`artist`/`group` tags and bracketed names), volume/part markers (including parenthesized and simplified Chinese markers), edition/extra markers, scanlator groups, page count (`filecount`), language, and cover provenance; conflicting volumes or spin-offs, severe page mismatches, uncorroborated cover-only or artist-only hits, same-language unrelated titles, and close ties return `422` rather than picking the first hit (preserving soft-throttle backoff without masking `422` as `503`), while partially corroborated matches (such as cross-language works with compatible page deltas) are flagged `needs_review` with structured `match_info` for human or external agent review. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred E-Hentai candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL or `url` on a local provider; `429` when E-Hentai's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty E-Hentai page (missing or expired cookies), upstream error, or network error; `500` when translation is enabled and `db.text.json` cannot be loaded or parsed.
+E-Hentai lookup order: authoritative direct sources first — explicit `url`, a confirmed `current_version`/`repacked_same_pages` E-Hentai source record, or a non-conflicting non-placeholder E-Hentai `source_url` (including tokenless `https://e-hentai.org/g/<id>/`), which return `MatchConfidence::Direct`. Legacy `source:`, `gid:`, and `eh_gid:` tags (as well as `[digits]` in titles under `search_gid`) are never treated as confirmed current-version galleries: tags belonging to `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source records are excluded from lookup, and any match resolved via an unverified legacy tag or title GID returns `MatchConfidence::NeedsReview` so it never auto-applies silently. Non-explicit online lookups (both manual `POST /api/archives/{id}/metadata` without `url` and background queue jobs) also force `needs_review: true` (routing queue finishes to `metadata_candidate` and rejecting silent `apply: true` writes with `422`) when the archive carries a `nogalleryinehentai` placeholder or unresolved source conflict, when the fetched `source_url` matches a `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source, or when the lookup would write a `source_url` onto a placeholder or competing-source archive that lacks an existing real `source_url`. When no source or gallery ID resolves, Shuku runs an inferred multi-candidate search: cover original-image SHA-1 lookup (`use_thumbnail`) followed, unless an exact high-confidence match with matching scanlator is already found or throttled, by bracket-stripped title text search (including ASCII `artist` tags when present). Every outgoing E-Hentai/ExHentai HTTP request (including multi-step cover, title, and `gdata` requests within the same book, background queue jobs, and manual calls) passes through a shared per-request limiter spaced by at least `ehentai.request_interval_secs` (default `10` s, plus bounded random jitter), with immediate escalating backoff (`120` s → `300` s → `600` s) on any throttle notice; in addition, a persisted rolling-window quota (`ehentai.quota_max_books` per `ehentai.quota_window_minutes`, default `30` books per `60` minutes, `0` = unlimited) caps sustained scraping volume. Up to 12 deduplicated candidates per stage are fetched via batched `gdata` requests and evaluated across `title`/`title_jpn`, creator (`artist`/`group` tags and bracketed names), volume/part markers (including parenthesized and simplified Chinese markers), edition/extra markers, scanlator groups, page count (`filecount`), language, and cover provenance; conflicting volumes or spin-offs, severe page mismatches, uncorroborated cover-only or artist-only hits, same-language unrelated titles, and close ties return `422` rather than picking the first hit (preserving soft-throttle backoff without masking `422` as `503`), while partially corroborated matches (such as cross-language works with compatible page deltas) are flagged `needs_review` with structured `match_info` for human or external agent review. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred E-Hentai candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL or `url` on a local provider; `429` when E-Hentai's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty E-Hentai page (missing or expired cookies), upstream error, or network error; `500` when translation is enabled and `db.text.json` cannot be loaded or parsed.
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -592,7 +633,7 @@ Returns per-provider queue and worker state plus translation database status. `q
 
 ## Console
 
-The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/version-preview`) are not wrapped by this check.
+The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/version-preview`) are not wrapped by this check.
 
 `GET /api/admin/status`
 
@@ -654,12 +695,12 @@ Groups archives sharing the same full `content_hash`, ordered by `(pending DESC,
 }
 ```
 
-Multiple paths in a group may already share one ID. To merge ZIP archives that still have separate IDs, send `POST /api/admin/duplicates/merge` with `{"keep": 7, "others": [9], "hash": "<group full BLAKE3>"}`. The server re-verifies hashes and merges in one transaction, returning `{"id": 7}` (or `409` if hashes or files changed). After merging, requests referencing an old ID behave as follows:
+Multiple paths in a group may already share one ID. To merge ZIP archives that still have separate IDs, send `POST /api/admin/duplicates/merge` with `{"keep": 7, "others": [9], "hash": "<group full BLAKE3>"}`. The server re-verifies hashes and merges in one transaction, returning `{"id": 7}` (or `409` if hashes or files changed). Merging also transfers all `archive_source` records and evidence from each merged archive onto `keep` in the same transaction, attaching `copy_merge` evidence (`related_archive_id: <old_id>`, `ref_label: "redirect:<old_id>"`) and inheriting a primary source only when `keep` had neither a primary nor any existing `source_url` (including placeholders). After merging, requests referencing an old ID behave as follows:
 
-- Any `GET /api/archives/{old_id}*` that would otherwise return `404` (including detail, `/pages`, `/file`, and `/similar`) returns `307 Temporary Redirect` to the kept ID, preserving the path suffix and query string.
+- Any `GET /api/archives/{old_id}*` that would otherwise return `404` (including detail, `/sources`, `/pages`, `/file`, and `/similar`) returns `307 Temporary Redirect` to the kept ID, preserving the path suffix and query string.
 - Image endpoints (`GET /api/archives/{old_id}/thumbnail` and `/pages/*`) redirect conditionally: only when the kept archive's current `image_revision` still matches the `target_image_revision` stored at merge time (redirects created before migration 018 have `NULL` and do not match) and the request's `?v=` matches the old archive's pre-merge image version. When both match, the server rewrites `?v=` to the kept archive's current image version and returns `307 Temporary Redirect`; otherwise it returns `404` so clients reload the page list.
 - `PUT /api/archives/{old_id}/progress` and `PUT /api/archives/{old_id}/finished` resolve the old ID to the kept archive transparently inside the write transaction without redirecting.
-- Delete requests against an old ID are never redirected to the kept archive.
+- Delete requests and `POST /api/archives/{old_id}/sources/review` against an old ID are never redirected to the kept archive (`POST .../sources/review` returns `409 Conflict`).
 
 `GET /api/admin/namespaces`
 
@@ -705,6 +746,244 @@ Rebuilds the in-memory snapshot from SQLite immediately and returns `{"snapshot"
 
 Removes cached image files while keeping the cache directory, returning `{"removed_files": 18302, "removed_bytes": 2576980378}`. Images regenerate on demand.
 
+## Multi-source provenance and review
+
+Each archive may track zero, one, or multiple external source records across sites (`ehentai`, `18comic`, `bangumi`, `anilist`, `nhentai`, `url`), separating source identity (`site`, `kind`, `key`, `url`, `external_id`), relationship `role` (`current_version`, `repacked_same_pages`, `other_translation`, `revision_or_historical`, `unverified_lead`), confirmation `status` (`unverified`, `confirmed`, `rejected`), single primary projection (`is_primary`), linked file revision (`linked_image_revision`, `stale_revision`), and sanitized provenance `evidence` (`legacy_source_url`, `tag_source`, `tag_gid`, `tag_eh_gid`, `lrr_import`, `metadata_fetch`, `copy_merge`, `human_review`, `external_report`). At most one record per archive may have `is_primary: true` (requiring `status != "rejected"` and `role` in `current_version` or `repacked_same_pages`), and `archive.source_url` is strictly projected from that record (or kept as `nogalleryinehentai` / `null` when no primary is designated). All endpoints in this section share the server's token auth and same-origin CSRF middleware (`POST` returns `403` on cross-site browser requests).
+
+Conflict detection (`source_conflict` and `conflict_reasons`) is role- and status-aware: once all active (`status != "rejected"`) records on an archive are `confirmed` with coherent roles (for example a confirmed `current_version` primary alongside a confirmed `other_translation` or `revision_or_historical` record, or confirmed multi-site links), `source_conflict` becomes `false` and `conflict_reasons` is empty. Active conflict codes are:
+
+- `multiple_eh_gids`: multiple distinct active E-Hentai GIDs when at least one active source is still `unverified`, or multiple confirmed `current_version` E-Hentai GIDs.
+- `conflicting_eh_tokens`: active E-Hentai URLs sharing one GID with different gallery tokens.
+- `multiple_urls`: multiple distinct URLs (or non-E-Hentai URL mixed with an E-Hentai URL) while at least one active source is `unverified`.
+- `mixed_url_and_eh_gid`: non-E-Hentai URL alongside a bare E-Hentai GID while at least one active source is `unverified`.
+- `multiple_current_same_site`: multiple confirmed `current_version` records on the same non-E-Hentai site.
+- `placeholder_source_url`: `archive.source_url` is `nogalleryinehentai` while active source leads exist.
+- `unparseable_source_url`: `archive.source_url` is non-empty, not a placeholder, and cannot parse as a valid HTTP(S) URL while active source records exist.
+- `primary_revision_stale`: a confirmed `current_version` or `repacked_same_pages` record has `linked_image_revision != archive.image_revision` after file replacement or rescan.
+- `unverified_sources_pending`: multiple active sources remain with unverified status (for example an unverified primary alongside another active record).
+
+### Single-archive sources
+
+`GET /api/archives/{id}/sources` (MCP: `get_archive_sources`, read-only)
+
+Returns the archive's `ArchiveSourceSnapshot` in a single WAL snapshot, ordered with `is_primary` first, then `confirmed` / `unverified` / `rejected`, then `site`, `key`, and `id`. Merged old archive IDs return `307 Temporary Redirect` to the kept archive (followed once by MCP); unknown IDs return `404`.
+
+```json
+{
+  "archive_id": 11,
+  "title": "Synthetic Book",
+  "path": "Doujin/Synthetic Book.cbz",
+  "page_count": 36,
+  "file_size": 32000000,
+  "missing": false,
+  "rescan_required": false,
+  "image_revision": 0,
+  "source_version": 3,
+  "source_url": "https://e-hentai.org/g/123/testa/",
+  "source_placeholder": null,
+  "primary_source_id": 1,
+  "source_conflict": false,
+  "conflict_reasons": [],
+  "sources": [
+    {
+      "id": 1,
+      "archive_id": 11,
+      "site": "ehentai",
+      "kind": "url",
+      "key": "https://e-hentai.org/g/123/testa/",
+      "url": "https://e-hentai.org/g/123/testa/",
+      "external_id": "123",
+      "role": "current_version",
+      "status": "confirmed",
+      "is_primary": true,
+      "linked_image_revision": 0,
+      "stale_revision": false,
+      "note": "36 pages / 32000000 bytes match",
+      "created_at": 1761800000000,
+      "updated_at": 1761800100000,
+      "reviewed_at": 1761800100000,
+      "evidence": [
+        {
+          "id": 1,
+          "kind": "legacy_source_url",
+          "created_at": 1761800000000,
+          "image_revision": 0,
+          "related_archive_id": null,
+          "ref_label": "source_url",
+          "summary": null
+        },
+        {
+          "id": 3,
+          "kind": "human_review",
+          "created_at": 1761800100000,
+          "image_revision": 0,
+          "related_archive_id": null,
+          "ref_label": "review:manual",
+          "summary": "status unverified -> confirmed"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "archive_id": 11,
+      "site": "ehentai",
+      "kind": "url",
+      "key": "https://e-hentai.org/g/1234/testb/",
+      "url": "https://e-hentai.org/g/1234/testb/",
+      "external_id": "1234",
+      "role": "other_translation",
+      "status": "confirmed",
+      "is_primary": false,
+      "linked_image_revision": 0,
+      "stale_revision": false,
+      "note": "",
+      "created_at": 1761800000000,
+      "updated_at": 1761800100000,
+      "reviewed_at": 1761800100000,
+      "evidence": [
+        {
+          "id": 2,
+          "kind": "tag_source",
+          "created_at": 1761800000000,
+          "image_revision": 0,
+          "related_archive_id": null,
+          "ref_label": "tag:source",
+          "summary": null
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Transactional source review (preview and apply)
+
+`POST /api/archives/{id}/sources/review` (HTTP only; not exposed over MCP)
+
+Performs a read-only diff preview (`"apply": false`, the default) or commits an explicit human review decision (`"apply": true`) with optimistic concurrency checks on both `expected_image_revision` and `expected_source_version`. Unknown fields in the request body or `action` object return `400`.
+
+```json
+// Preview request (mandatory step in the web UI before apply)
+{
+  "expected_image_revision": 0,
+  "expected_source_version": 2,
+  "apply": false,
+  "action": {
+    "type": "update_source",
+    "source_id": 2,
+    "role": "current_version",
+    "status": "confirmed",
+    "set_primary": true,
+    "demote_existing_primary_role": "revision_or_historical",
+    "demote_existing_primary_status": "confirmed",
+    "note": "35 pages / 50000000 bytes match"
+  }
+}
+
+// Response (applied: false on preview; applied: true on commit)
+{
+  "applied": false,
+  "archive_id": 12,
+  "image_revision": 0,
+  "before": { "...ArchiveSourceSnapshot (source_version: 2)..." },
+  "after": { "...ArchiveSourceSnapshot (source_version: 3)..." },
+  "diff": {
+    "source_url_changed": true,
+    "old_source_url": "https://e-hentai.org/g/800/testc/",
+    "new_source_url": "https://e-hentai.org/g/801/testd/",
+    "primary_source_changed": true,
+    "old_primary_source_id": 1,
+    "new_primary_source_id": 2,
+    "changes": [
+      "原主来源 #1 (https://e-hentai.org/g/800/testc/): primary true -> false, role current_version -> revision_or_historical, status unverified -> confirmed",
+      "来源 #2 (https://e-hentai.org/g/801/testd/): role unverified_lead -> current_version, status unverified -> confirmed, primary false -> true"
+    ],
+    "untouched": ["title", "tags", "progress", "categories", "tankoubons", "files"]
+  }
+}
+```
+
+Supported `action.type` values:
+
+- `add_source`: `url_or_gid` (required HTTP(S) URL or positive E-Hentai GID such as `"12345"`, `"gid:12345"`, `"eh_gid:12345"`; rejects `nogalleryinehentai`), optional `role` (default `"unverified_lead"`), `status` (default `"unverified"`), `set_primary` (default `false`), `demote_existing_primary_role`, `demote_existing_primary_status`, `note`, `evidence_kind` (`"human_review"` default or `"external_report"` only), `evidence_summary`, `evidence_ref` (default `"review:manual"`), and `related_archive_id`. In preview (`apply: false`), the planned new record uses temporary ID `-1`; on `apply: true`, the response carries the committed SQLite ID.
+- `update_source`: `source_id` (required), optional `role`, `status`, `set_primary`, `demote_existing_primary_role`, `demote_existing_primary_status`, `note`, and `evidence_summary`. Setting `status: "rejected"` clears `is_primary` (combining with `set_primary: true` returns `400`). Revoking a record back to `"unverified"` clears `reviewed_at` and `linked_image_revision`; re-confirming a `stale_revision` record re-binds `linked_image_revision` to the current `image_revision`.
+- `clear_primary`: optional `demote_role` and `note`. Demotes the current primary record (if any) and clears `archive.source_url` to `null`.
+- `clear_placeholder`: optional `note`. Clears `archive.source_url` when it currently holds `nogalleryinehentai` without auto-promoting any unverified lead.
+
+When `"apply": true`, all updates (demoting any existing primary before promoting the new primary, updating `archive.source_url`, appending sanitized `human_review`/`external_report` evidence, bumping `archive.source_version`, and rebuilding `archive_source_index`) run inside one SQLite write transaction and roll back completely on any error; `title`, `tags`, `progress`, `categories`, `tankoubons`, and files are never modified. If `source_url` changed, the server schedules a search snapshot refresh.
+
+Error semantics:
+
+- `400 Bad Request`: invalid or placeholder `url_or_gid`, unknown fields, disallowed `evidence_kind`, setting `is_primary: true` on a `rejected` record or a role outside `current_version`/`repacked_same_pages`, confirming a record with `role: "unverified_lead"`, confirming two conflicting E-Hentai tokens for the same GID, no-op update, nonexistent `source_id` on this archive, clearing primary when none exists, clearing placeholder when `source_url` is not `nogalleryinehentai`, or unsanitized `note`/`evidence_summary`/`evidence_ref` (exceeding 500/500/256 characters or containing newlines/control characters, cookies/tokens/auth headers, `file://`, userinfo URLs, or absolute filesystem paths).
+- `403 Forbidden`: cross-site browser request rejected by same-origin CSRF middleware.
+- `404 Not Found`: archive ID does not exist (and has no redirect).
+- `409 Conflict`: `expected_image_revision` mismatch (archive replaced or rescanned during review), `expected_source_version` mismatch (concurrent source edit), `rescan_required` is `true`, archive ID was merged and redirected to another ID, or `add_source` duplicates an existing `(kind, canonical_key)` on that archive.
+
+### Paginated source review queue
+
+`GET /api/admin/sources/review?filter=&after=&limit=` (MCP: `list_source_reviews`, read-only)
+
+Keyset-paginates archives matching a review filter in a single WAL snapshot.
+
+- `filter`: `needs_review` (default — conflicts, placeholders, or unverified non-primary/lead records), `conflicts`, `placeholders`, `multi_source`, `confirmed`, or `rejected` (`400` otherwise).
+- `after`: archive ID cursor (default `0`; negative values return `400`).
+- `limit`: default `50`, range `1` to `200` (`400` otherwise).
+
+```json
+{
+  "data_version": 42,
+  "filter": "needs_review",
+  "next_after": 19,
+  "more": true,
+  "counts": {
+    "with_sources": 412,
+    "multi_source": 38,
+    "unverified_leads": 24,
+    "confirmed": 19,
+    "rejected": 4,
+    "placeholders": 8
+  },
+  "items": [ "...ArchiveSourceSnapshot..." ]
+}
+```
+
+### Read-only source migration and audit preview
+
+`GET /api/admin/sources/migration-preview?limit=` (MCP: `preview_source_migration`, read-only)
+
+Reports library-wide multi-source coverage, conflict counts, skipped reasons, and bounded conflict samples in a single WAL snapshot without modifying SQLite. `limit` caps `conflict_samples` (default `50`, range `0` to `200`; `> 200` returns `400`).
+
+```json
+{
+  "read_only": true,
+  "data_version": 42,
+  "total_archives": 500,
+  "with_primary_source": 410,
+  "with_multiple_sources": 38,
+  "with_placeholder_source": 8,
+  "with_unverified_leads": 24,
+  "with_confirmed_sources": 19,
+  "with_rejected_sources": 4,
+  "with_conflicts": 12,
+  "missing_primary_with_leads": 10,
+  "would_create_sources": 0,
+  "skipped_reasons": {
+    "already_tracked": 456,
+    "placeholder_nogalleryinehentai": 8,
+    "preserved_reviewed_decision": 23
+  },
+  "conflict_samples": [
+    {
+      "archive_id": 12,
+      "title": "Crossed Evidence Book",
+      "source_placeholder": null,
+      "source_count": 2,
+      "conflict_reasons": ["multiple_eh_gids"]
+    }
+  ]
+}
+```
+
 ## Read-only maintenance and lookup
 
 All endpoints in this section are strictly read-only: they never modify SQLite rows, reading progress, source files, ZIP archives, or copy redirects, never call external sites, and never return raw image bytes, absolute server paths, or credentials.
@@ -713,49 +992,126 @@ All endpoints in this section are strictly read-only: they never modify SQLite r
 
 `POST /api/archives/lookup` (MCP: `lookup_archives`)
 
-Looks up local archives in a single SQLite WAL snapshot using B-tree indexes (`archive_source_index`, `archive.path`, `archive_copy.path`) without full-library scans or per-book queries. Accepts any non-empty combination of `gids` (exact positive integers or digit strings), `source_urls`, and library-relative `paths`, capped at `1,000` total entries (`400` on empty/oversized input, malformed GIDs, invalid/non-HTTP(S) URLs, or path traversal). Matches `archive.source_url` plus `source:`, `gid:`, and `eh_gid:` tags; exact GIDs never prefix-match (`123` never matches `1234`); spoofed domains (`e-hentai.org.evil.com`, `e-hentai.org@evil.com`) never resolve as E-Hentai GIDs; embedded URL credentials, query strings, and fragments are stripped from both the index and responses.
+Looks up local archives in a single SQLite WAL snapshot using B-tree indexes (`archive_source_index`, `archive.path`, `archive_copy.path`) without full-library scans or per-book queries. Accepts any non-empty combination of `gids` (exact positive integers or digit strings), `source_urls`, and library-relative `paths`, capped at `1,000` total entries (`400` on empty/oversized input, malformed GIDs, invalid/non-HTTP(S) URLs, or path traversal). Matches active (`status != "rejected"`) records synced from `archive_source` (covering `archive.source_url`, `source:`, `gid:`, and `eh_gid:` tags, and manually added/reviewed sources); rejected sources never match. Exact GIDs never prefix-match (`123` never matches `1234`); spoofed domains (`e-hentai.org.evil.com`, `e-hentai.org@evil.com`) never resolve as E-Hentai GIDs; embedded URL credentials, query strings, and fragments are stripped from both the index and responses.
+
+Response schema v2 (`schema_version: 2`) adds multi-source `ownership`, `related_matches`, per-match matched-record metadata (`matched_source_id`, `matched_role`, `matched_status`, `matched_is_primary`, `matched_site`, `matched_linked_image_revision`, `matched_stale_revision`), `source_version`, `source_placeholder`, and compact `source_records` while preserving backward compatibility for v1 `status` callers:
 
 ```json
 // Request
 {
-  "gids": ["123456", "999999"],
-  "source_urls": ["https://exhentai.org/g/123456/abcdef0123/?p=1"],
-  "paths": ["dir/book.cbz", "copies/book-copy.cbz"]
+  "gids": ["123", "1234", "999999"],
+  "source_urls": ["https://exhentai.org/g/123/testa/?p=1"],
+  "paths": ["copies/book-copy.cbz"]
 }
 
 // Response
 {
+  "schema_version": 2,
   "data_version": 42,
   "gids": [
     {
-      "query": "123456",
-      "status": "multiple",
+      "query": "123",
+      "status": "matched",
+      "ownership": "current_confirmed",
       "matches": [
         {
-          "id": 10, "title": "Book v1", "path": "dir/book.cbz",
+          "id": 11, "title": "Synthetic Book", "path": "dir/book.cbz",
           "copies": ["copies/book-copy.cbz"], "missing": false, "rescan_required": false,
-          "page_count": 76, "file_size": 12345678, "image_revision": 0,
-          "source_url": "https://e-hentai.org/g/123456/abcdef0123/",
-          "match_kind": "source", "origins": ["source_url"],
+          "page_count": 36, "file_size": 32000000, "image_revision": 0, "source_version": 3,
+          "source_url": "https://e-hentai.org/g/123/testa/",
+          "source_placeholder": null,
+          "match_kind": "source",
+          "matched_source_id": 1, "matched_role": "current_version",
+          "matched_status": "confirmed", "matched_is_primary": true,
+          "matched_site": "ehentai", "matched_linked_image_revision": 0,
+          "matched_stale_revision": false,
+          "origins": ["source_url"],
           "source_conflict": false, "conflict_reasons": [],
           "sources": [
-            { "kind": "eh_gid", "key": "123456", "origin": "source_url" },
-            { "kind": "url", "key": "https://e-hentai.org/g/123456/abcdef0123/", "origin": "source_url" }
+            { "kind": "eh_gid", "key": "123", "origin": "source_url" },
+            { "kind": "eh_gid", "key": "1234", "origin": "tag:source" },
+            { "kind": "url", "key": "https://e-hentai.org/g/123/testa/", "origin": "source_url" },
+            { "kind": "url", "key": "https://e-hentai.org/g/1234/testb/", "origin": "tag:source" }
+          ],
+          "source_records": [
+            {
+              "id": 1, "site": "ehentai", "kind": "url",
+              "key": "https://e-hentai.org/g/123/testa/",
+              "url": "https://e-hentai.org/g/123/testa/", "external_id": "123",
+              "role": "current_version", "status": "confirmed", "is_primary": true,
+              "linked_image_revision": 0, "stale_revision": false,
+              "evidence_kinds": ["legacy_source_url", "human_review"]
+            },
+            {
+              "id": 2, "site": "ehentai", "kind": "url",
+              "key": "https://e-hentai.org/g/1234/testb/",
+              "url": "https://e-hentai.org/g/1234/testb/", "external_id": "1234",
+              "role": "other_translation", "status": "confirmed", "is_primary": false,
+              "linked_image_revision": 0, "stale_revision": false,
+              "evidence_kinds": ["tag_source", "human_review"]
+            }
           ]
+        }
+      ],
+      "related_matches": []
+    },
+    {
+      "query": "1234",
+      "status": "not_found",
+      "ownership": "non_current_only",
+      "matches": [],
+      "related_matches": [
+        {
+          "id": 11, "title": "Synthetic Book", "path": "dir/book.cbz",
+          "matched_source_id": 2, "matched_role": "other_translation",
+          "matched_status": "confirmed", "matched_is_primary": false,
+          "matched_site": "ehentai", "matched_linked_image_revision": 0,
+          "matched_stale_revision": false,
+          "source_conflict": false, "conflict_reasons": [],
+          "...": "..."
         }
       ]
     },
-    { "query": "999999", "status": "not_found", "matches": [] }
+    {
+      "query": "999999",
+      "status": "not_found",
+      "ownership": "not_found",
+      "matches": [],
+      "related_matches": []
+    }
   ],
   "source_urls": [ "..." ],
   "paths": [
-    { "query": "copies/book-copy.cbz", "status": "matched",
-      "matches": [{ "id": 10, "match_kind": "copy", "matched_path": "copies/book-copy.cbz", "...": "..." }] }
+    {
+      "query": "copies/book-copy.cbz",
+      "status": "matched",
+      "ownership": "path_matched",
+      "matches": [{ "id": 11, "match_kind": "copy", "matched_path": "copies/book-copy.cbz", "...": "..." }],
+      "related_matches": []
+    }
   ]
 }
 ```
 
-Per-item `status` distinguishes `"matched"` (single present archive), `"multiple"` (multiple distinct archives, e.g. different versions of the same GID), `"missing"` (all matched archives have `missing: true`), `"unknown"` (no match while `coverage` is non-null, e.g. `scan_not_started`, `scan_in_progress`, `scan_changed`, `scan_failed`, or `archive_format_failures`), and `"not_found"` (no match with complete coverage). Conflicting sources on a single archive (such as differing `source_url` and `gid:` tags) set `source_conflict: true` with `conflict_reasons` and full `sources` evidence instead of picking the first source silently.
+How `matches` vs `related_matches` preserves backward compatibility:
+
+- If every active matching source record for the queried key on an archive is explicitly `confirmed` with a non-current role (`other_translation` or `revision_or_historical`), that archive is placed in `related_matches` rather than `matches`.
+- Legacy `status` is computed strictly from `matches` and `coverage`, so querying a confirmed historical or other-translation GID returns `status: "not_found"` (or `"unknown"` when `coverage` is non-null) and `matches: []` — legacy callers never mistakenly skip downloading a new version just because an existing archive records a historical or alternate-translation source.
+- V2 callers inspect `ownership`, `related_matches`, `matched_*`, and `source_records` to distinguish confirmed ownership from unverified leads, stale revisions, unresolved conflicts, and historical/other-translation links. On path lookups (`paths`), `matched_*` source fields are omitted (`None`) and `matched_path` is set instead. `source_records` carries `evidence_kinds` rather than full evidence rows to keep batch responses compact; fetch `GET /api/archives/{id}/sources` when full provenance evidence is needed.
+
+| Condition | `status` (v1 compat) | `ownership` (v2) | `matches` / `related_matches` |
+| --- | --- | --- | --- |
+| `matches` empty, `coverage != null` (`scan_not_started`, `scan_in_progress`, `scan_changed`, `scan_failed`, `archive_format_failures`) | `unknown` | `unknown` | `matches: []`; `related_matches` may hold partial non-current hits |
+| `matches` empty, `coverage == null`, `related_matches` non-empty | `not_found` | `non_current_only` | `matches: []`; `related_matches`: confirmed `other_translation` / `revision_or_historical` hits |
+| `matches` empty, `coverage == null`, `related_matches` empty | `not_found` | `not_found` | both empty |
+| All items in `matches` have `missing: true` | `missing` | `missing` | all matched archives are missing |
+| `matches.len() > 1` (at least one non-missing) | `multiple` | `multiple` | multiple distinct archives match (e.g. same GID on two books) |
+| Single non-missing path hit (`paths`) | `matched` | `path_matched` | single match (`match_kind`: `"primary"` or `"copy"`) |
+| Single non-missing source hit with `source_conflict == true` or `matched_stale_revision == true` | `matched` | `conflict` | single match requiring review |
+| Single non-missing source hit, `confirmed` + `current_version` (no conflict/stale) | `matched` | `current_confirmed` | single confirmed current-version match |
+| Single non-missing source hit, `confirmed` + `repacked_same_pages` (no conflict/stale) | `matched` | `repacked_confirmed` | single confirmed same-page-set repack match |
+| Single non-missing source hit, `unverified` + `current_version` (no conflict) | `matched` | `current_unverified` | single unverified primary `source_url` match |
+| Single non-missing source hit, other `unverified` role (e.g. `unverified_lead`) or no matched record | `matched` | `unverified` | single unverified lead match |
 
 ### Paginated primary and copy file list
 
