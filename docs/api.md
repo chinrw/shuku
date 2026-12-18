@@ -26,11 +26,11 @@ Non-safe requests (`PUT`, `POST`, `DELETE`) on authentication endpoints undergo 
   "version": "0.1.0",
   "archives": 12804,
   "require_token": true,
-  "upscale": { "enabled": false, "scale": 2, "max_edge": 1600 }
+  "upscale": { "enabled": false, "scale": 2, "max_edge": 1600, "mode": "gpu", "concurrency": 0, "gpu_available": false, "cpu_available": false }
 }
 ```
 
-`name` is the library name configured in the console (defaults to `"书库"` when unset); `archives` is the number of archives in the library. `upscale` always reports local 2x page upscaling capability: `enabled` is `true` only when `--upscale-bin` is configured on the server, `scale` is `2`, and `max_edge` is the maximum source edge length eligible for upscaling (default `1600`).
+`name` is the library name configured in the console (defaults to `"书库"` when unset); `archives` is the number of archives in the library. `upscale` always reports local 2x page upscaling capability: `enabled` is `true` when `--upscale-bin` and/or `--upscale-cpu-bin` are configured on the server, `scale` is `2`, `max_edge` is the maximum source edge length eligible for upscaling (default `1600`), `mode` is the active compute mode (`"gpu"`, `"cpu"`, or `"hybrid"`), `concurrency` is the active worker pool size (`2` for `hybrid`, `1` for `gpu`/`cpu`, `0` when disabled), and `gpu_available` / `cpu_available` report which backends are configured.
 
 `GET /api/auth` returns `{"require_token": false, "device": {"id": 3, "name": "Living room iPad"}}`. `device` is `null` when unauthenticated.
 
@@ -461,7 +461,7 @@ Returns page `n` (0-based). Without `w` or `upscale`, returns the original bytes
 Optional `upscale` accepts `1`/`true` or `0`/`false` (case-insensitive, default `false`; other values return `400`). When `upscale` is enabled:
 
 - If server upscaling is disabled (`--upscale-bin` unset), the page is animated (GIF, APNG, animated WebP), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips the upscaler and serves the normal page with `X-Shuku-Upscaled: skipped`. Unreadable `0x0` broken pages still return `422`.
-- Otherwise, the server runs the local 2x upscaler (serialized one GPU job at a time with singleflight deduplication), validates output dimensions and pixel variance, preserves embedded ICC profiles on color pages and locks auto-detected grayscale/B&W pages to `L8` grayscale JPEG (quality 92) cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`. Cache hits refresh file modification times (throttled to >60s) for LRU eviction when `upscale_cache_max_mb` is non-zero.
+- Otherwise, the server runs the local 2x upscaler via the active worker pool (`gpu`, `cpu`, or parallel GPU+CPU `hybrid` with singleflight deduplication; jobs that have acquired a worker permit finish in a detached task so page turns do not discard in-progress work), validates output dimensions and pixel variance, preserves embedded ICC profiles on color pages and locks auto-detected grayscale/B&W pages to `L8` grayscale JPEG (quality 92) cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`. Cache hits refresh file modification times (throttled to >60s) for LRU eviction when `upscale_cache_max_mb` is non-zero.
 - On transient upscaler failure (timeout, non-zero exit, Vulkan submit/context-lost error after `-t 256` retry, wrong dimensions, or silent constant/all-black frame), the server logs a warning, discards the bad output without caching, and falls back to the normal page with `Cache-Control: no-store`, no `ETag`, and `X-Shuku-Upscaled: fallback`.
 
 `GET /api/archives/{id}/thumbnail?v=<image-version>`
@@ -662,6 +662,9 @@ Polled by the console every 5 seconds. Reads SQLite counts and the in-memory sna
   "storage": { "database_bytes": 432013312, "wal_bytes": 3250000,
                "cache_bytes": 2576980378, "cache_files": 18302,
                "upscale_cache_bytes": 536870912, "upscale_cache_files": 410 },
+  "upscale": { "enabled": true, "mode": "hybrid", "configured_mode": "hybrid",
+               "concurrency": 2, "gpu_available": true, "cpu_available": true,
+               "cpu_threads": 4, "model": "realesr-animevideov3", "max_edge": 1600 },
   "snapshot": { "built_at": 1761800000000, "archives": 58756, "read_ms": 31, "build_ms": 58 },
   "scan": { "running": true, "started_at": 1761790000000, "finished_at": null,
             "total": 137012, "processed": 61880,
@@ -740,11 +743,11 @@ Reads or updates console settings stored in SQLite's `setting` table (`scan` and
 
 ```json
 { "watch": true, "scan_hidden": false, "scan_interval_hours": 0, "extra_skip": ["@eaDir", "*.part"], "series_from_top_dir": false }
-{ "name": "Books", "detect_webtoons": true, "allowed_hosts": ["nas.example.ts.net"], "upscale_cache_max_mb": 2048 }
+{ "name": "Books", "detect_webtoons": true, "allowed_hosts": ["nas.example.ts.net"], "upscale_cache_max_mb": 2048, "upscale_mode": "hybrid" }
 ```
 
 - `watch`: when `true` (default), watches the content directory for filesystem changes and triggers scans automatically; changing it updates the watcher immediately. `scan_hidden`: when `true`, includes dot-prefixed directories and files. `scan_interval_hours`: periodic scan interval measured from the end of the previous scan (`0` disables, default; max `720`). `extra_skip`: additional directory or filenames to skip (`*` wildcard, case-insensitive, no path separators; applies to whole folder names, not individual images inside a loose-image folder). `series_from_top_dir`: when `true`, treats each top-level directory under the content directory as one series; see [server.md](server.md#series-and-volumes).
-- `name`: library name (max 100 characters, no newlines or control characters; empty string falls back to `"书库"`), shown in the top-left of the library and in `/api/info`. `detect_webtoons`: controls `webtoon` in `GET /api/archives/{id}/pages`. `allowed_hosts`: extra permitted `Host` names beyond IP addresses, `localhost`, `*.localhost`, and dotless hostnames (no ports or wildcards). `upscale_cache_max_mb`: disk budget in MiB for `<data_dir>/cache/upscale` (default `2048`, max `1048576`, `0` = unlimited); when exceeded, an async background LRU pass evicts oldest-accessed `.jpg` files down to 90% of the cap, and lowering it via `PUT` schedules an immediate eviction pass.
+- `name`: library name (max 100 characters, no newlines or control characters; empty string falls back to `"书库"`), shown in the top-left of the library and in `/api/info`. `detect_webtoons`: controls `webtoon` in `GET /api/archives/{id}/pages`. `allowed_hosts`: extra permitted `Host` names beyond IP addresses, `localhost`, `*.localhost`, and dotless hostnames (no ports or wildcards). `upscale_cache_max_mb`: disk budget in MiB for `<data_dir>/cache/upscale` (default `2048`, max `1048576`, `0` = unlimited); when exceeded, an async background LRU pass evicts oldest-accessed `.jpg` files down to 90% of the cap, and lowering it via `PUT` schedules an immediate eviction pass. `upscale_mode`: active local 2x upscaling backend mode (`"gpu"`, `"cpu"`, or `"hybrid"`, default `"gpu"`); takes effect immediately without restart and returns `400` if the requested backend is not configured on an upscale-enabled server.
 - `PUT` accepts only the fields to change, replacing list fields wholesale (trimmed and deduplicated, max 100 entries). Unknown fields or invalid values return `400`; responses return the updated settings group.
 
 `POST /api/admin/scan` and `POST /api/admin/hash`
