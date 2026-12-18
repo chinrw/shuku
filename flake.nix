@@ -15,6 +15,7 @@
     {
       packages = forAllSystems (pkgs: rec {
         shuku = pkgs.callPackage ./nix/package.nix { };
+        shuku-upscale-cpu = pkgs.callPackage ./nix/upscale-cpu.nix { };
         default = shuku;
       });
 
