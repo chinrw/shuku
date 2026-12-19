@@ -23,7 +23,7 @@ httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 libc = "0.2"
 jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
-notify = { version = "8", default-features = false }
+notify = { version = "9", default-features = false }
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
