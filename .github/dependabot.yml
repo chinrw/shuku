@@ -48,7 +48,7 @@ updates:
       actions-minor:
         update-types: [minor]
 
-  # Nixpkgs 跟踪提交而非语义版本，不自动合并。
+  # Nixpkgs 跟踪提交而非语义版本；通过完整 CI（含服务端、CPU 超分包、模块求值与浏览器测试）后自动合并。
   - package-ecosystem: nix
     directory: "/"
     schedule: { interval: weekly, day: saturday, time: "05:00", timezone: "Asia/Shanghai" }
