@@ -2553,7 +2553,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shuku-archive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "flate2",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "shuku-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "memchr",
  "rand 0.9.5",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "shuku-metadata"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "regex",
  "reqwest",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "shuku-migrate-lrr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "shuku-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "shuku-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "postcard",
