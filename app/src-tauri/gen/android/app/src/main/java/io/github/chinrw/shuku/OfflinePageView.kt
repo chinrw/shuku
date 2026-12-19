@@ -75,13 +75,25 @@ internal fun readOfflineBitmap(file: File, screenWidth: Int, screenHeight: Int):
 internal class OfflinePageView(context: Context, private val turn: (Int) -> Unit) : View(context) {
     var bitmap: Bitmap? = null
         set(value) { field = value; invalidate() }
-    var rtl = true
+    /** 书本排版方向，决定竖屏拆跨页时先看右半边还是左半边。 */
+    var bookDirection: ReadingDirection = ReadingDirection.RTL
+    /** 翻页操作方向，决定点按两侧和左右滑动哪边是下一页。 */
+    var turnDirection: ReadingDirection = ReadingDirection.RTL
+    var splitWide = true
+    var wholePage = false
     var secondHalf = false
     var onResize: (() -> Unit)? = null
-    val split: Boolean
-        get() = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT &&
-            bitmap?.let { it.width > it.height } == true
-    val rightHalf: Boolean get() = rtl != secondHalf
+    val portrait: Boolean
+        get() = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+    val splittable: Boolean
+        get() = portrait && splitWide && bitmap?.let { isSplittableSpread(it.width, it.height) } == true
+    val half: SplitHalf?
+        get() = bitmap?.let {
+            offlinePageHalf(it.width, it.height, portrait, splitWide, wholePage, bookDirection, secondHalf)
+        }
+    val split: Boolean get() = half != null
+    val rightHalf: Boolean get() = half == SplitHalf.RIGHT
+    private val turnRtl: Boolean get() = turnDirection == ReadingDirection.RTL
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val source = Rect()
@@ -91,8 +103,8 @@ internal class OfflinePageView(context: Context, private val turn: (Int) -> Unit
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             performClick()
             when {
-                e.x < width / 3f -> turn(if (rtl) 1 else -1)
-                e.x > width * 2 / 3f -> turn(if (rtl) -1 else 1)
+                e.x < width / 3f -> turn(if (turnRtl) 1 else -1)
+                e.x > width * 2 / 3f -> turn(if (turnRtl) -1 else 1)
             }
             return true
         }
@@ -100,7 +112,7 @@ internal class OfflinePageView(context: Context, private val turn: (Int) -> Unit
             if (e1 == null) return false
             val dx = e2.x - e1.x
             if (abs(dx) < 40 * resources.displayMetrics.density || abs(dx) < abs(e2.y - e1.y)) return false
-            turn(if ((dx > 0) == rtl) 1 else -1)
+            turn(if ((dx > 0) == turnRtl) 1 else -1)
             return true
         }
     })
@@ -118,9 +130,10 @@ internal class OfflinePageView(context: Context, private val turn: (Int) -> Unit
         super.onDraw(canvas)
         val page = bitmap ?: return
         source.set(0, 0, page.width, page.height)
-        if (split) {
-            val middle = page.width / 2
-            if (rightHalf) source.left = middle else source.right = middle
+        when (half) {
+            SplitHalf.RIGHT -> source.left = page.width / 2
+            SplitHalf.LEFT -> source.right = page.width / 2
+            null -> Unit
         }
         val scale = min(width.toFloat() / source.width(), height.toFloat() / source.height())
         val w = source.width() * scale

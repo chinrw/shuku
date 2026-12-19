@@ -14,6 +14,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
@@ -36,6 +39,7 @@ class OfflineActivity : ComponentActivity() {
     private var downloading: Download? = null
 
     private var currentBook: OfflineBook? = null
+    private var settingsDialog: AlertDialog? = null
     private var pageIndex = 0
     private var loadingPage = false
     private lateinit var picture: OfflinePageView
@@ -43,7 +47,7 @@ class OfflineActivity : ComponentActivity() {
     private lateinit var counter: TextView
     private lateinit var left: Button
     private lateinit var right: Button
-    private lateinit var direction: Button
+    private lateinit var splitToggle: Button
 
     private class Download(val server: String, val name: String, val origin: String, val id: Long, val token: String?)
 
@@ -90,6 +94,8 @@ class OfflineActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        settingsDialog?.dismiss()
+        settingsDialog = null
         cancelJob()
         io.shutdownNow()
         super.onDestroy()
@@ -122,6 +128,7 @@ class OfflineActivity : ComponentActivity() {
     }
     private fun button(value: String, action: () -> Unit) = Button(this).apply {
         text = value
+        maxLines = 1
         minWidth = dp(48)
         minimumWidth = dp(48)
         setPadding(dp(8), 0, dp(8), 0)
@@ -139,6 +146,8 @@ class OfflineActivity : ComponentActivity() {
     }
 
     private fun showShelf(restoreServer: String? = null, restoreArchive: Long? = null) {
+        settingsDialog?.dismiss()
+        settingsDialog = null
         atShelf = true
         currentBook = null
         downloading = null
@@ -215,22 +224,199 @@ class OfflineActivity : ComponentActivity() {
 
     private fun key(book: OfflineBook) = "${book.serverId}:${book.archiveId}"
 
+    private fun readDeviceDefaults() = OfflineDeviceDefaults(
+        bookDirection = ReadingDirection.parse(prefs.getString("default:bookDirection", null)),
+        turnDirection = TurnDirection.parse(prefs.getString("default:turnDirection", null)),
+        splitWide = prefs.getBoolean("default:splitWide", true),
+    )
+
+    private fun readBookOverrides(book: OfflineBook): OfflineBookOverrides {
+        val key = key(book)
+        val rawDirection = prefs.getString("$key:bookDirection", null)
+        val legacyRtl = if (prefs.contains("$key:rtl")) prefs.getBoolean("$key:rtl", true) else null
+        val splitOverride = if (prefs.contains("$key:splitWide")) prefs.getBoolean("$key:splitWide", true) else null
+        return OfflineBookOverrides(
+            bookDirection = resolveBookDirectionOverride(rawDirection, legacyRtl),
+            splitWide = splitOverride,
+        )
+    }
+
+    private fun applyReadingSettings(book: OfflineBook, resetHalfOnDirectionChange: Boolean = false) {
+        val previousBookDirection = picture.bookDirection
+        val previousSplitWide = picture.splitWide
+        val resolved = resolveOfflineSettings(readDeviceDefaults(), readBookOverrides(book))
+        picture.bookDirection = resolved.bookDirection
+        picture.turnDirection = resolved.turnDirection
+        picture.splitWide = resolved.splitWide
+        if (!resolved.splitWide) {
+            picture.wholePage = false
+            picture.secondHalf = false
+        } else if (
+            (resetHalfOnDirectionChange && previousBookDirection != resolved.bookDirection) ||
+            (!previousSplitWide && resolved.splitWide)
+        ) {
+            picture.secondHalf = false
+        }
+        if (picture.bitmap != null && !picture.split) picture.secondHalf = false
+        savePosition(book)
+        updateControls()
+    }
+
+    private fun <T> addChoiceGroup(
+        container: LinearLayout,
+        label: String,
+        options: List<Pair<T, String>>,
+        selected: T,
+        hint: String? = null,
+        onSelect: (T) -> Unit,
+    ) {
+        container.addView(text(label, 14f).apply {
+            setPadding(0, dp(10), 0, dp(2))
+        })
+        if (hint != null) {
+            container.addView(text(hint, 12f).apply { alpha = 0.72f })
+        }
+        val group = RadioGroup(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val items = options.map { (value, title) -> Triple(View.generateViewId(), value, title) }
+        for ((id, value, title) in items) {
+            val radio = RadioButton(this).apply {
+                this.id = id
+                text = title
+            }
+            group.addView(radio, RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (value == selected) group.check(id)
+        }
+        group.setOnCheckedChangeListener { _, checkedId ->
+            val picked = items.firstOrNull { it.first == checkedId } ?: return@setOnCheckedChangeListener
+            onSelect(picked.second)
+        }
+        container.addView(
+            group,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+    }
+
+    private fun showSettings(book: OfflineBook) {
+        val key = key(book)
+        val defaults = readDeviceDefaults()
+        val overrides = readBookOverrides(book)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        fun sectionHeading(title: String, topPadding: Int) {
+            content.addView(text(title, 16f).apply {
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(topPadding), 0, dp(2))
+            })
+        }
+
+        sectionHeading("这本书", 0)
+        addChoiceGroup(
+            container = content,
+            label = "书本方向",
+            options = listOf(
+                null to "跟随",
+                ReadingDirection.RTL to "右→左",
+                ReadingDirection.LTR to "左→右",
+            ),
+            selected = overrides.bookDirection,
+        ) { picked ->
+            prefs.edit().apply {
+                if (picked == null) remove("$key:bookDirection") else putString("$key:bookDirection", picked.stored)
+                remove("$key:rtl")
+            }.apply()
+            applyReadingSettings(book, resetHalfOnDirectionChange = true)
+        }
+        addChoiceGroup(
+            container = content,
+            label = "竖屏拆跨页",
+            options = listOf(
+                null to "跟随",
+                true to "自动",
+                false to "关",
+            ),
+            selected = overrides.splitWide,
+        ) { picked ->
+            prefs.edit().apply {
+                if (picked == null) remove("$key:splitWide") else putBoolean("$key:splitWide", picked)
+            }.apply()
+            applyReadingSettings(book)
+        }
+
+        sectionHeading("这台设备", 16)
+        addChoiceGroup(
+            container = content,
+            label = "书本方向",
+            hint = "决定竖屏拆跨页的左右顺序",
+            options = listOf(
+                ReadingDirection.RTL to "右→左",
+                ReadingDirection.LTR to "左→右",
+            ),
+            selected = defaults.bookDirection,
+        ) { picked ->
+            prefs.edit().putString("default:bookDirection", picked.stored).apply()
+            applyReadingSettings(book, resetHalfOnDirectionChange = true)
+        }
+        addChoiceGroup(
+            container = content,
+            label = "翻页方向",
+            hint = "决定点按两侧、滑动和翻页按钮方向",
+            options = listOf(
+                TurnDirection.FOLLOW to "跟随",
+                TurnDirection.RTL to "右→左",
+                TurnDirection.LTR to "左→右",
+            ),
+            selected = defaults.turnDirection,
+        ) { picked ->
+            prefs.edit().putString("default:turnDirection", picked.stored).apply()
+            applyReadingSettings(book)
+        }
+        addChoiceGroup(
+            container = content,
+            label = "竖屏拆跨页",
+            hint = "仅拆分宽高比 ≥ 1.2 的跨页图，略宽单页保持整张",
+            options = listOf(
+                true to "自动",
+                false to "关",
+            ),
+            selected = defaults.splitWide,
+        ) { picked ->
+            prefs.edit().putBoolean("default:splitWide", picked).apply()
+            applyReadingSettings(book)
+        }
+
+        val scroll = ScrollView(this).apply { addView(content) }
+        settingsDialog?.dismiss()
+        settingsDialog = AlertDialog.Builder(this)
+            .setTitle("阅读设置")
+            .setView(scroll)
+            .setPositiveButton("完成", null)
+            .setOnDismissListener { settingsDialog = null }
+            .show()
+    }
+
     private fun openBook(book: OfflineBook) {
         currentBook = book
         atShelf = false
         val key = key(book)
         pageIndex = prefs.getInt("$key:page", 0).coerceIn(0, book.pageCount - 1)
+        val resolved = resolveOfflineSettings(readDeviceDefaults(), readBookOverrides(book))
         root.removeAllViews()
         val top = row()
         top.addView(button("书架") { showShelf() })
         top.addView(text(book.title).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }, fillRow())
+        top.addView(button("设置") { showSettings(book) })
         top.addView(button("移除") { confirmRemove(book) })
         root.addView(top)
 
         val frame = FrameLayout(this)
         picture = OfflinePageView(this, ::turn).apply {
-            rtl = prefs.getBoolean("$key:rtl", true)
-            secondHalf = prefs.getBoolean("$key:half", false)
+            bookDirection = resolved.bookDirection
+            turnDirection = resolved.turnDirection
+            splitWide = resolved.splitWide
+            wholePage = false
+            secondHalf = resolved.splitWide && prefs.getBoolean("$key:half", false)
         }
         frame.addView(picture)
         pageStatus = text("").apply {
@@ -241,19 +427,24 @@ class OfflineActivity : ComponentActivity() {
         root.addView(frame, fillColumn())
 
         val controls = row()
-        left = button("") { turn(if (picture.rtl) 1 else -1) }
-        right = button("") { turn(if (picture.rtl) -1 else 1) }
-        counter = text("").apply { gravity = Gravity.CENTER }
-        direction = button("") {
-            picture.rtl = !picture.rtl
+        left = button("") { turn(if (picture.turnDirection == ReadingDirection.RTL) 1 else -1) }
+        right = button("") { turn(if (picture.turnDirection == ReadingDirection.RTL) -1 else 1) }
+        counter = text("").apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        splitToggle = button("") {
+            if (loadingPage || !picture.splittable) return@button
+            picture.wholePage = !picture.wholePage
             picture.secondHalf = false
             savePosition(book)
             updateControls()
         }
         controls.addView(left)
         controls.addView(counter, fillRow())
+        controls.addView(splitToggle)
         controls.addView(right)
-        controls.addView(direction)
         root.addView(controls)
         picture.onResize = { updateControls() }
         loadingPage = true
@@ -276,7 +467,7 @@ class OfflineActivity : ComponentActivity() {
             updateControls()
         }) { bitmap ->
             picture.bitmap = bitmap
-            if (bitmap.width <= bitmap.height) picture.secondHalf = false
+            if (!picture.split) picture.secondHalf = false
             loadingPage = false
             pageStatus.visibility = View.GONE
             savePosition(book)
@@ -286,46 +477,68 @@ class OfflineActivity : ComponentActivity() {
 
     private fun savePosition(book: OfflineBook) {
         val key = key(book)
-        prefs.edit().putInt("$key:page", pageIndex).putBoolean("$key:half", picture.secondHalf)
-            .putBoolean("$key:rtl", picture.rtl).apply()
+        prefs.edit().putInt("$key:page", pageIndex).putBoolean("$key:half", picture.secondHalf).apply()
     }
 
     private fun clearPosition(book: OfflineBook) {
         val key = key(book)
-        prefs.edit().remove("$key:page").remove("$key:half").remove("$key:rtl").apply()
+        prefs.edit()
+            .remove("$key:page")
+            .remove("$key:half")
+            .remove("$key:rtl")
+            .remove("$key:bookDirection")
+            .remove("$key:splitWide")
+            .apply()
     }
 
     private fun turn(delta: Int) {
         val book = currentBook ?: return
         if (loadingPage) return
-        if (picture.split && (delta > 0) != picture.secondHalf) {
-            picture.secondHalf = !picture.secondHalf
+        val next = stepOfflinePage(
+            currentPage = pageIndex,
+            pageCount = book.pageCount,
+            currentSplit = picture.split,
+            secondHalf = picture.secondHalf,
+            delta = delta,
+            portrait = picture.portrait,
+            splitEnabled = picture.splitWide,
+        ) ?: return
+        if (next.page == pageIndex) {
+            picture.secondHalf = next.secondHalf
             savePosition(book)
             updateControls()
             return
         }
-        val next = pageIndex + delta
-        if (next !in 0 until book.pageCount) return
-        pageIndex = next
-        picture.secondHalf = delta < 0 && resources.configuration.orientation ==
-            android.content.res.Configuration.ORIENTATION_PORTRAIT
+        pageIndex = next.page
+        picture.wholePage = false
+        picture.secondHalf = next.secondHalf
         savePosition(book)
         loadPage(book)
     }
 
     private fun updateControls() {
         val book = currentBook ?: return
-        val half = if (!picture.split) "" else if (picture.rightHalf) "·右" else "·左"
+        val half = when (picture.half) {
+            SplitHalf.RIGHT -> "·右"
+            SplitHalf.LEFT -> "·左"
+            null -> ""
+        }
         counter.text = "${pageIndex + 1}$half / ${book.pageCount}"
         picture.contentDescription = "第 ${pageIndex + 1} 页$half"
         val previous = !loadingPage && (pageIndex > 0 || (picture.split && picture.secondHalf))
         val next = !loadingPage && (pageIndex + 1 < book.pageCount || (picture.split && !picture.secondHalf))
-        left.text = if (picture.rtl) "下一页" else "上一页"
-        right.text = if (picture.rtl) "上一页" else "下一页"
-        left.isEnabled = if (picture.rtl) next else previous
-        right.isEnabled = if (picture.rtl) previous else next
-        direction.text = if (picture.rtl) "右到左" else "左到右"
-        direction.contentDescription = "阅读方向：${direction.text}，点按切换"
+        val turnRtl = picture.turnDirection == ReadingDirection.RTL
+        left.text = if (turnRtl) "下一页" else "上一页"
+        right.text = if (turnRtl) "上一页" else "下一页"
+        left.isEnabled = if (turnRtl) next else previous
+        right.isEnabled = if (turnRtl) previous else next
+        if (!loadingPage && picture.splittable) {
+            splitToggle.visibility = View.VISIBLE
+            splitToggle.text = if (picture.wholePage) "拆开" else "整页"
+            splitToggle.contentDescription = if (picture.wholePage) "恢复拆分当前跨页" else "临时以整页查看当前跨页"
+        } else {
+            splitToggle.visibility = View.GONE
+        }
         picture.invalidate()
     }
 
