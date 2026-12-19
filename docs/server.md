@@ -95,7 +95,7 @@ Add the machine's `*.ts.net` hostname to "Allowed hosts" in the admin settings p
 Offline storage uses four bounded caches, evicting oldest entries first when full:
 
 - Web client assets, replaced as a new version on upgrade.
-- Original pages viewed in the reader, capped at one quarter of the browser's site quota and at most 1 GiB. Single images larger than one quarter of the budget are not stored.
+- Page variants viewed in the reader (including upscaled images), capped at one quarter of the browser's site quota and at most 1 GiB. Single images larger than one quarter of the budget are not stored.
 - Covers and page thumbnails, capped at 200 MiB.
 - Library, series, detail, and page-list API responses, capped at 30 MiB. Online requests always fetch fresh data and fall back to cached responses only when unreachable.
 

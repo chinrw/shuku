@@ -11,16 +11,39 @@ import {
 	type UpscaleInfo
 } from './api';
 
-let lastUpscale: UpscaleInfo | null = null;
+const UPSCALE_KEY = 'shuku.upscale';
+let lastUpscale: UpscaleInfo | null | undefined;
 
-/** 记住最近一次从 `/api/info` 拿到的超分能力，断网离线打开阅读器时沿用，在线后随时刷新。 */
+/** Persist only what the reader needs to reconstruct cached image URLs after a cold start. */
 export function rememberUpscale(info: UpscaleInfo | undefined): UpscaleInfo | null {
 	lastUpscale = info ?? null;
+	try {
+		if (info?.enabled) {
+			const { max_edge, scale } = info;
+			localStorage.setItem(UPSCALE_KEY, JSON.stringify({ max_edge, scale }));
+		} else {
+			localStorage.removeItem(UPSCALE_KEY);
+		}
+	} catch {
+		// Storage is optional; keep the in-memory capability for this tab.
+	}
 	return lastUpscale;
 }
 
 export function clearRememberedUpscale() {
-	lastUpscale = null;
+	rememberUpscale(undefined);
+}
+
+function storedUpscale(): UpscaleInfo | null {
+	try {
+		const { max_edge, scale } = JSON.parse(localStorage.getItem(UPSCALE_KEY) ?? '{}');
+		if (Number.isFinite(max_edge) && max_edge > 0 && Number.isFinite(scale) && scale > 0) {
+			return { enabled: true, max_edge, scale };
+		}
+	} catch {
+		// Missing or corrupt settings must not block offline reading.
+	}
+	return null;
 }
 
 /** 读取服务端超分能力；`/api/info` 不进离线缓存，断网或失败时绝不阻断阅读器打开。 */
@@ -29,7 +52,7 @@ export async function loadUpscale(fetch: Fetch): Promise<UpscaleInfo | null> {
 		return rememberUpscale((await serverInfo(fetch)).upscale);
 	} catch (cause) {
 		console.warn('读取服务器信息失败', cause);
-		return lastUpscale;
+		return lastUpscale === undefined ? storedUpscale() : lastUpscale;
 	}
 }
 

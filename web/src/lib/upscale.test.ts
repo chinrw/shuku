@@ -21,6 +21,7 @@ const disabledCap: UpscaleInfo = { enabled: false, scale: 2, max_edge: 1600 };
 
 afterEach(() => {
 	clearRememberedUpscale();
+	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
 
@@ -372,5 +373,26 @@ describe('upscale settings and capability loading', () => {
 
 		rememberUpscale(undefined);
 		expect(await loadUpscale(offline)).toBeNull();
+	});
+
+	it('reconstructs the same mobile image URL after an offline cold start until disabled', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const storage = new Map<string, string>();
+		vi.stubGlobal('localStorage', {
+			getItem: (key: string) => storage.get(key) ?? null,
+			setItem: (key: string, value: string) => storage.set(key, value),
+			removeItem: (key: string) => storage.delete(key)
+		});
+		const coldStart = async () => {
+			vi.resetModules();
+			const { loadUpscale } = await import('./load');
+			return loadUpscale(vi.fn().mockRejectedValue(new TypeError('offline')));
+		};
+		rememberUpscale({ ...enabledCap, max_edge: 1800, mode: 'hybrid' });
+		const cap = await coldStart();
+		expect(readerPageUrl('/p?v=1', 1000, 1700, true, cap ?? undefined, 1440))
+			.toBe('/p?v=1&w=1440&upscale=1');
+		rememberUpscale(disabledCap);
+		expect(await coldStart()).toBeNull();
 	});
 });
