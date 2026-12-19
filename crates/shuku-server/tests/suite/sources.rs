@@ -1025,8 +1025,31 @@ async fn scenario_12_edited_during_review_and_stale_revision() {
             .any(|it| it["archive_id"] == id19)
     );
 
+    // Neither editing notes nor recording evidence confirms the replacement file.
+    let mut snapshot = snap6;
+    for action in [
+        json!({"type": "update_source", "source_id": sid, "note": "Check the new pages"}),
+        json!({"type": "update_source", "source_id": sid, "evidence_summary": "Page count changed"}),
+    ] {
+        for apply in [false, true] {
+            let result = review(&e, id19, &snapshot, apply, action.clone()).await;
+            let record = &result["after"]["sources"][0];
+            assert_eq!(record["linked_image_revision"], 5);
+            assert_eq!(record["reviewed_at"], snapshot["sources"][0]["reviewed_at"]);
+            assert_eq!(record["stale_revision"], true);
+            assert_eq!(result["after"]["source_conflict"], true);
+            if apply {
+                snapshot = result["after"].clone();
+            }
+        }
+    }
+    let lookup = e
+        .post("/api/archives/lookup", json!({"gids": [1900]}))
+        .await;
+    assert_eq!(lookup["gids"][0]["ownership"], "conflict");
+
     // Re-confirming at revision 6 clears staleness cleanly.
-    let reconfirmed = review(&e, id19, &snap6, true, confirm_action).await;
+    let reconfirmed = review(&e, id19, &snapshot, true, confirm_action).await;
     assert_eq!(
         reconfirmed["after"]["sources"][0]["linked_image_revision"],
         6
