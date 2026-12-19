@@ -1,0 +1,17 @@
+.git
+.github
+.claude
+app
+docs
+nix
+tools
+result
+result-*
+target
+web/node_modules
+web/build
+web/.svelte-kit
+*.md
+flake.nix
+flake.lock
+docker-compose.yml

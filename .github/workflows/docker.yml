@@ -1,0 +1,148 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "web/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        description: "Git ref or commit SHA to build"
+        type: string
+        required: false
+      tag:
+        description: "Release tag (vX.Y.Z); omit to publish nightly"
+        type: string
+        default: ""
+
+concurrency:
+  group: docker-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ inputs.tag == '' }}
+
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/.buildx-cache
+          key: docker-${{ matrix.arch }}-${{ hashFiles('Dockerfile', 'Cargo.lock', 'web/pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            docker-${{ matrix.arch }}-${{ hashFiles('Dockerfile', 'Cargo.lock', 'web/pnpm-lock.yaml') }}-
+            docker-${{ matrix.arch }}-
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push architecture image by digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          image=$(printf 'ghcr.io/%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          docker buildx create --name shuku --driver docker-container --use
+          cache_from=()
+          if [ -f /tmp/.buildx-cache/index.json ]; then
+            cache_from=(--cache-from type=local,src=/tmp/.buildx-cache)
+          fi
+          docker buildx build \
+            --platform "$PLATFORM" \
+            --provenance=false \
+            --sbom=false \
+            "${cache_from[@]}" \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
+            --output "type=image,name=${image},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            .
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          test -n "$digest" && test "$digest" != "null"
+          mkdir -p "$RUNNER_TEMP/digests"
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/digests/${ARCH}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: docker-digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Create multi-arch manifest
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          image=$(printf 'ghcr.io/%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          amd64=$(tr -d '[:space:]' < digests/amd64)
+          arm64=$(tr -d '[:space:]' < digests/arm64)
+          test -n "$amd64" && test -n "$arm64"
+          tags=()
+          if [ -n "$RELEASE_TAG" ]; then
+            if ! [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              echo "::error::tag $RELEASE_TAG is not vX.Y.Z"
+              exit 1
+            fi
+            minor="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            tags+=(-t "${image}:${RELEASE_TAG}" -t "${image}:${minor}" -t "${image}:latest")
+            verify="${image}:${RELEASE_TAG}"
+          else
+            tags+=(-t "${image}:nightly")
+            verify="${image}:nightly"
+          fi
+          docker buildx imagetools create \
+            "${tags[@]}" \
+            "${image}@${amd64}" \
+            "${image}@${arm64}"
+          manifest=$(docker buildx imagetools inspect "$verify")
+          printf '%s\n' "$manifest"
+          grep -Fq 'linux/amd64' <<< "$manifest"
+          grep -Fq 'linux/arm64' <<< "$manifest"
