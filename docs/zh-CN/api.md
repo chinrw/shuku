@@ -68,7 +68,7 @@ JSON-RPC 错误码：
 | `search`、`random_archive`、`recent`、`tag_facets`、`suggest_tags` | 搜索、随机、最近阅读、标签统计和补全 |
 | `get_archive`、`get_archive_sources`、`get_archive_pages`、`page_sha256`、`get_series`、`list_categories` | 详情、单本多来源与证据明细（只读）、页面清单、0 起始单页原始字节 SHA-256、系列、分类列表 |
 | `lookup_archives`、`list_source_reviews`、`preview_source_migration`、`list_archive_files`、`version_preview` | 精确批量查来源/路径 v2、来源审核队列分页（只读）、多来源迁移与冲突审计预览（只读）、分页列出主文件与附本、版本与阅读进度迁移只读预览 |
-| `list_duplicates`、`near_versions`、`preview_18comic_metadata` | 重复组稳定分页、有界本地近似版本报告、内嵌 `18comic_metadata.json` 只读预览 |
+| `list_duplicates`、`near_versions` | 重复组稳定分页、有界本地近似版本报告 |
 | `edit_archive`、`batch_edit`、`rename_tag` | 编辑、批量修改、标签改名 |
 | `create_category`、`set_category_member` | 新建分类、加进或移出分类 |
 | `fetch_metadata`、`metadata_status`、`metadata_queue`、`queue_metadata` | 运行元数据来源、来源状态、查找队列 |
@@ -124,7 +124,7 @@ JSON-RPC 错误码：
 - `q`：LRR 风格的搜索语句，语法见[搜索语句语法](#搜索语句语法)。为空时返回全部。
 - `category`：分类 ID（见下面的分类接口），只返回这个分类里的归档，和 `q` 同时生效。静态分类按成员筛选；动态分类按它的搜索语句筛选，语句 Shuku 还不能解析时这个分类为空。分类不存在时返回 400。
 - `tag`：可以重复，每个都是要完整匹配的标签名（`artist:某某`，没有命名空间时只有值，去掉首个冒号两侧空白并按小写匹配），全部同时生效。书库筛选行上选中的收藏标签用它查：搜索语句里没有命名空间的词条总是子串匹配，表达不了“正好是这个标签”。随机接口也接受 `tag=`，批量接口按搜索条件选书时写成 `"tags": [...]`。
-- `filter`：书库页的快捷筛选，逗号分隔，同时生效。`new` 是新入库还没读过的书（`is_new` 为真且没有进度），`unread` 是没读过的，`reading` 是现在停在最后一页之前的（包括读完以后又从头重看的），`finished` 是读到过最后一页的（之后重读到前面也算，见进度上报），`unfinished` 是从没读到过最后一页的（包括没读过的，书库页“隐藏读完的”开关用它），`untagged` 是一个标签都没有的，`missing_source` 是缺来源的（`source_url` 为 null、空串、纯空白，或历史占位 `nogalleryinehentai`，与标签无关）。其他值返回 400。
+- `filter`：书库页的快捷筛选，逗号分隔，同时生效。`new` 是新入库还没读过的书（`is_new` 为真且没有进度），`unread` 是没读过的，`reading` 是现在停在最后一页之前的（包括读完以后又从头重看的），`finished` 是读到过最后一页的（之后重读到前面也算，见进度上报），`unfinished` 是从没读到过最后一页的（包括没读过的，书库页“隐藏读完的”开关用它），`untagged` 是一个标签都没有的，`missing_source` 是缺来源的（`source_url` 为 null、空串、纯空白或历史“无条目”占位，与标签无关）。其他值返回 400。
 - `sort`：`title`（默认，标题自然序）、`date`（加入时间）、`pages`（页数）或 `ns:<命名空间>`（按这个命名空间下的标签值自然序，例如 `ns:artist` 按作者）。按命名空间排序时，一本有几个值取自然序最小的那个，没有这个命名空间的在升序时排在最后，同值按标题；`order` 反向时整个排列倒过来，没有这个命名空间的排到最前，同值的标题次序也倒过来。某个命名空间第一次用来排序时要先算一遍排列（30 万本的合成数据上约 60 ms），之后缓存到快照重建。其他值返回 400。
 - `order`：`asc` 或 `desc`。不给时加入时间是新的在前，其余从小到大。
 - `after`：上一页响应里的 `next_after`，第一页不传。
@@ -271,7 +271,7 @@ JSON-RPC 错误码：
   "page_count": 180,
   "is_new": false,
   "date_added": 1700000000,
-  "source_url": "https://e-hentai.org/g/123456/abcdef0123/",
+  "source_url": "https://bgm.tv/subject/305429",
   "image_revision": 0,
   "source_version": 2,
   "source_placeholder": null,
@@ -282,11 +282,11 @@ JSON-RPC 错误码：
     {
       "id": 7,
       "archive_id": 42,
-      "site": "ehentai",
+      "site": "bangumi",
       "kind": "url",
-      "key": "https://e-hentai.org/g/123456/abcdef0123/",
-      "url": "https://e-hentai.org/g/123456/abcdef0123/",
-      "external_id": "123456",
+      "key": "https://bgm.tv/subject/305429",
+      "url": "https://bgm.tv/subject/305429",
+      "external_id": "305429",
       "role": "current_version",
       "status": "confirmed",
       "is_primary": true,
@@ -327,7 +327,7 @@ JSON-RPC 错误码：
 }
 ```
 
-`GET /api/archives/{id}` 以向后兼容的增量方式新增 7 个多来源字段，同时保留 `source_url` 供旧客户端读写：`image_revision`（归档当前文件与页面版本）、`source_version`（来源变更递增版本号）、`source_placeholder`（当 `source_url` 为历史占位时为 `"nogalleryinehentai"`，否则 `null`）、`primary_source_id`（唯一 `is_primary: true` 来源记录 ID，无主来源时为 `null`）、`source_conflict`（布尔值）、`conflict_reasons`（机器可读冲突码数组）与 `source_records`（含脱敏 `evidence` 的完整 `ArchiveSourceRecord` 列表）。与详情接口不同，默认 `GET /api/search` 不携带这 7 个字段，只保留精简的 `source_url`。字段枚举、冲突码与审核流程见[多来源与人工审核](#多来源与人工审核)。
+`GET /api/archives/{id}` 以向后兼容的增量方式新增 7 个多来源字段，同时保留 `source_url` 供旧客户端读写：`image_revision`（归档当前文件与页面版本）、`source_version`（来源变更递增版本号）、`source_placeholder`（当 `source_url` 为历史“无条目”占位时为非空字符串，否则 `null`）、`primary_source_id`（唯一 `is_primary: true` 来源记录 ID，无主来源时为 `null`）、`source_conflict`（布尔值）、`conflict_reasons`（机器可读冲突码数组）与 `source_records`（含脱敏 `evidence` 的完整 `ArchiveSourceRecord` 列表）。与详情接口不同，默认 `GET /api/search` 不携带这 7 个字段，只保留精简的 `source_url`。字段枚举、冲突码与审核流程见[多来源与人工审核](#多来源与人工审核)。
 
 `tags` 按命名空间分组，组按命名空间名排序，没有命名空间的标签放在 `namespace` 为空字符串的组里。
 
@@ -368,12 +368,12 @@ JSON-RPC 错误码：
 改一本书的标题、简介、来源或标签，只改给出的字段，成功时返回改完的详情（格式同上）。
 
 ```json
-{ "title": "新标题", "summary": "简介", "source_url": "exhentai.org/g/1/abc",
+{ "title": "新标题", "summary": "简介", "source_url": "bgm.tv/subject/305429",
   "tags": ["artist:某某", "language:chinese", "独立标签"] }
 ```
 
 - `title` 去掉首尾空白后不能为空，最多 1000 个字。`summary` 最多 2 万字，原样保存。
-- `source_url` 去掉首尾空白后为空字符串时清除来源；不要求带协议，LRR 的来源常常写成 `exhentai.org/g/…`。中间不能有空白，最多 2000 个字。修改 `source_url` 会在同一事务内同步 `archive_source`、`archive.source_version` 与 `archive_source_index`：写入有效 URL 会提升或创建唯一的 `is_primary: true` 记录（绝不自动确认：新记录为 `current_version` + `unverified`，已有 `confirmed` 仅在角色未变化时保持 `confirmed`，通过旧接口把已确认的非当前 `other_translation`/`revision_or_historical` 记录提升为主来源或恢复曾 `rejected` 的 URL 时均会重置 `status` 为 `unverified` 并清空 `linked_image_revision` 与 `reviewed_at`）；改写或清空 `source_url` 时会降级原主来源而不删除已审核（`confirmed`/`rejected`）或仍有标签/导入证据的附加来源。增删 `source:`、`gid:`、`eh_gid:` 标签只会同步标签派生的 `unverified_lead` 证据，不改动已审核决定或当前主来源。
+- `source_url` 去掉首尾空白后为空字符串时清除来源；不要求带协议（LRR 导入的来源常省略 `https://`）。中间不能有空白，最多 2000 个字。修改 `source_url` 会在同一事务内同步 `archive_source`、`archive.source_version` 与 `archive_source_index`：写入有效 URL 会提升或创建唯一的 `is_primary: true` 记录（绝不自动确认：新记录为 `current_version` + `unverified`，已有 `confirmed` 仅在角色未变化时保持 `confirmed`，通过旧接口把已确认的非当前 `other_translation`/`revision_or_historical` 记录提升为主来源或恢复曾 `rejected` 的 URL 时均会重置 `status` 为 `unverified` 并清空 `linked_image_revision` 与 `reviewed_at`）；改写或清空 `source_url` 时会降级原主来源而不删除已审核（`confirmed`/`rejected`）或仍有标签/导入证据的附加来源。增删 `source:` 或 `gid:` 标签只会同步标签派生的 `unverified_lead` 证据，不改动已审核决定或当前主来源。
 - 标签写成 `命名空间:值`，在第一个冒号处分开，没有冒号的是不带命名空间的标签，冒号两边和首尾的空白去掉。值不能为空，标签里不能有英文逗号（LRR 和网页端的编辑框都用它分隔）和换行等控制字符，每个最多 500 个字。按小写去重，已有标签保留第一次写入时的大小写；只改大小写要用下面的改名接口。
 - `tags` 整体替换全部标签。`add_tags`、`remove_tags` 只加或只删，其余标签不变，适合插件补标签；它们不能和 `tags` 同时给出。每个数组最多 1000 项。
 - 不认识的字段、校验失败返回 400，归档不存在返回 404。
@@ -545,26 +545,26 @@ JSON-RPC 错误码：
 
 ## 元数据功能
 
-内置的元数据来源：本地的文件名解析和 ComicInfo.xml，在线的 E-Hentai/ExHentai（可以把标签译成中文，代替 LRR 的 ETagCN）、Bangumi 和 AniList。和 LRR 的插件一样只加标签、不删已有的标签；标题按设置决定换不换（Bangumi 和 AniList 查的是系列，不给标题）；来源地址和简介只在书还没有时写入（`source_url` 为历史占位 `nogalleryinehentai` 时按未填写来源处理）。标题、来源或标签有变化时安排一次延迟的快照刷新。这些接口的非安全方法都有和分类一样的同源检查。
+内置的元数据来源：本地的文件名解析和 ComicInfo.xml，以及在线的 Bangumi、AniList 等来源（另支持可选画廊来源与本地标签翻译词典）。和 LRR 的插件一样只加标签、不删已有的标签；标题按设置决定换不换（Bangumi 和 AniList 查的是系列，不给标题）；来源地址和简介只在书还没有时写入（历史占位按未填写来源处理）。标题、来源或标签有变化时安排一次延迟的快照刷新。这些接口的非安全方法都有和分类一样的同源检查。
 
-扫描新加入的书（不是从 LRR 迁移来的，也不是移动了位置的旧书）时，打开了自动运行的文件名和 ComicInfo 在扫描的事务里直接写入；打开了自动运行的在线来源把这本书放进各自的后台队列。队列存在数据库里，服务重启后接着处理。每个来源各自限速：E-Hentai 两次查找至少隔 4 秒（被提示太快时 40 秒），Bangumi 1 秒（30 秒），AniList 2 秒（60 秒）。队列里的书不管自动运行开没开都会查，自动运行只决定新书放不放进来。只有 HTTP 服务处理队列，`shuku scan` 不联网。
+扫描新加入的书（不是从 LRR 迁移来的，也不是移动了位置的旧书）时，打开了自动运行的文件名和 ComicInfo 在扫描的事务里直接写入；打开了自动运行的在线来源把这本书放进各自的后台队列。队列存在数据库里，服务重启后接着处理。每个来源各自限速与退避（例如 Bangumi 1 秒、限速时 30 秒，AniList 2 秒、限速时 60 秒；对严格限额来源还支持逐请求间隔与滑动时间窗口配额）。队列里的书不管自动运行开没开都会查，自动运行只决定新书放不放进来。只有 HTTP 服务处理队列，`shuku scan` 不联网。
 
 导入 LRR 元数据或合并含 LRR 身份的副本时，会撤销该书的自动排队任务，保留通过接口手动排队的任务。如果升级前的旧队列（未记录是否手动入队）里已有针对 LRR 归档的非手动任务，查到的结果即使在未开启 `review` 时也强制存为候选，不会直接覆写归档。
 
-在线来源打开 `review`（先放候选）后，后台队列查到的结果不直接写入，存成候选，等人或 agent 读取、改写（例如把标签译成中文）后批准或拒绝。无可靠来源的 E-Hentai 推断匹配在置信度不足、需要人工复核时，即使关闭 `review` 也会存成候选而不会静默覆写。每本书每个来源最多一条候选，再查一次会替换它。
+在线来源打开 `review`（先放候选）后，后台队列查到的结果不直接写入，存成候选，等人或 agent 读取、改写（例如把标签译成中文）后批准或拒绝。无可靠来源的推断匹配在置信度不足、需要人工复核时，即使关闭 `review` 也会存成候选而不会静默覆写。每本书每个来源最多一条候选，再查一次会替换它。
 
 Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicInfo 的 Series、文件名解析的原作），没有时用扫描按文件夹和卷号认出的系列名，再没有时是去掉括号内容和卷号（`第3卷`、`Vol.3`、`v03`、`#3`、末尾的数字）的标题。书已有这个站的来源地址时直接取那个条目。Bangumi 加 `series:`、`artist:`（作者、作画、原作、脚本、插图）、`publisher:`、`magazine:` 和按人数排的用户标签；AniList 加 `series:`、`artist:`（Story、Art 等职位）、`genre:` 和按相关度筛过的标签。AniList 以英文和罗马字为主，中文书名多半搜不到。
 
 `POST /api/archives/{id}/metadata`
 
-对一本书手动运行一个来源。请求体 `{"provider": "filename"}`，`provider` 是 `filename`、`comicinfo`、`ehentai`、`bangumi` 或 `anilist`；在线来源还可以带 `"url"`，直接用这个画廊或条目、不搜索（`https://exhentai.org/g/123/abcdef/`、`https://bgm.tv/subject/305429`、`https://anilist.co/manga/118586`），对本地来源传 `"url"` 返回 400。`"apply": false` 时只返回查到、将要写入的内容，不写入，也不存候选；默认的 `"apply": true` 忽略来源的 `review` 设置并直接写入归档，但无可靠来源的 E-Hentai 推断匹配若被判为需要复核，`"apply": true` 会拒绝静默写入并返回 422（附带候选画廊地址以便人工或外部 Agent 核对后手动指定 `url` 或走后台队列审阅），而 `"apply": false` 会在预览结果中附带 `"needs_review": true`。E-Hentai 预览响应还会附带 `"match_info"`（含 `confidence`、`candidate_url`、`candidate_title`、`candidate_title_jpn`、`candidate_pages`、可选 `reason` 及各维度 `signals`），即使归档已有其他 `source_url` 也能向调用方或外部 Agent 完整展示待核对的候选画廊信息。返回实际写入（或将要写入）的内容，`title` 在不替换标题时为 `null`，`summary` 和 `source_url` 在书已有时为 `null`：
+对一本书手动运行一个来源。请求体 `{"provider": "filename"}`，`provider` 可以是 `filename`、`comicinfo`、`bangumi`、`anilist` 或其他启用的来源；在线来源还可以带 `"url"`，直接用这个条目、不搜索（如 `https://bgm.tv/subject/305429`、`https://anilist.co/manga/118586`），对本地来源传 `"url"` 返回 400。`"apply": false` 时只返回查到、将要写入的内容，不写入，也不存候选；默认的 `"apply": true` 忽略来源的 `review` 设置并直接写入归档，但低置信度推断匹配若被判为需要复核，`"apply": true` 会拒绝静默写入并返回 422（附带候选地址以便人工或外部 Agent 核对后手动指定 `url` 或走后台队列审阅），而 `"apply": false` 会在预览结果中附带 `"needs_review": true` 与可选 `"match_info"`（含 `confidence`、`candidate_url`、`candidate_title`、`candidate_title_jpn`、`candidate_pages`、可选 `reason` 及各维度 `signals`）。返回实际写入（或将要写入）的内容，`title` 在不替换标题时为 `null`，`summary` 和 `source_url` 在书已有时为 `null`：
 
 ```json
 { "title": null, "summary": "简介", "tags": [{ "namespace": "artist", "value": "某作者" }],
   "source_url": "https://bgm.tv/subject/305429" }
 ```
 
-E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url`、已确认的 `current_version`/`repacked_same_pages` E-Hentai 来源记录，或无冲突且非占位的 E-Hentai `source_url`（包括无 token 的 `https://e-hentai.org/g/<id>/`），均返回 `MatchConfidence::Direct`。未审核的旧 `source:`、`gid:`、`eh_gid:` 标签（以及开启 `search_gid` 时标题中的 `[数字]`）不再被当作已确认的当前版本画廊：对应已拒绝（`rejected`）或已确认非当前版本（`other_translation`/`revision_or_historical`）的旧标签会被排除在 E-Hentai 查找之外，由未审核旧标签或标题 ID 命中的结果一律标记为 `MatchConfidence::NeedsReview` 而不能静默自动写入。对于非显式指定 `url` 的在线查找（包括手动 `POST /api/archives/{id}/metadata` 与后台队列），只要归档带有历史占位 `nogalleryinehentai` 或未解决多来源冲突、查到的 `source_url` 命中了已拒绝（`rejected`）或已确认非当前版本（`other_translation`/`revision_or_historical`）来源，或者准备向无真实 `source_url` 的占位/存在竞争来源的归档写入 `source_url`，均会强制 `needs_review: true`（后台队列存为候选，手动 `apply: true` 返回 422 而不静默覆写）。没有可用来源和画廊 ID 时进入推断多候选路径：先按封面原图 SHA-1 以图搜图（`use_thumbnail`），若未得到精确高置信度且汉化组一致的结果且未被限速，再回退到去除括号修饰后的标题文字搜索（有 ASCII `artist` 标签时一并加入）。每次向 E-Hentai/ExHentai 发出的 HTTP 请求（包含同一本书的多步封面/标题/`gdata` 请求、后台队列与手动查找）都经过共享的逐请求限速器，相邻请求至少间隔 `ehentai.request_interval_secs`（默认 10 秒，叠加少量随机抖动），任一请求触发慢速提示都会立刻按 `120` 秒 → `300` 秒 → `600` 秒递增退避；同时按持久化的滑动时间窗口配额（`ehentai.quota_window_minutes` 内最多 `ehentai.quota_max_books` 本，默认 60 分钟 30 本，`0` 表示不限制）控制持续刮削总量。每阶段最多去重收集 12 个候选并批量请求 `gdata`，综合原文/日文标题（`title`/`title_jpn`）、作者与社团（标签与方括号名）、卷号/话数（含括号卷号与简体分部）、番外/特典/合集标记、汉化组、页数（`filecount`）、语言和封面来源评分；卷号或番外冲突、页数严重不符、仅靠模糊封面或单作者佐证不足、同语种无重合标题以及相近平局都会返回 422 而不再盲取首条（若最终阶段收到软限速提示，仍返回 422 并保留退避冷却，避免队列死循环重试），跨语言等同作品但缺少标题字面重合（含兼容页差）的候选则标记 `needs_review` 并附带结构化 `match_info` 交人工或外部 Agent 复核。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或 E-Hentai 推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效或对本地来源传 `url` 返回 400；E-Hentai 达到时间窗口配额上限返回 429；IP 被封或请求太快返回 503；E-Hentai 返回空页面（cookie 没设或过期）、对方出错或网络请求失败返回 502；打开中文翻译但 `db.text.json` 读取或解析失败返回 500。
+权威直达路径（显式 `url`、已确认的 `current_version`/`repacked_same_pages` 来源记录，或无冲突非占位的 `source_url`）优先于未核实的旧 `source:`/`gid:` 标签和推断多候选搜索。对于非显式指定 `url` 的在线查找，只要归档带有历史占位或未解决多来源冲突、查到的 `source_url` 命中了已拒绝（`rejected`）或已确认非当前版本（`other_translation`/`revision_or_historical`）来源，或推断候选证据不足，均会强制 `needs_review: true`（后台队列存为候选，手动 `apply: true` 返回 422 而不静默覆写）。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效或对本地来源传 `url` 返回 400；来源达到滑动时间窗口配额上限返回 429；IP 被封或请求太快返回 503；上游返回空页面或未授权、对方出错或网络请求失败返回 502；打开标签翻译但本地词典读取或解析失败返回 500。
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -600,17 +600,13 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 
 `GET /api/admin/settings/metadata`、`PUT /api/admin/settings/metadata`
 
-读写设置。`PUT` 的请求体是补丁，只写要改的字段，对象逐层合并；不认识的字段、正则编译不过、`anilist.min_tag_rank` 或 `bangumi.tag_limit` 超出 `0..=100`、`ehentai.request_interval_secs` 超出 `2..=300`、`ehentai.quota_window_minutes` 超出 `1..=10080`、`ehentai.quota_max_books` 超出 `0..=10000`，以及 `ehentai.cookies.*` 或 `bangumi.token` 包含换行或控制字符，都返回 400。两者都返回合并后的完整设置：
+读写设置。`PUT` 的请求体是补丁，只写要改的字段，对象逐层合并；不认识的字段、正则编译不过、数值限制超范围（如 `anilist.min_tag_rank` 或 `bangumi.tag_limit` 超出 `0..=100`，或来源限速/配额参数超限），以及凭据或令牌包含换行或控制字符，都返回 400。两者都返回合并后的完整设置：
 
 ```json
 {
   "replace_title": true,
   "filename": { "auto": false, "trailing_tags": false, "keep_all_captures": false, "regex": "" },
   "comicinfo": { "auto": false },
-  "ehentai": { "auto": false, "review": false, "exhentai": false, "language": "", "use_thumbnail": true,
-               "search_gid": false, "japanese_title": false, "extra_tags": false, "expunged": false,
-               "request_interval_secs": 10, "quota_window_minutes": 60, "quota_max_books": 30,
-               "cookies_set": { "ipb_member_id": false, "ipb_pass_hash": false, "star": false, "igneous": false } },
   "translation": { "enabled": false },
   "bangumi": { "auto": false, "review": false, "prefer_chinese": true, "tag_limit": 10, "token_set": false },
   "anilist": { "auto": false, "review": false, "title": "native", "native_names": true,
@@ -618,26 +614,22 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 }
 ```
 
-登录 cookie 和 Bangumi 的令牌只写不读：读到的 `cookies_set` 和 `token_set` 只说有没有设置；写时用 `{"ehentai": {"cookies": {"ipb_member_id": "…", "ipb_pass_hash": "…"}}}` 和 `{"bangumi": {"token": "…"}}`，写空字符串清除。没有 Bangumi 令牌也能查，但搜不到被标成 NSFW 的条目。`ehentai.request_interval_secs` 限制每次 E-Hentai/ExHentai HTTP 请求之间的最小间隔（附加少量随机抖动）；`ehentai.quota_max_books` 和 `ehentai.quota_window_minutes` 限制滑动时间窗口内最多刮削多少本（`0` 表示不限制，近期记录持久化在 SQLite 里，重启不清空）。`filename.regex` 为空时用默认的同人志格式 `(活动) [作者] 标题 (原作) [语言]`，写法是 Rust 的 regex 语法（字符类里的 `[` 要转义），命名分组的名字就是标签的命名空间，`title` 分组是标题，`tag` 分组是不带命名空间的标签，`artist2` 这样带数字后缀的和 `artist` 是同一个命名空间。翻译数据库固定是数据目录里的 `db.text.json`，路径不能从接口改。打开翻译后，E-Hentai 的标签按 EhTagTranslation 的数据库译成中文，分类写成 `reclass:`，上传者和发布时间写成 `上传者:`、`时间戳:`，和 LRR 的 ETagCN 插件一致；不翻译时是 `category:`、`uploader:`、`timestamp:`。AniList 的 `title` 是 `series:` 用哪种标题（`native`、`romaji`、`english`）。保存设置会让暂停的来源继续（E-Hentai 未暂停时不会清掉正在生效的限速退避）。
+来源凭据和 Bangumi 的令牌只写不读：读到的 `token_set` / `cookies_set` 只说有没有设置；写时用 `{"bangumi": {"token": "…"}}` 等字段，写空字符串清除。没有 Bangumi 令牌也能查常规条目，配置令牌后可查受限条目。`filename.regex` 为空时用默认的同人志格式 `(活动) [作者] 标题 (原作) [语言]`，写法是 Rust 的 regex 语法（字符类里的 `[` 要转义），命名分组的名字就是标签的命名空间，`title` 分组是标题，`tag` 分组是不带命名空间的标签，`artist2` 这样带数字后缀的和 `artist` 是同一个命名空间。AniList 的 `title` 是 `series:` 用哪种标题（`native`、`romaji`、`english`）。保存设置会让暂停的来源继续（来源未暂停时不会清掉正在生效的限速退避）。
 
 `GET /api/admin/metadata`
 
-每个在线来源的队列和运行状态，以及翻译数据库的状态。`queued` 和 `candidates` 是排着的本数和待确认的候选数；`done`、`failed` 和 `last_error` 只数这次启动以来的；`paused` 不为空时这个来源停着，原因是 IP 被封、E-Hentai 连续多次触发限速、cookie 或令牌无效、对方出错、网络不通或翻译数据库读不了，那本书留在队列里，别的来源照常。`ehentai` 还会附带 `cooldown_until`（下一次允许发 HTTP 请求的 Unix 毫秒，不冷却时为 `null`）与 `quota`（`used`、`limit`、`window_minutes` 和窗口已满时后台队列预计自动恢复的 `reset_at`）。`translation.entries` 是载入的翻译条数。
+每个在线来源的队列和运行状态，以及可选本地标签翻译词典的状态。`queued` 和 `candidates` 是排着的本数和待确认的候选数；`done`、`failed` 和 `last_error` 只数这次启动以来的；`paused` 不为空时这个来源停着，原因是 IP 被封、连续多次触发限速、凭据或令牌无效、对方出错、网络不通或翻译词典读不了，那本书留在队列里，别的来源照常。启用了滑动时间窗口配额的来源还会附带 `cooldown_until`（下一次允许发 HTTP 请求的 Unix 毫秒，不冷却时为 `null`）与 `quota`（`used`、`limit`、`window_minutes` 和窗口已满时后台队列预计自动恢复的 `reset_at`）。`translation.entries` 是载入的翻译条数。
 
 ```json
 {
   "providers": {
-    "ehentai": { "auto": true, "review": false, "queued": 12, "candidates": 0, "current": 4521,
-                 "done": 30, "failed": 2, "last_error": "没有找到匹配的结果", "paused": null,
-                 "cooldown_until": null,
-                 "quota": { "used": 12, "limit": 30, "window_minutes": 60, "reset_at": null } },
     "bangumi": { "auto": false, "review": true, "queued": 0, "candidates": 5, "current": null,
                  "done": 5, "failed": 0, "last_error": null, "paused": null },
     "anilist": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
                  "done": 0, "failed": 0, "last_error": null, "paused": null }
   },
-  "translation": { "enabled": true, "path": "/var/lib/shuku/db.text.json", "entries": 52000, "error": null },
-  "cookies": true
+  "translation": { "enabled": false, "path": "/var/lib/shuku/tags.json", "entries": 0, "error": null },
+  "cookies": false
 }
 ```
 
@@ -764,18 +756,17 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 
 ## 多来源与人工审核
 
-每本归档可跨站点（`ehentai`、`18comic`、`bangumi`、`anilist`、`nhentai`、`url`）记录 0 条、1 条或多条来源，将来源标识（`site`、`kind`、`key`、`url`、`external_id`）、关系角色 `role`（`current_version`、`repacked_same_pages`、`other_translation`、`revision_or_historical`、`unverified_lead`）、确认状态 `status`（`unverified`、`confirmed`、`rejected`）、单一主来源投影（`is_primary`）、关联文件版本（`linked_image_revision`、`stale_revision`）与脱敏来源证据 `evidence`（`legacy_source_url`、`tag_source`、`tag_gid`、`tag_eh_gid`、`lrr_import`、`metadata_fetch`、`copy_merge`、`human_review`、`external_report`）彼此分离。每本归档最多只有一条 `is_primary: true` 的记录（且必须满足 `status != "rejected"` 与 `role` 为 `current_version` 或 `repacked_same_pages`），`archive.source_url` 严格由该记录投影（未指定主来源时保持 `null` 或历史占位 `nogalleryinehentai`）。本节接口沿用实例令牌认证与同源检查（跨站浏览器 `POST` 返回 403）。
+每本归档可跨站点（`bangumi`、`anilist`、`url` 及其他目录站点键）记录 0 条、1 条或多条来源，将来源标识（`site`、`kind`、`key`、`url`、`external_id`）、关系角色 `role`（`current_version`、`repacked_same_pages`、`other_translation`、`revision_or_historical`、`unverified_lead`）、确认状态 `status`（`unverified`、`confirmed`、`rejected`）、单一主来源投影（`is_primary`）、关联文件版本（`linked_image_revision`、`stale_revision`）与脱敏来源证据 `evidence`（`legacy_source_url`、`tag_source`、`tag_gid`、`lrr_import`、`metadata_fetch`、`copy_merge`、`human_review`、`external_report` 等）彼此分离。每本归档最多只有一条 `is_primary: true` 的记录（且必须满足 `status != "rejected"` 与 `role` 为 `current_version` 或 `repacked_same_pages`），`archive.source_url` 严格由该记录投影（未指定主来源时保持 `null` 或历史占位）。本节接口沿用实例令牌认证与同源检查（跨站浏览器 `POST` 返回 403）。
 
-冲突检测（`source_conflict` 与 `conflict_reasons`）感知角色与确认状态：当归档上所有有效（`status != "rejected"`）来源均已 `confirmed` 且关系自洽（例如一条已确认的 `current_version` 主来源加一条已确认的 `other_translation` 或 `revision_or_historical` 来源，或已确认的多站点来源）时，`source_conflict` 为 `false`、`conflict_reasons` 为空，不会永久显示为待解决冲突。冲突码含义如下：
+冲突检测（`source_conflict` 与 `conflict_reasons`）感知角色与确认状态：当归档上所有有效（`status != "rejected"`）来源均已 `confirmed` 且关系自洽（例如一条已确认的 `current_version` 主来源加一条已确认的 `other_translation` 或 `revision_or_historical` 来源，或已确认的多站点来源）时，`source_conflict` 为 `false`、`conflict_reasons` 为空，不会永久显示为待解决冲突。冲突码覆盖：
 
-- `multiple_eh_gids`：存在多个不同的有效 E-Hentai GID 且至少一条仍未确认，或存在多个已确认的 `current_version` E-Hentai GID。
-- `conflicting_eh_tokens`：同一 E-Hentai GID 下存在不同 token 的有效画廊 URL。
-- `multiple_urls`：存在多个不同来源 URL（或非 E-Hentai URL 与 E-Hentai URL 并存）且至少一条仍未确认。
-- `mixed_url_and_eh_gid`：存在非 E-Hentai URL 与裸 E-Hentai GID 并存且至少一条仍未确认。
-- `multiple_current_same_site`：同一非 E-Hentai 站点存在多个已确认的 `current_version` 来源。
-- `placeholder_source_url`：`archive.source_url` 为历史占位 `nogalleryinehentai` 且同时存在有效来源线索。
-- `unparseable_source_url`：`archive.source_url` 非空、非占位且无法解析为有效 HTTP(S) URL，同时存在有效来源记录。
-- `primary_revision_stale`：已确认的 `current_version` 或 `repacked_same_pages` 记录的 `linked_image_revision != archive.image_revision`（重扫或换文件后版本已变化）。
+- 多个不同的有效画廊 ID（至少一条仍未确认，或存在多个已确认的 `current_version` 记录），或同一外部 ID 存在冲突 token；
+- `multiple_urls`：存在多个不同来源 URL 且至少一条仍未确认；
+- 来源 URL 与裸画廊 ID 并存且至少一条仍未确认；
+- `multiple_current_same_site`：同一站点存在多个已确认的 `current_version` 来源；
+- `placeholder_source_url`：`archive.source_url` 为历史占位且同时存在有效来源线索；
+- `unparseable_source_url`：`archive.source_url` 非空、非占位且无法解析为有效 HTTP(S) URL，同时存在有效来源记录；
+- `primary_revision_stale`：已确认的 `current_version` 或 `repacked_same_pages` 记录的 `linked_image_revision != archive.image_revision`（重扫或换文件后版本已变化）；
 - `unverified_sources_pending`：多条有效来源中仍存在待核实记录（例如主来源尚未确认）。
 
 ### 单本多来源详情
@@ -795,7 +786,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
   "rescan_required": false,
   "image_revision": 0,
   "source_version": 3,
-  "source_url": "https://e-hentai.org/g/123/testa/",
+  "source_url": "https://bgm.tv/subject/305429",
   "source_placeholder": null,
   "primary_source_id": 1,
   "source_conflict": false,
@@ -804,11 +795,11 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
     {
       "id": 1,
       "archive_id": 11,
-      "site": "ehentai",
+      "site": "bangumi",
       "kind": "url",
-      "key": "https://e-hentai.org/g/123/testa/",
-      "url": "https://e-hentai.org/g/123/testa/",
-      "external_id": "123",
+      "key": "https://bgm.tv/subject/305429",
+      "url": "https://bgm.tv/subject/305429",
+      "external_id": "305429",
       "role": "current_version",
       "status": "confirmed",
       "is_primary": true,
@@ -842,11 +833,11 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
     {
       "id": 2,
       "archive_id": 11,
-      "site": "ehentai",
+      "site": "anilist",
       "kind": "url",
-      "key": "https://e-hentai.org/g/1234/testb/",
-      "url": "https://e-hentai.org/g/1234/testb/",
-      "external_id": "1234",
+      "key": "https://anilist.co/manga/118586",
+      "url": "https://anilist.co/manga/118586",
+      "external_id": "118586",
       "role": "other_translation",
       "status": "confirmed",
       "is_primary": false,
@@ -905,14 +896,14 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
   "after": { "...ArchiveSourceSnapshot (source_version: 3)..." },
   "diff": {
     "source_url_changed": true,
-    "old_source_url": "https://e-hentai.org/g/800/testc/",
-    "new_source_url": "https://e-hentai.org/g/801/testd/",
+    "old_source_url": "https://example.org/works/800",
+    "new_source_url": "https://example.org/works/801",
     "primary_source_changed": true,
     "old_primary_source_id": 1,
     "new_primary_source_id": 2,
     "changes": [
-      "原主来源 #1 (https://e-hentai.org/g/800/testc/): primary true -> false, role current_version -> revision_or_historical, status unverified -> confirmed",
-      "来源 #2 (https://e-hentai.org/g/801/testd/): role unverified_lead -> current_version, status unverified -> confirmed, primary false -> true"
+      "原主来源 #1 (https://example.org/works/800): primary true -> false, role current_version -> revision_or_historical, status unverified -> confirmed",
+      "来源 #2 (https://example.org/works/801): role unverified_lead -> current_version, status unverified -> confirmed, primary false -> true"
     ],
     "untouched": ["title", "tags", "progress", "categories", "tankoubons", "files"]
   }
@@ -921,10 +912,10 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 
 支持的 `action.type`：
 
-- `add_source`：必填 `url_or_gid`（HTTP(S) URL 或正整数 E-Hentai GID，如 `"12345"`、`"gid:12345"`、`"eh_gid:12345"`；拒绝 `nogalleryinehentai`），可选 `role`（默认 `"unverified_lead"`）、`status`（默认 `"unverified"`）、`set_primary`（默认 `false`）、`demote_existing_primary_role`、`demote_existing_primary_status`、`note`、`evidence_kind`（仅允许 `"human_review"` 默认值或 `"external_report"`）、`evidence_summary`、`evidence_ref`（默认 `"review:manual"`）与 `related_archive_id`。预览阶段（`apply: false`）拟新增记录使用临时 ID `-1`，`apply: true` 提交后返回真实数据库 ID。
+- `add_source`：必填 `url_or_gid`（HTTP(S) URL 或正整数画廊 ID，如 `"12345"` 或 `"gid:12345"`；拒绝历史占位），可选 `role`（默认 `"unverified_lead"`）、`status`（默认 `"unverified"`）、`set_primary`（默认 `false`）、`demote_existing_primary_role`、`demote_existing_primary_status`、`note`、`evidence_kind`（仅允许 `"human_review"` 默认值或 `"external_report"`）、`evidence_summary`、`evidence_ref`（默认 `"review:manual"`）与 `related_archive_id`。预览阶段（`apply: false`）拟新增记录使用临时 ID `-1`，`apply: true` 提交后返回真实数据库 ID。
 - `update_source`：必填 `source_id`，可选 `role`、`status`、`set_primary`、`demote_existing_primary_role`、`demote_existing_primary_status`、`note`、`evidence_summary`。将 `status` 设为 `"rejected"` 会清除 `is_primary`（若同时传 `set_primary: true` 返回 400）。撤销回 `"unverified"` 会清空 `reviewed_at` 与 `linked_image_revision`；重新确认 `stale_revision` 来源会把 `linked_image_revision` 重新绑定到当前 `image_revision`。
 - `clear_primary`：可选 `demote_role` 与 `note`。降级当前主来源（如有）并将 `archive.source_url` 置为 `null`。
-- `clear_placeholder`：可选 `note`。当 `archive.source_url` 为 `nogalleryinehentai` 时将其清空，绝不自动提升任何待核实线索。
+- `clear_placeholder`：可选 `note`。当 `archive.source_url` 为历史占位时将其清空，绝不自动提升任何待核实线索。
 
 当 `"apply": true` 时，所有写操作（先降级原主来源再提升新主来源、同步 `archive.source_url`、写入脱敏的 `human_review`/`external_report` 证据、递增 `archive.source_version`、重建 `archive_source_index`）在同一个 SQLite 写事务内完成，任何失败完整回滚，绝不影响标题、标签、阅读进度、分类、合辑和文件。若 `source_url` 发生变化，服务端会安排一次搜索快照刷新。
 
@@ -985,7 +976,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
   "would_create_sources": 0,
   "skipped_reasons": {
     "already_tracked": 456,
-    "placeholder_nogalleryinehentai": 8,
+    "placeholder_source": 8,
     "preserved_reviewed_decision": 23
   },
   "conflict_samples": [
@@ -994,7 +985,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
       "title": "证据交叉测试本",
       "source_placeholder": null,
       "source_count": 2,
-      "conflict_reasons": ["multiple_eh_gids"]
+      "conflict_reasons": ["multiple_urls"]
     }
   ]
 }
@@ -1008,7 +999,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 
 `POST /api/archives/lookup`（MCP：`lookup_archives`）
 
-在单个 SQLite WAL 快照内通过 B-tree 索引（`archive_source_index`、`archive.path`、`archive_copy.path`）批量精确反查本地归档，不扫描全库也不逐书回查。请求体可组合传入 `gids`（正整数或数字串）、`source_urls` 和库内相对 `paths`，三者总计 1 到 1000 条（超限、非法 GID、非 HTTP(S) URL 或路径穿越返回 400）。匹配来自 `archive_source` 同步的有效（`status != "rejected"`）来源记录（涵盖 `archive.source_url`、`source:`/`gid:`/`eh_gid:` 标签及人工添加/审核来源）；已拒绝（`rejected`）来源不会命中。精确 GID 不做前缀匹配（`123` 不会匹配 `1234`）；伪域名（如 `e-hentai.org.evil.com`、`e-hentai.org@evil.com`）不解析为 E-Hentai GID；URL 中的账密、查询参数和片段在索引与响应中均剥离不泄露。
+在单个 SQLite WAL 快照内通过 B-tree 索引（`archive_source_index`、`archive.path`、`archive_copy.path`）批量精确反查本地归档，不扫描全库也不逐书回查。请求体可组合传入 `gids`（正整数或数字串）、`source_urls` 和库内相对 `paths`，三者总计 1 到 1000 条（超限、非法 ID、非 HTTP(S) URL 或路径穿越返回 400）。匹配来自 `archive_source` 同步的有效（`status != "rejected"`）来源记录（涵盖 `archive.source_url`、`source:`/`gid:` 标签及人工添加/审核来源）；已拒绝（`rejected`）来源不会命中。精确 ID 不做前缀匹配（`123` 不会匹配 `1234`）；伪域名（如 `example.org.evil.com`、`example.org@evil.com`）会被拒绝；URL 中的账密、查询参数和片段在索引与响应中均剥离不泄露。
 
 响应版本 v2（`schema_version: 2`）新增 `ownership`、`related_matches`、逐条命中的匹配记录字段（`matched_source_id`、`matched_role`、`matched_status`、`matched_is_primary`、`matched_site`、`matched_linked_image_revision`、`matched_stale_revision`）、`source_version`、`source_placeholder` 与精简 `source_records`，同时严格向后兼容旧的 `status` 调用方：
 
@@ -1016,7 +1007,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 // 请求
 {
   "gids": ["123", "1234", "999999"],
-  "source_urls": ["https://exhentai.org/g/123/testa/?p=1"],
+  "source_urls": ["https://bgm.tv/subject/305429?tab=info"],
   "paths": ["copies/book-copy.cbz"]
 }
 
@@ -1034,34 +1025,32 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
           "id": 11, "title": "合成测试本", "path": "dir/book.cbz",
           "copies": ["copies/book-copy.cbz"], "missing": false, "rescan_required": false,
           "page_count": 36, "file_size": 32000000, "image_revision": 0, "source_version": 3,
-          "source_url": "https://e-hentai.org/g/123/testa/",
+          "source_url": "https://bgm.tv/subject/305429",
           "source_placeholder": null,
           "match_kind": "source",
           "matched_source_id": 1, "matched_role": "current_version",
           "matched_status": "confirmed", "matched_is_primary": true,
-          "matched_site": "ehentai", "matched_linked_image_revision": 0,
+          "matched_site": "bangumi", "matched_linked_image_revision": 0,
           "matched_stale_revision": false,
           "origins": ["source_url"],
           "source_conflict": false, "conflict_reasons": [],
           "sources": [
-            { "kind": "eh_gid", "key": "123", "origin": "source_url" },
-            { "kind": "eh_gid", "key": "1234", "origin": "tag:source" },
-            { "kind": "url", "key": "https://e-hentai.org/g/123/testa/", "origin": "source_url" },
-            { "kind": "url", "key": "https://e-hentai.org/g/1234/testb/", "origin": "tag:source" }
+            { "kind": "url", "key": "https://bgm.tv/subject/305429", "origin": "source_url" },
+            { "kind": "url", "key": "https://anilist.co/manga/118586", "origin": "tag:source" }
           ],
           "source_records": [
             {
-              "id": 1, "site": "ehentai", "kind": "url",
-              "key": "https://e-hentai.org/g/123/testa/",
-              "url": "https://e-hentai.org/g/123/testa/", "external_id": "123",
+              "id": 1, "site": "bangumi", "kind": "url",
+              "key": "https://bgm.tv/subject/305429",
+              "url": "https://bgm.tv/subject/305429", "external_id": "305429",
               "role": "current_version", "status": "confirmed", "is_primary": true,
               "linked_image_revision": 0, "stale_revision": false,
               "evidence_kinds": ["legacy_source_url", "human_review"]
             },
             {
-              "id": 2, "site": "ehentai", "kind": "url",
-              "key": "https://e-hentai.org/g/1234/testb/",
-              "url": "https://e-hentai.org/g/1234/testb/", "external_id": "1234",
+              "id": 2, "site": "anilist", "kind": "url",
+              "key": "https://anilist.co/manga/118586",
+              "url": "https://anilist.co/manga/118586", "external_id": "118586",
               "role": "other_translation", "status": "confirmed", "is_primary": false,
               "linked_image_revision": 0, "stale_revision": false,
               "evidence_kinds": ["tag_source", "human_review"]
@@ -1081,7 +1070,7 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
           "id": 11, "title": "合成测试本", "path": "dir/book.cbz",
           "matched_source_id": 2, "matched_role": "other_translation",
           "matched_status": "confirmed", "matched_is_primary": false,
-          "matched_site": "ehentai", "matched_linked_image_revision": 0,
+          "matched_site": "anilist", "matched_linked_image_revision": 0,
           "matched_stale_revision": false,
           "source_conflict": false, "conflict_reasons": [],
           "...": "..."
@@ -1160,12 +1149,6 @@ E-Hentai 的查找顺序：优先走权威直达路径——显式指定的 `url
 `GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=`（MCP：`near_versions`）
 
 严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对最多 20 组计算磁盘逐页 SHA-256 重合证据。区分 `identical_file`、`repacked_same_pages`、`suspected_revision`、`different_translation` 与 `uncertain_same_source`，每组附带 `page_evidence`、`uncertainty_reasons` 和 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
-
-### 18comic 内嵌元数据只读预览
-
-`GET /api/archives/{id}/metadata/18comic-preview`（MCP：`preview_18comic_metadata`）
-
-只读检测 ZIP 内的 `18comic_metadata.json`（上限 1 MiB；校验重复成员、超大条目、JSON 格式、`album_id`/`id` 一致性、内嵌 URL 一致性、已有来源/EH GID 冲突及非法标签）。输出 `to_add`（`title` 恒为 `null`，保留用户标题、已有标签与已有来源）、`existing`、`conflicts` 和 `missing_evidence`（固定包含 `"embedded_json_is_not_trusted_download_receipt"` 且 `trusted_download_receipt: false`）。不写 ZIP、不改库、不自动回填；下载回执、完整摘要与批准策略仍由调用方保管。
 
 ## 静态文件
 

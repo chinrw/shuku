@@ -13,7 +13,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Shuku 不修改也不重新打包内容目录里的文件，只在网页端明确连文件删除一本书时删掉它的原文件；内容目录可以只读挂载，这时网页端不提供删除文件。数据目录不存在时会自动创建，不能与内容目录相同或互相包含。数据库保存在 `shuku.sqlite`（运行时另有 `shuku.sqlite-wal`、`shuku.sqlite-shm`），缩放图片变体保存在 `cache/images/`，可选的 2x 超分缓存保存在 `cache/upscale/`（启用超分时另建 `cache/mesa/` 存放 Vulkan 着色器缓存），可选的 EhTagTranslation 翻译库放在 `db.text.json`。
+Shuku 不修改也不重新打包内容目录里的文件，只在网页端明确连文件删除一本书时删掉它的原文件；内容目录可以只读挂载，这时网页端不提供删除文件。数据目录不存在时会自动创建，不能与内容目录相同或互相包含。数据库保存在 `shuku.sqlite`（运行时另有 `shuku.sqlite-wal`、`shuku.sqlite-shm`），缩放图片变体保存在 `cache/images/`，可选的 2x 超分缓存保存在 `cache/upscale/`（启用超分时另建 `cache/mesa/` 存放 Vulkan 着色器缓存）。
 
 扫描递归遍历普通文件，不跟随符号链接，只认三种书：扩展名是 `.zip` 或 `.cbz` 的 ZIP、改成图片扩展名但按魔数是 ZIP 的文件，以及散放图片的文件夹（7z、RAR、PDF 以后再加）。其他文件不读，只在扫描结果里计为“其他文件”，不列进问题页。
 
@@ -192,22 +192,62 @@ nix develop -c cargo run -p shuku-migrate-lrr -- \
 
 ## 元数据功能
 
-控制台设置页的“元数据”卡片代替 LANraragi 的文件名解析、ComicInfo、E-Hentai 和 ETagCN 插件，另有给按卷出版的普通漫画用的 Bangumi 和 AniList，默认都关着。打开“新书自动运行”后，只对扫描新加入的书生效，从 LANraragi 迁移来的书保持原有元数据；单本书可以在详情页的“获取元数据”里手动运行。接口和各项设置的含义见 [API 文档](api.md) 的元数据一节。
+控制台设置页的“元数据”卡片提供内置的文件名解析、`ComicInfo.xml`、Bangumi 和 AniList 等来源，默认都关着。打开“新书自动运行”后，只对扫描新加入的书生效，从 LANraragi 迁移来的书保持原有元数据；单本书可以在详情页的“获取元数据”里手动运行。接口和各项设置的含义见 [API 文档](api.md) 的元数据一节。
 
-E-Hentai 和 ExHentai 要登录 cookie：在浏览器里登录后，从开发者工具复制 `ipb_member_id`、`ipb_pass_hash`（ExHentai 还要 `igneous`），填进设置卡片。cookie 存在数据目录的 SQLite 里，接口不会再返回它们。服务端访问 E-Hentai 走 `HTTPS_PROXY` 等代理环境变量。
+在设置卡片中填写的在线来源凭据保存在数据目录的 SQLite 里，接口不会再返回它们。服务端访问外部元数据接口走 `HTTPS_PROXY` 等代理环境变量。
 
-同人志和普通漫画适合各跑一个实例：同一个 `shuku` 程序，各自的内容目录、数据目录和端口。设置存在各自的数据库里，同人志实例开 E-Hentai 和中文翻译，普通漫画实例开 Bangumi 或 AniList。两边的搜索、分类和阅读进度不互通。
+同人志和普通漫画适合各跑一个实例：同一个 `shuku` 程序，各自的内容目录、数据目录和端口。设置存在各自的数据库里，各自配置不同的元数据来源与系列归组规则。两边的搜索、分类和阅读进度不互通。
 
 导入 LANraragi 或合并副本不会把自动任务转给带 LANraragi 身份的主书；明确通过接口排队的任务保留。升级前的队列没有记录任务来源。如果带 LANraragi 身份的书上已有这样的排队任务，查到的结果先放候选，不直接覆盖。
 
 在线来源可以设成“查到的先放进候选”。这时后台查到的结果不直接写入，等人或 agent 通过 `/api/metadata/candidates` 读取、改写（例如把 AniList 的英文标签译成中文）后批准。已经入库的书可以用 `POST /api/metadata/queue` 成批放进某个来源的队列。
 
-把标签译成中文要 EhTagTranslation 项目的数据库文件。从 <https://github.com/EhTagTranslation/Database/releases> 下载 `db.text.json`，放进数据目录。路径固定，不能在控制台里改：令牌认证默认关闭，如果允许通过设置接口修改文件路径，任何能访问设置接口的客户端都能让服务端去读本机其他文件。文件换了以后，下一次查找时自动重新载入。
+## Docker 部署
+
+多架构镜像（`linux/amd64` 与 `linux/arm64`）发布在 `ghcr.io/chinrw/shuku`：
+
+- 推送正式 `vX.Y.Z` 标签时发布 `ghcr.io/chinrw/shuku:latest`、`:vX.Y.Z` 与 `:vX.Y`。
+- `main` 分支有服务端、网页端或 `Dockerfile` 更新时自动发布 `ghcr.io/chinrw/shuku:nightly`。
+
+镜像内置 `/usr/local/bin/shuku`、`/usr/local/bin/shuku-migrate-lrr` 以及构建好的网页端 `/usr/local/share/shuku/web`，默认环境变量为 `SHUKU_CONTENT_DIR=/comics`、`SHUKU_DATA_DIR=/data`、`SHUKU_WEB_DIR=/usr/local/share/shuku/web`、`SHUKU_LISTEN=0.0.0.0:3002`。
+
+```yaml
+services:
+  shuku:
+    image: ghcr.io/chinrw/shuku:latest
+    container_name: shuku
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - /path/to/comics:/comics:ro
+      - /path/to/shuku-data:/data
+    # user: "1000:1000"
+```
+
+- **本地构建**：在源码根目录执行 `docker build -t shuku .`（或在 `docker-compose.yml` 中把 `image:` 替换为 `build: .`）。
+- **非 root 运行**：设置 `user: "<uid>:<gid>"`（或 `--user`）以匹配宿主机 `/path/to/shuku-data` 的属主；`/comics` 只需要读权限。
+- **执行子命令**：镜像的 `ENTRYPOINT` 为 `shuku`，可直接通过 `docker exec shuku shuku token create 手机` 或 `docker exec shuku shuku scan` 执行管理命令；运行 LANraragi 迁移工具时覆盖入口即可：
+
+```bash
+docker run --rm --network host \
+  -v /path/to/shuku-data:/data \
+  --entrypoint shuku-migrate-lrr \
+  ghcr.io/chinrw/shuku:latest \
+  --redis redis://127.0.0.1:6379/0 \
+  --lrr-content-dir /content \
+  --data-dir /data
+```
+
+- **声明式配置**：如需使用 `--settings` 声明式 JSON，只读挂载到容器（例如 `/path/to/settings.json:/settings.json:ro`）并设置 `SHUKU_SETTINGS=/settings.json`。
+- **可选 2x GPU 超分**：基础镜像保持精简，不含 Vulkan 驱动和超分程序。如需在 Docker 内启用 GPU 超分，可基于本镜像派生一层安装 `mesa-vulkan-drivers`（或对应显卡的 Vulkan 用户态驱动）与 `realesrgan-ncnn-vulkan`（保留同目录 `models/`），在 Compose 中映射 `devices: ["/dev/dri:/dev/dri"]`（非 root 运行时按需补充宿主机 `render`/`video` 组 GID 到 `group_add`），并设置 `SHUKU_UPSCALE_BIN` 与 `MESA_SHADER_CACHE_DIR=/data/cache/mesa`。
 
 ## 使用发布包
 
 [Linux x86_64 Nightly 服务端](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)和正式版使用相同的打包方式。Nightly 跟随 main 上成功的 Clients 构建；只有服务端改动时，也可以手动运行 Clients 发布当前 main 的开发版。校验文件为同一 Release 的 `SHA256SUMS`。
 
-推送 `vX.Y.Z` 形式的标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）后，GitHub Actions 构建并发布 `shuku-<标签>-x86_64-linux.tar.gz` 和它的 SHA-256 校验文件，同一个 Release 里还有桌面和 Android 客户端的安装包（见 [clients.md](clients.md)），在仓库的 Releases 页面下载。包里有静态链接（musl）的 `shuku` 和 `shuku-migrate-lrr`，不依赖系统库，NixOS 上也能直接运行；网页端构建产物在 `web/build`。
+推送 `vX.Y.Z` 形式的标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）后，GitHub Actions 构建并发布 `shuku-<标签>-x86_64-linux.tar.gz`、它的 SHA-256 校验文件、`ghcr.io/chinrw/shuku` 多架构 Docker 镜像，以及同一个 Release 里的桌面和 Android 客户端安装包（见 [clients.md](clients.md)），在仓库的 Releases 页面下载。包里有静态链接（musl）的 `shuku` 和 `shuku-migrate-lrr`，不依赖系统库，NixOS 上也能直接运行；网页端构建产物在 `web/build`。
 
 在解压出的目录里运行 `./shuku`，默认的 `--web-dir web/build` 就能找到网页端；从别的目录运行时用 `--web-dir` 指向它。其余参数与上文相同。

@@ -10,13 +10,58 @@ Shuku（拼音“书库”）是一个自托管的漫画与同人志书库服务
 
 ## 快速开始
 
-在 Linux 上，你可以直接下载预编译包、用 Nix 从源码构建（支持 `x86_64-linux` 和 `aarch64-linux`），或在 NixOS 上使用 [NixOS 模块](docs/zh-CN/nixos.md)。正式版发布在 [GitHub Releases](https://github.com/chinrw/shuku/releases)，开发版发布在 [Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)，两者均附带 `SHA256SUMS` 校验文件：
+Shuku 支持通过 **Docker**（`linux/amd64` 与 `linux/arm64`）、Linux 预编译包，或 **Nix / NixOS**（`x86_64-linux` 与 `aarch64-linux`）部署。
+
+漫画和 Shuku 自身的数据须放在独立目录中。内容目录存放 ZIP、CBZ 归档或直接放图片的子目录，可以只读挂载：只有明确选择连原文件一起删除时，Shuku 才会删除原文件。数据目录存放 SQLite 数据库和图片缓存。
+
+### Docker 部署
+
+GitHub Container Registry 提供 `linux/amd64` 与 `linux/arm64` 多架构预构建镜像：
+
+- 正式版：`ghcr.io/chinrw/shuku:latest`（以及 `v0.2.0` 等版本标签）
+- 跟随 `main` 的开发版：`ghcr.io/chinrw/shuku:nightly`
+
+新建 `docker-compose.yml`（仓库根目录也提供同名示例文件），然后运行 `docker compose up -d`：
+
+```yaml
+services:
+  shuku:
+    image: ghcr.io/chinrw/shuku:latest
+    # 如需使用最新开发版，可改为：ghcr.io/chinrw/shuku:nightly
+    container_name: shuku
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - /path/to/comics:/comics:ro
+      - /path/to/shuku-data:/data
+    # 可选：指定为宿主机拥有 /path/to/shuku-data 的 UID:GID
+    # user: "1000:1000"
+```
+
+也可以直接用 `docker run` 启动：
+
+```bash
+docker run -d --name shuku --restart unless-stopped \
+  -p 3002:3002 \
+  -v /path/to/comics:/comics:ro \
+  -v /path/to/shuku-data:/data \
+  ghcr.io/chinrw/shuku:latest
+```
+
+启动后打开 [http://localhost:3002](http://localhost:3002)，服务会自动在后台扫描 `/comics`。本地构建镜像、在容器内执行 `token` / `scan` / `shuku-migrate-lrr` 命令以及传入 `/dev/dri` 启用 GPU 2x 超分等细节见[服务端手册 · Docker 部署](docs/zh-CN/server.md#docker-部署)。
+
+### 预编译包与客户端
+
+正式版发布在 [GitHub Releases](https://github.com/chinrw/shuku/releases)，开发版发布在 [Nightly 下载](https://github.com/chinrw/shuku/releases/tag/nightly)，两者均附带 `SHA256SUMS` 校验文件：
 
 - 服务端（Linux x86_64 静态二进制与网页端）：[Nightly 压缩包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)
 - 客户端：[Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows 安装包](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS 通用 DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)
 - Release 不提供 Linux 桌面安装包。Linux 上可直接用浏览器访问，或通过 `nix develop .#app` 从源码构建桌面客户端。
 
-漫画和 Shuku 自身的数据须放在独立目录中。内容目录存放 ZIP、CBZ 归档或直接放图片的子目录，可以只读挂载：只有明确选择连原文件一起删除时，Shuku 才会删除原文件。数据目录存放 SQLite 数据库和图片缓存。
+### Nix 与 NixOS
 
 使用 Nix 时，可以一步打包服务端和网页端：
 
@@ -62,7 +107,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 
 ![本地 GPU 2x 超分真实前后对比](docs/assets/upscale-compare.webp)
 
-*以上展示封面与内页均采用原创 SFW 漫画插画；2x 对比图为 `560×840` 低清 JPEG 经 `realesrgan-ncnn-vulkan`（`realesr-animevideov3` + `L8` 纯灰度）实机超分效果。*
+*以上展示封面与内页均采用原创漫画插画；2x 对比图为 `560×840` 低清 JPEG 经 `realesrgan-ncnn-vulkan`（`realesr-animevideov3` + `L8` 纯灰度）实机超分效果。*
 
 ## 书库维护与接口
 
@@ -74,7 +119,7 @@ Shuku 默认监视内容目录并在文件变化后触发扫描，也支持为�
 
 ## 元数据与从 LANraragi 迁移
 
-内置元数据来源默认关闭，可在 `/admin` 按需启用：文件名解析、`ComicInfo.xml`、Bangumi、AniList 以及 E-Hentai/ExHentai（可选配合 EhTagTranslation 将标签译为中文）。在线来源支持开启候选审核队列，查到的结果先暂存，由人工或 MCP agent 修改、翻译并批准后再写入书库。
+内置元数据来源默认关闭，可在 `/admin` 按需启用，包括文件名解析、`ComicInfo.xml`、Bangumi 和 AniList 等。在线来源支持开启候选审核队列，查到的结果先暂存，由人工或 MCP agent 修改、翻译并批准后再写入书库。
 
 Shuku 最初是为了取代 LANraragi（LRR）而写的。迁移工具 `shuku-migrate-lrr` 从 LRR 的 Redis 导入标题、标签、简介、加入时间、来源、分类、Tankoubon 和阅读进度，可在扫描前后反复运行。两个服务可以共读同一个内容目录并行运行，确认无误后再下线 LRR。用法见[迁移说明](docs/zh-CN/server.md#从-lanraragi-迁移)。
 

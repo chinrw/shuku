@@ -79,7 +79,7 @@ Per instance (`services.shuku.instances.<name>`):
 | `openFirewall` | `false` | Open this TCP port in the NixOS firewall. |
 | `allowFileDeletion` | `false` | Grant write access to `libraryDir` so the detail page can delete original files. |
 | `user`, `group` | Top-level values | Override the user and group for this instance. Non-default users must be created separately. |
-| `environment` | `{}` | Extra environment variables such as `HTTPS_PROXY` for E-Hentai. Values enter the Nix store, so do not put secrets here. |
+| `environment` | `{}` | Extra environment variables such as `HTTPS_PROXY` for outbound metadata requests. Values enter the Nix store, so do not put secrets here. |
 | `environmentFile` | `null` | systemd `EnvironmentFile` for variables that should not enter the Nix store. |
 | `extraArgs` | `[]` | Extra arguments appended to the `shuku` command line. |
 | `upscale.enable` | `false` | Opt in to on-demand local 2x upscaling (GPU, CPU, or GPU+CPU hybrid pool) for this instance. |
@@ -129,7 +129,7 @@ Options under `settings` correspond to controls on the admin console settings pa
 | `settings.server.upscaleCacheMaxMb` | Upscale cache disk cap in MiB (`0` to `1048576`; `0` = unlimited) |
 | `settings.server.upscaleMode` | Upscale compute mode (`"gpu"`, `"cpu"`, or `"hybrid"`) |
 
-Metadata sources (E-Hentai cookies, Bangumi tokens, and provider toggles) and the web token gate (`require_token`) stay in the admin console because credentials written into Nix configuration would be stored world-readable in the Nix store.
+Metadata sources (provider credentials, tokens, and toggles) and the web token gate (`require_token`) stay in the admin console because credentials written into Nix configuration would be stored world-readable in the Nix store.
 
 The module writes declared settings to a JSON file and passes it to `shuku --settings`. Outside NixOS, you can write the same JSON file by hand; see the [server guide](server.md) and [API reference](api.md) for field names.
 

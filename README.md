@@ -10,13 +10,58 @@ The web interface and client apps are currently in Simplified Chinese only.
 
 ## Getting started
 
-Run Shuku on Linux from a prebuilt package, build it from source with Nix (`x86_64-linux` and `aarch64-linux`), or deploy it with the [NixOS module](docs/nixos.md). Stable builds are published on [GitHub Releases](https://github.com/chinrw/shuku/releases) and development builds under [nightly releases](https://github.com/chinrw/shuku/releases/tag/nightly), both with a `SHA256SUMS` file:
+Run Shuku with **Docker** (`linux/amd64` and `linux/arm64`), a prebuilt Linux binary tarball, or **Nix / NixOS** (`x86_64-linux` and `aarch64-linux`).
+
+Keep your comics and Shuku's own data in separate directories. The content directory holds ZIP and CBZ archives or folders of images, and can be mounted read-only: Shuku only deletes an original file when you explicitly choose to delete it along with its entry. The data directory holds the SQLite database and image cache.
+
+### Docker
+
+Prebuilt multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry:
+
+- Stable releases: `ghcr.io/chinrw/shuku:latest` (and versioned tags such as `v0.2.0`)
+- Development builds from `main`: `ghcr.io/chinrw/shuku:nightly`
+
+Create a `docker-compose.yml` (a copy is also in the repository root) and start the container with `docker compose up -d`:
+
+```yaml
+services:
+  shuku:
+    image: ghcr.io/chinrw/shuku:latest
+    # To track main development builds, use: ghcr.io/chinrw/shuku:nightly
+    container_name: shuku
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - /path/to/comics:/comics:ro
+      - /path/to/shuku-data:/data
+    # Optional: match the host UID:GID owning /path/to/shuku-data
+    # user: "1000:1000"
+```
+
+Or launch directly with `docker run`:
+
+```bash
+docker run -d --name shuku --restart unless-stopped \
+  -p 3002:3002 \
+  -v /path/to/comics:/comics:ro \
+  -v /path/to/shuku-data:/data \
+  ghcr.io/chinrw/shuku:latest
+```
+
+Open [http://localhost:3002](http://localhost:3002). Shuku scans `/comics` in the background automatically on startup. See [Docker deployment](docs/server.md#docker) for building the image locally, running `token` / `scan` / `shuku-migrate-lrr` commands, and passing `/dev/dri` for optional GPU 2x upscaling.
+
+### Prebuilt binaries and clients
+
+Stable builds are published on [GitHub Releases](https://github.com/chinrw/shuku/releases) and development builds under [nightly releases](https://github.com/chinrw/shuku/releases/tag/nightly), both with a `SHA256SUMS` file:
 
 - Server (Linux x86_64 static binaries and web interface): [nightly tarball](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)
 - Clients: [Android APK](https://github.com/chinrw/shuku/releases/download/nightly/shuku-android-arm64.apk) · [Windows installer](https://github.com/chinrw/shuku/releases/download/nightly/shuku-windows-x86_64.setup.exe) · [macOS universal DMG](https://github.com/chinrw/shuku/releases/download/nightly/shuku-macos-universal.dmg)
 - Releases do not include a Linux desktop installer. On Linux, open Shuku in a browser or build the desktop client from source with `nix develop .#app`.
 
-Keep your comics and Shuku's own data in separate directories. The content directory holds ZIP and CBZ archives or folders of images, and can be mounted read-only: Shuku only deletes an original file when you explicitly choose to delete it along with its entry. The data directory holds the SQLite database and image cache.
+### Nix and NixOS
 
 With Nix, you can build the server binaries and web interface together in one step:
 
@@ -62,7 +107,7 @@ Open [http://localhost:3002](http://localhost:3002) on the server machine. By de
 
 ![Authentic 2x local GPU upscaling comparison](docs/assets/upscale-compare.webp)
 
-*All showcase covers and pages above use original SFW illustrations; the 2x comparison shows genuine `realesrgan-ncnn-vulkan` (`realesr-animevideov3` + `L8` grayscale) output on a `560×840` JPEG scan.*
+*All showcase covers and pages above use original illustrations; the 2x comparison shows genuine `realesrgan-ncnn-vulkan` (`realesr-animevideov3` + `L8` grayscale) output on a `560×840` JPEG scan.*
 
 ## Library maintenance and API
 
@@ -74,7 +119,7 @@ Per-device tokens are optional for the web interface and HTTP API. Shuku also ex
 
 ## Metadata and LANraragi migration
 
-Built-in metadata sources are off by default and configured in `/admin`: filename parsing, `ComicInfo.xml`, Bangumi, AniList, and E-Hentai/ExHentai (with optional EhTagTranslation Chinese tag translation). Online sources can place results in a candidate review queue so a person or an MCP agent can edit, translate, and approve changes before writing them to the library.
+Built-in metadata sources are off by default and configured in `/admin`, including filename parsing, `ComicInfo.xml`, Bangumi, and AniList. Online sources can place results in a candidate review queue so a person or an MCP agent can edit, translate, and approve changes before writing them to the library.
 
 Shuku began as a replacement for LANraragi (LRR). The `shuku-migrate-lrr` tool imports titles, tags, descriptions, dates added, sources, categories, Tankoubon groupings, and reading progress from LRR's Redis database. You can repeat the import before or after scanning, and both servers can read the same content directory while you check the new library. See the [migration instructions](docs/server.md#migrating-from-lanraragi).
 

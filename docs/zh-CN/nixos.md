@@ -79,7 +79,7 @@ Flake 输出：
 | `openFirewall` | `false` | 在防火墙上打开这个 TCP 端口。 |
 | `allowFileDeletion` | `false` | 让服务可以写 `libraryDir`，详情页才能连原文件一起删除。 |
 | `user`、`group` | 上一级的值 | 单独为该实例覆盖用户和组。非默认用户需自行创建。 |
-| `environment` | `{}` | 额外的环境变量，例如访问 E-Hentai 用的 `HTTPS_PROXY`。值会进 Nix store，不要放密钥。 |
+| `environment` | `{}` | 额外的环境变量，例如外部元数据请求用的 `HTTPS_PROXY`。值会进 Nix store，不要放密钥。 |
 | `environmentFile` | `null` | systemd 的 `EnvironmentFile`，放不能进 Nix store 的变量。 |
 | `extraArgs` | `[]` | 追加在 `shuku` 命令行后面的参数。 |
 | `upscale.enable` | `false` | 为该实例启用按需本地 2x 超分（支持 GPU、CPU 或 GPU + CPU 混合池）。 |
@@ -129,7 +129,7 @@ services.shuku.instances.manga.upscale = {
 | `settings.server.upscaleCacheMaxMb` | 超分缓存磁盘上限（MiB，`0` 到 `1048576`，`0` 表示不限制） |
 | `settings.server.upscaleMode` | 超分算力模式（`"gpu"`、`"cpu"` 或 `"hybrid"`） |
 
-元数据功能（E-Hentai 的 cookie、Bangumi 的令牌及各来源开关）和“网页端也需要令牌”（`require_token`）不放在这里，仍在控制台设置：带凭据的配置写进 Nix 会以全局可读方式进入 Nix store。
+元数据功能（各在线来源的凭据、令牌及开关）和“网页端也需要令牌”（`require_token`）不放在这里，仍在控制台设置：带凭据的配置写进 Nix 会以全局可读方式进入 Nix store。
 
 模块把这些值写成一个 JSON 文件，通过 `--settings` 交给 `shuku`。不用 NixOS 时也可以手写这个文件，字段格式见[服务端手册](server.md)和 [HTTP API](api.md)。
 
