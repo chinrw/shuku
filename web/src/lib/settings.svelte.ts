@@ -6,6 +6,13 @@ import { DEFAULT_UPSCALE_PREFETCH, isUpscalePrefetch, type UpscalePrefetch } fro
 
 export type ReaderMode = 'paged' | 'scroll';
 export type Direction = 'rtl' | 'ltr';
+/** 翻页操作方向：跟随书本方向，或者独立固定为右→左、左→右。 */
+export type TurnDirection = 'follow' | Direction;
+
+/** 按书本方向解析实际生效的翻页操作方向。 */
+export function resolveTurnDirection(book: Direction, turn: TurnDirection): Direction {
+	return turn === 'follow' ? book : turn;
+}
 /** 翻页模式下整页放进屏幕，或者页宽占满屏幕、上下滚动。 */
 export type Fit = 'screen' | 'width';
 export type LibraryView = 'grid' | 'list';
@@ -27,6 +34,7 @@ export const WEBTOON_WIDTH = { min: 480, max: 1200, step: 40, default: 800 } as 
 const DEFAULTS = {
 	mode: 'paged' as ReaderMode,
 	direction: 'rtl' as Direction,
+	turnDirection: 'follow' as TurnDirection,
 	fit: 'screen' as Fit,
 	spread: true,
 	splitWide: true,
@@ -47,11 +55,28 @@ const DEFAULTS = {
 	motion: 'system' as Motion
 };
 
-export type StoredSettings = typeof DEFAULTS & { webtoon: Record<number, boolean> };
+export type StoredSettings = typeof DEFAULTS & {
+	webtoon: Record<number, boolean>;
+	bookDirection: Record<number, Direction>;
+	bookSplitWide: Record<number, boolean>;
+};
+
+function parseBookMap<T>(raw: unknown, valid: (value: unknown) => value is T): Record<number, T> {
+	const out: Record<number, T> = {};
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+	for (const [id, value] of Object.entries(raw)) {
+		const num = Number(id);
+		if (valid(value) && Number.isSafeInteger(num) && num > 0) out[num] = value;
+	}
+	return out;
+}
+
+const isDirection = (value: unknown): value is Direction => value === 'rtl' || value === 'ltr';
+const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean';
 
 /** 解析本地存储里的设置 JSON；任何损坏、截断或非法字段都回落到合法默认值，永不抛错。 */
 export function parseSettings(raw: string | null): StoredSettings {
-	const result: StoredSettings = { ...DEFAULTS, webtoon: {} };
+	const result: StoredSettings = { ...DEFAULTS, webtoon: {}, bookDirection: {}, bookSplitWide: {} };
 	let saved: Record<string, unknown>;
 	try {
 		const parsed = JSON.parse(raw ?? '{}');
@@ -61,7 +86,10 @@ export function parseSettings(raw: string | null): StoredSettings {
 		return result;
 	}
 	if (saved.mode === 'paged' || saved.mode === 'scroll') result.mode = saved.mode;
-	if (saved.direction === 'rtl' || saved.direction === 'ltr') result.direction = saved.direction;
+	if (isDirection(saved.direction)) result.direction = saved.direction;
+	if (saved.turnDirection === 'follow' || isDirection(saved.turnDirection)) {
+		result.turnDirection = saved.turnDirection;
+	}
 	if (saved.fit === 'screen' || saved.fit === 'width') result.fit = saved.fit;
 	if (typeof saved.splitWide === 'boolean') result.splitWide = saved.splitWide;
 	if (typeof saved.spread === 'boolean') result.spread = saved.spread;
@@ -98,20 +126,18 @@ export function parseSettings(raw: string | null): StoredSettings {
 	if (saved.motion === 'system' || saved.motion === 'on' || saved.motion === 'off') {
 		result.motion = saved.motion;
 	}
-	if (saved.webtoon && typeof saved.webtoon === 'object' && !Array.isArray(saved.webtoon)) {
-		for (const [id, value] of Object.entries(saved.webtoon)) {
-			const num = Number(id);
-			if (typeof value === 'boolean' && Number.isSafeInteger(num) && num > 0) {
-				result.webtoon[num] = value;
-			}
-		}
-	}
+	result.webtoon = parseBookMap(saved.webtoon, isBoolean);
+	result.bookDirection = parseBookMap(saved.bookDirection, isDirection);
+	result.bookSplitWide = parseBookMap(saved.bookSplitWide, isBoolean);
 	return result;
 }
 
 class Settings {
 	mode = $state<ReaderMode>(DEFAULTS.mode);
+	/** 书本排版方向（横屏双页排布与竖屏拆跨页顺序）。 */
 	direction = $state<Direction>(DEFAULTS.direction);
+	/** 翻页操作方向（点击、滑动、按键与工具栏）；follow 表示跟随书本方向。 */
+	turnDirection = $state<TurnDirection>(DEFAULTS.turnDirection);
 	fit = $state<Fit>(DEFAULTS.fit);
 	/** 横屏时把相邻两页并排显示。 */
 	spread = $state(DEFAULTS.spread);
@@ -143,6 +169,10 @@ class Settings {
 	webtoonWidth = $state<number>(DEFAULTS.webtoonWidth);
 	/** 手动指定的条漫开关，按归档 ID 记。没有记录的书按页面宽高比自动判断。 */
 	webtoon = $state<Record<number, boolean>>({});
+	/** 按归档 ID 覆盖书本排版方向；未记录时跟随设备默认 direction。 */
+	bookDirection = $state<Record<number, Direction>>({});
+	/** 按归档 ID 覆盖竖屏拆跨页开关；未记录时跟随设备默认 splitWide。 */
+	bookSplitWide = $state<Record<number, boolean>>({});
 	/** 配色，见 themes.ts。跟随系统时深色和浅色各用 darkTheme、lightTheme。 */
 	theme = $state<ThemeChoice>(DEFAULTS.theme);
 	darkTheme = $state<string>(DEFAULTS.darkTheme);
@@ -154,7 +184,11 @@ class Settings {
 	}
 
 	save() {
-		const data: Record<string, unknown> = { webtoon: this.webtoon };
+		const data: Record<string, unknown> = {
+			webtoon: this.webtoon,
+			bookDirection: this.bookDirection,
+			bookSplitWide: this.bookSplitWide
+		};
 		for (const key of Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[]) data[key] = this[key];
 		try {
 			localStorage.setItem(KEY, JSON.stringify(data));
