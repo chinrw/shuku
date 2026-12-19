@@ -13,7 +13,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Shuku does not modify or repack files in the content directory. It deletes source files only when you explicitly delete a book with its file from the detail page. Mounting the content directory read-only works, and the web client hides file deletion in that case. The data directory is created automatically if it does not exist, and must not equal or overlap the content directory. The database lives at `shuku.sqlite` (alongside `shuku.sqlite-wal` and `shuku.sqlite-shm` while running), resized image variants live under `cache/images/`, optional 2x upscaled pages live under `cache/upscale/` (alongside `cache/mesa/` for Vulkan shader caching when upscaling is enabled), and an optional EhTagTranslation database goes at `db.text.json`.
+Shuku does not modify or repack files in the content directory. It deletes source files only when you explicitly delete a book with its file from the detail page. Mounting the content directory read-only works, and the web client hides file deletion in that case. The data directory is created automatically if it does not exist, and must not equal or overlap the content directory. The database lives at `shuku.sqlite` (alongside `shuku.sqlite-wal` and `shuku.sqlite-shm` while running), resized image variants live under `cache/images/`, and optional 2x upscaled pages live under `cache/upscale/` (alongside `cache/mesa/` for Vulkan shader caching when upscaling is enabled).
 
 Scanning walks regular files recursively without following symlinks and recognizes three kinds of books: `.zip` and `.cbz` archives, files with an image extension whose leading bytes match ZIP magic, and subdirectories that directly contain image files (7z, RAR, and PDF are planned for later). Other files are not read; they are counted as skipped files and do not appear on the issues page.
 
@@ -192,22 +192,62 @@ nix develop -c cargo run -p shuku-migrate-lrr -- \
 
 ## Metadata
 
-The "Metadata" card in admin settings replaces LANraragi's Filename Parsing, ComicInfo, E-Hentai, and ETagCN plugins, and adds Bangumi and AniList for serialized manga. All sources are off by default. Enabling "Auto-run on new books" applies only to newly scanned books and leaves LANraragi-imported books untouched; any single book can be run manually from "Fetch metadata" on its detail page. See the metadata section of [api.md](api.md) for routes and fields.
+The "Metadata" card in admin settings replaces LANraragi's metadata plugins with built-in filename parsing, `ComicInfo.xml`, Bangumi, and AniList providers (plus additional optional sources). All sources are off by default. Enabling "Auto-run on new books" applies only to newly scanned books and leaves LANraragi-imported books untouched; any single book can be run manually from "Fetch metadata" on its detail page. See the metadata section of [api.md](api.md) for routes and fields.
 
-E-Hentai and ExHentai require login cookies. Sign in with a browser, copy `ipb_member_id` and `ipb_pass_hash` (plus `igneous` for ExHentai) from developer tools, and paste them into the settings card. Cookies are stored in SQLite inside the data directory and are never returned by the API. Outbound requests honor `HTTPS_PROXY` and standard proxy environment variables.
+Provider credentials configured in the settings card are stored in SQLite inside the data directory and are never returned by the API. Outbound metadata requests honor `HTTPS_PROXY` and standard proxy environment variables.
 
-Running separate instances for doujinshi and regular manga works well: start the same `shuku` binary with distinct content directories, data directories, and ports. Settings live in each instance's SQLite database, so a doujinshi instance can enable E-Hentai and Chinese translation while a manga instance uses Bangumi or AniList. Search, categories, and reading progress stay separate per instance.
+Running separate instances for doujinshi and regular manga works well: start the same `shuku` binary with distinct content directories, data directories, and ports. Settings live in each instance's SQLite database, so each library can configure its own metadata sources and series grouping rules. Search, categories, and reading progress stay separate per instance.
 
 Importing LANraragi data or merging copies does not attach automatic metadata jobs to an archive with LANraragi identity; jobs explicitly queued through the API are preserved. Legacy queues upgraded from schema 17 did not track job origin, so if a LANraragi archive already has such a queued job, its fetched result is saved as a candidate rather than overwriting the archive directly.
 
 Online sources can be configured to save results for review instead of writing directly. Users or agents then read, edit (for example translating AniList English tags into Chinese), and approve candidates via `/api/metadata/candidates`. Existing books can be queued in bulk with `POST /api/metadata/queue`.
 
-Translating E-Hentai tags to Chinese requires `db.text.json` from the [EhTagTranslation Database releases](https://github.com/EhTagTranslation/Database/releases) placed in the data directory. Its path is fixed and cannot be changed from the console: token authentication is off by default, and a configurable path would let anyone with access to the settings API point the server at arbitrary local files. Replacing `db.text.json` reloads it automatically on the next lookup.
+## Docker
+
+Multi-architecture images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/chinrw/shuku`:
+
+- `ghcr.io/chinrw/shuku:latest`, `:vX.Y.Z`, and `:vX.Y` on formal `vX.Y.Z` tag releases.
+- `ghcr.io/chinrw/shuku:nightly` on server, web, or Dockerfile pushes to `main`.
+
+The image bundles `/usr/local/bin/shuku`, `/usr/local/bin/shuku-migrate-lrr`, and the built web client at `/usr/local/share/shuku/web`, with default environment variables `SHUKU_CONTENT_DIR=/comics`, `SHUKU_DATA_DIR=/data`, `SHUKU_WEB_DIR=/usr/local/share/shuku/web`, and `SHUKU_LISTEN=0.0.0.0:3002`.
+
+```yaml
+services:
+  shuku:
+    image: ghcr.io/chinrw/shuku:latest
+    container_name: shuku
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - /path/to/comics:/comics:ro
+      - /path/to/shuku-data:/data
+    # user: "1000:1000"
+```
+
+- **Local builds**: run `docker build -t shuku .` from a checkout (or replace `image:` with `build: .` in `docker-compose.yml`).
+- **Non-root execution**: set `user: "<uid>:<gid>"` (or `--user`) matching the host directory owner of `/path/to/shuku-data`; `/comics` only needs read permissions.
+- **CLI subcommands**: because `ENTRYPOINT` is `shuku`, run commands against the container directly, for example `docker exec shuku shuku token create phone` or `docker exec shuku shuku scan`. To run the LANraragi importer against a container volume, override the entrypoint:
+
+```bash
+docker run --rm --network host \
+  -v /path/to/shuku-data:/data \
+  --entrypoint shuku-migrate-lrr \
+  ghcr.io/chinrw/shuku:latest \
+  --redis redis://127.0.0.1:6379/0 \
+  --lrr-content-dir /content \
+  --data-dir /data
+```
+
+- **Declarative settings**: for a declarative settings JSON file, mount it read-only (e.g., `/path/to/settings.json:/settings.json:ro`) and set `SHUKU_SETTINGS=/settings.json`.
+- **Optional 2x GPU upscaling**: the base image stays minimal without Vulkan drivers or upscaler binaries. To enable GPU upscaling in Docker, derive a small image installing `mesa-vulkan-drivers` (or your GPU's Vulkan userspace) and `realesrgan-ncnn-vulkan` (with its `models/` directory), pass `devices: ["/dev/dri:/dev/dri"]` (and `group_add` for the host `render`/`video` group if running non-root), and set `SHUKU_UPSCALE_BIN` and `MESA_SHADER_CACHE_DIR=/data/cache/mesa`.
 
 ## Release archives
 
 The [Linux x86_64 Nightly server archive](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz) uses the same packaging as stable releases. Nightly updates after a successful `Clients` workflow run on `main`, and can also be triggered manually via `Clients` for server-only changes. Checksums are published in `SHA256SUMS` on the same release.
 
-Pushing a `vX.Y.Z` tag (for example `git tag v0.1.0 && git push origin v0.1.0`) triggers GitHub Actions to publish `shuku-<tag>-x86_64-linux.tar.gz` and `SHA256SUMS` alongside the desktop and Android client installers (see [clients.md](clients.md)) on the repository Releases page. Each server tarball contains statically linked (musl) `shuku` and `shuku-migrate-lrr` binaries with no system library dependencies (they also run directly on NixOS) and the built web client in `web/build`.
+Pushing a `vX.Y.Z` tag (for example `git tag v0.1.0 && git push origin v0.1.0`) triggers GitHub Actions to publish `shuku-<tag>-x86_64-linux.tar.gz`, `SHA256SUMS`, the multi-arch `ghcr.io/chinrw/shuku` Docker image, and the desktop and Android client installers (see [clients.md](clients.md)) on the repository Releases page. Each server tarball contains statically linked (musl) `shuku` and `shuku-migrate-lrr` binaries with no system library dependencies (they also run directly on NixOS) and the built web client in `web/build`.
 
 Run `./shuku` from the unpacked directory so the default `--web-dir web/build` resolves, or pass `--web-dir` explicitly when starting from another working directory. All other flags match the sections above.
