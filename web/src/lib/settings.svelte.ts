@@ -8,6 +8,10 @@ export type ReaderMode = 'paged' | 'scroll';
 export type Direction = 'rtl' | 'ltr';
 /** 翻页操作方向：跟随书本方向，或者独立固定为右→左、左→右。 */
 export type TurnDirection = 'follow' | Direction;
+export const TURN_GESTURES: [Direction, string][] = [
+	['rtl', '点左侧 / 右滑'],
+	['ltr', '点右侧 / 左滑']
+];
 
 /** 按书本方向解析实际生效的翻页操作方向。 */
 export function resolveTurnDirection(book: Direction, turn: TurnDirection): Direction {

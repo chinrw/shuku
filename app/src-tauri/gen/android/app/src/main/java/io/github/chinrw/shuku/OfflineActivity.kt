@@ -268,6 +268,7 @@ class OfflineActivity : ComponentActivity() {
         options: List<Pair<T, String>>,
         selected: T,
         hint: String? = null,
+        stacked: Boolean = false,
         onSelect: (T) -> Unit,
     ) {
         container.addView(text(label, 14f).apply {
@@ -276,14 +277,20 @@ class OfflineActivity : ComponentActivity() {
         if (hint != null) {
             container.addView(text(hint, 12f).apply { alpha = 0.72f })
         }
-        val group = RadioGroup(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val group = RadioGroup(this).apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        }
         val items = options.map { (value, title) -> Triple(View.generateViewId(), value, title) }
         for ((id, value, title) in items) {
             val radio = RadioButton(this).apply {
                 this.id = id
                 text = title
             }
-            group.addView(radio, RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (stacked) {
+                group.addView(radio, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            } else {
+                group.addView(radio, RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
             if (value == selected) group.check(id)
         }
         group.setOnCheckedChangeListener { _, checkedId ->
@@ -361,11 +368,12 @@ class OfflineActivity : ComponentActivity() {
         addChoiceGroup(
             container = content,
             label = "翻页方向",
-            hint = "决定点按两侧、滑动和翻页按钮方向",
+            hint = "选择如何翻到下一页。“跟随”按书本方向翻页。",
+            stacked = true,
             options = listOf(
                 TurnDirection.FOLLOW to "跟随",
-                TurnDirection.RTL to "右→左",
-                TurnDirection.LTR to "左→右",
+                TurnDirection.RTL to "点左侧 / 右滑",
+                TurnDirection.LTR to "点右侧 / 左滑",
             ),
             selected = defaults.turnDirection,
         ) { picked ->
