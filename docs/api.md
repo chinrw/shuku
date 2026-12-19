@@ -564,6 +564,8 @@ Manually runs one provider against an archive. Body: `{"provider": "filename"}` 
   "source_url": "https://bgm.tv/subject/305429" }
 ```
 
+If the `Web` field in ComicInfo.xml matches a rejected source or a confirmed non-current version, both preview and apply omit that URL (`source_url: null`). Other metadata fields still apply.
+
 Authoritative direct paths (`url`, a confirmed `current_version`/`repacked_same_pages` source record, or a non-conflicting non-placeholder `source_url`) are preferred over unverified legacy `source:`/`gid:` tags and inferred multi-candidate searches. Non-explicit online lookups force `needs_review: true` (routing queue finishes to `metadata_candidate` and rejecting silent `apply: true` writes with `422`) when the archive carries a legacy placeholder or unresolved source conflict, when the fetched `source_url` matches a `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source, or when inferred candidate evidence is ambiguous. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL or `url` on a local provider; `429` when a provider's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty/unauthorized upstream response, upstream error, or network error; `500` when tag translation is enabled and the local dictionary cannot be loaded or parsed.
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`

@@ -1059,6 +1059,117 @@ async fn scenario_12_edited_during_review_and_stale_revision() {
 }
 
 #[tokio::test]
+async fn replacing_tags_does_not_recreate_a_rejected_gallery_as_a_bare_gid() {
+    let f = Fixture::new();
+    f.archive("tags.cbz", 10, 20);
+    let e = f.boot_scan().await;
+    let id = e.id("tags.cbz");
+    let path = format!("/api/archives/{id}");
+    let url = "source:https://e-hentai.org/g/123/abcdef1234/";
+    e.patch(&path, json!({"tags": [url, "gid:123", "eh_gid:123"]}))
+        .await;
+    let snap = e.j(&format!("{path}/sources")).await;
+    assert_eq!(arr(&snap, "sources").len(), 1);
+    let source_id = snap["sources"][0]["id"].as_i64().unwrap();
+    let rejected = review(
+        &e,
+        id,
+        &snap,
+        true,
+        json!({"type": "update_source", "source_id": source_id, "status": "rejected"}),
+    )
+    .await;
+
+    let edited = e
+        .patch(
+            &path,
+            json!({"tags": [url, "gid:123", "eh_gid:123", "artist:foo"]}),
+        )
+        .await;
+    assert_eq!(edited["source_records"], rejected["after"]["sources"]);
+    assert_eq!(
+        edited["source_version"],
+        rejected["after"]["source_version"]
+    );
+    let lookup = e.post("/api/archives/lookup", json!({"gids": [123]})).await;
+    assert_eq!(lookup["gids"][0]["status"], "not_found");
+
+    // A different, explicitly reviewed URL with the same GID still has its own decision.
+    let alternate = review(
+        &e,
+        id,
+        &rejected["after"],
+        true,
+        json!({
+            "type": "add_source", "url_or_gid": "https://e-hentai.org/g/123/9876543210/",
+            "role": "other_translation", "status": "confirmed"
+        }),
+    )
+    .await;
+    e.patch(&path, json!({"tags": [url, "gid:123"]})).await;
+    let lookup = e.post("/api/archives/lookup", json!({"gids": [123]})).await;
+    assert_eq!(lookup["gids"][0]["ownership"], "non_current_only");
+
+    let alternate_id = find_source_id(&alternate["after"], "9876543210");
+    let snap = e.j(&format!("{path}/sources")).await;
+    review(
+        &e,
+        id,
+        &snap,
+        true,
+        json!({"type": "update_source", "source_id": alternate_id, "status": "rejected"}),
+    )
+    .await;
+    e.patch(&path, json!({"tags": [url, "gid:123", "artist:bar"]}))
+        .await;
+    let lookup = e.post("/api/archives/lookup", json!({"gids": [123]})).await;
+    assert_eq!(lookup["gids"][0]["status"], "not_found");
+}
+
+#[tokio::test]
+async fn comicinfo_fills_other_fields_without_reviving_reviewed_sources() {
+    let f = Fixture::new();
+    f.archive("info.cbz", 10, 20);
+    let url = "https://example.org/book/7";
+    f.add_xml(
+        "info.cbz",
+        &format!("<ComicInfo><Web>{url}</Web><Summary>Synopsis</Summary></ComicInfo>"),
+    );
+    let e = f.boot_scan().await;
+    let id = e.id("info.cbz");
+    let path = format!("/api/archives/{id}");
+    let snap = e.j(&format!("{path}/sources")).await;
+    let rejected = review(
+        &e,
+        id,
+        &snap,
+        true,
+        json!({"type": "add_source", "url_or_gid": url, "status": "rejected"}),
+    )
+    .await;
+    for apply in [false, true] {
+        let result = e
+            .post(
+                &format!("{path}/metadata"),
+                json!({"provider": "comicinfo", "apply": apply}),
+            )
+            .await;
+        assert!(result["source_url"].is_null());
+        assert_eq!(result["summary"], "Synopsis");
+    }
+    let book = e.book(id).await;
+    assert_eq!(book["summary"], "Synopsis");
+    assert!(book["source_url"].is_null());
+    assert_eq!(book["source_records"], rejected["after"]["sources"]);
+    assert_eq!(book["source_version"], rejected["after"]["source_version"]);
+
+    // An explicit legacy edit can still restore the URL without confirming it.
+    let restored = e.patch(&path, json!({"source_url": url})).await;
+    assert_eq!(restored["source_records"][0]["status"], "unverified");
+    assert_eq!(restored["source_records"][0]["is_primary"], true);
+}
+
+#[tokio::test]
 async fn scenario_13_concurrent_source_version_and_merged_redirect_traceability() {
     let f = Fixture::new();
     f.archive("keep.cbz", 10, 20);

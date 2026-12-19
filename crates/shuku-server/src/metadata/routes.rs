@@ -140,7 +140,7 @@ impl App {
                 if apply {
                     app.apply_found(id, provider, found)
                 } else {
-                    app.preview_found(id, found)
+                    app.preview_found(id, provider, found)
                 }
             })
             .await?;

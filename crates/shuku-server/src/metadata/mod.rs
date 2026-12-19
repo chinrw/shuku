@@ -336,9 +336,12 @@ impl App {
         Ok(proposal(metadata, settings.replace_title))
     }
 
-    fn preview_found(&self, id: i64, metadata: Metadata) -> Result<Metadata> {
-        let archive = crate::api::require_archive(&*self.reader()?, id)?;
-        Ok(applied(changes_for(&archive, metadata)?))
+    fn preview_found(&self, id: i64, provider: Provider, metadata: Metadata) -> Result<Metadata> {
+        let reader = self.reader()?;
+        let archive = crate::api::require_archive(&reader, id)?;
+        Ok(applied(changes_for(&archive, provider, metadata, || {
+            reader.archive_sources(id)
+        })?))
     }
 
     fn apply_found(&self, id: i64, provider: Provider, metadata: Metadata) -> Result<Metadata> {
@@ -449,7 +452,9 @@ fn apply_in(
     if !settings.replace_title {
         metadata.title = None;
     }
-    let edit = changes_for(archive, metadata)?;
+    let edit = changes_for(archive, provider, metadata, || {
+        writer.archive_sources(archive.id)
+    })?;
     let changed = edit
         .title
         .as_ref()
@@ -468,8 +473,28 @@ fn apply_in(
     Ok((applied(edit), changed))
 }
 
-/// 按书眼下的资料取差集：空串/空白/历史占位来源视为缺失；先对标签去重再做数量和格式校验。
-fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<ArchiveEdit> {
+fn matches_excluded_source(
+    sources: &[shuku_store::ArchiveSourceRecord],
+    url: &shuku_store::NormalizedUrl,
+) -> bool {
+    sources.iter().any(|s| {
+        let excluded = s.status == shuku_store::SourceStatus::Rejected
+            || (s.status == shuku_store::SourceStatus::Confirmed && s.role.is_non_current());
+        excluded
+            && (s.url.as_deref() == Some(url.canonical.as_str())
+                || (url.eh_gid.is_some()
+                    && s.site == shuku_store::SourceSite::Ehentai
+                    && s.external_id == url.external_id))
+    })
+}
+
+/// Compute the same field-level changes for preview and transactional apply.
+fn changes_for(
+    archive: &shuku_store::Archive,
+    provider: Provider,
+    metadata: Metadata,
+    sources: impl FnOnce() -> shuku_store::Result<Vec<shuku_store::ArchiveSourceRecord>>,
+) -> Result<ArchiveEdit> {
     let has_source = archive
         .metadata
         .source_url
@@ -477,6 +502,15 @@ fn changes_for(archive: &shuku_store::Archive, metadata: Metadata) -> Result<Arc
         .is_some_and(|u| !u.trim().is_empty() && !shuku_store::is_placeholder_source(u));
     let has_summary = !archive.metadata.summary.trim().is_empty();
     let mut edit = edit_from(metadata, has_source, has_summary);
+    // Embedded metadata can still supply tags and a summary, but its Web field
+    // is not an explicit user override of a reviewed source.
+    if !provider.is_network()
+        && let Some(Some(raw)) = &edit.source_url
+        && let Some(url) = shuku_store::normalize_source_url(raw)
+        && matches_excluded_source(&sources()?, &url)
+    {
+        edit.source_url = None;
+    }
     if let TagEdit::Merge { add, .. } = &mut edit.tags
         && !add.is_empty()
     {

@@ -1329,8 +1329,7 @@ fn ingest_source_tags(
             continue;
         };
         let gid_str = gid.to_string();
-        // If there is an unambiguous non-rejected EH URL row with the exact same GID (and no
-        // separate bare `eh_gid` row already reviewed), attach tag evidence directly to that row.
+        // Keep an existing bare GID; otherwise prefer an unambiguous active URL.
         let bare_existing = query_opt(
             conn,
             "SELECT id FROM archive_source WHERE archive_id = ?1 AND kind = 'eh_gid' AND canonical_key = ?2",
@@ -1340,17 +1339,23 @@ fn ingest_source_tags(
         let source_id = if let Some(id) = bare_existing {
             id
         } else {
-            let matching_urls: Vec<i64> = query_vec(
+            let mut matching_urls: Vec<(i64, bool)> = query_vec(
                 conn,
-                "SELECT id FROM archive_source
-                 WHERE archive_id = ?1 AND site = 'ehentai' AND kind = 'url'
-                   AND external_id = ?2 AND status != 'rejected'
-                 ORDER BY is_primary DESC, id",
+                "SELECT id, status = 'rejected' FROM archive_source
+                 WHERE archive_id = ?1 AND site = 'ehentai' AND kind = 'url' AND external_id = ?2",
                 params![archive_id, gid_str],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if matching_urls.len() == 1 {
-                matching_urls[0]
+            // A tag on a rejected URL remains evidence, not a new active lead.
+            // If several tokens were all rejected, don't guess which one it belongs to.
+            if matching_urls.len() > 1 {
+                matching_urls.retain(|&(_, rejected)| !rejected);
+                if matching_urls.is_empty() {
+                    continue;
+                }
+            }
+            if let [(id, _)] = matching_urls.as_slice() {
+                *id
             } else {
                 changed = true;
                 upsert_source_row(
