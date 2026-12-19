@@ -564,6 +564,8 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
   "source_url": "https://bgm.tv/subject/305429" }
 ```
 
+如果 ComicInfo.xml 的 `Web` 字段指向已拒绝的来源或已确认的非当前版本，预览和写入都会跳过该地址（`source_url: null`），其他字段照常处理。
+
 权威直达路径（显式 `url`、已确认的 `current_version`/`repacked_same_pages` 来源记录，或无冲突非占位的 `source_url`）优先于未核实的旧 `source:`/`gid:` 标签和推断多候选搜索。对于非显式指定 `url` 的在线查找，只要归档带有历史占位或未解决多来源冲突、查到的 `source_url` 命中了已拒绝（`rejected`）或已确认非当前版本（`other_translation`/`revision_or_historical`）来源，或推断候选证据不足，均会强制 `needs_review: true`（后台队列存为候选，手动 `apply: true` 返回 422 而不静默覆写）。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效或对本地来源传 `url` 返回 400；来源达到滑动时间窗口配额上限返回 429；IP 被封或请求太快返回 503；上游返回空页面或未授权、对方出错或网络请求失败返回 502；打开标签翻译但本地词典读取或解析失败返回 500。
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`

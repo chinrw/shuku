@@ -1028,13 +1028,7 @@ fn tag_is_blocked_for_eh_lookup(
             return true;
         }
         if let Some(norm) = shuku_store::normalize_source_url(&tag.value) {
-            return records.iter().any(|r| {
-                is_blocked(r)
-                    && (r.url.as_deref() == Some(norm.canonical.as_str())
-                        || (norm.eh_gid.is_some()
-                            && r.site == shuku_store::SourceSite::Ehentai
-                            && r.external_id.as_deref() == norm.external_id.as_deref()))
-            });
+            return super::matches_excluded_source(records, &norm);
         }
     } else if (tag.namespace.eq_ignore_ascii_case("gid")
         || tag.namespace.eq_ignore_ascii_case("eh_gid"))

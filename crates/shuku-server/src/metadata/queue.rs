@@ -287,18 +287,10 @@ pub(super) fn source_requires_review(
     found_source_url: Option<&str>,
 ) -> bool {
     let found_norm = found_source_url.and_then(shuku_store::normalize_source_url);
-    let matches_blocked = found_norm.as_ref().is_some_and(|n| {
-        existing_sources.iter().any(|s| {
-            let blocked = s.status == shuku_store::SourceStatus::Rejected
-                || (s.status == shuku_store::SourceStatus::Confirmed && s.role.is_non_current());
-            blocked
-                && (s.url.as_deref() == Some(n.canonical.as_str())
-                    || (n.eh_gid.is_some()
-                        && s.site == shuku_store::SourceSite::Ehentai
-                        && s.external_id.as_deref() == n.external_id.as_deref()))
-        })
-    });
-    if matches_blocked {
+    if found_norm
+        .as_ref()
+        .is_some_and(|n| super::matches_excluded_source(existing_sources, n))
+    {
         return true;
     }
     let has_placeholder = archive_source_url.is_some_and(shuku_store::is_placeholder_source);
