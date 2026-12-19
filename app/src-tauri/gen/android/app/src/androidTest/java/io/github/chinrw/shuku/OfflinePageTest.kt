@@ -37,6 +37,7 @@ class OfflinePageTest {
             }
             val portraitContext: Context = context.createConfigurationContext(portrait)
             val spread = readOfflineBitmap(file, 320, 640)
+            val slightlyWide = Bitmap.createBitmap(440, 400, Bitmap.Config.ARGB_8888)
             ExifInterface(file.path).apply {
                 setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
                 saveAttributes()
@@ -58,17 +59,27 @@ class OfflinePageTest {
                     view.layout(0, 0, 320, 640)
                     view.bitmap = rotated
                     assertFalse(view.split)
+                    assertFalse(view.splittable)
+                    view.bitmap = slightlyWide
+                    assertFalse(view.split)
+                    assertFalse(view.splittable)
                     view.bitmap = spread
                     assertTrue(view.split)
-                    for (rtl in listOf(true, false)) {
+                    assertTrue(view.splittable)
+                    view.turnDirection = ReadingDirection.LTR
+                    for (bookDirection in listOf(ReadingDirection.RTL, ReadingDirection.LTR)) {
                         for (second in listOf(false, true)) {
-                            view.rtl = rtl
+                            view.bookDirection = bookDirection
                             view.secondHalf = second
                             view.draw(canvas)
                             val center = rendered.getPixel(160, 320)
-                            assertEquals(rtl != second, Color.blue(center) > Color.red(center))
+                            val expectRight = (bookDirection == ReadingDirection.RTL) != second
+                            assertEquals(expectRight, Color.blue(center) > Color.red(center))
                         }
                     }
+                    view.wholePage = true
+                    assertFalse(view.split)
+                    assertTrue(view.splittable)
                 } finally {
                     view.bitmap = null
                     rendered.recycle()
@@ -76,6 +87,7 @@ class OfflinePageTest {
             }
             small.recycle()
             rotated.recycle()
+            slightlyWide.recycle()
             spread.recycle()
         } finally {
             file.delete()
