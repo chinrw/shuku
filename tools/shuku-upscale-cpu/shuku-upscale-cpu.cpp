@@ -504,15 +504,20 @@ int main(int argc, char** argv) {
             const int crop_w = (x1 - x0) * scale;
             const int crop_h = (y1 - y0) * scale;
 
-            if (out_tile.c != 3 || out_tile.w < crop_x0 + crop_w || out_tile.h < crop_y0 + crop_h) {
+            // Check the padded tile before cropping: a larger scale would also fit
+            // the destination rectangle but would discard part of every tile.
+            const int expected_w = in_tile.w * scale;
+            const int expected_h = in_tile.h * scale;
+            if (out_tile.c != 3 || out_tile.w != expected_w || out_tile.h != expected_h) {
                 std::fprintf(
                     stderr,
-                    "unexpected ncnn tile output %dx%dx%d (need >= %dx%dx3)\n",
+                    "unexpected ncnn tile output %dx%dx%d (expected %dx%dx3 for %dx)\n",
                     out_tile.w,
                     out_tile.h,
                     out_tile.c,
-                    crop_x0 + crop_w,
-                    crop_y0 + crop_h
+                    expected_w,
+                    expected_h,
+                    scale
                 );
                 return 6;
             }
