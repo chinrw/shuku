@@ -65,57 +65,22 @@ export function scrollWindow(observed: ReadonlySet<number>, current: number, las
 }
 
 /**
- * 超分开启时的滚动挂载窗口：将当前页之后的预挂载严格限制在 `prefetchAhead` 页内，
- * 避免 150% 观察器边距把大量后续页一股脑排进单并发 GPU 队列；当前页之前最多保留 1 页
- * （以及仍在视口附近且在 `current - 2` 以内的已观察页）。
- */
-export function upscaleScrollWindow(
-	observed: ReadonlySet<number>,
-	current: number,
-	last: number,
-	prefetchAhead: number
-) {
-	const next = new Set<number>();
-	if (last < 0) return next;
-	const ahead = Math.max(0, Math.floor(prefetchAhead));
-	const from = Math.max(0, current - 1);
-	const to = Math.min(last, current + ahead);
-	for (let i = from; i <= to; i++) next.add(i);
-	const minObserved = Math.max(0, current - 2);
-	const maxObserved = Math.min(last, current);
-	for (const i of observed) {
-		if (i >= minObserved && i <= maxObserved) next.add(i);
-	}
-	return next;
-}
-
-/**
- * 超分开启时的滚动实际挂载集合：
- * - 当前页总是立即挂载，确保优先拿到 GPU/CPU 算力；
- * - 无需超分的高清页或已经完成预超分缓存的页直接挂载；
- * - 未预热完成的后续超分页由滚动预取队列按并发度顺序预热，完成后再无感挂入 DOM，
- *   避免 `current - 1` 抢占算力锁或同时发出 6+ 请求打满 HTTP/1.1 连接上限。
+ * Always mount the viewport, even if the current page doesn't fill the screen.
+ * Offscreen upscales are mounted only after the prefetch workers finish them.
  */
 export function upscaleScrollMountWindow(
-	observed: ReadonlySet<number>,
+	visible: ReadonlySet<number>,
 	current: number,
-	last: number,
-	prefetchAhead: number,
+	prefetch: readonly number[],
 	isUpscaled: (index: number) => boolean,
 	urlFor: (index: number) => string,
 	settledUrls: ReadonlySet<string>
 ) {
-	const window = upscaleScrollWindow(observed, current, last, prefetchAhead);
-	const next = new Set<number>();
-	if (last < 0) return next;
-	const currentReady =
-		current < 0 || current > last || !isUpscaled(current) || settledUrls.has(urlFor(current));
-	for (const i of window) {
-		if (i === current || !isUpscaled(i) || settledUrls.has(urlFor(i))) {
-			next.add(i);
-		} else if (i < current && currentReady) {
-			next.add(i);
-		}
+	const next = new Set(visible);
+	// A jump should not wait for the observer to catch up.
+	next.add(current);
+	for (const i of [current - 1, ...prefetch]) {
+		if (i >= 0 && (!isUpscaled(i) || settledUrls.has(urlFor(i)))) next.add(i);
 	}
 	return next;
 }

@@ -75,17 +75,19 @@ export function upscaleConcurrency(capability: UpscaleInfo | undefined): number 
 	return Math.max(1, Math.min(2, Math.floor(raw)));
 }
 
-/** 滚动模式开启超分时的顺序预热队列：严格从 current + 1 向后取最多 `prefetchAhead` 页。 */
+/** Prefetch beyond the last visible page, never into the previous viewport after a jump. */
 export function scrollUpscalePrefetchQueue(
+	visible: ReadonlySet<number>,
 	current: number,
 	last: number,
 	prefetchAhead: number
 ): number[] {
 	const ahead = Math.max(0, Math.floor(prefetchAhead));
-	if (ahead === 0 || last < 0) return [];
-	const end = Math.min(last, current + ahead);
+	if (ahead === 0 || !visible.has(current)) return [];
+	const bottom = Math.max(...visible);
+	const end = Math.min(last, bottom + ahead);
 	const queue: number[] = [];
-	for (let i = Math.max(0, current + 1); i <= end; i++) {
+	for (let i = bottom + 1; i <= end; i++) {
 		queue.push(i);
 	}
 	return queue;

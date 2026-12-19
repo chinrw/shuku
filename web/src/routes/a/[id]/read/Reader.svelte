@@ -1034,45 +1034,40 @@
 
 	// 每个占位元素只订阅自己的开关。翻页时不让整本书跟着 current 和观察器重算。
 	const scrollImages = $state<Record<number, boolean>>({});
-	const observed = new Set<number>();
+	const nearby = new SvelteSet<number>();
+	const scrollVisible = new SvelteSet<number>();
+	let scrollPrefetch = $derived(
+		scrollUpscalePrefetchQueue(scrollVisible, current, last, prefs.upscalePrefetch)
+	);
 	let mounted = new Set<number>();
-	function syncImages(center: number) {
+	$effect.pre(() => {
+		if (mode !== 'scroll') return;
 		const next = upscaling
 			? upscaleScrollMountWindow(
-					observed,
-					center,
-					last,
-					prefs.upscalePrefetch,
+					scrollVisible,
+					current,
+					scrollPrefetch,
 					pageUpscaled,
 					src,
 					settledUpscaleUrls
 				)
-			: scrollWindow(observed, center, last);
+			: scrollWindow(nearby, current, last);
 		for (const i of mounted) if (!next.has(i)) delete scrollImages[i];
 		for (const i of next) if (!mounted.has(i)) scrollImages[i] = true;
 		mounted = next;
-	}
-	$effect.pre(() => {
-		if (mode === 'scroll') {
-			void upscaling;
-			void prefs.upscalePrefetch;
-			syncImages(current);
-		}
 	});
 
-	// 滚动模式开启超分时，先等当前页出图，再按服务端并发度顺序预热后续页，完成后自动挂入 DOM。
+	// Keep prefetches that entered the viewport. Give visible images priority over new lookahead.
 	$effect(() => {
 		if (mode !== 'scroll') return;
 		if (!upscaling) {
 			pruneInFlight(new Set());
 			return;
 		}
-		const queue = scrollUpscalePrefetchQueue(current, last, prefs.upscalePrefetch);
-		const wanted = new Set<string>([
-			...(pages[current] ? [src(current)] : []),
-			...queue.map((index) => src(index))
-		]);
-		pruneInFlight(wanted);
+		// During a jump the old viewport cannot tell which requests are obsolete.
+		if (!scrollVisible.has(current)) return;
+		const queue = scrollPrefetch;
+		pruneInFlight(new Set([...scrollVisible, ...queue].map(src)));
 		if (queue.length === 0) return;
 		let cancelled = false;
 		let taken = 0;
@@ -1088,10 +1083,12 @@
 			}
 		};
 		(async () => {
-			const currentImg = scroller?.querySelector<HTMLImageElement>(
-				`img[data-index="${current}"]`
+			await Promise.all(
+				Array.from(scrollVisible, (index) => {
+					const image = scroller?.children[index]?.querySelector('img');
+					if (image) return settled(image);
+				})
 			);
-			if (currentImg) await settled(currentImg);
 			if (cancelled) return;
 			const workers = upscaleConcurrency(upscale);
 			await Promise.all(Array.from({ length: workers }, worker));
@@ -1124,21 +1121,28 @@
 		const slots = Array.from(node.children) as HTMLElement[];
 		position = new ScrollPosition(node, slots);
 		position.jump(untrack(() => current));
-		const windowObserver = new IntersectionObserver(
-			(entries) => {
-				for (const entry of entries) {
-					const index = Number((entry.target as HTMLElement).dataset.index);
-					if (entry.isIntersecting) observed.add(index);
-					else observed.delete(index);
-				}
-				syncImages(current);
-			},
-			{ root: node, rootMargin: '150% 0px 150% 0px' }
-		);
-		for (const slot of slots) windowObserver.observe(slot);
+		// Reconfigure only the observer on toggle, not the reading position.
+		$effect(() => {
+			const observed = upscaling ? scrollVisible : nearby;
+			// Edge contact alone should not trigger an offscreen upscale.
+			const threshold = upscaling ? Number.EPSILON : 0;
+			const windowObserver = new IntersectionObserver(
+				(entries) => {
+					for (const entry of entries) {
+						const index = Number((entry.target as HTMLElement).dataset.index);
+						if (entry.isIntersecting && entry.intersectionRatio >= threshold) observed.add(index);
+						else observed.delete(index);
+					}
+				},
+				{ root: node, rootMargin: upscaling ? '0px' : '150% 0px', threshold }
+			);
+			for (const slot of slots) windowObserver.observe(slot);
+			return () => {
+				windowObserver.disconnect();
+				observed.clear();
+			};
+		});
 		return () => {
-			windowObserver.disconnect();
-			observed.clear();
 			position = undefined;
 			pendingMiddle = null;
 		};
@@ -1685,7 +1689,7 @@
 												>
 											{/each}
 										</div>
-										<p class="setting-hint">提前在后台超分后续页数，0 表示仅超分当前页</p>
+										<p class="setting-hint">提前在后台超分后续页数，0 表示只超分屏幕内的页面</p>
 									</div>
 								{/if}
 							{/if}
