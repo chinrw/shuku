@@ -91,6 +91,9 @@ test('打包版书库', { timeout: 60_000 }, async (t) => {
 	await t.test('手机分话系列：最近阅读作品入口、续读、跨话同步、分组切换与单位显示', async (t) => {
 		await checkChapterSeriesMobile(browser, t);
 	});
+	await t.test('手机竖屏拆跨页：比例阈值、书本与翻页方向解耦、单页临时整页与单本覆盖', async (t) => {
+		await checkPortraitSplitAndDirection(browser, t);
+	});
 });
 
 async function checkReading(page, context, origin, api, items) {
@@ -443,4 +446,149 @@ async function checkChapterSeriesMobile(browser, t) {
 	await direct.locator('.top [aria-label="返回"]').tap();
 	await direct.waitForURL(origin + '/');
 	assert.equal(await direct.evaluate(() => history.length), beforeDepth, '直达阅读器返回兜底应 replace 而非 push');
+}
+
+async function checkPortraitSplitAndDirection(browser, t) {
+	const root = await mkdtemp(tmpdir() + '/shuku-split-');
+	const helper = await browser.newPage(mobile);
+	const makePng = (width, height) =>
+		helper.evaluate(([w, h]) => {
+			const canvas = document.createElement('canvas');
+			canvas.width = w;
+			canvas.height = h;
+			return canvas.toDataURL().split(',')[1];
+		}, [width, height]);
+	const portrait = await makePng(400, 600);
+	const slightlyWide = await makePng(440, 400);
+	const spread = await makePng(800, 500);
+	await helper.close();
+
+	const writeBook = async (name, images) => {
+		const dir = `${root}/books/${name}`;
+		await mkdir(dir, { recursive: true });
+		for (const [i, data] of images.entries()) {
+			await writeFile(`${dir}/${i}.png`, data, 'base64');
+		}
+	};
+	await writeBook('A_日漫跨页', [portrait, slightlyWide, spread, portrait]);
+	await writeBook('B_另一本跨页', [spread, portrait]);
+
+	const args = ['--data-dir', `${root}/data`, '--content-dir', `${root}/books`];
+	execFileSync('shuku', [...args, 'scan']);
+	const server = spawn('shuku', [...args, '--listen', '127.0.0.1:0']);
+	t.after(() => server.kill('SIGINT'));
+	let origin;
+	for await (const line of createInterface({ input: server.stderr })) {
+		const match = line.match(/listen=(127\.0\.0\.1:\d+)/);
+		if (match) {
+			origin = 'http://' + match[1];
+			break;
+		}
+	}
+	assert.ok(origin, '跨页测试服务未启动');
+	const api = async (path) => {
+		const response = await fetch(origin + path);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
+	const { items } = await api('/api/search?sort=title');
+	assert.equal(items.length, 2);
+	const [bookA, bookB] = items;
+
+	const context = await browser.newContext({ ...mobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+	t.after(() => context.close());
+	const client = await context.newPage();
+	const counterText = () => client.locator('.top .counter').innerText();
+	const waitCounter = (expected) =>
+		client.waitForFunction(
+			(want) => document.querySelector('.top .counter')?.textContent?.trim() === want,
+			expected
+		);
+
+	await client.goto(`${origin}/a/${bookA.id}/read`);
+	await client.locator('.paged').waitFor();
+	await waitCounter('1 / 4');
+	assert.equal(await client.locator('.split-toggle').count(), 0);
+
+	// 默认书本方向=右→左、翻页方向=跟随：点左侧进入第2页（440x400，宽高比 1.1 < 1.2，不拆跨页）。
+	await client.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await waitCounter('2 / 4');
+	assert.equal(await client.locator('.split-toggle').count(), 0);
+	assert.equal(await client.locator('img.page.split').count(), 0);
+
+	// 再点左侧进入第3页（800x500，宽高比 1.6 >= 1.2，竖屏自动先拆右半页）。
+	await client.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await waitCounter('3·右 / 4');
+	assert.equal(await client.locator('img.page.split.right-half').count(), 1);
+	const splitBtn = client.locator('.split-toggle');
+	await splitBtn.waitFor();
+	assert.equal((await splitBtn.innerText()).trim(), '整页');
+
+	// 打开阅读设置，验证 320px/125% 窄屏大字号下设置面板无横向溢出；再将翻页方向独立设为左→右。
+	await client.locator('.top [aria-label="阅读设置"]').tap();
+	await client.locator('.panel .settings').waitFor();
+	await client.setViewportSize({ width: 320, height: 844 });
+	await client.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+	const overflow = await client.evaluate(() => {
+		const panel = document.querySelector('.panel');
+		return panel ? panel.scrollWidth - panel.clientWidth : 999;
+	});
+	assert.ok(overflow <= 1, `阅读设置窄屏大字号出现横向溢出: ${overflow}px`);
+	await client.setViewportSize({ width: 390, height: 844 });
+	await client.evaluate(() => { document.documentElement.style.fontSize = '100%'; });
+
+	const deviceSettings = client.locator('section[aria-label="这台设备的阅读设置"]');
+	await deviceSettings.getByRole('group', { name: '翻页方向' }).getByRole('button', { name: '左→右', exact: true }).tap();
+	await client.locator('.panel-head [aria-label="关闭"]').tap();
+	await client.locator('.panel').waitFor({ state: 'detached' });
+
+	// 书本方向仍为右→左、翻页方向为左→右：点右侧前进，从 3·右 到 3·左；点左侧退回 3·右。
+	await waitCounter('3·右 / 4');
+	await client.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await waitCounter('3·左 / 4');
+	assert.equal(await client.locator('img.page.split:not(.right-half)').count(), 1);
+	await client.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await waitCounter('3·右 / 4');
+
+	// 单页临时「整页」切换：当前页合回整张，点右侧直接翻到第4页；退回第3页自动恢复拆分。
+	await splitBtn.tap();
+	await waitCounter('3 / 4');
+	assert.equal(await client.locator('img.page.split').count(), 0);
+	assert.equal((await splitBtn.innerText()).trim(), '拆开');
+	assert.equal(await splitBtn.getAttribute('aria-pressed'), 'true');
+	await client.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await waitCounter('4 / 4');
+	assert.equal(await splitBtn.count(), 0);
+	await client.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await waitCounter('3·左 / 4');
+	assert.equal((await splitBtn.innerText()).trim(), '整页');
+
+	// 单本覆盖：把这本书的书本方向改为左→右，验证先左后右；再关掉这本书的竖屏拆跨页，刷新后仍保留且不影响另一本书。
+	await client.locator('.top [aria-label="阅读设置"]').tap();
+	const bookSettings = client.locator('section[aria-label="这本书的阅读设置"]');
+	await bookSettings.getByRole('group', { name: '书本方向' }).getByRole('button', { name: '左→右', exact: true }).tap();
+	await client.locator('.panel-head [aria-label="关闭"]').tap();
+	await client.locator('.panel').waitFor({ state: 'detached' });
+	await waitCounter('3·左 / 4');
+	await client.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await waitCounter('3·右 / 4');
+
+	await client.locator('.top [aria-label="阅读设置"]').tap();
+	await bookSettings.getByRole('group', { name: '竖屏拆跨页' }).getByRole('button', { name: '关', exact: true }).tap();
+	await waitCounter('3 / 4');
+	await client.locator('.panel-head [aria-label="关闭"]').tap();
+	await client.locator('.panel').waitFor({ state: 'detached' });
+	assert.equal(await splitBtn.count(), 0);
+
+	await client.reload();
+	await client.locator('.paged').waitFor();
+	assert.equal((await counterText()).trim(), '3 / 4');
+	assert.equal(await splitBtn.count(), 0);
+
+	// 打开另一本书：遵循设备默认（书本方向=右→左、竖屏拆跨页=自动、翻页方向=左→右）。
+	await client.goto(`${origin}/a/${bookB.id}/read`);
+	await client.locator('.paged').waitFor();
+	await waitCounter('1·右 / 2');
+	await client.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await waitCounter('1·左 / 2');
 }

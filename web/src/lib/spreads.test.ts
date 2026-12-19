@@ -1,9 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { forAll, shrinkArray } from './prop.test-util';
-import { buildSpreads, originalDimensions, pageHalf, turnPage, withPageOrientation } from './spreads';
+import {
+	buildSpreads,
+	isSplittableSpread,
+	originalDimensions,
+	pageHalf,
+	SPLIT_MIN_RATIO,
+	turnPage,
+	withPageOrientation
+} from './spreads';
 
 const tall = { width: 1200, height: 1700 };
 const wide = { width: 2400, height: 1700 };
+const slightlyWide = { width: 1150, height: 1000 };
+const narrowSpread = { width: 1200, height: 1000 };
 
 it('reports original pixels in display orientation, even when reading a scaled image', () => {
 	const file = { width: 3200, height: 1700 };
@@ -70,11 +80,30 @@ describe('portrait spread reading', () => {
 		expect(pageHalf(wide, true, rtl, true)).toBe(second);
 	});
 
-	it('keeps portrait, square and unknown pages whole, or any page outside split mode', () => {
-		for (const page of [tall, { width: 100, height: 100 }, { width: 100, height: 0 }, undefined]) {
+	it('keeps portrait, square, slightly-wide single pages and unknown pages whole, or any page outside split mode', () => {
+		expect(SPLIT_MIN_RATIO).toBe(1.2);
+		for (const page of [
+			tall,
+			{ width: 100, height: 100 },
+			slightlyWide,
+			{ width: 1199, height: 1000 },
+			{ width: 100, height: 0 },
+			undefined
+		]) {
+			expect(isSplittableSpread(page)).toBe(false);
 			expect(pageHalf(page, true, true, false)).toBeNull();
 		}
+		for (const page of [narrowSpread, { width: 2240, height: 1760 }, wide]) {
+			expect(isSplittableSpread(page)).toBe(true);
+			expect(pageHalf(page, true, true, false)).toBe('right');
+			expect(pageHalf(page, true, false, false)).toBe('left');
+		}
 		expect(pageHalf(wide, false, true, true)).toBeNull();
+	});
+
+	it('still keeps slightly-wide pages unpaired in landscape dual-page spreads without splitting them in portrait', () => {
+		expect(buildSpreads([tall, tall, slightlyWide, tall, tall])).toEqual([[0], [1], [2], [3, 4]]);
+		expect(pageHalf(slightlyWide, true, true, false)).toBeNull();
 	});
 
 	it('turns forward and backward across adjacent scans without skipping a half or changing page numbers', () => {
@@ -103,7 +132,7 @@ describe('portrait spread reading', () => {
 				rtl: rng.bool(),
 				splitPortrait: rng.bool(),
 				pages: rng.array(0, 12, (r) => ({
-					width: r.pick([0, 600, 1000, 1200, 2400]),
+					width: r.pick([0, 600, 1000, 1150, 1199, 1200, 2400]),
 					height: r.pick([0, 600, 1000, 1700, 2400])
 				})),
 				display: { width: rng.int(100, 3000), height: rng.int(100, 3000) }
@@ -116,7 +145,7 @@ describe('portrait spread reading', () => {
 
 					const firstHalf = pageHalf(page, splitPortrait, rtl, false);
 					const secondHalf = pageHalf(page, splitPortrait, rtl, true);
-					const expectedSplit = splitPortrait && page.height > 0 && page.width > page.height;
+					const expectedSplit = splitPortrait && page.height > 0 && page.width * 5 >= page.height * 6;
 					if (expectedSplit) {
 						expect(new Set([firstHalf, secondHalf])).toEqual(new Set(['left', 'right']));
 					} else {

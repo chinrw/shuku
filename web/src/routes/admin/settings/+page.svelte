@@ -21,7 +21,8 @@
 		settings,
 		type Direction,
 		type LibraryView,
-		type ReaderMode
+		type ReaderMode,
+		type TurnDirection
 	} from '#lib/settings.svelte.ts';
 
 	const prefs = settings();
@@ -130,13 +131,20 @@
 		[720, '每 30 天']
 	];
 
-	function set<K extends 'view' | 'mode' | 'direction' | 'spread' | 'motion'>(key: K, value: (typeof prefs)[K]) {
+	function set<K extends 'view' | 'mode' | 'direction' | 'turnDirection' | 'splitWide' | 'spread' | 'motion'>(
+		key: K,
+		value: (typeof prefs)[K]
+	) {
 		prefs[key] = value;
 		prefs.save();
 	}
 
 	const yesNo: [boolean, string][] = [
 		[true, '开'],
+		[false, '关']
+	];
+	const autoOff: [boolean, string][] = [
+		[true, '自动'],
 		[false, '关']
 	];
 	const views: [LibraryView, string][] = [
@@ -148,6 +156,11 @@
 		['scroll', '滚动']
 	];
 	const directions: [Direction, string][] = [
+		['rtl', '从右往左'],
+		['ltr', '从左往右']
+	];
+	const turnDirections: [TurnDirection, string][] = [
+		['follow', '跟随书本'],
 		['rtl', '从右往左'],
 		['ltr', '从左往右']
 	];
@@ -384,8 +397,17 @@
 			<Setting label="阅读方式" help="翻页是一屏一屏地看，滚动是上下连续滚。条漫总是上下滚动。">
 				{@render choices('阅读方式', modes, prefs.mode, (key) => set('mode', key))}
 			</Setting>
-			<Setting label="翻页方向" help="日本漫画一般从右往左翻。">
-				{@render choices('翻页方向', directions, prefs.direction, (key) => set('direction', key))}
+			<Setting label="书本方向" help="决定横屏双页排布和竖屏拆跨页的先后顺序。日本漫画一般从右往左读。">
+				{@render choices('书本方向', directions, prefs.direction, (key) => set('direction', key))}
+			</Setting>
+			<Setting
+				label="翻页方向"
+				help="决定点按两侧、滑动、方向键和工具栏的翻页方向。看日漫但习惯点右侧翻下一页时，可把书本方向留为从右往左、翻页方向设为从左往右。"
+			>
+				{@render choices('翻页方向', turnDirections, prefs.turnDirection, (key) => set('turnDirection', key))}
+			</Setting>
+			<Setting label="竖屏拆跨页" help="竖屏翻页时自动把宽高比达到 1.2 及以上的跨页图分成左右两屏。">
+				{@render choices('竖屏拆跨页', autoOff, prefs.splitWide, (val) => set('splitWide', val))}
 			</Setting>
 			<Setting label="横屏双页" help="屏幕横着时一次并排显示两页。">
 				{@render choices('横屏双页', yesNo, prefs.spread, (val) => set('spread', val))}
