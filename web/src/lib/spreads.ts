@@ -8,6 +8,14 @@ export function originalDimensions(file: PageDimensions, display: PageDimensions
 
 const wide = (page: PageDimensions) => page.width > page.height;
 
+/** 竖屏拆跨页的最小宽高比（1.2 = 6/5）：避开近方形或略宽的单页，同时覆盖窄开本双页合扫。 */
+export const SPLIT_MIN_RATIO = 1.2;
+
+/** 图片是否宽到适合在竖屏拆成左右两屏。 */
+export function isSplittableSpread(page: PageDimensions | undefined): boolean {
+	return Boolean(page && page.height > 0 && page.width * 5 >= page.height * 6);
+}
+
 /** 双页分组只关心横竖；缩图取整改变了长宽比时，沿用原分组和预取队列。 */
 export function withPageOrientation(pages: PageDimensions[], index: number, size: PageDimensions) {
 	if (wide(pages[index]) === wide(size)) return pages;
@@ -32,9 +40,9 @@ export function buildSpreads(pages: PageDimensions[]): number[][] {
 	return spreads;
 }
 
-/** 竖屏拆页时在屏幕上显示的半边；普通单页和尺寸未知的坏页保持整张。 */
+/** 竖屏拆页时在屏幕上显示的半边；普通单页、略宽单页和尺寸未知的坏页保持整张。 */
 export function pageHalf(page: PageDimensions | undefined, splitPortrait: boolean, rtl: boolean, second: boolean) {
-	if (!splitPortrait || !page || page.height <= 0 || page.width <= page.height) return null;
+	if (!splitPortrait || !isSplittableSpread(page)) return null;
 	return rtl !== second ? 'right' : 'left';
 }
 

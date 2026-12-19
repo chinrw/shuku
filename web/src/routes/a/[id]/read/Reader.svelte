@@ -22,9 +22,22 @@
 		nextSeriesEntryLabel,
 		previousSeriesEntryLabel
 	} from '#lib/series.ts';
-	import { MOTIONS, settings, WEBTOON_WIDTH } from '#lib/settings.svelte.ts';
 	import {
-		buildSpreads, originalDimensions, pageHalf, turnPage, withPageOrientation, type PageDimensions
+		MOTIONS,
+		resolveTurnDirection,
+		settings,
+		WEBTOON_WIDTH,
+		type Direction,
+		type TurnDirection
+	} from '#lib/settings.svelte.ts';
+	import {
+		buildSpreads,
+		isSplittableSpread,
+		originalDimensions,
+		pageHalf,
+		turnPage,
+		withPageOrientation,
+		type PageDimensions
 	} from '#lib/spreads.ts';
 	import TagTable from '#lib/TagTable.svelte';
 	import { tagRows } from '#lib/tags.ts';
@@ -254,14 +267,24 @@
 	let pageToSpread = $derived(spreads === fileSpreads ? filePageToSpread : indexSpreads(spreads));
 	let spreadIndex = $derived(pageToSpread[current] ?? 0);
 	let visible = $derived(spreads[spreadIndex] ?? []);
-	let rtlPaged = $derived(mode === 'paged' && prefs.direction === 'rtl');
+	let bookDirection = $derived<Direction>(prefs.bookDirection[book.id] ?? prefs.direction);
+	let turnDirection = $derived<Direction>(resolveTurnDirection(bookDirection, prefs.turnDirection));
+	let bookRtl = $derived(mode === 'paged' && bookDirection === 'rtl');
+	let turnRtl = $derived(mode === 'paged' && turnDirection === 'rtl');
+	let splitWide = $derived(prefs.bookSplitWide[book.id] ?? prefs.splitWide);
 	// 原始页码仍用于跳页和上报进度；同一张横图只在竖屏翻页时分成两屏。
-	let splitPortrait = $derived(mode === 'paged' && !landscape && prefs.splitWide);
+	let splitPortrait = $derived(mode === 'paged' && !landscape && splitWide);
+	// 单页临时以整页查看跨页图；翻离该页后自动恢复拆分。
+	let wholePageFor = $state<number | null>(null);
+	let canSplitCurrent = $derived(splitPortrait && isSplittableSpread(pageSize(current)));
+	let wholeCurrentPage = $derived(wholePageFor === current);
 	function splitPage(index: number) {
-		return pageHalf(pageSize(index), splitPortrait, rtlPaged, false) !== null;
+		return wholePageFor !== index && pageHalf(pageSize(index), splitPortrait, bookRtl, false) !== null;
 	}
 	let secondHalf = $state(initialQuery.get('half') === '2');
-	let half = $derived(pageHalf(pageSize(current), splitPortrait, rtlPaged, secondHalf));
+	let half = $derived(
+		pageHalf(pageSize(current), splitPortrait && !wholeCurrentPage, bookRtl, secondHalf)
+	);
 	let enteredBackwards = false;
 	let pageLabel = $derived(
 		mode === 'paged' && visible.length === 2
@@ -335,6 +358,7 @@
 	// 避免后续打开再关闭面板的 popstate 因 pageUrl !== location.href 退化为全量 navigate() 并重新请求接口。
 	function record(page: number, second = false) {
 		if (current !== page) {
+			wholePageFor = null;
 			progressError = null;
 			reporter.turn(page);
 		}
@@ -354,7 +378,7 @@
 
 	function go(page: number, delta = 0, second = false) {
 		if (page < 0 || page >= pages.length || (page === current && second === secondHalf)) return;
-		turnSign = delta * (prefs.direction === 'rtl' ? -1 : 1);
+		turnSign = delta * (turnRtl ? -1 : 1);
 		enteredBackwards = page !== current && delta < 0 && splitPortrait;
 		if (delta) turns += 1;
 		record(page, second);
@@ -431,9 +455,16 @@
 	const keepVariant = new Set<number>();
 
 	/** 这一页在当前布局下显示的宽度（CSS 像素）。 */
-	function displayWidth(index: number, size: PageDimensions, screens: number[][], map: Int32Array): number {
+	function displayWidth(
+		index: number,
+		size: PageDimensions,
+		screens: number[][],
+		map: Int32Array,
+		respectWhole = true
+	): number {
 		if (mode === 'scroll') return Math.min(stageWidth, columnWidth);
-		const across = pageHalf(size, splitPortrait, rtlPaged, false)
+		const isSplit = splitPortrait && (!respectWhole || wholePageFor !== index) && isSplittableSpread(size);
+		const across = isSplit
 			? stageWidth * 2
 			: stageWidth / (screens[map[index]]?.length ?? 1);
 		if (fitWidth) return across;
@@ -470,7 +501,7 @@
 		const effectiveWidth = page.width * scale;
 		const effectiveHeight = page.height * scale;
 		if (effectiveWidth * effectiveHeight > MAX_VARIANT_PIXELS) return null;
-		const needed = displayWidth(index, page, fileSpreads, filePageToSpread) * window.devicePixelRatio;
+		const needed = displayWidth(index, page, fileSpreads, filePageToSpread, false) * window.devicePixelRatio;
 		const width = VARIANT_WIDTHS.find((tier) => tier >= needed);
 		return width && width < effectiveWidth ? pageUrl(page.url, { w: width, upscale: isUpscaled }) : null;
 	}
@@ -754,6 +785,7 @@
 	$effect(() => {
 		void spreadIndex;
 		void secondHalf;
+		void wholeCurrentPage;
 		void zoomable;
 		void stageWidth;
 		void stageHeight;
@@ -843,7 +875,7 @@
 			if (immersive) overlay = !overlay;
 			return;
 		}
-		const forward = x >= 2 / 3 === (prefs.direction === 'ltr');
+		const forward = x >= 2 / 3 === !turnRtl;
 		step(forward ? 1 : -1);
 	}
 
@@ -878,7 +910,7 @@
 		if (!horizontal || event.timeStamp - start.time > SWIPE_TIME) return;
 		swiped = true;
 		setTimeout(() => (swiped = false), 400);
-		const forward = dx < 0 === (prefs.direction === 'ltr');
+		const forward = dx < 0 === !turnRtl;
 		step(forward ? 1 : -1);
 	}
 
@@ -922,13 +954,12 @@
 				return;
 			}
 		}
-		const rtl = prefs.direction === 'rtl';
 		switch (event.key) {
 			case 'ArrowLeft':
-				step(rtl ? 1 : -1);
+				step(turnRtl ? 1 : -1);
 				break;
 			case 'ArrowRight':
-				step(rtl ? -1 : 1);
+				step(turnRtl ? -1 : 1);
 				break;
 			case ' ':
 			case 'PageDown':
@@ -1118,13 +1149,13 @@
 		scroller?.scrollBy({ top: direction * scroller.clientHeight * 0.9 });
 	}
 
-	/** 工具栏上的左右按钮和两侧点击一致：从右往左读时左边是下一页。 */
+	/** 工具栏上的左右按钮和两侧点击一致：翻页方向从右往左时左边是下一页。 */
 	function stepHorizontal(direction: 1 | -1) {
 		if (mode === 'scroll') {
 			const page = position?.adjacent(current, direction);
 			if (page != null) jump(page);
 		} else {
-			step(rtlPaged ? -direction : direction);
+			step(turnRtl ? -direction : direction);
 		}
 	}
 
@@ -1152,6 +1183,31 @@
 		});
 	}
 
+	/** `undefined` 表示跟随设备默认的书本方向。 */
+	function setBookDirection(value: Direction | undefined) {
+		update(() => {
+			const { [book.id]: _, ...others } = prefs.bookDirection;
+			prefs.bookDirection = value === undefined ? others : { ...others, [book.id]: value };
+		});
+		if (secondHalf) record(current, false);
+	}
+
+	/** `undefined` 表示跟随设备默认的竖屏拆跨页开关。 */
+	function setBookSplitWide(value: boolean | undefined) {
+		wholePageFor = null;
+		update(() => {
+			const { [book.id]: _, ...others } = prefs.bookSplitWide;
+			prefs.bookSplitWide = value === undefined ? others : { ...others, [book.id]: value };
+		});
+		if (secondHalf && !splitPage(current)) record(current, false);
+	}
+
+	function toggleWholeCurrentPage() {
+		if (!canSplitCurrent) return;
+		wholePageFor = wholeCurrentPage ? null : current;
+		if (secondHalf) record(current, false);
+	}
+
 	const yesNo: readonly [boolean, string][] = [
 		[true, '开'],
 		[false, '关']
@@ -1165,25 +1221,64 @@
 	];
 	let pagedSettings = $derived([
 		{
-			label: '方向',
+			label: '书本方向',
 			options: [['rtl', '右→左'], ['ltr', '左→右']] as const,
 			current: prefs.direction,
-			pick: (v: 'rtl' | 'ltr') => (prefs.direction = v)
+			hint: '决定横屏双页排布和竖屏拆跨页的左右顺序',
+			compact: false,
+			pick: (v: Direction) => {
+				prefs.direction = v;
+				if (prefs.bookDirection[book.id] === undefined && secondHalf) record(current, false);
+			}
+		},
+		{
+			label: '翻页方向',
+			options: [
+				['follow', '跟随', '跟随书本方向'],
+				['rtl', '右→左'],
+				['ltr', '左→右']
+			] as const,
+			current: prefs.turnDirection,
+			hint: '决定点击两侧、滑动、按键和工具栏翻页方向',
+			compact: true,
+			pick: (v: TurnDirection) => (prefs.turnDirection = v)
 		},
 		{
 			label: '缩放',
 			options: [['screen', '整页'], ['width', '适应宽度']] as const,
 			current: prefs.fit,
+			hint: undefined,
+			compact: false,
 			pick: (v: 'screen' | 'width') => (prefs.fit = v)
 		},
-		{ label: '滚轮翻页', options: yesNo, current: prefs.wheelTurn, pick: (v: boolean) => (prefs.wheelTurn = v) },
+		{
+			label: '滚轮翻页',
+			options: yesNo,
+			current: prefs.wheelTurn,
+			hint: undefined,
+			compact: false,
+			pick: (v: boolean) => (prefs.wheelTurn = v)
+		},
 		{
 			label: '竖屏拆跨页',
 			options: [[true, '自动'], [false, '关']] as const,
 			current: prefs.splitWide,
-			pick: (v: boolean) => (prefs.splitWide = v)
+			hint: '仅拆分宽高比 ≥ 1.2 的跨页图，略宽单页保持整张',
+			compact: false,
+			pick: (v: boolean) => {
+				wholePageFor = null;
+				prefs.splitWide = v;
+				if (!v && prefs.bookSplitWide[book.id] === undefined && secondHalf) record(current, false);
+			}
 		},
-		{ label: '横屏双页', options: yesNo, current: prefs.spread, pick: (v: boolean) => (prefs.spread = v) }
+		{
+			label: '横屏双页',
+			options: yesNo,
+			current: prefs.spread,
+			hint: undefined,
+			compact: false,
+			pick: (v: boolean) => (prefs.spread = v)
+		}
 	]);
 </script>
 
@@ -1191,18 +1286,42 @@
 	label: string,
 	options: readonly (readonly [T, string, string?])[],
 	value: T,
-	pick: (next: T) => void
+	pick: (next: T) => void,
+	compact = false,
+	hint?: string
 )}
-	<span>{label}</span>
-	<div class="segmented">
-		{#each options as [item, text, hint] (item)}
-			<button class:on={value === item} title={hint} onclick={() => pick(item)}>{text}</button>
-		{/each}
-	</div>
+	{#if hint}
+		<span class="picker-label">{label}</span>
+		<div class="setting-stack">
+			<div class="segmented" class:compact role="group" aria-label={label}>
+				{#each options as [item, text, itemHint] (item)}
+					<button
+						class:on={value === item}
+						aria-pressed={value === item}
+						title={itemHint}
+						onclick={() => pick(item)}>{text}</button
+					>
+				{/each}
+			</div>
+			<p class="setting-hint">{hint}</p>
+		</div>
+	{:else}
+		<span>{label}</span>
+		<div class="segmented" class:compact role="group" aria-label={label}>
+			{#each options as [item, text, itemHint] (item)}
+				<button
+					class:on={value === item}
+					aria-pressed={value === item}
+					title={itemHint}
+					onclick={() => pick(item)}>{text}</button
+				>
+			{/each}
+		</div>
+	{/if}
 {/snippet}
 
 {#snippet edgeJump(toEnd: boolean, cls: string, homeLabel: string, withPanel = false, withText = false)}
-	{@const isLast = toEnd !== rtlPaged}
+	{@const isLast = toEnd !== turnRtl}
 	{@const label = isLast ? '最后一页' : homeLabel}
 	{@const target = isLast ? pages.length - 1 : 0}
 	<button
@@ -1236,8 +1355,8 @@
 				<button
 					class="bar-button step"
 					onclick={() => stepHorizontal(-1)}
-					aria-label={rtlPaged ? '下一页' : '上一页'}
-					title={rtlPaged ? '下一页' : '上一页'}
+					aria-label={turnRtl ? '下一页' : '上一页'}
+					title={turnRtl ? '下一页' : '上一页'}
 				>
 					<Icon name="chevron-left" />
 				</button>
@@ -1247,8 +1366,8 @@
 				<button
 					class="bar-button step"
 					onclick={() => stepHorizontal(1)}
-					aria-label={rtlPaged ? '上一页' : '下一页'}
-					title={rtlPaged ? '上一页' : '下一页'}
+					aria-label={turnRtl ? '上一页' : '下一页'}
+					title={turnRtl ? '上一页' : '下一页'}
 				>
 					<Icon name="chevron-right" />
 				</button>
@@ -1293,7 +1412,7 @@
 			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 			<div
 				class="paged"
-				class:rtl={prefs.direction === 'rtl'}
+				class:rtl={bookRtl}
 				class:fit-width={fitWidth}
 				class:zoomed
 				class:dragging={drag !== null}
@@ -1347,6 +1466,17 @@
 			{#if zoomed}
 				<button class="zoom-badge tabular" onclick={() => (zoom = NO_ZOOM)} aria-label="还原大小">
 					{Math.round(zoom.scale * 100)}%<Icon name="close" />
+				</button>
+			{/if}
+			{#if canSplitCurrent && (!immersive || overlay)}
+				<button
+					class="split-toggle"
+					class:above-bar={immersive && overlay}
+					aria-pressed={wholeCurrentPage}
+					onclick={toggleWholeCurrentPage}
+					aria-label={wholeCurrentPage ? '恢复拆分当前跨页' : '临时以整页查看当前跨页'}
+				>
+					{wholeCurrentPage ? '拆开' : '整页'}
 				</button>
 			{/if}
 		{:else}
@@ -1416,7 +1546,7 @@
 				min="0"
 				max={Math.max(pages.length - 1, 0)}
 				value={current}
-				dir={rtlPaged ? 'rtl' : 'ltr'}
+				dir={turnRtl ? 'rtl' : 'ltr'}
 				onchange={(event) => jump(Number(event.currentTarget.value))}
 				aria-label="跳到页"
 			/>
@@ -1457,6 +1587,30 @@
 								prefs.webtoon[book.id],
 								setWebtoon
 							)}
+							{#if mode === 'paged'}
+								{@render segmented(
+									'书本方向',
+									[
+										[undefined, '跟随', `跟随设备（${prefs.direction === 'rtl' ? '右→左' : '左→右'}）`],
+										['rtl', '右→左'],
+										['ltr', '左→右']
+									],
+									prefs.bookDirection[book.id],
+									setBookDirection,
+									true
+								)}
+								{@render segmented(
+									'竖屏拆跨页',
+									[
+										[undefined, '跟随', `跟随设备（${prefs.splitWide ? '自动' : '关'}）`],
+										[true, '自动'],
+										[false, '关']
+									],
+									prefs.bookSplitWide[book.id],
+									setBookSplitWide,
+									true
+								)}
+							{/if}
 						</div>
 					</section>
 					<section class="settings-group" aria-label="这台设备的阅读设置">
@@ -1487,8 +1641,13 @@
 							{/if}
 							{#if mode === 'paged'}
 								{#each pagedSettings as item (item.label)}
-									{@render segmented(item.label, item.options, item.current, (v) =>
-										update(() => item.pick(v as never))
+									{@render segmented(
+										item.label,
+										item.options,
+										item.current,
+										(v) => update(() => item.pick(v as never)),
+										item.compact,
+										item.hint
 									)}
 								{/each}
 							{/if}
@@ -1813,6 +1972,34 @@
 		height: 1rem;
 	}
 
+	.split-toggle {
+		--split-offset: 0rem;
+		position: absolute;
+		left: max(0.75rem, env(safe-area-inset-left));
+		bottom: calc(max(0.75rem, env(safe-area-inset-bottom)) + var(--split-offset));
+		z-index: 2;
+		padding: 0.35rem 0.75rem;
+		border: 1px solid rgb(255 255 255 / 0.18);
+		border-radius: 999px;
+		background: rgb(0 0 0 / 0.65);
+		backdrop-filter: blur(8px);
+		-webkit-backdrop-filter: blur(8px);
+		color: rgb(255 255 255 / 0.94);
+		font: inherit;
+		font-size: 0.82rem;
+		line-height: 1.2;
+		cursor: pointer;
+	}
+
+	.split-toggle[aria-pressed='true'] {
+		background: rgb(255 255 255 / 0.22);
+		border-color: rgb(255 255 255 / 0.45);
+	}
+
+	.split-toggle.above-bar {
+		--split-offset: 3.75rem;
+	}
+
 	.upscale-badge {
 		--upscale-offset: 0rem;
 		position: absolute;
@@ -2064,6 +2251,7 @@
 	.segmented {
 		display: flex;
 		width: fit-content;
+		max-width: 100%;
 		border: 1px solid var(--border);
 		border-radius: 6px;
 		overflow: hidden;
@@ -2088,7 +2276,8 @@
 	}
 
 	.segmented.compact button {
-		padding: 0.3rem 0.55rem;
+		padding: 0.3rem 0.5rem;
+		font-size: 0.82rem;
 		white-space: nowrap;
 	}
 
