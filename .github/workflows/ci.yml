@@ -43,7 +43,7 @@ jobs:
             BASE=origin/main
           fi
           rust=false web=false query=false package=false docker=false clients=false
-          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             rust=true web=true package=true docker=true clients=true
           else
             # 用合并结果与目标分支比较；重命名同时检查新旧路径。
