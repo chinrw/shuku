@@ -134,6 +134,7 @@ JPEG、PNG、GIF、WebP、AVIF、JXL 和 BMP 都可以读取原图并生成 JPEG
 Shuku 与外部 NCNN 超分程序（`realesrgan-ncnn-vulkan`、`upscayl-bin`）都不会在运行时联网自动下载模型权重：
 
 - **默认内置模型（无需额外下载）**：Nixpkgs 的 `realesrgan-ncnn-vulkan` 包与官方 GitHub Release 压缩包均已内置 `models/realesr-animevideov3-x2.{param,bin}`。传入 `--upscale-bin /path/to/realesrgan-ncnn-vulkan` 后，配合默认的 `--upscale-model realesr-animevideov3` 即可直接使用。
+- **仅用 CPU**：Nix 的 `shuku-upscale-cpu` 包自带默认 2x 模型，启动 Shuku 时传入 `--upscale-cpu-bin /path/to/bin/shuku-upscale-cpu` 即可。其他安装方式下，如果模型不在可执行文件旁的 `models/` 或 `../share/models/`，请用 `--upscale-models-dir` 指定目录。混合模式下先查 GPU 包，再查 CPU 包；手动指定的目录优先。
 - **自定义 2x 模型**：如需使用社区 NCNN 模型（例如 `2x_AniScale2S_Compact` 或 `2x_Ani4Kv2_G6i2_Compact`），将 `.param` 与 `.bin` 文件放入本地目录，再传入 `--upscale-models-dir /path/to/models --upscale-model <模型名>`。
 
 在非 NixOS 的 Linux 环境（Debian、Ubuntu、Arch 或容器配合静态发布包）中启用超分只需几步：

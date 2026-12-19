@@ -134,6 +134,7 @@ When `--upscale-bin` and/or `--upscale-cpu-bin` are configured, page requests wi
 Neither Shuku nor external NCNN upscalers (`realesrgan-ncnn-vulkan`, `upscayl-bin`) download model weights at runtime:
 
 - **Built-in default model (zero extra download)**: Both the Nixpkgs `realesrgan-ncnn-vulkan` package and official GitHub release archives already bundle `models/realesr-animevideov3-x2.{param,bin}`. Passing `--upscale-bin /path/to/realesrgan-ncnn-vulkan` works immediately with the default `--upscale-model realesr-animevideov3`.
+- **CPU only**: The Nix `shuku-upscale-cpu` package includes the default 2x model. Pass `--upscale-cpu-bin /path/to/bin/shuku-upscale-cpu` to Shuku. For other installations, specify `--upscale-models-dir` if the models are not in `models/` beside the executable or `../share/models/`. In a hybrid setup, Shuku checks the GPU package before the CPU package. An explicit directory takes precedence.
 - **Custom 2x models**: To use a community NCNN model (such as `2x_AniScale2S_Compact` or `2x_Ani4Kv2_G6i2_Compact`), place the `.param` and `.bin` files in a local directory and pass `--upscale-models-dir /path/to/models --upscale-model <model-name>`.
 
 To deploy upscaling outside NixOS (using the static Linux release tarball on Debian, Ubuntu, Arch, or containers):

@@ -1168,8 +1168,9 @@ async fn upscale_supports_cpu_only_and_hybrid_gpu_cpu_pool_with_live_mode_switch
 
     let gpu_dir = f.root.path().join("gpu-worker");
     let cpu_dir = f.root.path().join("cpu-worker");
-    fs::create_dir_all(&gpu_dir).unwrap();
-    fs::create_dir_all(&cpu_dir).unwrap();
+    let gpu_models = gpu_dir.join("models");
+    fs::create_dir_all(&gpu_models).unwrap();
+    fs::create_dir_all(cpu_dir.join("models")).unwrap();
 
     let gpu_active = f.root.path().join("gpu.active");
     let cpu_active = f.root.path().join("cpu.active");
@@ -1256,6 +1257,8 @@ rm -f '{ca}'
     assert_eq!(gpu_fake.invocations().len(), 1);
     assert_eq!(cpu_fake.invocations().len(), 1);
     let cpu_args = &cpu_fake.invocations()[0];
+    // Hybrid mode must use the GPU package's models before the CPU defaults.
+    assert!(cpu_args.contains(&format!("-m {}", gpu_models.display())));
     assert!(
         cpu_args.contains("-t 192"),
         "expected cpu_tile 192: {cpu_args}"
