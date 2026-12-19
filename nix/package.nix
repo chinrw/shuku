@@ -34,7 +34,7 @@ let
       inherit (finalAttrs) pname version src;
       inherit pnpm;
       fetcherVersion = 5;
-      hash = "sha256-B1LH41PQkaWNSqqkDfFJya35sClQNWZ6GPUA/QLcJXA=";
+      hash = "sha256-waaGqokUrhjv4UgF3DqEgxUSM4uuoigjam0z5Fli9MQ=";
     };
     nativeBuildInputs = [
       nodejs
