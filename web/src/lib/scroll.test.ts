@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { forAll } from './prop.test-util';
-import { ScrollPosition, scrollWindow, upscaleScrollMountWindow, upscaleScrollWindow } from './scroll';
+import { ScrollPosition, scrollWindow, upscaleScrollMountWindow } from './scroll';
+import { scrollUpscalePrefetchQueue } from './upscale';
 
 function reader(heights: number[], clientHeight: number) {
 	const scrollHeight = Math.max(clientHeight, heights.reduce((sum, height) => sum + height, 0));
@@ -147,65 +148,37 @@ it('mounts precisely the observer window plus the four-page buffer, even after a
 	);
 });
 
-it('caps scroll mounting ahead of current strictly to prefetchAhead when upscaling is active', () => {
-	const wideObserved = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-	expect(upscaleScrollWindow(wideObserved, 5, 20, 0)).toEqual(new Set([3, 4, 5]));
-	expect(upscaleScrollWindow(wideObserved, 5, 20, 1)).toEqual(new Set([3, 4, 5, 6]));
-	expect(upscaleScrollWindow(wideObserved, 5, 20, 2)).toEqual(new Set([3, 4, 5, 6, 7]));
-	expect(upscaleScrollWindow(wideObserved, 5, 20, 3)).toEqual(new Set([3, 4, 5, 6, 7, 8]));
-	expect(upscaleScrollWindow(wideObserved, 5, 20, 5)).toEqual(new Set([3, 4, 5, 6, 7, 8, 9, 10]));
-	// Without observed behind pages, still keeps current - 1 and current..current+prefetchAhead.
-	expect(upscaleScrollWindow(new Set(), 5, 20, 2)).toEqual(new Set([4, 5, 6, 7]));
-	// Clamps cleanly at book boundaries.
-	expect(upscaleScrollWindow(new Set([0, 1, 2, 3]), 0, 10, 0)).toEqual(new Set([0]));
-	expect(upscaleScrollWindow(new Set([7, 8, 9, 10]), 10, 10, 5)).toEqual(new Set([8, 9, 10]));
-
+it('keeps every visible page mounted independently of the upscale lookahead', () => {
 	forAll(
 		'upscale-scroll-window',
 		(rng) => {
 			const last = rng.int(0, 100);
-			return {
-				last,
-				current: rng.int(0, last),
-				prefetchAhead: rng.pick([0, 1, 2, 3, 5]),
-				observed: rng.array(0, 25, (r) => r.int(0, last))
-			};
+			const first = rng.int(0, last);
+			const bottom = rng.int(first, last);
+			return { last, first, bottom, current: rng.int(first, bottom), ahead: rng.pick([0, 1, 2, 3, 5]) };
 		},
-		({ last, current, prefetchAhead, observed }) => {
-			const result = upscaleScrollWindow(new Set(observed), current, last, prefetchAhead);
-			expect(result.has(current)).toBe(true);
-			if (current > 0) expect(result.has(current - 1)).toBe(true);
-			for (let i = current; i <= Math.min(last, current + prefetchAhead); i++) {
-				expect(result.has(i)).toBe(true);
-			}
-			for (const i of result) {
-				expect(i).toBeGreaterThanOrEqual(Math.max(0, current - 2));
-				expect(i).toBeLessThanOrEqual(Math.min(last, current + prefetchAhead));
-				if (i === current - 2) expect(observed).toContain(i);
-			}
+		({ last, first, bottom, current, ahead }) => {
+			const pages = Array.from({ length: last + 1 }, (_, i) => i);
+			const visible = new Set(pages.slice(first, bottom + 1).reverse());
+			const queue = scrollUpscalePrefetchQueue(visible, current, last, ahead);
+			expect(queue).toEqual(pages.slice(bottom + 1, bottom + 1 + ahead));
+			expect(upscaleScrollMountWindow(visible, current, queue, () => true, String, new Set()))
+				.toEqual(visible);
 		}
 	);
 });
 
-it('gates unsettled upscaled scroll pages so current mounts first and prefetched pages mount once settled', () => {
-	const urlFor = (i: number) => `/api/archives/1/pages/${i}?v=1&upscale=1`;
-	const allUpscaled = () => true;
-	const observed = new Set([3, 4, 5, 6, 7, 8]);
-
-	// While current (5) is unsettled, neither current - 1 (4) nor forward pages (6..10) mount early.
-	expect(upscaleScrollMountWindow(observed, 5, 20, 5, allUpscaled, urlFor, new Set())).toEqual(
-		new Set([5])
+it('gates offscreen upscales until prefetch settles and mounts jumps immediately', () => {
+	const urlFor = (i: number) => `page-${i}`;
+	const visible = new Set([5, 6]);
+	const queue = scrollUpscalePrefetchQueue(visible, 5, 9, 5);
+	expect(queue).toEqual([7, 8, 9]);
+	const mounted = upscaleScrollMountWindow(
+		visible, 5, queue, (i) => i !== 8, urlFor, new Set([urlFor(4), urlFor(7)])
 	);
-
-	// Once current (5) and prefetched page 6 settle, behind pages (3, 4) and settled forward page (6) mount;
-	// unsettled forward pages (7..10) remain gated until the ordered prefetch queue finishes them.
-	const settled = new Set([urlFor(5), urlFor(6)]);
-	expect(upscaleScrollMountWindow(observed, 5, 20, 5, allUpscaled, urlFor, settled)).toEqual(
-		new Set([3, 4, 5, 6])
-	);
-
-	// Non-upscaled high-res pages within the window still mount immediately without gating.
-	expect(
-		upscaleScrollMountWindow(observed, 5, 20, 2, (i) => i !== 7, urlFor, new Set())
-	).toEqual(new Set([5, 7]));
+	expect(mounted).toEqual(new Set([4, 5, 6, 7, 8]));
+	const jumped = scrollUpscalePrefetchQueue(visible, 1, 9, 2);
+	expect(jumped).toEqual([]);
+	expect(upscaleScrollMountWindow(visible, 1, jumped, () => true, urlFor, new Set()))
+		.toEqual(new Set([1, 5, 6]));
 });

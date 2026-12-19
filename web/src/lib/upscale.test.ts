@@ -9,7 +9,6 @@ import {
 	isUpscalePrefetch,
 	pagedPrefetchQueue,
 	readerPageUrl,
-	scrollUpscalePrefetchQueue,
 	shouldUpscalePage,
 	stalePrefetchUrls,
 	UPSCALE_PREFETCH_OPTIONS,
@@ -314,17 +313,13 @@ describe('upscalePrefetch and pagedPrefetchQueue', () => {
 		]);
 	});
 
-	it('derives concurrency, scroll prefetch order, and stale in-flight URLs cleanly', () => {
+	it('derives concurrency and stale in-flight URLs', () => {
 		expect(upscaleConcurrency(undefined)).toBe(1);
 		expect(upscaleConcurrency(disabledCap)).toBe(1);
 		expect(upscaleConcurrency(enabledCap)).toBe(1);
 		expect(upscaleConcurrency({ ...enabledCap, mode: 'gpu', concurrency: 1 })).toBe(1);
 		expect(upscaleConcurrency({ ...enabledCap, mode: 'hybrid', concurrency: 2 })).toBe(2);
 		expect(upscaleConcurrency({ ...enabledCap, mode: 'hybrid', concurrency: 9 })).toBe(2);
-
-		expect(scrollUpscalePrefetchQueue(5, 20, 0)).toEqual([]);
-		expect(scrollUpscalePrefetchQueue(5, 20, 5)).toEqual([6, 7, 8, 9, 10]);
-		expect(scrollUpscalePrefetchQueue(18, 20, 5)).toEqual([19, 20]);
 
 		// Keep URLs still in visible or new prefetch queue; abort only truly abandoned URLs.
 		const inFlight = ['/p/1?upscale=1', '/p/2?upscale=1', '/p/10?upscale=1'];
