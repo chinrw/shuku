@@ -5,6 +5,7 @@
   stdenv,
   ncnn,
   libpng,
+  realesrgan-ncnn-vulkan,
 }:
 let
   version = (lib.importTOML ../crates/shuku-server/Cargo.toml).package.version;
@@ -29,6 +30,9 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm755 shuku-upscale-cpu "$out/bin/shuku-upscale-cpu"
+    # Reuse the model archive, not the GPU executable or its Vulkan runtime.
+    install -Dm444 -t "$out/share/models" \
+      ${realesrgan-ncnn-vulkan.models}/models/realesr-animevideov3-x2.{param,bin}
     runHook postInstall
   '';
 

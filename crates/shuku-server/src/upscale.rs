@@ -155,6 +155,15 @@ impl UpscaleConfig {
         }
     }
 
+    fn cpu_models_dir(&self) -> Option<PathBuf> {
+        self.models_dir.clone().or_else(|| {
+            self.bin
+                .iter()
+                .chain(&self.cpu_bin)
+                .find_map(|bin| discover_sibling_models_dir(bin))
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.bin.is_none() && self.cpu_bin.is_none() {
             return Err(Error::Config(
@@ -377,8 +386,10 @@ impl AttemptError {
 
 fn discover_sibling_models_dir(bin: &Path) -> Option<PathBuf> {
     let resolved = fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
-    let candidate = resolved.parent()?.parent()?.join("share/models");
-    candidate.is_dir().then_some(candidate)
+    let dir = resolved.parent()?;
+    [dir.join("models"), dir.parent()?.join("share/models")]
+        .into_iter()
+        .find(|path| path.is_dir())
 }
 
 impl Upscaler {
@@ -392,6 +403,11 @@ impl Upscaler {
         }
         if let Some(dir) = config.models_dir.take() {
             config.models_dir = Some(std::path::absolute(&dir)?);
+        }
+        if config.cpu_bin.is_some() && config.cpu_models_dir().is_none() {
+            tracing::warn!(
+                "未找到 CPU 超分模型目录；使用 shuku-upscale-cpu 时请指定 --upscale-models-dir"
+            );
         }
         let cache_dir = data_dir.join("cache/upscale");
         let tmp_dir = cache_dir.join(".tmp");
@@ -1045,12 +1061,8 @@ async fn run_cpu_attempt(
         .arg(out_path)
         .arg("-n")
         .arg(&config.model);
-    let models_dir = config
-        .models_dir
-        .clone()
-        .or_else(|| config.bin.as_deref().and_then(discover_sibling_models_dir));
-    if let Some(dir) = &models_dir {
-        let models_arg = resolve_models_arg(dir, job_dir)?;
+    if let Some(dir) = config.cpu_models_dir() {
+        let models_arg = resolve_models_arg(&dir, job_dir)?;
         cmd.arg("-m").arg(models_arg);
     }
     cmd.arg("-s")

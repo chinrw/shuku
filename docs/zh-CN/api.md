@@ -460,7 +460,7 @@ JSON-RPC 错误码：
 
 可选参数 `upscale` 接受 `1`/`true` 或 `0`/`false`（不区分大小写，默认 `false`，其他值返回 400）。当 `upscale` 开启时：
 
-- 若服务端未启用超分（未设置 `--upscale-bin`）、页面为动图（GIF、APNG、动画 WebP），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped`。不可读的 `0x0` 坏页仍返回 422。
+- 若服务端未启用超分（`--upscale-bin` 和 `--upscale-cpu-bin` 都未设置）、页面为动图（GIF、APNG、动画 WebP），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped`。不可读的 `0x0` 坏页仍返回 422。
 - 其余页面由本地 2x 超分工作池处理（按当前 `upscale_mode` 使用 `gpu`、`cpu` 或 GPU+CPU 并行 `hybrid` 池 + singleflight 去重；拿到算力锁后脱离 HTTP 连接跑完落盘，翻页不会中断已开始的超分），通过尺寸与像素方差校验后，彩页保留源图内嵌 ICC 色彩配置文件、自动识别的黑白/灰度页以纯 `L8` 灰度编码为 92 质量 JPEG 缓存至 `<data_dir>/cache/upscale/`（若同时传了小于超分后宽度的 `w`，会再缩放到该宽度并缓存），响应带 `X-Shuku-Upscaled: 1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。缓存命中时会按 60 秒节流刷新文件修改时间，以便在启用 `upscale_cache_max_mb` 时按 LRU 淘汰。
 - 若超分遇到瞬时故障（超时、非零退出、`-t 256` 重试后仍报 Vulkan 提交/上下文丢失错误、输出尺寸异常或静默纯色/全黑帧），服务端记录警告日志、不写入缓存，并优雅回退为普通页面，带 `Cache-Control: no-store`、不带 `ETag` 且带 `X-Shuku-Upscaled: fallback`。
 
