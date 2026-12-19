@@ -39,7 +39,9 @@
           };
         } ''
           export HOME="$TMPDIR"
-          node ${./nix}/reading.mjs ${pkgs.playwright-driver}/index.mjs
+          node ${./nix}/reading.mjs ${pkgs.playwright-driver}/index.mjs \
+            ${pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.shuku-upscale-cpu} \
+            ${pkgs.realesrgan-ncnn-vulkan.models}/models
           touch "$out"
         '';
       });

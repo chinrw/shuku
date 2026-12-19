@@ -12,6 +12,17 @@ import { checkLayout } from './layout.mjs';
 const { chromium } = await import(process.argv[2]);
 const mobile = { viewport: { width: 390, height: 844 }, hasTouch: true };
 
+async function startLibrary(t, args) {
+	execFileSync('shuku', [...args, 'scan']);
+	const server = spawn('shuku', [...args, '--listen', '127.0.0.1:0']);
+	t.after(() => server.kill('SIGINT'));
+	for await (const line of createInterface({ input: server.stderr })) {
+		const match = line.match(/listen=(127\.0\.0\.1:\d+)/);
+		if (match) return 'http://' + match[1];
+	}
+	assert.fail('服务未启动');
+}
+
 test('打包版书库', { timeout: 60_000 }, async (t) => {
 	const browser = await chromium.launch();
 	t.after(() => browser.close());
@@ -37,18 +48,7 @@ test('打包版书库', { timeout: 60_000 }, async (t) => {
 	await copyFile(root + '/books/A/0.png', root + '/books/missing/0.png');
 	execFileSync('shuku', [...args, 'scan']);
 	await rename(root + '/books/missing', root + '/removed');
-	execFileSync('shuku', [...args, 'scan']);
-	const server = spawn('shuku', [...args, '--listen', '127.0.0.1:0']);
-	t.after(() => server.kill('SIGINT'));
-	let origin;
-	for await (const line of createInterface({ input: server.stderr })) {
-		const match = line.match(/listen=(127\.0\.0\.1:\d+)/);
-		if (match) {
-			origin = 'http://' + match[1];
-			break;
-		}
-	}
-	assert.ok(origin, '服务未启动');
+	const origin = await startLibrary(t, args);
 	const api = async (path, init) => {
 		const response = await fetch(origin + path, init);
 		assert.ok(response.ok, `${path}: ${response.status}`);
@@ -94,7 +94,67 @@ test('打包版书库', { timeout: 60_000 }, async (t) => {
 	await t.test('手机竖屏拆跨页：比例阈值、书本与翻页方向解耦、单页临时整页与单本覆盖', async (t) => {
 		await checkPortraitSplitAndDirection(browser, t);
 	});
+	await t.test('CPU 超分：短页全部可见、离线刷新、拒绝错误倍率', async (t) => {
+		await checkUpscale(browser, t);
+	});
 });
+
+async function checkUpscale(browser, t) {
+	const [cpu, models] = process.argv.slice(3);
+	const root = await mkdtemp(tmpdir() + '/shuku-upscale-');
+	const page = await browser.newPage(mobile);
+	t.after(() => page.close());
+	// Five images fit in one viewport. There is no scroll event to reveal a missed page.
+	const png = await page.evaluate(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = 161;
+		canvas.height = 64;
+		const ctx = canvas.getContext('2d');
+		ctx.fillStyle = 'white';
+		ctx.fillRect(0, 0, 161, 64);
+		ctx.fillStyle = 'black';
+		ctx.fillRect(10, 5, 100, 15);
+		return canvas.toDataURL().split(',')[1];
+	});
+	await mkdir(root + '/books/short', { recursive: true });
+	for (let i = 0; i < 5; i++) await writeFile(`${root}/books/short/${i}.png`, png, 'base64');
+	const bookId = async (origin) => {
+		const { items } = await (await fetch(origin + '/api/search')).json();
+		return items[0].id;
+	};
+	const args = ['--content-dir', root + '/books', '--upscale-cpu-bin', cpu];
+	const origin = await startLibrary(t, [...args, '--data-dir', root + '/data']);
+	await page.goto(origin);
+	await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+	await page.evaluate(() => localStorage.setItem('shuku.settings', JSON.stringify({
+		mode: 'scroll', upscale: true, upscalePrefetch: 0
+	})));
+	await page.goto(`${origin}/a/${await bookId(origin)}/read`);
+	const allLoaded = () => {
+		const images = [...document.querySelectorAll('.scroll-page img')];
+		return images.length === 5 && images.every((img) => img.naturalWidth === 322);
+	};
+	await page.waitForFunction(allLoaded);
+	await page.waitForFunction(async () => {
+		const images = [...document.querySelectorAll('.scroll-page img')];
+		return (await Promise.all(images.map((img) => caches.match(img.src)))).every(Boolean);
+	});
+	await page.context().setOffline(true);
+	await page.reload();
+	await page.waitForFunction(allLoaded);
+
+	// A 4x tile must fail before it can be cropped into a plausible 2x JPEG.
+	const wrong = await startLibrary(t, [
+		...args, '--data-dir', root + '/wrong',
+		'--upscale-models-dir', models, '--upscale-model', 'realesr-animevideov3-x4'
+	]);
+	const manifest = await fetch(`${wrong}/api/archives/${await bookId(wrong)}/pages`);
+	const { pages } = await manifest.json();
+	const response = await fetch(wrong + pages[0].url + '&upscale=1');
+	assert.equal(response.headers.get('x-shuku-upscaled'), 'fallback');
+	assert.equal(response.headers.get('cache-control'), 'no-store');
+	assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(png, 'base64'));
+}
 
 async function checkReading(page, context, origin, api, items) {
 	// 新上下文不共享 Cookie、Service Worker 或页面内存，只能靠服务端知道另一个设备的进度。
@@ -225,18 +285,7 @@ async function checkChapterSeriesMobile(browser, t) {
 	const settingsPath = root + '/settings.json';
 	await writeFile(settingsPath, JSON.stringify({ scan: { series_from_top_dir: true } }));
 	const args = ['--data-dir', root + '/data', '--content-dir', root + '/books', '--settings', settingsPath];
-	execFileSync('shuku', [...args, 'scan']);
-	const server = spawn('shuku', [...args, '--listen', '127.0.0.1:0']);
-	t.after(() => server.kill('SIGINT'));
-	let origin;
-	for await (const line of createInterface({ input: server.stderr })) {
-		const match = line.match(/listen=(127\.0\.0\.1:\d+)/);
-		if (match) {
-			origin = 'http://' + match[1];
-			break;
-		}
-	}
-	assert.ok(origin, '系列测试服务未启动');
+	const origin = await startLibrary(t, args);
 	const api = async (path, init) => {
 		const response = await fetch(origin + path, init);
 		assert.ok(response.ok, `${path}: ${response.status}`);
@@ -474,18 +523,7 @@ async function checkPortraitSplitAndDirection(browser, t) {
 	await writeBook('B_另一本跨页', [spread, portrait]);
 
 	const args = ['--data-dir', `${root}/data`, '--content-dir', `${root}/books`];
-	execFileSync('shuku', [...args, 'scan']);
-	const server = spawn('shuku', [...args, '--listen', '127.0.0.1:0']);
-	t.after(() => server.kill('SIGINT'));
-	let origin;
-	for await (const line of createInterface({ input: server.stderr })) {
-		const match = line.match(/listen=(127\.0\.0\.1:\d+)/);
-		if (match) {
-			origin = 'http://' + match[1];
-			break;
-		}
-	}
-	assert.ok(origin, '跨页测试服务未启动');
+	const origin = await startLibrary(t, args);
 	const api = async (path) => {
 		const response = await fetch(origin + path);
 		assert.ok(response.ok, `${path}: ${response.status}`);

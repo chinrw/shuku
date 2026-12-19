@@ -86,6 +86,7 @@ nix develop -c pnpm build
 
 On Linux `x86_64`, run `nix build .#checks.x86_64-linux.reading --no-link -L`. CI reuses one packaged server and one headless Chromium launch against temporary libraries (`nix/reading.mjs`, `nix/layout.mjs`, `nix/interactions.mjs`) to verify:
 
+- The packaged CPU worker loads its bundled 2x model, rejects a mismatched 4x model, and renders all short pages in a single viewport with prefetch disabled, including after an offline reload.
 - Opening a webtoon writes no progress; scrolling and returning to the library syncs other browser contexts immediately; continuous page turns do not refetch search, recent reads, or categories; responses consumed immediately remain readable offline from Service Worker cache.
 - Tapping touch search suggestions does not let the release click fall through to controls underneath. Standard cards and Recent Reads titles open the same book, and closing the drawer restores focus to the originating entry.
 - At 320, 390, and 430 px widths across light/dark themes and normal/enlarged font sizes, long titles, search, facets, sorting, and reader first/last page controls are checked for clipping and overlap using bounding boxes and center hit-testing rather than pixel diffs.
