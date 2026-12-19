@@ -39,8 +39,19 @@ jobs:
       release_tag: ${{ github.ref_name }}
     secrets: inherit
 
+  # 多架构 Docker 镜像（linux/amd64、linux/arm64），发布到 ghcr.io/chinrw/shuku。
+  docker:
+    needs: tag
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      revision: ${{ github.sha }}
+      tag: ${{ github.ref_name }}
+
   publish:
-    needs: [server, clients]
+    needs: [server, clients, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
