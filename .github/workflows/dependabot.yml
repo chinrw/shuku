@@ -15,7 +15,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      patch: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' && steps.metadata.outputs.package-ecosystem != 'nix' }}
+      auto_merge: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.package-ecosystem == 'nix' }}
       files: ${{ steps.sync.outputs.files }}
     steps:
       - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -55,7 +55,7 @@ jobs:
 
   update:
     needs: prepare
-    if: needs.prepare.outputs.files != '[]' || needs.prepare.outputs.patch == 'true'
+    if: needs.prepare.outputs.files != '[]' || needs.prepare.outputs.auto_merge == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -87,7 +87,7 @@ jobs:
           # GITHUB_TOKEN 的写入不会自动运行无需审批的 PR 检查。
           gh workflow run ci.yml --ref "$BRANCH"
 
-      - if: needs.prepare.outputs.patch == 'true'
+      - if: needs.prepare.outputs.auto_merge == 'true'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"

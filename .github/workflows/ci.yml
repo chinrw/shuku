@@ -27,6 +27,7 @@ jobs:
       web: ${{ steps.paths.outputs.web }}
       query: ${{ steps.paths.outputs.query }}
       package: ${{ steps.paths.outputs.package }}
+      docker: ${{ steps.paths.outputs.docker }}
       client_base: ${{ steps.paths.outputs.client_base }}
     steps:
       - uses: actions/checkout@v7
@@ -41,9 +42,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_NAME" == dependabot/* ]]; then
             BASE=origin/main
           fi
-          rust=false web=false query=false package=false clients=false
+          rust=false web=false query=false package=false docker=false clients=false
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
-            rust=true web=true package=true clients=true
+            rust=true web=true package=true docker=true clients=true
           else
             # 用合并结果与目标分支比较；重命名同时检查新旧路径。
             git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
@@ -51,17 +52,19 @@ jobs:
               case "$path" in
                 *.md|docs/*|.github/scripts/check-docs-links.py) ;;
                 app/*|.github/workflows/clients.yml) clients=true ;;
-                web/src/lib/query.ts) web=true query=true package=true ;;
+                Dockerfile|.dockerignore|docker-compose.yml|.github/workflows/docker.yml) docker=true ;;
+                flake.nix|flake.lock) rust=true web=true package=true ;;
+                web/src/lib/query.ts) web=true query=true package=true docker=true ;;
                 # 网页端和索引解析器共用同一组固定样例。
-                crates/shuku-index/tests/tag-terms.tsv) rust=true web=true package=true ;;
-                web/*) web=true package=true ;;
-                crates/*|Cargo.*) rust=true package=true ;;
-                nix/package.nix|nix/*.mjs) package=true ;;
-                *) rust=true web=true package=true ;;
+                crates/shuku-index/tests/tag-terms.tsv) rust=true web=true package=true docker=true ;;
+                web/*) web=true package=true docker=true ;;
+                crates/*|Cargo.*) rust=true package=true docker=true ;;
+                nix/package.nix|nix/*.mjs|nix/upscale-cpu.nix|nix/module.nix|tools/*) package=true ;;
+                *) rust=true web=true package=true docker=true ;;
               esac
             done < "$RUNNER_TEMP/paths"
           fi
-          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\n' "$rust" "$web" "$query" "$package" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\ndocker=%s\n' "$rust" "$web" "$query" "$package" "$docker" >> "$GITHUB_OUTPUT"
           if [[ "$clients" == true && "$GITHUB_EVENT_NAME" != push && -n "$BASE" ]]; then
             echo "client_base=$BASE" >> "$GITHUB_OUTPUT"
           fi
@@ -143,9 +146,74 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Nix 包使用 Nixpkgs 的 SQLite，构建时会在该库上运行存储层测试。
-      - name: Nix package and browser reading test
-        run: nix build .#checks.x86_64-linux.reading --no-link -L
+      # Nix 包使用 Nixpkgs 的 SQLite，构建时会在该库上运行存储层测试；
+      # 同时验证 CPU 超分伴生程序构建与 NixOS 模块求值。
+      - name: Nix package, CPU upscaler, module eval, and browser reading test
+        run: |
+          nix build .#checks.x86_64-linux.reading .#shuku-upscale-cpu --no-link -L
+          nix eval .#checks.x86_64-linux.nixos-module.drvPath --raw > /dev/null
+
+  docker:
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/.buildx-cache
+          key: docker-${{ matrix.arch }}-${{ hashFiles('Dockerfile', 'Cargo.lock', 'web/pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            docker-${{ matrix.arch }}-${{ hashFiles('Dockerfile', 'Cargo.lock', 'web/pnpm-lock.yaml') }}-
+            docker-${{ matrix.arch }}-
+
+      - name: Build and smoke-test Docker image
+        run: |
+          docker buildx create --name shuku --driver docker-container --use
+          cache_from=()
+          if [ -f /tmp/.buildx-cache/index.json ]; then
+            cache_from=(--cache-from type=local,src=/tmp/.buildx-cache)
+          fi
+          docker buildx build \
+            --load \
+            "${cache_from[@]}" \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
+            -t shuku:ci \
+            .
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+          work=$(mktemp -d)
+          mkdir -p "$work/comics" "$work/data"
+          chmod 755 "$work" "$work/comics"
+          chmod 777 "$work/data"
+          trap 'docker rm -f shuku-ci >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          docker run --rm --entrypoint shuku-migrate-lrr shuku:ci --help >/dev/null
+          docker run -d --name shuku-ci \
+            --user 1000:1000 \
+            -p 127.0.0.1:3002:3002 \
+            -v "$work/comics:/comics:ro" \
+            -v "$work/data:/data" \
+            shuku:ci
+          for _ in $(seq 1 30); do
+            if info=$(curl -fsS http://127.0.0.1:3002/api/info 2>/dev/null); then
+              break
+            fi
+            sleep 1
+          done
+          test -n "${info:-}"
+          printf '%s\n' "$info" | jq -e '.archives == 0' >/dev/null
+          curl -fsS http://127.0.0.1:3002/ | grep -qi '<!doctype html>'
 
   clients:
     needs: changes
@@ -157,7 +225,7 @@ jobs:
   # main 要求每个 PR 都有 ready。纯文档改动只跑文档链接校验，但失败或取消的作业不能算通过。
   ready:
     if: always()
-    needs: [changes, docs, rust, web, package, clients]
+    needs: [changes, docs, rust, web, package, docker, clients]
     runs-on: ubuntu-latest
     steps:
       - name: Check results
@@ -167,10 +235,11 @@ jobs:
           RUST: ${{ needs.rust.result }}
           WEB: ${{ needs.web.result }}
           PACKAGE: ${{ needs.package.result }}
+          DOCKER: ${{ needs.docker.result }}
           CLIENTS: ${{ needs.clients.result }}
         run: |
           test "$CHANGES" = success
           test "$DOCS" = success
-          for result in "$RUST" "$WEB" "$PACKAGE" "$CLIENTS"; do
+          for result in "$RUST" "$WEB" "$PACKAGE" "$DOCKER" "$CLIENTS"; do
             [[ "$result" = success || "$result" = skipped ]] || exit 1
           done
