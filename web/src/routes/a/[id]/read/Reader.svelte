@@ -26,6 +26,7 @@
 		MOTIONS,
 		resolveTurnDirection,
 		settings,
+		TURN_GESTURES,
 		WEBTOON_WIDTH,
 		type Direction,
 		type TurnDirection
@@ -1237,13 +1238,9 @@
 		},
 		{
 			label: '翻页方向',
-			options: [
-				['follow', '跟随', '跟随书本方向'],
-				['rtl', '右→左'],
-				['ltr', '左→右']
-			] as const,
+			options: [['follow', '跟随', '跟随书本方向'], ...TURN_GESTURES] as const,
 			current: prefs.turnDirection,
-			hint: '决定点击两侧、滑动、按键和工具栏翻页方向',
+			hint: '选择如何翻到下一页。“跟随”按书本方向翻页。',
 			compact: true,
 			pick: (v: TurnDirection) => (prefs.turnDirection = v)
 		},
@@ -2276,13 +2273,14 @@
 	}
 
 	.segmented.compact {
-		max-width: 100%;
+		flex-wrap: wrap;
 	}
 
 	.segmented.compact button {
+		flex-grow: 1;
 		padding: 0.3rem 0.5rem;
 		font-size: 0.82rem;
-		white-space: nowrap;
+		word-break: keep-all;
 	}
 
 	.scrim {

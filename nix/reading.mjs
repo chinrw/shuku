@@ -562,7 +562,7 @@ async function checkPortraitSplitAndDirection(browser, t) {
 	await splitBtn.waitFor();
 	assert.equal((await splitBtn.innerText()).trim(), '整页');
 
-	// 打开阅读设置，验证 320px/125% 窄屏大字号下设置面板无横向溢出；再将翻页方向独立设为左→右。
+	// The panel can fit while the segmented control clips its last button.
 	await client.locator('.top [aria-label="阅读设置"]').tap();
 	await client.locator('.panel .settings').waitFor();
 	await client.setViewportSize({ width: 320, height: 844 });
@@ -572,11 +572,13 @@ async function checkPortraitSplitAndDirection(browser, t) {
 		return panel ? panel.scrollWidth - panel.clientWidth : 999;
 	});
 	assert.ok(overflow <= 1, `阅读设置窄屏大字号出现横向溢出: ${overflow}px`);
+	const turnDirection = client.getByRole('group', { name: '翻页方向' });
+	assert.ok(await turnDirection.evaluate((group) => group.scrollWidth <= group.clientWidth + 1));
+	await turnDirection.getByRole('button', { name: '点左侧 / 右滑', exact: true }).waitFor();
+	await turnDirection.getByRole('button', { name: '点右侧 / 左滑', exact: true }).tap();
 	await client.setViewportSize({ width: 390, height: 844 });
 	await client.evaluate(() => { document.documentElement.style.fontSize = '100%'; });
 
-	const deviceSettings = client.locator('section[aria-label="这台设备的阅读设置"]');
-	await deviceSettings.getByRole('group', { name: '翻页方向' }).getByRole('button', { name: '左→右', exact: true }).tap();
 	await client.locator('.panel-head [aria-label="关闭"]').tap();
 	await client.locator('.panel').waitFor({ state: 'detached' });
 

@@ -19,6 +19,7 @@
 	import {
 		MOTIONS,
 		settings,
+		TURN_GESTURES,
 		type Direction,
 		type LibraryView,
 		type ReaderMode,
@@ -161,8 +162,7 @@
 	];
 	const turnDirections: [TurnDirection, string][] = [
 		['follow', '跟随书本'],
-		['rtl', '从右往左'],
-		['ltr', '从左往右']
+		...TURN_GESTURES
 	];
 </script>
 
@@ -402,7 +402,7 @@
 			</Setting>
 			<Setting
 				label="翻页方向"
-				help="决定点按两侧、滑动、方向键和工具栏的翻页方向。看日漫但习惯点右侧翻下一页时，可把书本方向留为从右往左、翻页方向设为从左往右。"
+				help="选择如何翻到下一页，也会影响方向键和工具栏按钮。看日漫时，书本方向可以选“从右往左”，翻页方向仍可选“点右侧 / 左滑”。"
 			>
 				{@render choices('翻页方向', turnDirections, prefs.turnDirection, (key) => set('turnDirection', key))}
 			</Setting>
