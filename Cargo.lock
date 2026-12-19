@@ -2571,7 +2571,7 @@ name = "shuku-index"
 version = "0.2.0"
 dependencies = [
  "memchr",
- "rand 0.9.5",
+ "rand 0.10.5",
  "roaring",
  "thiserror",
 ]
@@ -2652,7 +2652,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "postcard",
- "rand 0.9.5",
+ "rand 0.10.5",
  "rusqlite",
  "serde",
  "serde_json",

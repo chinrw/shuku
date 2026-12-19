@@ -12,7 +12,7 @@ roaring.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
 
 [lints]
 workspace = true
