@@ -1,0 +1,18 @@
+services:
+  shuku:
+    image: ghcr.io/chinrw/shuku:latest
+    # Development builds from main: ghcr.io/chinrw/shuku:nightly
+    # To build locally from this checkout instead, replace `image:` with `build: .`
+    container_name: shuku
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      # Mount your comic library read-only (remove `:ro` only if you want in-app file deletion).
+      - /path/to/comics:/comics:ro
+      # Persistent SQLite database and image cache (must not overlap `/comics`).
+      - /path/to/shuku-data:/data
+    # Optional: run as the host UID:GID that owns `/path/to/shuku-data`.
+    # user: "1000:1000"
