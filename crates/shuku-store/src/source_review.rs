@@ -400,6 +400,27 @@ fn check_no_confirmed_token_conflict(records: &[ArchiveSourceRecord]) -> Result<
     Ok(())
 }
 
+// Without an explicit status, notes, evidence and primary changes must not
+// re-confirm an association against a replacement file.
+fn update_review_status(
+    record: &mut ArchiveSourceRecord,
+    status: Option<SourceStatus>,
+    image_revision: i64,
+    now: i64,
+) {
+    if let Some(status) = status {
+        record.status = status;
+        record.reviewed_at = (status != SourceStatus::Unverified).then_some(now);
+        record.linked_image_revision =
+            (status == SourceStatus::Confirmed).then_some(image_revision);
+    }
+    record.stale_revision = record.status == SourceStatus::Confirmed
+        && record.role.can_be_primary()
+        && record
+            .linked_image_revision
+            .is_some_and(|rev| rev != image_revision);
+}
+
 fn plan_review(
     before: &ArchiveSourceSnapshot,
     action: &SourceReviewAction,
@@ -615,29 +636,12 @@ fn plan_review(
                 )?;
             }
 
-            let next_reviewed_at = if next_status != SourceStatus::Unverified {
-                Some(now)
-            } else if current.status != SourceStatus::Unverified {
-                // Explicitly revoked back to unverified.
-                None
-            } else {
-                current.reviewed_at
-            };
-            let next_linked_rev = if next_status == SourceStatus::Confirmed {
-                Some(before.image_revision)
-            } else {
-                None
-            };
-
             let target = &mut next_sources[idx];
             target.role = next_role;
-            target.status = next_status;
             target.is_primary = next_primary;
-            target.linked_image_revision = next_linked_rev;
-            target.stale_revision = false;
+            update_review_status(target, *status, before.image_revision, now);
             target.note = next_note.clone();
             target.updated_at = now;
-            target.reviewed_at = next_reviewed_at;
 
             let mut desc = Vec::new();
             if current.role != next_role {
@@ -660,7 +664,7 @@ fn plan_review(
                     current.is_primary, next_primary
                 ));
             }
-            if current.stale_revision && next_status == SourceStatus::Confirmed {
+            if current.stale_revision && *status == Some(SourceStatus::Confirmed) {
                 desc.push(format!(
                     "re-confirmed at image_revision={}",
                     before.image_revision
@@ -689,14 +693,14 @@ fn plan_review(
                 role: next_role,
                 status: next_status,
                 is_primary: next_primary,
-                linked_image_revision: next_linked_rev,
+                linked_image_revision: target.linked_image_revision,
                 note: next_note,
-                reviewed_at: next_reviewed_at,
+                reviewed_at: target.reviewed_at,
                 evidence_summary: summary,
             });
 
             if next_primary {
-                let proj = next_sources[idx].projected_source_url();
+                let proj = target.projected_source_url();
                 if next_source_url.as_deref() != Some(proj.as_str()) {
                     next_source_url = Some(proj);
                     ops.push(PlannedOp::SetArchiveSourceUrl(next_source_url.clone()));
@@ -854,23 +858,10 @@ fn demote_existing_primary(
     };
     validate_role_status_primary(next_role, next_status, false)?;
 
-    let next_reviewed_at = if next_status != SourceStatus::Unverified {
-        Some(now)
-    } else {
-        None
-    };
-    let next_linked_rev = if next_status == SourceStatus::Confirmed {
-        Some(image_revision)
-    } else {
-        None
-    };
     old.is_primary = false;
     old.role = next_role;
-    old.status = next_status;
-    old.linked_image_revision = next_linked_rev;
-    old.stale_revision = false;
+    update_review_status(old, demote_status, image_revision, now);
     old.updated_at = now;
-    old.reviewed_at = next_reviewed_at;
 
     let msg = format!(
         "原主来源 #{} ({}): primary true -> false, role {} -> {}, status {} -> {}",
@@ -887,9 +878,9 @@ fn demote_existing_primary(
         role: next_role,
         status: next_status,
         is_primary: false,
-        linked_image_revision: next_linked_rev,
+        linked_image_revision: old.linked_image_revision,
         note: old.note.clone(),
-        reviewed_at: next_reviewed_at,
+        reviewed_at: old.reviewed_at,
         evidence_summary: format!("取消主来源（角色调整为 {}）", next_role.as_str()),
     });
     Ok(())

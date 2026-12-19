@@ -913,7 +913,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 支持的 `action.type`：
 
 - `add_source`：必填 `url_or_gid`（HTTP(S) URL 或正整数画廊 ID，如 `"12345"` 或 `"gid:12345"`；拒绝历史占位），可选 `role`（默认 `"unverified_lead"`）、`status`（默认 `"unverified"`）、`set_primary`（默认 `false`）、`demote_existing_primary_role`、`demote_existing_primary_status`、`note`、`evidence_kind`（仅允许 `"human_review"` 默认值或 `"external_report"`）、`evidence_summary`、`evidence_ref`（默认 `"review:manual"`）与 `related_archive_id`。预览阶段（`apply: false`）拟新增记录使用临时 ID `-1`，`apply: true` 提交后返回真实数据库 ID。
-- `update_source`：必填 `source_id`，可选 `role`、`status`、`set_primary`、`demote_existing_primary_role`、`demote_existing_primary_status`、`note`、`evidence_summary`。将 `status` 设为 `"rejected"` 会清除 `is_primary`（若同时传 `set_primary: true` 返回 400）。撤销回 `"unverified"` 会清空 `reviewed_at` 与 `linked_image_revision`；重新确认 `stale_revision` 来源会把 `linked_image_revision` 重新绑定到当前 `image_revision`。
+- `update_source`：必填 `source_id`，可选 `role`、`status`、`set_primary`、`demote_existing_primary_role`、`demote_existing_primary_status`、`note`、`evidence_summary`。将 `status` 设为 `"rejected"` 会清除 `is_primary`（若同时传 `set_primary: true` 返回 400）。撤销回 `"unverified"` 会清空 `reviewed_at` 与 `linked_image_revision`；只有明确传入 `status: "confirmed"` 才会把过期来源重新绑定到当前 `image_revision`。只改备注或证据时，原审核时间和关联版本不变。
 - `clear_primary`：可选 `demote_role` 与 `note`。降级当前主来源（如有）并将 `archive.source_url` 置为 `null`。
 - `clear_placeholder`：可选 `note`。当 `archive.source_url` 为历史占位时将其清空，绝不自动提升任何待核实线索。
 
