@@ -1,7 +1,11 @@
 import { expect, it } from 'vitest';
 import { forAll } from './prop.test-util';
-import { ScrollPosition, scrollWindow, upscaleScrollMountWindow } from './scroll';
-import { scrollUpscalePrefetchQueue } from './upscale';
+import { ScrollPosition, scrollWindow } from './scroll';
+import {
+	progressiveDisplayUrl,
+	scrollUpscalePrefetchQueue,
+	scrollVisibleUpscaleOrder
+} from './upscale';
 
 function reader(heights: number[], clientHeight: number) {
 	const scrollHeight = Math.max(clientHeight, heights.reduce((sum, height) => sum + height, 0));
@@ -148,7 +152,29 @@ it('mounts precisely the observer window plus the four-page buffer, even after a
 	);
 });
 
-it('keeps every visible page mounted independently of the upscale lookahead', () => {
+it('mounts full nearby buffer beyond the 5-page upscale prefetch cap while keeping ?upscale=1 strictly bounded', () => {
+	const nearby = new Set(Array.from({ length: 18 }, (_, i) => i + 2)); // 18 pages in 150% viewport buffer
+	const visible = new Set([5, 6]);
+	const mounted = scrollWindow(nearby, 5, 30, visible);
+	// Every nearby page and ±4 buffer around current is mounted immediately (not capped at 0/1/2/3/5).
+	for (let i = 1; i <= 19; i++) expect(mounted.has(i)).toBe(true);
+
+	// Meanwhile, actual upscaling targets stay strictly limited to visible + upscalePrefetch.
+	const ready = new Set<string>();
+	const visibleOrder = scrollVisibleUpscaleOrder(visible, 5);
+	const prefetchQueue = scrollUpscalePrefetchQueue(visible, 5, 30, 2);
+	expect(visibleOrder).toEqual([5, 6]);
+	expect(prefetchQueue).toEqual([7, 8]);
+
+	// Mounted offscreen pages (e.g. 9..19) display normal URLs and never request ?upscale=1.
+	for (const index of mounted) {
+		const normal = `/p/${index}?v=1`;
+		const upscaled = `/p/${index}?v=1&upscale=1`;
+		expect(progressiveDisplayUrl(true, normal, upscaled, ready)).toBe(normal);
+	}
+});
+
+it('keeps visible pages mounted even when prefetch is off and suppresses upscale queues mid-jump', () => {
 	forAll(
 		'upscale-scroll-window',
 		(rng) => {
@@ -162,23 +188,16 @@ it('keeps every visible page mounted independently of the upscale lookahead', ()
 			const visible = new Set(pages.slice(first, bottom + 1).reverse());
 			const queue = scrollUpscalePrefetchQueue(visible, current, last, ahead);
 			expect(queue).toEqual(pages.slice(bottom + 1, bottom + 1 + ahead));
-			expect(upscaleScrollMountWindow(visible, current, queue, () => true, String, new Set()))
-				.toEqual(visible);
+			const mounted = scrollWindow(new Set(), current, last, visible);
+			for (const i of visible) expect(mounted.has(i)).toBe(true);
+			expect(scrollVisibleUpscaleOrder(visible, current)[0]).toBe(current);
 		}
 	);
-});
 
-it('gates offscreen upscales until prefetch settles and mounts jumps immediately', () => {
-	const urlFor = (i: number) => `page-${i}`;
-	const visible = new Set([5, 6]);
-	const queue = scrollUpscalePrefetchQueue(visible, 5, 9, 5);
-	expect(queue).toEqual([7, 8, 9]);
-	const mounted = upscaleScrollMountWindow(
-		visible, 5, queue, (i) => i !== 8, urlFor, new Set([urlFor(4), urlFor(7)])
-	);
-	expect(mounted).toEqual(new Set([4, 5, 6, 7, 8]));
-	const jumped = scrollUpscalePrefetchQueue(visible, 1, 9, 2);
-	expect(jumped).toEqual([]);
-	expect(upscaleScrollMountWindow(visible, 1, jumped, () => true, urlFor, new Set()))
-		.toEqual(new Set([1, 5, 6]));
+	// After a jump where current is not yet in the stale visible set, mount current ± 4 immediately
+	// for fast original loading while holding off upscale queues until the observer catches up.
+	const staleVisible = new Set([15, 16]);
+	expect(scrollUpscalePrefetchQueue(staleVisible, 1, 20, 3)).toEqual([]);
+	expect(scrollVisibleUpscaleOrder(staleVisible, 1)).toEqual([]);
+	expect(scrollWindow(new Set(), 1, 20, staleVisible)).toEqual(new Set([0, 1, 2, 3, 4, 5, 15, 16]));
 });

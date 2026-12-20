@@ -58,29 +58,16 @@ export class ScrollPosition {
 }
 
 /** 观察器覆盖整个视口附近；主动跳到远处时，不等观察器回调就装入目标页及前后四页。 */
-export function scrollWindow(observed: ReadonlySet<number>, current: number, last: number) {
-	const next = new Set(observed);
-	for (let i = Math.max(0, current - 4); i <= Math.min(last, current + 4); i++) next.add(i);
-	return next;
-}
-
-/**
- * Always mount the viewport, even if the current page doesn't fill the screen.
- * Offscreen upscales are mounted only after the prefetch workers finish them.
- */
-export function upscaleScrollMountWindow(
-	visible: ReadonlySet<number>,
+export function scrollWindow(
+	observed: ReadonlySet<number>,
 	current: number,
-	prefetch: readonly number[],
-	isUpscaled: (index: number) => boolean,
-	urlFor: (index: number) => string,
-	settledUrls: ReadonlySet<string>
+	last: number,
+	visible?: ReadonlySet<number>
 ) {
-	const next = new Set(visible);
-	// A jump should not wait for the observer to catch up.
-	next.add(current);
-	for (const i of [current - 1, ...prefetch]) {
-		if (i >= 0 && (!isUpscaled(i) || settledUrls.has(urlFor(i)))) next.add(i);
+	const next = new Set(observed);
+	if (visible) {
+		for (const i of visible) next.add(i);
 	}
+	for (let i = Math.max(0, current - 4); i <= Math.min(last, current + 4); i++) next.add(i);
 	return next;
 }

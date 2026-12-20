@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { offlineBookHref } from '#lib/nativeApp.ts';
 	import { navHistory, navigateBack, plainClick } from '#lib/navHistory.ts';
-	import { onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { beforeNavigate, goto, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -16,7 +16,13 @@
 	import PageGrid from '#lib/PageGrid.svelte';
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter, resumePage } from '#lib/progress.ts';
-	import { ScrollPosition, scrollWindow, upscaleScrollMountWindow } from '#lib/scroll.ts';
+	import {
+		loadNextChapterMetadata,
+		readerPrefetch,
+		settledImage,
+		type LoadedNextChapter
+	} from '#lib/readerPrefetch.svelte.ts';
+	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
 	import {
 		finishedSeriesEntryLabel,
 		nextSeriesEntryLabel,
@@ -45,20 +51,26 @@
 	import ThemePicker from '#lib/ThemePicker.svelte';
 	import {
 		hasPendingUpscale,
+		nextChapterUpscaleQueue,
+		pageDisplayWidth,
+		pagedForwardRemainingBudget,
 		pagedPrefetchQueue,
+		pageImageUrl,
+		pageVariantUrl,
+		progressiveDisplayUrl,
+		SCROLL_MAX_WIDTH,
+		scrollForwardRemainingBudget,
 		scrollUpscalePrefetchQueue,
+		scrollVisibleUpscaleOrder,
 		shouldUpscalePage,
-		stalePrefetchUrls,
 		upscaleConcurrency,
 		upscaleScale,
+		type PageLayoutContext,
 		type UpscalePrefetch
 	} from '#lib/upscale.ts';
 	import { WheelTurner } from '#lib/wheelTurn.ts';
 	import { NO_ZOOM, panBy, zoomAt, type Zoom } from '#lib/zoom.ts';
 	import type { PageData } from './$types';
-
-	// 滚动模式下页面不会比这个宽，宽屏上两侧留空。
-	const SCROLL_MAX_WIDTH = 960;
 
 	let { data }: { data: PageData } = $props();
 	const prefs = settings();
@@ -67,7 +79,10 @@
 	const upscale = untrack(() => data.upscale ?? undefined);
 	const upscaleFactor = upscaleScale(upscale);
 	let upscaling = $derived(prefs.upscale && Boolean(upscale?.enabled));
-	const settledUpscaleUrls = new SvelteSet<string>();
+	const failedUpscaleUrls = new SvelteSet<string>();
+	let retryUpscaleEpoch = $state(0);
+	const leaveReaderSession = readerPrefetch.enterSession();
+	onDestroy(leaveReaderSession);
 	const bookTagRows = tagRows(book);
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
@@ -188,8 +203,19 @@
 			}
 			if (!route.state.panel) openPanel('detail');
 		}
+		const onOnline = () => {
+			if (failedUpscaleUrls.size > 0) {
+				failedUpscaleUrls.clear();
+				retryUpscaleEpoch += 1;
+			}
+			if (nextChapterStatus === 'failed') {
+				nextChapterStatus = 'idle';
+				nextChapterFetchEpoch += 1;
+			}
+		};
+		window.addEventListener('online', onOnline);
 		return () => {
-			for (const url of [...inFlightPrefetch.keys()]) abortInFlight(url);
+			window.removeEventListener('online', onOnline);
 		};
 	});
 
@@ -242,7 +268,7 @@
 	const measured = $state<Record<number, PageDimensions>>({});
 	let layout = $state.raw<PageDimensions[]>(pages);
 	const pageSize = (index: number) => measured[index] ?? pages[index];
-	function measurePage(index: number, image: HTMLImageElement) {
+	function measurePage(index: number, image: Pick<HTMLImageElement, 'naturalWidth' | 'naturalHeight'>) {
 		const { naturalWidth: width, naturalHeight: height } = image;
 		if (!width || !height) return;
 		const size = pageSize(index);
@@ -448,12 +474,20 @@
 	// 占上百 MB 内存，翻页会卡。只用 1440 和 2160 两档，比屏幕清晰度略高，稍微放大也不糊；
 	// 真正放大过的页换成原图。电脑上照旧用原图，原来按屏幕请求时整页显示只有 720 宽，放大看会糊。
 	// 动图由服务端原样返回，超过服务端缩放上限（6400 万像素）的和坏页直接用原图。
-	const VARIANT_WIDTHS = [1440, 2160];
-	const MAX_VARIANT_PIXELS = 64_000_000;
 	let variants = $derived(touchDevice && prefs.quality === 'auto');
 	// 放大看过的页，之后一直用原图。原图加载失败（例如离线时只缓存过缩小的图）的页不再换。
 	const upgraded = new SvelteSet<number>();
 	const keepVariant = new Set<number>();
+	const scrollVisible = new SvelteSet<number>();
+
+	let layoutContext = $derived<PageLayoutContext>({
+		mode,
+		stageWidth,
+		stageHeight,
+		columnWidth,
+		fitWidth,
+		splitPortrait
+	});
 
 	/** 这一页在当前布局下显示的宽度（CSS 像素）。 */
 	function displayWidth(
@@ -463,13 +497,12 @@
 		map: Int32Array,
 		respectWhole = true
 	): number {
-		if (mode === 'scroll') return Math.min(stageWidth, columnWidth);
-		const isSplit = splitPortrait && (!respectWhole || wholePageFor !== index) && isSplittableSpread(size);
-		const across = isSplit
-			? stageWidth * 2
-			: stageWidth / (screens[map[index]]?.length ?? 1);
-		if (fitWidth) return across;
-		return Math.min(across, (stageHeight * size.width) / size.height);
+		return pageDisplayWidth(
+			size,
+			layoutContext,
+			screens[map[index]]?.length ?? 1,
+			!respectWhole || wholePageFor !== index
+		);
 	}
 
 	/**
@@ -488,32 +521,72 @@
 	}
 
 	/** 这一页按当前超分开关该取的全尺寸图地址；高清页或未开超分时保持原地址。 */
-	function fullUrl(index: number): string {
+	function fullUrl(index: number, allowUpscale = true): string {
 		const page = pages[index];
-		return pageUrl(page.url, { upscale: pageUpscaled(index) });
+		return pageUrl(page.url, { upscale: allowUpscale && pageUpscaled(index) });
 	}
 
 	/** 按屏幕该取的缩小的图；不该缩（电脑、设成原图、图本来就不大、坏页）时是 null。 */
-	function variantUrl(index: number): string | null {
+	function variantUrl(index: number, allowUpscale = true): string | null {
 		const page = pages[index];
-		if (!variants || page.width === 0) return null;
-		const isUpscaled = pageUpscaled(index);
-		const scale = isUpscaled ? upscaleFactor : 1;
-		const effectiveWidth = page.width * scale;
-		const effectiveHeight = page.height * scale;
-		if (effectiveWidth * effectiveHeight > MAX_VARIANT_PIXELS) return null;
-		const needed = displayWidth(index, page, fileSpreads, filePageToSpread, false) * window.devicePixelRatio;
-		const width = VARIANT_WIDTHS.find((tier) => tier >= needed);
-		return width && width < effectiveWidth ? pageUrl(page.url, { w: width, upscale: isUpscaled }) : null;
+		if (!page) return null;
+		return pageVariantUrl(page, layoutContext, fileSpreads[filePageToSpread[index]]?.length ?? 1, {
+			variants,
+			devicePixelRatio: window.devicePixelRatio,
+			upscale: allowUpscale && pageUpscaled(index),
+			upscaleFactor
+		});
 	}
 
-	function src(index: number) {
-		return (!upgraded.has(index) && variantUrl(index)) || fullUrl(index);
+	/** 不带 `?upscale=1` 的常规显示地址（尊重触屏档位与原图设置），用于快速首帧显示与回退。 */
+	function normalSrc(index: number): string {
+		const page = pages[index];
+		return pageImageUrl(page, layoutContext, fileSpreads[filePageToSpread[index]]?.length ?? 1, {
+			variants,
+			upgraded: upgraded.has(index),
+			devicePixelRatio: window.devicePixelRatio,
+			upscale: false,
+			upscaleFactor
+		});
+	}
+
+	/** 开启超分且符合条件时的目标超分地址；否则与 `normalSrc` 相同。 */
+	function targetSrc(index: number): string {
+		const isUp = pageUpscaled(index);
+		if (!isUp) return normalSrc(index);
+		const page = pages[index];
+		return pageImageUrl(page, layoutContext, fileSpreads[filePageToSpread[index]]?.length ?? 1, {
+			variants,
+			upgraded: upgraded.has(index),
+			devicePixelRatio: window.devicePixelRatio,
+			upscale: true,
+			upscaleFactor
+		});
+	}
+
+	/** `<img>` 实际渲染地址：超分尚未就绪前直接显示原图，就绪后无缝切换为超分图。 */
+	function displaySrc(index: number): string {
+		const isUp = pageUpscaled(index);
+		return progressiveDisplayUrl(
+			isUp,
+			normalSrc(index),
+			isUp ? targetSrc(index) : '',
+			readerPrefetch.readyUpscaleUrls
+		);
+	}
+
+	/** 放大换原图时垫在背景里的缩小图地址，不触发未缓存的 `?upscale=1` 背景请求。 */
+	function backgroundVariantUrl(index: number): string | null {
+		if (!upgraded.has(index)) return null;
+		const upVariant = pageUpscaled(index) ? variantUrl(index, true) : null;
+		if (upVariant && readerPrefetch.isReady(upVariant)) return upVariant;
+		return variantUrl(index, false);
 	}
 
 	$effect(() => {
 		void upscaling;
 		keepVariant.clear();
+		failedUpscaleUrls.clear();
 	});
 
 	// 两指放大（viewport 的缩放）时把眼前的页换成原图；换 src 时旧图一直显示到新图加载完，
@@ -523,7 +596,7 @@
 		if (!variants || (window.visualViewport?.scale ?? 1) <= 1.05) return;
 		const shown = mode === 'paged' ? visible : [current - 1, current, current + 1];
 		for (const index of shown) {
-			if (pages[index] && !keepVariant.has(index) && variantUrl(index)) upgraded.add(index);
+			if (pages[index] && !keepVariant.has(index) && variantUrl(index, true)) upgraded.add(index);
 		}
 	}
 
@@ -545,26 +618,52 @@
 	const JPEG_WIDTHS = [2160, 1440, 1080, 720];
 
 	// 每个 img 记下失败过的地址，依次试原图、按屏幕取的图、转出的 JPEG，每个地址只试一次。
-	// 按屏幕取的图失败时（服务端缩不了、离线时只缓存过原图）因此会退回原图。
+	// 按屏幕取的图失败时（服务端缩不了、离线时只缓存过原图）因此会退回原图；
+	// 离线且仅缓存了超分图时，可见页也会回退到已缓存的超分地址，离屏页绝不因此触发超分。
 	function fallback(event: Event, index: number) {
 		const image = event.currentTarget as HTMLImageElement;
 		const page = pages[index];
 		const failed = new Set(image.dataset.failed?.split('\n'));
 		const failedSrc = image.getAttribute('src') ?? '';
-		if (failedSrc) settledUpscaleUrls.add(failedSrc);
 		failed.add(failedSrc);
 		image.dataset.failed = [...failed].join('\n');
-		const variant = variantUrl(index);
-		// 放大时换的原图失败了，退回缩小的图：去掉标记后 src() 重新算出它的地址。
-		if (upgraded.has(index) && variant && !failed.has(variant)) {
+
+		const isUp = pageUpscaled(index);
+		const upUrl = isUp ? targetSrc(index) : null;
+		const upFull = isUp ? fullUrl(index, true) : null;
+		const normalVariant = variantUrl(index, false);
+		const upVariant = isUp ? variantUrl(index, true) : null;
+
+		if (isUp && failedSrc && (failedSrc === upUrl || failedSrc === upFull || failedSrc === upVariant)) {
+			failedUpscaleUrls.add(failedSrc);
+			readerPrefetch.unmarkReady(failedSrc);
+		}
+
+		// 放大时换的原图失败了，退回缩小的图：去掉标记后 displaySrc() 重新算出它的地址。
+		const fallbackVariant =
+			isUp && upVariant && readerPrefetch.isReady(upVariant) ? upVariant : normalVariant;
+		if (upgraded.has(index) && fallbackVariant && !failed.has(fallbackVariant)) {
 			upgraded.delete(index);
 			keepVariant.add(index);
 			return;
 		}
-		const full = fullUrl(index);
+
+		const allowUpscaleFallback =
+			isUp &&
+			(mode === 'paged'
+				? visible.includes(index)
+				: scrollVisible.has(index) || index === current);
+
 		const width = JPEG_WIDTHS.find((tier) => tier < page.width);
 		const jpeg = width ? pageUrl(page.url, { w: width }) : null;
-		const next = [full, page.url, variant, jpeg].find((url) => url && !failed.has(url));
+		const candidates = [
+			normalSrc(index),
+			page.url,
+			normalVariant,
+			jpeg,
+			...(allowUpscaleFallback ? [upUrl, upFull, upVariant] : [])
+		];
+		const next = candidates.find((url) => url && !failed.has(url));
 		if (next) image.src = next;
 	}
 
@@ -583,10 +682,11 @@
 	let currentUpscaling = $derived(
 		upscaling &&
 			hasPendingUpscale(
-				mode === 'paged' ? visible : [current],
+				mode === 'paged' ? visible : scrollVisible.size > 0 ? [...scrollVisible] : [current],
 				pageUpscaled,
-				src,
-				settledUpscaleUrls
+				targetSrc,
+				readerPrefetch.readyUpscaleUrls,
+				failedUpscaleUrls
 			)
 	);
 
@@ -615,80 +715,141 @@
 		if (!scrollWithin(delta, 0.9)) step(delta);
 	}
 
-	/**
-	 * 一张图加载完（或彻底失败）时兑现。原图解不了时 fallback() 在 error 事件里换成服务端的
-	 * JPEG，这时图片又变回“未完成”，接着等换上的那张。
-	 */
-	function settled(image: HTMLImageElement): Promise<void> {
-		return new Promise((resolve) => {
-			const check = () => {
-				if (image.complete) {
-					resolve();
-					return;
-				}
-				const wait = new AbortController();
-				const next = () => {
-					wait.abort();
-					check();
-				};
-				image.addEventListener('load', next, { signal: wait.signal });
-				image.addEventListener('error', next, { signal: wait.signal });
-			};
-			check();
-		});
-	}
+	let nextChapter = $state.raw<LoadedNextChapter | null>(null);
+	let nextChapterStatus: 'idle' | 'loading' | 'loaded' | 'failed' = 'idle';
+	let nextChapterFetchEpoch = $state(0);
 
-	/**
-	 * 超过这个像素数的图预取时不解码（约 48 MiB 的 RGBA）。离屏的 `decode()` 按原尺寸解码，
-	 * 7000×4700 的图要占 125 MiB，超过 Chrome 的解码缓存预算，翻过去时多半已被淘汰；
-	 * 显示时浏览器可以按屏幕尺寸缩小着解码，反而更快。
-	 */
-	const PREDECODE_PIXELS = 12_000_000;
+	let scrollPrefetch = $derived(
+		scrollUpscalePrefetchQueue(scrollVisible, current, last, prefs.upscalePrefetch)
+	);
 
-	// 跨翻页复用仍在目标窗口里的预取请求，避免翻页把服务端已算了一半的超分连接中断。
-	const inFlightPrefetch = new Map<string, HTMLImageElement>();
-
-	function abortInFlight(url: string) {
-		const image = inFlightPrefetch.get(url);
-		if (!image) return;
-		inFlightPrefetch.delete(url);
-		if (!image.complete) image.src = '';
-	}
-
-	function pruneInFlight(wanted: ReadonlySet<string>) {
-		for (const url of stalePrefetchUrls(inFlightPrefetch.keys(), wanted)) {
-			abortInFlight(url);
+	let nextChapterBudget = $derived.by(() => {
+		if (!upscaling || prefs.upscalePrefetch <= 0 || nextVolume === null || pages.length === 0) {
+			return 0;
 		}
-	}
-
-	async function loadPrefetchImage(index: number, url: string): Promise<HTMLImageElement> {
-		let image = inFlightPrefetch.get(url);
-		if (!image) {
-			image = new Image();
-			inFlightPrefetch.set(url, image);
-			image.src = url;
+		if (mode === 'paged') {
+			return pagedForwardRemainingBudget(spreads, spreadIndex, upscaling, prefs.upscalePrefetch);
 		}
-		try {
-			await settled(image);
-		} finally {
-			if (inFlightPrefetch.get(url) === image && image.complete) {
-				inFlightPrefetch.delete(url);
+		return scrollForwardRemainingBudget(scrollVisible, current, last, upscaling, prefs.upscalePrefetch);
+	});
+
+	let needsNextChapter = $derived(nextChapterBudget > 0);
+
+	// 仅在当前章节剩余页数不足以填满预超分预算时，只读地懒加载下一话元数据。
+	$effect(() => {
+		void nextChapterFetchEpoch;
+		if (!needsNextChapter || nextVolume === null) return;
+		if (nextChapterStatus !== 'idle') return;
+		nextChapterStatus = 'loading';
+		let cancelled = false;
+		const targetId = nextVolume;
+		void loadNextChapterMetadata(fetch, book.id, targetId).then((loaded) => {
+			if (cancelled) return;
+			if (!loaded) {
+				nextChapterStatus = 'failed';
+				return;
 			}
-		}
-		if (image.naturalWidth > 0 && pageUpscaled(index)) {
-			settledUpscaleUrls.add(url);
-		}
-		return image;
+			nextChapter = loaded;
+			nextChapterStatus = 'loaded';
+		});
+		return () => {
+			cancelled = true;
+			if (nextChapterStatus === 'loading') nextChapterStatus = 'idle';
+		};
+	});
+
+	let nextChapterTargets = $derived.by(() => {
+		if (!nextChapter || nextChapterBudget <= 0) return [];
+		const canonicalId = nextChapter.detail.id;
+		const startPage = resumePage(
+			canonicalId,
+			effectiveProgress(canonicalId, nextChapter.detail.progress, nextChapter.pages.length)
+		);
+		return nextChapterUpscaleQueue({
+			archiveId: canonicalId,
+			pages: nextChapter.pages,
+			detectedWebtoon: nextChapter.webtoon,
+			startPage,
+			budget: nextChapterBudget,
+			decodeFirstScreen: mode === 'paged' && spreadIndex === spreads.length - 1,
+			prefs: {
+				mode: prefs.mode,
+				fit: prefs.fit,
+				spread: prefs.spread,
+				splitWide: prefs.splitWide,
+				webtoonWidth: prefs.webtoonWidth,
+				webtoon: prefs.webtoon,
+				bookSplitWide: prefs.bookSplitWide,
+				upscale: prefs.upscale
+			},
+			upscale,
+			// 切话会重建 Reader 并重置 90° 旋转状态，按目标阅读器的实际视口尺寸计算档位。
+			landscape: rotated ? innerWidth > innerHeight : landscape,
+			stageWidth: rotated ? innerWidth : stageWidth,
+			stageHeight: rotated ? innerHeight : stageHeight,
+			variants,
+			devicePixelRatio: window.devicePixelRatio
+		});
+	});
+
+	type PrefetchTask =
+		| { kind: 'current'; index: number; upscale: boolean; decode: 'none' | 'background' | 'await' }
+		| { kind: 'next'; url: string; decode: 'none' | 'background' | 'await' };
+
+	async function runPrefetchPool(
+		tasks: readonly PrefetchTask[],
+		workers: number,
+		isCancelled: () => boolean
+	) {
+		if (tasks.length === 0) return;
+		let taken = 0;
+		const worker = async () => {
+			while (!isCancelled() && taken < tasks.length) {
+				const task = tasks[taken++];
+				if (task.kind === 'current') {
+					const url = untrack(() => (task.upscale ? targetSrc(task.index) : normalSrc(task.index)));
+					if (
+						task.upscale &&
+						untrack(() => readerPrefetch.isReady(url) || failedUpscaleUrls.has(url))
+					) {
+						continue;
+					}
+					const result = await readerPrefetch.load(url, {
+						upscale: task.upscale,
+						decode: task.decode
+					});
+					if (isCancelled()) return;
+					if (result.status === 'ready') measurePage(task.index, result.image);
+					else if (task.upscale && result.status === 'failed') failedUpscaleUrls.add(url);
+				} else {
+					if (untrack(() => readerPrefetch.isReady(task.url) || failedUpscaleUrls.has(task.url))) {
+						continue;
+					}
+					const result = await readerPrefetch.load(task.url, {
+						upscale: true,
+						decode: task.decode
+					});
+					if (isCancelled()) return;
+					if (result.status === 'failed') failedUpscaleUrls.add(task.url);
+				}
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(workers, tasks.length) }, worker));
 	}
 
 	// 预取后两屏和前一屏，翻页时直接从 HTTP 缓存取图。原图可能有二十几 MB，一起下载会和
 	// 当前这屏抢带宽，所以等当前这屏加载完，再按并发度取；下一屏不太大的图下载完顺便解码，
 	// 翻过去马上能显示，其余的只下载不解码，免得手机上同时占着几张大图解码后的内存。
 	// 解码不等，下一张接着下载：等解码完再下载会让网络空着，大图上能把速率拉低一半以上。
-	// 开启超分时按服务端算力并发度预热（单后端 1 并发、GPU+CPU 混合 2 并发），翻页只中止
-	// 离开新窗口与新队列的旧请求，仍在需要的在途预超分无缝继续。
+	// 开启超分时先并发完成当前屏超分（期间 `<img>` 已显示原图），随后按服务端算力并发度预热
+	// 本章剩余队列及下一话（至多跨 1 话）；切话时复用模块级在途请求，仅中止离开新窗口的地址。
 	$effect(() => {
+		void retryUpscaleEpoch;
 		if (mode !== 'paged') return;
+		if (pages.length === 0) {
+			readerPrefetch.prune(new Set());
+			return;
+		}
 		const queue = pagedPrefetchQueue({
 			spreads,
 			spreadIndex,
@@ -697,40 +858,77 @@
 			upscalePrefetch: prefs.upscalePrefetch,
 			isPageUpscaled: pageUpscaled
 		});
-		const wanted = new Set<string>([
-			...visible.map((index) => src(index)),
-			...queue.map(({ index }) => src(index))
-		]);
-		pruneInFlight(wanted);
-		if (queue.length === 0) return;
-		let cancelled = false;
-		let taken = 0;
-		const worker = async () => {
-			while (!cancelled && taken < queue.length) {
-				const { index, decode } = queue[taken++];
-				const url = untrack(() => src(index));
-				const image = await loadPrefetchImage(index, url);
+		if (!upscaling) {
+			const wanted = new Set<string>([
+				...visible.map((index) => normalSrc(index)),
+				...queue.map(({ index }) => normalSrc(index))
+			]);
+			readerPrefetch.prune(wanted);
+			if (queue.length === 0) return;
+			const tasks: PrefetchTask[] = queue.map(({ index, decode }) => ({
+				kind: 'current',
+				index,
+				upscale: false,
+				decode: decode ? 'background' : 'none'
+			}));
+			let cancelled = false;
+			(async () => {
+				const shown = [...(shownSpread()?.querySelectorAll('img') ?? [])];
+				await Promise.all(shown.map(settledImage));
 				if (cancelled) return;
-				measurePage(index, image);
-				// 按下载到的图算：缩小的长条图和服务端原样返回的动图也可能很大。
-				const small = image.naturalWidth * image.naturalHeight <= PREDECODE_PIXELS;
-				if (decode && !cancelled && small) {
-					image.decode().catch(() => {});
-				}
-			}
-		};
-		(async () => {
-			const shown = [...(shownSpread()?.querySelectorAll('img') ?? [])];
-			await Promise.all(shown.map(settled));
-			if (cancelled) return;
-			const workers = upscaling
-				? upscaleConcurrency(upscale)
-				: untrack(() =>
-							queue.every(({ index }) => !pageUpscaled(index) && src(index) !== pages[index].url)
-						)
+				const workers = untrack(() => queue.every(({ index }) => normalSrc(index) !== pages[index].url))
 					? 2
 					: 1;
-			await Promise.all(Array.from({ length: workers }, worker));
+				await runPrefetchPool(tasks, workers, () => cancelled);
+			})();
+			return () => {
+				cancelled = true;
+			};
+		}
+
+		const visibleUpscale = visible.filter((index) => pageUpscaled(index));
+		const nextTargets = nextChapterTargets;
+		const wanted = new Set<string>([
+			...visibleUpscale.map((index) => targetSrc(index)),
+			...queue.map(({ index }) => (pageUpscaled(index) ? targetSrc(index) : normalSrc(index))),
+			...nextTargets.map(({ url }) => url)
+		]);
+		readerPrefetch.prune(wanted);
+
+		const visibleTasks: PrefetchTask[] = visibleUpscale.map((index) => ({
+			kind: 'current',
+			index,
+			upscale: true,
+			decode: 'await'
+		}));
+		const prefetchTasks: PrefetchTask[] = [
+			...queue.map(
+				({ index, decode }): PrefetchTask => ({
+					kind: 'current',
+					index,
+					upscale: pageUpscaled(index),
+					decode: decode ? 'background' : 'none'
+				})
+			),
+			...nextTargets.map(
+				({ url, decode }): PrefetchTask => ({
+					kind: 'next',
+					url,
+					decode: decode ? 'background' : 'none'
+				})
+			)
+		];
+		if (visibleTasks.length === 0 && prefetchTasks.length === 0) return;
+
+		let cancelled = false;
+		const workers = upscaleConcurrency(upscale);
+		(async () => {
+			await runPrefetchPool(visibleTasks, workers, () => cancelled);
+			if (cancelled || prefetchTasks.length === 0) return;
+			const shown = [...(shownSpread()?.querySelectorAll('img') ?? [])];
+			await Promise.all(shown.map(settledImage));
+			if (cancelled) return;
+			await runPrefetchPool(prefetchTasks, workers, () => cancelled);
 		})();
 		return () => {
 			cancelled = true;
@@ -993,8 +1191,11 @@
 		const attrSrc = image.getAttribute('src') ?? '';
 		await image.decode().catch(() => {});
 		if (image.src !== requested || !image.isConnected || image.closest('[inert]')) return;
-		if (attrSrc) settledUpscaleUrls.add(attrSrc);
 		const index = Number(image.dataset.index);
+		if (attrSrc && pageUpscaled(index) && attrSrc === targetSrc(index)) {
+			readerPrefetch.markReady(attrSrc);
+			failedUpscaleUrls.delete(attrSrc);
+		}
 		delete image.dataset.failed;
 		measurePage(index, image);
 		if (index === current && splitPortrait && image.naturalWidth) {
@@ -1018,81 +1219,90 @@
 	// 预取过、插进来时已经下载完（或切换超分命中浏览器缓存）的图不会再触发 load。
 	function showIfCached(image: HTMLImageElement) {
 		const index = Number(image.dataset.index);
-		if (pages[index]) void src(index);
+		if (pages[index]) void displaySrc(index);
 		if (imageLoaded(image)) reveal(image);
 	}
 
 	function settleScrollImage(image: HTMLImageElement) {
+		const index = Number(image.dataset.index);
 		const attrSrc = image.getAttribute('src') ?? '';
-		if (attrSrc) settledUpscaleUrls.add(attrSrc);
+		if (attrSrc && pageUpscaled(index) && attrSrc === targetSrc(index)) {
+			readerPrefetch.markReady(attrSrc);
+			failedUpscaleUrls.delete(attrSrc);
+		}
 	}
 
 	function showScrollIfCached(image: HTMLImageElement) {
 		const index = Number(image.dataset.index);
-		if (pages[index]) void src(index);
+		if (pages[index]) void displaySrc(index);
 		if (imageLoaded(image)) settleScrollImage(image);
 	}
 
 	// 每个占位元素只订阅自己的开关。翻页时不让整本书跟着 current 和观察器重算。
+	// 开启超分时仍使用完整的 150% 视口缓冲挂载并快速显示原图，不受预超分页数上限约束；
+	// `?upscale=1` 请求由下方的超分协调器严格限定在可见页与前向预超分队列内。
 	const scrollImages = $state<Record<number, boolean>>({});
 	const nearby = new SvelteSet<number>();
-	const scrollVisible = new SvelteSet<number>();
-	let scrollPrefetch = $derived(
-		scrollUpscalePrefetchQueue(scrollVisible, current, last, prefs.upscalePrefetch)
-	);
 	let mounted = new Set<number>();
 	$effect.pre(() => {
-		if (mode !== 'scroll') return;
-		const next = upscaling
-			? upscaleScrollMountWindow(
-					scrollVisible,
-					current,
-					scrollPrefetch,
-					pageUpscaled,
-					src,
-					settledUpscaleUrls
-				)
-			: scrollWindow(nearby, current, last);
+		if (mode !== 'scroll' || pages.length === 0) return;
+		const next = scrollWindow(nearby, current, last, upscaling ? scrollVisible : undefined);
 		for (const i of mounted) if (!next.has(i)) delete scrollImages[i];
 		for (const i of next) if (!mounted.has(i)) scrollImages[i] = true;
 		mounted = next;
 	});
 
-	// Keep prefetches that entered the viewport. Give visible images priority over new lookahead.
+	// Keep prefetches that entered the viewport. Prioritize visible upscales over forward lookahead.
 	$effect(() => {
+		void retryUpscaleEpoch;
 		if (mode !== 'scroll') return;
-		if (!upscaling) {
-			pruneInFlight(new Set());
+		if (!upscaling || pages.length === 0) {
+			readerPrefetch.prune(new Set());
 			return;
 		}
 		// During a jump the old viewport cannot tell which requests are obsolete.
 		if (!scrollVisible.has(current)) return;
-		const queue = scrollPrefetch;
-		pruneInFlight(new Set([...scrollVisible, ...queue].map(src)));
-		if (queue.length === 0) return;
+
+		const visibleSnapshot = [...scrollVisible];
+		const visibleUpscale = scrollVisibleUpscaleOrder(scrollVisible, current).filter((index) =>
+			pageUpscaled(index)
+		);
+		const queueUpscale = scrollPrefetch.filter((index) => pageUpscaled(index));
+		const nextTargets = nextChapterTargets;
+		const wanted = new Set<string>([
+			...visibleUpscale.map((index) => targetSrc(index)),
+			...queueUpscale.map((index) => targetSrc(index)),
+			...nextTargets.map(({ url }) => url)
+		]);
+		readerPrefetch.prune(wanted);
+
+		const visibleTasks: PrefetchTask[] = visibleUpscale.map((index) => ({
+			kind: 'current',
+			index,
+			upscale: true,
+			decode: 'await'
+		}));
+		const prefetchTasks: PrefetchTask[] = [
+			...queueUpscale.map(
+				(index): PrefetchTask => ({ kind: 'current', index, upscale: true, decode: 'none' })
+			),
+			...nextTargets.map(({ url }): PrefetchTask => ({ kind: 'next', url, decode: 'none' }))
+		];
+		if (visibleTasks.length === 0 && prefetchTasks.length === 0) return;
+
 		let cancelled = false;
-		let taken = 0;
-		const worker = async () => {
-			while (!cancelled && taken < queue.length) {
-				const index = queue[taken++];
-				if (!untrack(() => pageUpscaled(index))) continue;
-				const url = untrack(() => src(index));
-				if (untrack(() => settledUpscaleUrls.has(url))) continue;
-				const image = await loadPrefetchImage(index, url);
-				if (cancelled) return;
-				measurePage(index, image);
-			}
-		};
+		const workers = upscaleConcurrency(upscale);
 		(async () => {
+			await runPrefetchPool(visibleTasks, workers, () => cancelled);
+			if (cancelled || prefetchTasks.length === 0) return;
 			await Promise.all(
-				Array.from(scrollVisible, (index) => {
+				visibleSnapshot.map((index) => {
 					const image = scroller?.children[index]?.querySelector('img');
-					if (image) return settled(image);
+					if (image) return settledImage(image);
 				})
 			);
 			if (cancelled) return;
-			const workers = upscaleConcurrency(upscale);
-			await Promise.all(Array.from({ length: workers }, worker));
+			await runPrefetchPool(prefetchTasks, workers, () => cancelled);
 		})();
 		return () => {
 			cancelled = true;
@@ -1122,28 +1332,42 @@
 		const slots = Array.from(node.children) as HTMLElement[];
 		position = new ScrollPosition(node, slots);
 		position.jump(untrack(() => current));
-		// Reconfigure only the observer on toggle, not the reading position.
+		// 始终用 150% 视口边距加载原图缓冲，快速滚动不受预超分页数限制。
+		const nearbyObserver = new IntersectionObserver(
+			(entries) => {
+				for (const entry of entries) {
+					const index = Number((entry.target as HTMLElement).dataset.index);
+					if (entry.isIntersecting) nearby.add(index);
+					else nearby.delete(index);
+				}
+			},
+			{ root: node, rootMargin: '150% 0px', threshold: 0 }
+		);
+		for (const slot of slots) nearbyObserver.observe(slot);
+		// Reconfigure only the viewport observer on upscale toggle, not the reading position.
 		$effect(() => {
-			const observed = upscaling ? scrollVisible : nearby;
+			if (!upscaling) return;
 			// Edge contact alone should not trigger an offscreen upscale.
-			const threshold = upscaling ? Number.EPSILON : 0;
-			const windowObserver = new IntersectionObserver(
+			const threshold = Number.EPSILON;
+			const visibleObserver = new IntersectionObserver(
 				(entries) => {
 					for (const entry of entries) {
 						const index = Number((entry.target as HTMLElement).dataset.index);
-						if (entry.isIntersecting && entry.intersectionRatio >= threshold) observed.add(index);
-						else observed.delete(index);
+						if (entry.isIntersecting && entry.intersectionRatio >= threshold) scrollVisible.add(index);
+						else scrollVisible.delete(index);
 					}
 				},
-				{ root: node, rootMargin: upscaling ? '0px' : '150% 0px', threshold }
+				{ root: node, rootMargin: '0px', threshold }
 			);
-			for (const slot of slots) windowObserver.observe(slot);
+			for (const slot of slots) visibleObserver.observe(slot);
 			return () => {
-				windowObserver.disconnect();
-				observed.clear();
+				visibleObserver.disconnect();
+				scrollVisible.clear();
 			};
 		});
 		return () => {
+			nearbyObserver.disconnect();
+			nearby.clear();
 			position = undefined;
 			pendingMiddle = null;
 		};
@@ -1447,9 +1671,9 @@
 								class:right-half={half === 'right'}
 								style:aspect-ratio={half ? `${pageSize(index).width / 2} / ${pageSize(index).height}` : null}
 								class:upgraded={upgraded.has(index)}
-								src={src(index)}
+								src={displaySrc(index)}
 								style:width={fittedWidth(index)}
-								style:background-image="url({(upgraded.has(index) && variantUrl(index)) ||
+								style:background-image="url({backgroundVariantUrl(index) ||
 									pages[index].thumbnail_url})"
 								onload={(event) => reveal(event.currentTarget as HTMLImageElement)}
 								onerror={(event) => fallback(event, index)}
@@ -1503,7 +1727,7 @@
 						{#if scrollImages[index]}
 							<img
 								data-index={index}
-								src={src(index)}
+								src={displaySrc(index)}
 								onload={(event) => {
 									const image = event.currentTarget as HTMLImageElement;
 									settleScrollImage(image);

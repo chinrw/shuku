@@ -1,19 +1,31 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pageUrl, type UpscaleInfo } from './api';
+import { effectiveProgress, forgetFinished, rememberProgress } from './finished.svelte';
 import { clearRememberedUpscale, loadUpscale, rememberUpscale } from './load';
+import { resumePage } from './progress';
 import { forAll } from './prop.test-util';
 import { parseSettings } from './settings.svelte';
 import {
 	DEFAULT_UPSCALE_PREFETCH,
 	hasPendingUpscale,
 	isUpscalePrefetch,
+	nextChapterUpscaleQueue,
+	pageDisplayWidth,
+	pagedForwardRemainingBudget,
 	pagedPrefetchQueue,
+	pageImageUrl,
+	pageVariantUrl,
+	progressiveDisplayUrl,
 	readerPageUrl,
+	SCROLL_MAX_WIDTH,
+	scrollForwardRemainingBudget,
+	scrollVisibleUpscaleOrder,
 	shouldUpscalePage,
 	stalePrefetchUrls,
 	UPSCALE_PREFETCH_OPTIONS,
 	upscaleConcurrency,
-	upscaleScale
+	upscaleScale,
+	type PageLayoutContext
 } from './upscale';
 
 const enabledCap: UpscaleInfo = { enabled: true, scale: 2, max_edge: 1600 };
@@ -21,6 +33,7 @@ const disabledCap: UpscaleInfo = { enabled: false, scale: 2, max_edge: 1600 };
 
 afterEach(() => {
 	clearRememberedUpscale();
+	forgetFinished();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
@@ -151,7 +164,383 @@ describe('hasPendingUpscale', () => {
 		expect(hasPendingUpscale([], isUp, urlFor, settled)).toBe(false);
 		expect(hasPendingUpscale([2], isUp, urlFor, settled)).toBe(false);
 	});
+
+	it('treats failed upscale URLs as settled so the indicator clears on offline fallback', () => {
+		const ready = new Set<string>([urls[0]]);
+		const failed = new Set<string>([urls[1]]);
+		expect(hasPendingUpscale([0, 1], isUp, urlFor, ready)).toBe(true);
+		expect(hasPendingUpscale([0, 1], isUp, urlFor, ready, failed)).toBe(false);
+	});
 });
+
+describe('progressiveDisplayUrl and scrollVisibleUpscaleOrder', () => {
+	it('displays normal image until upscaled image is confirmed ready', () => {
+		const normal = '/api/archives/7/pages/0?v=1';
+		const upscaled = '/api/archives/7/pages/0?v=1&upscale=1';
+		const ready = new Set<string>();
+
+		expect(progressiveDisplayUrl(true, normal, upscaled, ready)).toBe(normal);
+		expect(progressiveDisplayUrl(false, normal, upscaled, new Set([upscaled]))).toBe(normal);
+		ready.add(upscaled);
+		expect(progressiveDisplayUrl(true, normal, upscaled, ready)).toBe(upscaled);
+	});
+
+	it('prioritizes current page, then visible pages below, then visible pages above', () => {
+		expect(scrollVisibleUpscaleOrder(new Set([0, 1, 2, 3, 4]), 0)).toEqual([0, 1, 2, 3, 4]);
+		expect(scrollVisibleUpscaleOrder(new Set([2, 3, 4, 5, 6]), 4)).toEqual([4, 5, 6, 3, 2]);
+		// Mid-jump: current is not in the old viewport yet.
+		expect(scrollVisibleUpscaleOrder(new Set([5, 6]), 1)).toEqual([]);
+	});
+});
+
+describe('pageDisplayWidth, pageVariantUrl, and pageImageUrl', () => {
+	const portraitLayout: PageLayoutContext = {
+		mode: 'paged',
+		stageWidth: 390,
+		stageHeight: 800,
+		columnWidth: SCROLL_MAX_WIDTH,
+		fitWidth: false,
+		splitPortrait: true
+	};
+
+	it('matches touch variant selection for normal, upscaled, split-wide, and high-pixel pages', () => {
+		const page = { width: 800, height: 1200, url: '/api/archives/1/pages/0?v=a' };
+		// 390 * 3 = 1170 -> tier 1440. Normal width 800 < 1440 (no variant); 2x width 1600 > 1440 (w=1440).
+		expect(
+			pageVariantUrl(page, portraitLayout, 1, {
+				variants: true,
+				devicePixelRatio: 3,
+				upscale: false,
+				upscaleFactor: 2
+			})
+		).toBeNull();
+		expect(
+			pageVariantUrl(page, portraitLayout, 1, {
+				variants: true,
+				devicePixelRatio: 3,
+				upscale: true,
+				upscaleFactor: 2
+			})
+		).toBe('/api/archives/1/pages/0?v=a&w=1440&upscale=1');
+		// Upgraded (zoomed) always bypasses variant tier.
+		expect(
+			pageImageUrl(page, portraitLayout, 1, {
+				variants: true,
+				upgraded: true,
+				devicePixelRatio: 3,
+				upscale: true,
+				upscaleFactor: 2
+			})
+		).toBe('/api/archives/1/pages/0?v=a&upscale=1');
+
+		// Portrait splittable spread (ratio 1.6 >= 1.2) doubles displayed width.
+		const wide = { width: 1280, height: 800, url: '/api/archives/1/pages/1?v=a' };
+		expect(pageDisplayWidth(wide, portraitLayout, 1, true)).toBe(780);
+		// 780 * 2 = 1560 -> tier 2160; 2x effective width 2560 > 2160 -> w=2160&upscale=1.
+		expect(
+			pageImageUrl(wide, portraitLayout, 1, {
+				variants: true,
+				devicePixelRatio: 2,
+				upscale: true,
+				upscaleFactor: 2
+			})
+		).toBe('/api/archives/1/pages/1?v=a&w=2160&upscale=1');
+
+		// Broken pages (0x0) and oversized (>64MP) pages stay on base/full URL.
+		expect(
+			pageVariantUrl(
+				{ width: 0, height: 0, url: '/p?v=a' },
+				portraitLayout,
+				1,
+				{ variants: true, devicePixelRatio: 2, upscale: false, upscaleFactor: 2 }
+			)
+		).toBeNull();
+		expect(
+			pageVariantUrl(
+				{ width: 9000, height: 9000, url: '/p?v=a' },
+				portraitLayout,
+				1,
+				{ variants: true, devicePixelRatio: 2, upscale: false, upscaleFactor: 2 }
+			)
+		).toBeNull();
+	});
+});
+
+describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', () => {
+	const makePages = (archiveId: number, dims: [number, number][]) =>
+		dims.map(([width, height], i) => ({
+			width,
+			height,
+			url: `/api/archives/${archiveId}/pages/${i}?v=rev1`
+		}));
+
+	const basePrefs = {
+		mode: 'paged' as const,
+		fit: 'screen' as const,
+		spread: true,
+		splitWide: true,
+		webtoonWidth: 800,
+		webtoon: {} as Record<number, boolean>,
+		bookSplitWide: {} as Record<number, boolean>,
+		upscale: true
+	};
+
+	it('computes exact remaining forward budget in paged and scroll modes', () => {
+		const single = [[0], [1], [2], [3], [4]];
+		expect(pagedForwardRemainingBudget(single, 1, true, 3)).toBe(0);
+		expect(pagedForwardRemainingBudget(single, 2, true, 3)).toBe(1);
+		expect(pagedForwardRemainingBudget(single, 3, true, 3)).toBe(2);
+		expect(pagedForwardRemainingBudget(single, 4, true, 3)).toBe(3);
+		expect(pagedForwardRemainingBudget(single, 4, true, 0)).toBe(0);
+		expect(pagedForwardRemainingBudget(single, 4, false, 3)).toBe(0);
+
+		const dual = [[0], [1, 2], [3, 4], [5]];
+		expect(pagedForwardRemainingBudget(dual, 1, true, 3)).toBe(0);
+		expect(pagedForwardRemainingBudget(dual, 2, true, 3)).toBe(2);
+		expect(pagedForwardRemainingBudget(dual, 3, true, 3)).toBe(3);
+		expect(pagedForwardRemainingBudget(dual, 1, true, 1)).toBe(0);
+
+		// Scroll mode: leftover after viewport bottom, 0 during jumps when current isn't visible.
+		expect(scrollForwardRemainingBudget(new Set([5, 6]), 5, 9, true, 3)).toBe(0);
+		expect(scrollForwardRemainingBudget(new Set([6, 7]), 7, 9, true, 3)).toBe(1);
+		expect(scrollForwardRemainingBudget(new Set([8, 9]), 8, 9, true, 3)).toBe(3);
+		expect(scrollForwardRemainingBudget(new Set([8, 9]), 1, 9, true, 3)).toBe(0);
+		// Short chapter where all pages fit in one viewport spills full budget into next chapter.
+		expect(scrollForwardRemainingBudget(new Set([0, 1]), 0, 1, true, 2)).toBe(2);
+	});
+
+	it('completes the last spread in paired paged mode, respects resume startPage, and skips high-res pages', () => {
+		// Spreads in paired landscape: [0], [1, 2], [3, 4], [5]
+		const nextPages = makePages(20, [
+			[800, 1200],
+			[800, 1200],
+			[2400, 3200], // high-res -> skipped
+			[800, 1200],
+			[800, 1200],
+			[800, 1200]
+		]);
+
+		// Unread chapter (startPage=0), budget=2 -> spread [0] (1) + spread [1, 2] (completes pair!), skipping high-res page 2.
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 20,
+				pages: nextPages,
+				detectedWebtoon: false,
+				startPage: 0,
+				budget: 2,
+				decodeFirstScreen: true,
+				prefs: basePrefs,
+				upscale: enabledCap,
+				landscape: true,
+				stageWidth: 1440,
+				stageHeight: 900,
+				variants: false,
+				devicePixelRatio: 1
+			})
+		).toEqual([
+			{ index: 0, url: '/api/archives/20/pages/0?v=rev1&upscale=1', decode: true },
+			{ index: 1, url: '/api/archives/20/pages/1?v=rev1&upscale=1', decode: false }
+		]);
+
+		// Previously read chapter resuming at page 4 (inside spread [3, 4]) with budget=1 -> completes whole spread [3, 4].
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 20,
+				pages: nextPages,
+				detectedWebtoon: false,
+				startPage: 4,
+				budget: 1,
+				decodeFirstScreen: true,
+				prefs: basePrefs,
+				upscale: enabledCap,
+				landscape: true,
+				stageWidth: 1440,
+				stageHeight: 900,
+				variants: false,
+				devicePixelRatio: 1
+			})
+		).toEqual([
+			{ index: 3, url: '/api/archives/20/pages/3?v=rev1&upscale=1', decode: true },
+			{ index: 4, url: '/api/archives/20/pages/4?v=rev1&upscale=1', decode: true }
+		]);
+	});
+
+	it('respects canonical ID per-book webtoon/splitWide overrides and touch variant widths', () => {
+		const nextPages = makePages(42, [
+			[1280, 800], // splittable spread (ratio 1.6)
+			[800, 1200],
+			[800, 1200]
+		]);
+
+		// Portrait touch paged mode with bookSplitWide[42] = false (no split):
+		// page 0 display width = min(390, 800 * 1280/800) = 390; needed = 390 * 2 = 780 -> tier 1440 (< 2560).
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 42,
+				pages: nextPages,
+				detectedWebtoon: false,
+				startPage: 0,
+				budget: 1,
+				decodeFirstScreen: false,
+				prefs: { ...basePrefs, bookSplitWide: { 42: false } },
+				upscale: enabledCap,
+				landscape: false,
+				stageWidth: 390,
+				stageHeight: 800,
+				variants: true,
+				devicePixelRatio: 2
+			})
+		).toEqual([{ index: 0, url: '/api/archives/42/pages/0?v=rev1&w=1440&upscale=1', decode: false }]);
+
+		// With bookSplitWide[42] = true (split): display width = 780; needed = 780 * 2 = 1560 -> tier 2160 (< 2560).
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 42,
+				pages: nextPages,
+				detectedWebtoon: false,
+				startPage: 0,
+				budget: 1,
+				decodeFirstScreen: false,
+				prefs: { ...basePrefs, bookSplitWide: { 42: true } },
+				upscale: enabledCap,
+				landscape: false,
+				stageWidth: 390,
+				stageHeight: 800,
+				variants: true,
+				devicePixelRatio: 2
+			})
+		).toEqual([{ index: 0, url: '/api/archives/42/pages/0?v=rev1&w=2160&upscale=1', decode: false }]);
+
+		// Per-book webtoon override forces scroll mode and caps lookahead at chapter length (never beyond).
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 42,
+				pages: nextPages,
+				detectedWebtoon: false,
+				startPage: 1,
+				budget: 5,
+				decodeFirstScreen: true,
+				prefs: { ...basePrefs, webtoon: { 42: true } },
+				upscale: enabledCap,
+				landscape: true,
+				stageWidth: 1440,
+				stageHeight: 900,
+				variants: false,
+				devicePixelRatio: 1
+			})
+		).toEqual([
+			{ index: 1, url: '/api/archives/42/pages/1?v=rev1&upscale=1', decode: false },
+			{ index: 2, url: '/api/archives/42/pages/2?v=rev1&upscale=1', decode: false }
+		]);
+	});
+
+	it('computes starting page from resumePage(canonicalId, effectiveProgress(...)) for unread and resumed next chapters', () => {
+		const nextPages = makePages(77, [
+			[800, 1200],
+			[800, 1200],
+			[800, 1200],
+			[800, 1200]
+		]);
+
+		// Unread chapter: starts at page 0.
+		const unreadStart = resumePage(77, effectiveProgress(77, null, nextPages.length));
+		expect(unreadStart).toBe(0);
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 77,
+				pages: nextPages,
+				detectedWebtoon: true,
+				startPage: unreadStart,
+				budget: 2,
+				decodeFirstScreen: false,
+				prefs: basePrefs,
+				upscale: enabledCap,
+				landscape: false,
+				stageWidth: 390,
+				stageHeight: 844,
+				variants: false,
+				devicePixelRatio: 1
+			}).map((t) => t.index)
+		).toEqual([0, 1]);
+
+		// Previously read chapter (saved progress overridden locally by newer rememberProgress): starts at page 2.
+		rememberProgress(77, { page: 2, client_time: 200, finished: false });
+		const resumedStart = resumePage(
+			77,
+			effectiveProgress(77, { page: 1, client_time: 100, finished: false }, nextPages.length)
+		);
+		expect(resumedStart).toBe(2);
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 77,
+				pages: nextPages,
+				detectedWebtoon: true,
+				startPage: resumedStart,
+				budget: 2,
+				decodeFirstScreen: false,
+				prefs: basePrefs,
+				upscale: enabledCap,
+				landscape: false,
+				stageWidth: 390,
+				stageHeight: 844,
+				variants: false,
+				devicePixelRatio: 1
+			}).map((t) => t.index)
+		).toEqual([2, 3]);
+	});
+
+	it('property: nextChapterUpscaleQueue stays within chapter bounds and emits only upscaled URLs', () => {
+		forAll(
+			'next-chapter-upscale',
+			(rng) => {
+				const count = rng.int(1, 10);
+				const pages = makePages(
+					99,
+					Array.from({ length: count }, () => [rng.pick([0, 600, 900, 1280, 2200]), rng.pick([0, 800, 1200, 3000])])
+				);
+				return {
+					pages,
+					detectedWebtoon: rng.bool(),
+					startPage: rng.int(-2, count + 2),
+					budget: rng.pick([0, 1, 2, 3, 5]),
+					mode: rng.pick(['paged', 'scroll'] as const),
+					landscape: rng.bool(),
+					variants: rng.bool()
+				};
+			},
+			({ pages, detectedWebtoon, startPage, budget, mode, landscape, variants }) => {
+				const targets = nextChapterUpscaleQueue({
+					archiveId: 99,
+					pages,
+					detectedWebtoon,
+					startPage,
+					budget,
+					decodeFirstScreen: rngBool(mode === 'paged'),
+					prefs: { ...basePrefs, mode },
+					upscale: enabledCap,
+					landscape,
+					stageWidth: landscape ? 1280 : 390,
+					stageHeight: landscape ? 800 : 844,
+					variants,
+					devicePixelRatio: variants ? 2 : 1
+				});
+				if (budget === 0) expect(targets).toEqual([]);
+				for (const target of targets) {
+					expect(target.index).toBeGreaterThanOrEqual(0);
+					expect(target.index).toBeLessThan(pages.length);
+					expect(target.url).toContain('upscale=1');
+					const page = pages[target.index];
+					expect(shouldUpscalePage(true, enabledCap, page.width, page.height)).toBe(true);
+				}
+			},
+			{ runs: 200 }
+		);
+	});
+});
+
+function rngBool(v: boolean) {
+	return v;
+}
 
 describe('upscalePrefetch and pagedPrefetchQueue', () => {
 	const singleSpreads = Array.from({ length: 10 }, (_, i) => [i]);

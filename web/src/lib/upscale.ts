@@ -1,6 +1,12 @@
-import { pageUrl, type UpscaleInfo } from './api';
+import { pageUrl, type PageInfo, type UpscaleInfo } from './api';
+import { buildSpreads, isSplittableSpread, type PageDimensions } from './spreads';
 
 export const DEFAULT_UPSCALE_SCALE = 2;
+
+export const VARIANT_WIDTHS = [1440, 2160] as const;
+export const MAX_VARIANT_PIXELS = 64_000_000;
+/** Maximum column width (CSS px) for non-webtoon continuous scroll mode. */
+export const SCROLL_MAX_WIDTH = 960;
 
 export const UPSCALE_PREFETCH_OPTIONS = [0, 1, 2, 3, 5] as const;
 export type UpscalePrefetch = (typeof UPSCALE_PREFETCH_OPTIONS)[number];
@@ -147,12 +153,257 @@ export function hasPendingUpscale(
 	indices: readonly number[],
 	isUpscaled: (index: number) => boolean,
 	urlFor: (index: number) => string,
-	settledUrls: ReadonlySet<string>
+	settledUrls: ReadonlySet<string>,
+	failedUrls?: ReadonlySet<string>
 ): boolean {
 	for (const index of indices) {
 		if (!isUpscaled(index)) continue;
 		const url = urlFor(index);
-		if (url && !settledUrls.has(url)) return true;
+		if (url && !settledUrls.has(url) && !failedUrls?.has(url)) return true;
 	}
 	return false;
+}
+
+/**
+ * Progressive image source for a reader `<img>`:
+ * - Non-upscaled pages always use `normalUrl`.
+ * - Upscaled pages display `normalUrl` immediately until `readyUrls` confirms
+ *   `upscaleUrl` has finished loading cleanly, then seamlessly swap to `upscaleUrl`.
+ */
+export function progressiveDisplayUrl(
+	isUpscaled: boolean,
+	normalUrl: string,
+	upscaleUrl: string,
+	readyUrls: ReadonlySet<string>
+): string {
+	if (!isUpscaled) return normalUrl;
+	return readyUrls.has(upscaleUrl) ? upscaleUrl : normalUrl;
+}
+
+/**
+ * Prioritize visible scroll pages for upscaling: `current` first, then visible pages
+ * below `current` in reading order, then visible pages above `current` closest to it.
+ */
+export function scrollVisibleUpscaleOrder(
+	visible: ReadonlySet<number>,
+	current: number
+): number[] {
+	if (!visible.has(current)) return [];
+	const ahead: number[] = [];
+	const behind: number[] = [];
+	for (const index of visible) {
+		if (index === current) continue;
+		if (index > current) ahead.push(index);
+		else behind.push(index);
+	}
+	ahead.sort((a, b) => a - b);
+	behind.sort((a, b) => b - a);
+	return [current, ...ahead, ...behind];
+}
+
+export interface PageLayoutContext {
+	mode: 'paged' | 'scroll';
+	stageWidth: number;
+	stageHeight: number;
+	columnWidth: number;
+	fitWidth: boolean;
+	splitPortrait: boolean;
+}
+
+/** Displayed CSS width of a page under the active reader layout. */
+export function pageDisplayWidth(
+	size: PageDimensions,
+	layout: PageLayoutContext,
+	spreadLength: number,
+	allowSplit = true
+): number {
+	if (layout.mode === 'scroll') return Math.min(layout.stageWidth, layout.columnWidth);
+	const isSplit = layout.splitPortrait && allowSplit && isSplittableSpread(size);
+	const across = isSplit ? layout.stageWidth * 2 : layout.stageWidth / Math.max(1, spreadLength);
+	if (layout.fitWidth || size.height <= 0 || size.width <= 0) return across;
+	return Math.min(across, (layout.stageHeight * size.width) / size.height);
+}
+
+/** Scaled touch variant URL for a page, or `null` when original/full dimensions should be used. */
+export function pageVariantUrl(
+	page: Pick<PageInfo, 'width' | 'height' | 'url'>,
+	layout: PageLayoutContext,
+	spreadLength: number,
+	options: {
+		variants: boolean;
+		devicePixelRatio: number;
+		upscale: boolean;
+		upscaleFactor: number;
+	}
+): string | null {
+	if (!options.variants || page.width <= 0 || page.height <= 0) return null;
+	const scale = options.upscale ? options.upscaleFactor : 1;
+	const effectiveWidth = page.width * scale;
+	const effectiveHeight = page.height * scale;
+	if (effectiveWidth * effectiveHeight > MAX_VARIANT_PIXELS) return null;
+	const needed = pageDisplayWidth(page, layout, spreadLength, true) * options.devicePixelRatio;
+	const width = VARIANT_WIDTHS.find((tier) => tier >= needed);
+	return width && width < effectiveWidth
+		? pageUrl(page.url, { w: width, upscale: options.upscale })
+		: null;
+}
+
+/** Resolve the exact page URL respecting touch variant selection and upscale state. */
+export function pageImageUrl(
+	page: Pick<PageInfo, 'width' | 'height' | 'url'>,
+	layout: PageLayoutContext,
+	spreadLength: number,
+	options: {
+		variants: boolean;
+		upgraded?: boolean;
+		devicePixelRatio: number;
+		upscale: boolean;
+		upscaleFactor: number;
+	}
+): string {
+	const variant = !options.upgraded
+		? pageVariantUrl(page, layout, spreadLength, options)
+		: null;
+	return variant ?? pageUrl(page.url, { upscale: options.upscale });
+}
+
+/** Remaining forward upscale prefetch budget past the end of the current chapter in paged mode. */
+export function pagedForwardRemainingBudget(
+	spreads: readonly (readonly number[])[],
+	spreadIndex: number,
+	upscaling: boolean,
+	upscalePrefetch: UpscalePrefetch
+): number {
+	if (!upscaling || upscalePrefetch <= 0 || spreads.length === 0) return 0;
+	let queued = 0;
+	for (let s = spreadIndex + 1; s < spreads.length && queued < upscalePrefetch; s++) {
+		queued += spreads[s].length;
+	}
+	return Math.max(0, upscalePrefetch - queued);
+}
+
+/** Remaining forward upscale prefetch budget past the end of the current chapter in scroll mode. */
+export function scrollForwardRemainingBudget(
+	visible: ReadonlySet<number>,
+	current: number,
+	last: number,
+	upscaling: boolean,
+	upscalePrefetch: UpscalePrefetch
+): number {
+	if (!upscaling || upscalePrefetch <= 0 || !visible.has(current)) return 0;
+	const inChapter = scrollUpscalePrefetchQueue(visible, current, last, upscalePrefetch).length;
+	return Math.max(0, upscalePrefetch - inChapter);
+}
+
+export interface NextChapterPrefetchTarget {
+	index: number;
+	url: string;
+	decode: boolean;
+}
+
+export interface NextChapterPrefetchOptions {
+	/** Canonical archive ID of the next chapter (`detail.id` after any redirect). */
+	archiveId: number;
+	pages: readonly Pick<PageInfo, 'width' | 'height' | 'url'>[];
+	/** Server-detected webtoon flag from `/api/archives/{id}/pages`. */
+	detectedWebtoon: boolean;
+	/** Exact starting page from `resumePage(canonicalId, effectiveProgress(...))`. */
+	startPage: number;
+	/** Remaining forward prefetch budget from the current chapter (`> 0`). */
+	budget: number;
+	/** Whether the next chapter's starting screen is immediately next (+1 spread in paged mode). */
+	decodeFirstScreen: boolean;
+	prefs: {
+		mode: 'paged' | 'scroll';
+		fit: 'screen' | 'width';
+		spread: boolean;
+		splitWide: boolean;
+		webtoonWidth: number;
+		webtoon: Readonly<Record<number, boolean>>;
+		bookSplitWide: Readonly<Record<number, boolean>>;
+		upscale: boolean;
+	};
+	upscale: UpscaleInfo | undefined;
+	landscape: boolean;
+	stageWidth: number;
+	stageHeight: number;
+	variants: boolean;
+	devicePixelRatio: number;
+}
+
+/**
+ * Allocate remaining forward upscale prefetch budget into the immediate next chapter
+ * (at most one chapter ahead), computing the exact URLs `Reader.svelte` will request
+ * when that chapter opens.
+ */
+export function nextChapterUpscaleQueue(
+	options: NextChapterPrefetchOptions
+): NextChapterPrefetchTarget[] {
+	const { archiveId, pages, budget, prefs, upscale, landscape } = options;
+	if (budget <= 0 || pages.length === 0 || !prefs.upscale || !upscale?.enabled) return [];
+
+	const nextLast = pages.length - 1;
+	const start = Number.isInteger(options.startPage)
+		? Math.min(Math.max(options.startPage, 0), nextLast)
+		: 0;
+	const nextWebtoon = prefs.webtoon[archiveId] ?? options.detectedWebtoon;
+	const nextMode: 'paged' | 'scroll' = nextWebtoon ? 'scroll' : prefs.mode;
+	const nextColumnWidth = !nextWebtoon
+		? SCROLL_MAX_WIDTH
+		: !landscape
+			? Infinity
+			: prefs.webtoonWidth;
+	const nextPaired = nextMode === 'paged' && prefs.spread && landscape;
+	const nextSpreads = nextPaired
+		? buildSpreads(pages.slice())
+		: pages.map((_, index) => [index]);
+	const nextSplitWide = prefs.bookSplitWide[archiveId] ?? prefs.splitWide;
+	const layout: PageLayoutContext = {
+		mode: nextMode,
+		stageWidth: options.stageWidth,
+		stageHeight: options.stageHeight,
+		columnWidth: nextColumnWidth,
+		fitWidth: prefs.fit === 'width',
+		splitPortrait: nextMode === 'paged' && !landscape && nextSplitWide
+	};
+
+	const factor = upscaleScale(upscale);
+	const selected: { index: number; spreadLength: number; decode: boolean }[] = [];
+
+	if (nextMode === 'paged') {
+		let startSpread = 0;
+		for (let s = 0; s < nextSpreads.length; s++) {
+			if (nextSpreads[s].includes(start)) {
+				startSpread = s;
+				break;
+			}
+		}
+		for (let s = startSpread; s < nextSpreads.length && selected.length < budget; s++) {
+			const spread = nextSpreads[s];
+			const decode = options.decodeFirstScreen && s === startSpread;
+			for (const index of spread) {
+				selected.push({ index, spreadLength: spread.length, decode });
+			}
+		}
+	} else {
+		const end = Math.min(nextLast, start + budget - 1);
+		for (let index = start; index <= end; index++) {
+			selected.push({ index, spreadLength: 1, decode: false });
+		}
+	}
+
+	const targets: NextChapterPrefetchTarget[] = [];
+	for (const { index, spreadLength, decode } of selected) {
+		const page = pages[index];
+		if (!shouldUpscalePage(prefs.upscale, upscale, page.width, page.height)) continue;
+		const url = pageImageUrl(page, layout, spreadLength, {
+			variants: options.variants,
+			upgraded: false,
+			devicePixelRatio: options.devicePixelRatio,
+			upscale: true,
+			upscaleFactor: factor
+		});
+		targets.push({ index, url, decode });
+	}
+	return targets;
 }
