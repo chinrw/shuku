@@ -126,6 +126,12 @@
 
 	.info {
 		align-self: flex-start;
+		display: inline-flex;
+		align-items: center;
+		min-height: 2rem;
+		margin-left: -0.4rem;
+		padding: 0.15rem 0.4rem;
+		border-radius: 4px;
 	}
 
 	.info:hover {

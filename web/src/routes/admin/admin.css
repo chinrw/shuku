@@ -143,6 +143,7 @@
 
 .adm-state.failed {
 	background: var(--danger);
+	color: var(--on-accent);
 }
 
 .adm-actions {

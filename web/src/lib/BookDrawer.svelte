@@ -188,8 +188,7 @@
 		gap: 1rem;
 		width: min(400px, 100%);
 		overflow-y: auto;
-		padding: 0.75rem 1.25rem 1.75rem;
-		padding-top: max(0.75rem, env(safe-area-inset-top));
+		padding: 0 1.25rem 1.75rem;
 		background: var(--raised);
 		box-shadow: -16px 0 40px rgb(0 0 0 / 0.35);
 	}
@@ -201,8 +200,15 @@
 	}
 
 	.head {
+		position: sticky;
+		top: 0;
+		z-index: 2;
+		flex: none;
 		display: flex;
 		justify-content: flex-end;
+		margin: 0 -1.25rem;
+		padding: max(0.75rem, env(safe-area-inset-top)) 1.25rem 0.35rem;
+		background: var(--raised);
 	}
 
 	.book {
@@ -253,9 +259,20 @@
 
 	.reading-links a,
 	.secondary-actions a {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2rem;
+		padding: 0.2rem 0;
 		color: var(--muted);
 		font-size: 0.85rem;
 		text-decoration: none;
+	}
+
+	@media (pointer: coarse) {
+		.reading-links a,
+		.secondary-actions a {
+			min-height: 2.25rem;
+		}
 	}
 
 	.reading-links a:hover,

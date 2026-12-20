@@ -76,6 +76,7 @@
 	select {
 		width: auto;
 		max-width: 100%;
+		min-height: 2.15rem;
 		padding: 0.3rem 0.5rem;
 		background: var(--surface);
 		color: var(--fg);

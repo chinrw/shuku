@@ -49,6 +49,14 @@
 		font-size: 0.85rem;
 	}
 
+	@media (pointer: coarse) {
+		a,
+		.gap {
+			min-width: 2.5rem;
+			height: 2.5rem;
+		}
+	}
+
 	a:hover {
 		color: var(--link);
 	}

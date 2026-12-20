@@ -121,9 +121,12 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		margin: -0.25rem -0.25rem 0 0;
-		padding: 0.35rem;
+		min-width: 2.5rem;
+		min-height: 2.5rem;
+		margin: -0.45rem -0.45rem 0 0;
+		padding: 0;
 		border: none;
+		border-radius: 6px;
 		background: transparent;
 		color: var(--muted);
 		cursor: pointer;

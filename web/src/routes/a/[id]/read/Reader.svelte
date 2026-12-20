@@ -1437,6 +1437,19 @@
 		if (secondHalf) record(current, false);
 	}
 
+	let scrubPage = $state<number | null>(null);
+	let dismissedScrollNext = $state(false);
+	$effect(() => {
+		void current;
+		void secondHalf;
+		void immersive;
+		void overlay;
+		scrubPage = null;
+	});
+	$effect(() => {
+		if (current !== pages.length - 1) dismissedScrollNext = false;
+	});
+
 	const yesNo: readonly [boolean, string][] = [
 		[true, '开'],
 		[false, '关']
@@ -1451,9 +1464,12 @@
 	let pagedSettings = $derived([
 		{
 			label: '书本方向',
-			options: [['rtl', '右→左'], ['ltr', '左→右']] as const,
+			options: [
+				['rtl', '右→左', '日漫等从右往左读的作品'],
+				['ltr', '左→右', '国漫、美漫等从左往右读的作品']
+			] as const,
 			current: prefs.direction,
-			hint: '决定横屏双页排布和竖屏拆跨页的左右顺序',
+			hint: '日漫选“右→左”，国漫、美漫等选“左→右”；决定横屏双页排布和竖屏拆跨页顺序。',
 			compact: false,
 			pick: (v: Direction) => {
 				prefs.direction = v;
@@ -1464,7 +1480,7 @@
 			label: '翻页方向',
 			options: [['follow', '跟随', '跟随书本方向'], ...TURN_GESTURES] as const,
 			current: prefs.turnDirection,
-			hint: '选择如何翻到下一页。“跟随”按书本方向翻页。',
+			hint: `选择如何翻到下一页；“跟随”按书本方向（当前${bookDirection === 'rtl' ? '点左侧 / 右滑' : '点右侧 / 左滑'}）。`,
 			compact: true,
 			pick: (v: TurnDirection) => (prefs.turnDirection = v)
 		},
@@ -1610,15 +1626,29 @@
 				</button>
 			{/if}
 			<BookmarkButton archive={book.id} {members} bind:categories={categoryList} bar />
-			<button class="bar-button" onclick={() => openPanel('detail')} aria-label="详情">
+			<button
+				class="bar-button"
+				class:on={panel === 'detail'}
+				aria-expanded={panel === 'detail'}
+				onclick={() => openPanel('detail')}
+				aria-label="详情"
+				title="详情"
+			>
 				<Icon name="overview" />
 			</button>
-			<button class="bar-button" onclick={() => openPanel('settings')} aria-label="阅读设置">
+			<button
+				class="bar-button"
+				class:on={panel === 'settings'}
+				aria-expanded={panel === 'settings'}
+				onclick={() => openPanel('settings')}
+				aria-label="阅读设置"
+				title="阅读设置"
+			>
 				<Icon name="settings" />
 			</button>
 			<!-- 空书没有能点的图片区域，全屏后在 iPhone 上就叫不回工具栏。 -->
 			{#if pages.length > 0}
-				<button class="bar-button" onclick={enterFullscreen} aria-label="全屏">
+				<button class="bar-button" onclick={enterFullscreen} aria-label="全屏" title="全屏">
 					<Icon name="maximize" />
 				</button>
 			{/if}
@@ -1763,21 +1793,40 @@
 	<!-- 全屏时不显示任何控件；点屏幕中间出现一条底栏，可以拖动跳页或退出全屏。 -->
 	{#if immersive && overlay}
 		<footer class="bar frost">
-			<button class="bar-button" onclick={exitFullscreen} aria-label="退出全屏">
+			<button class="bar-button" onclick={exitFullscreen} aria-label="退出全屏" title="退出全屏">
 				<Icon name="minimize" />
 			</button>
 			<input
 				type="range"
 				min="0"
 				max={Math.max(pages.length - 1, 0)}
-				value={current}
+				value={scrubPage ?? current}
 				dir={turnRtl ? 'rtl' : 'ltr'}
-				onchange={(event) => jump(Number(event.currentTarget.value))}
+				oninput={(event) => (scrubPage = Number(event.currentTarget.value))}
+				onchange={(event) => {
+					const target = Number(event.currentTarget.value);
+					scrubPage = null;
+					jump(target);
+				}}
+				onpointerup={(event) => {
+					if (Number(event.currentTarget.value) === current) scrubPage = null;
+				}}
+				onpointercancel={(event) => {
+					scrubPage = null;
+					event.currentTarget.value = String(current);
+				}}
+				onblur={(event) => {
+					scrubPage = null;
+					event.currentTarget.value = String(current);
+				}}
 				aria-label="跳到页"
 			/>
-			<span class="counter tabular">{pageLabel} / {pages.length}</span>
-			<button class="bar-button" onclick={() => openPanel('detail')} aria-label="详情">
+			<span class="counter tabular">{scrubPage !== null ? scrubPage + 1 : pageLabel} / {pages.length}</span>
+			<button class="bar-button" onclick={() => openPanel('detail')} aria-label="详情" title="详情">
 				<Icon name="overview" />
+			</button>
+			<button class="bar-button" onclick={() => openPanel('settings')} aria-label="阅读设置" title="阅读设置">
+				<Icon name="settings" />
 			</button>
 		</footer>
 	{/if}
@@ -1810,19 +1859,21 @@
 								'条漫',
 								[[undefined, `自动（${detectedWebtoon ? '是' : '否'}）`], ...yesNo],
 								prefs.webtoon[book.id],
-								setWebtoon
+								setWebtoon,
+								true
 							)}
 							{#if mode === 'paged'}
 								{@render segmented(
 									'书本方向',
 									[
 										[undefined, '跟随', `跟随设备（${prefs.direction === 'rtl' ? '右→左' : '左→右'}）`],
-										['rtl', '右→左'],
-										['ltr', '左→右']
+										['rtl', '右→左', '日漫等从右往左读的作品'],
+										['ltr', '左→右', '国漫、美漫等从左往右读的作品']
 									],
 									prefs.bookDirection[book.id],
 									setBookDirection,
-									true
+									true,
+									`日漫选“右→左”，国漫、美漫等选“左→右”；“跟随”当前为${prefs.direction === 'rtl' ? '右→左' : '左→右'}。`
 								)}
 								{@render segmented(
 									'竖屏拆跨页',
@@ -1833,7 +1884,8 @@
 									],
 									prefs.bookSplitWide[book.id],
 									setBookSplitWide,
-									true
+									true,
+									`“跟随”当前为${prefs.splitWide ? '自动' : '关'}。`
 								)}
 							{/if}
 						</div>
@@ -2012,7 +2064,7 @@
 	{/if}
 
 	<!-- 滚动模式没有“再翻一页”，滚到最后一页就提示。 -->
-	{#if nextVolume !== null && (finishedVolume || (mode === 'scroll' && current === pages.length - 1))}
+	{#if nextVolume !== null && (finishedVolume || (mode === 'scroll' && current === pages.length - 1 && !dismissedScrollNext))}
 		<p class="next-volume" role="status">
 			{finishedSeriesEntryLabel(book.series?.unit)}
 			<a
@@ -2021,11 +2073,16 @@
 				href="/a/{nextVolume}/read"
 				onclick={(event) => switchVolume(event, nextVolume)}>{nextSeriesEntryLabel(book.series?.unit)}</a
 			>
-			{#if finishedVolume}
-				<button class="bar-button" onclick={() => (finishedVolume = false)} aria-label="关闭">
-					<Icon name="close" />
-				</button>
-			{/if}
+			<button
+				class="bar-button"
+				onclick={() => {
+					finishedVolume = false;
+					dismissedScrollNext = true;
+				}}
+				aria-label="关闭"
+			>
+				<Icon name="close" />
+			</button>
 		</p>
 	{/if}
 </div>
@@ -2203,22 +2260,29 @@
 		left: max(0.75rem, env(safe-area-inset-left));
 		bottom: calc(max(0.75rem, env(safe-area-inset-bottom)) + var(--split-offset));
 		z-index: 2;
-		padding: 0.35rem 0.75rem;
-		border: 1px solid rgb(255 255 255 / 0.18);
+		min-height: 2.25rem;
+		padding: 0.45rem 0.9rem;
+		border: 1px solid rgb(255 255 255 / 0.22);
 		border-radius: 999px;
-		background: rgb(0 0 0 / 0.65);
+		background: rgb(0 0 0 / 0.72);
 		backdrop-filter: blur(8px);
 		-webkit-backdrop-filter: blur(8px);
-		color: rgb(255 255 255 / 0.94);
+		color: rgb(255 255 255 / 0.95);
 		font: inherit;
-		font-size: 0.82rem;
+		font-size: 0.84rem;
 		line-height: 1.2;
 		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
 	}
 
 	.split-toggle[aria-pressed='true'] {
-		background: rgb(255 255 255 / 0.22);
-		border-color: rgb(255 255 255 / 0.45);
+		background: var(--accent);
+		border-color: var(--accent);
+		color: var(--on-accent);
+		font-weight: 600;
 	}
 
 	.split-toggle.above-bar {
@@ -2384,10 +2448,18 @@
 		bottom: 0;
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
-		padding: 0.4rem 0.6rem;
-		padding-bottom: max(0.4rem, env(safe-area-inset-bottom));
+		gap: 0.4rem;
+		padding: 0.4rem max(0.6rem, env(safe-area-inset-right)) max(0.4rem, env(safe-area-inset-bottom))
+			max(0.6rem, env(safe-area-inset-left));
 		background: rgb(20 20 22 / 0.88);
+	}
+
+	.bar .counter {
+		color: rgb(255 255 255 / 0.88);
+	}
+
+	.bar input[type='range'] {
+		min-height: 2.25rem;
 	}
 
 	.bar-button {
@@ -2398,30 +2470,66 @@
 		width: 2.25rem;
 		height: 2.25rem;
 		border: none;
+		border-radius: 6px;
 		background: transparent;
 		color: inherit;
 		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			color 120ms ease;
 	}
 
 	.counter {
 		flex: none;
 		padding: 0.3rem 0.4rem;
 		border: none;
+		border-radius: 6px;
 		background: transparent;
 		font-size: 0.85rem;
 		color: var(--muted);
 	}
 
+	button.counter {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2.25rem;
+		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.bar-button:hover,
+		button.counter:hover {
+			background: color-mix(in srgb, var(--fg) 10%, transparent);
+			color: var(--fg);
+		}
+
+		.bar-button.on:hover {
+			color: var(--accent);
+		}
+
+		.reader.immersive .bar-button:hover {
+			background: rgb(255 255 255 / 0.14);
+			color: #fff;
+		}
+	}
+
 	input[type='range'] {
 		flex: 1;
 		min-width: 0;
-		accent-color: #8a8d93;
+		accent-color: var(--accent);
 	}
 
 	.settings {
+		flex: 0 1 auto;
+		min-height: 0;
+		overflow-y: auto;
 		display: grid;
-		gap: 1.5rem;
-		margin-bottom: 1.25rem;
+		align-content: start;
+		gap: 1.4rem;
+		padding-bottom: 1.25rem;
 		font-size: 0.9rem;
 		color: var(--muted);
 	}
@@ -2442,13 +2550,13 @@
 		display: grid;
 		grid-template-columns: max-content minmax(0, 1fr);
 		align-items: center;
-		gap: 0.6rem 1rem;
+		gap: 0.8rem 1rem;
 	}
 
 	/* 跟随系统时配色下面还有两行，标签对齐第一行。 */
 	.picker-label {
 		align-self: start;
-		padding-top: 0.35rem;
+		padding-top: 0.55rem;
 	}
 
 	.setting-stack {
@@ -2461,7 +2569,7 @@
 	.setting-hint {
 		margin: 0;
 		font-size: 0.78rem;
-		line-height: 1.4;
+		line-height: 1.45;
 		color: var(--muted);
 	}
 
@@ -2477,23 +2585,38 @@
 		display: flex;
 		width: fit-content;
 		max-width: 100%;
+		padding: 2px;
+		gap: 2px;
 		border: 1px solid var(--border);
-		border-radius: 6px;
-		overflow: hidden;
+		border-radius: 8px;
+		background: var(--sunken);
 	}
 
 	.segmented button {
-		padding: 0.3rem 0.9rem;
+		min-height: 2.1rem;
+		padding: 0.3rem 0.85rem;
 		border: none;
+		border-radius: 6px;
 		background: transparent;
-		color: var(--muted);
+		color: color-mix(in srgb, var(--fg) 78%, var(--muted));
 		font-size: 0.85rem;
 		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.segmented button:not(.on):hover {
+			background: color-mix(in srgb, var(--surface) 75%, transparent);
+			color: var(--fg);
+		}
 	}
 
 	.segmented button.on {
-		background: var(--chip);
-		color: var(--fg);
+		background: var(--accent);
+		color: var(--on-accent);
+		font-weight: 600;
 	}
 
 	.segmented.compact {
@@ -2502,9 +2625,16 @@
 
 	.segmented.compact button {
 		flex-grow: 1;
+		min-width: 2.25rem;
 		padding: 0.3rem 0.5rem;
 		font-size: 0.82rem;
 		word-break: keep-all;
+	}
+
+	@media (pointer: coarse) {
+		.segmented button {
+			min-height: 2.3rem;
+		}
 	}
 
 	.scrim {
@@ -2518,9 +2648,11 @@
 		right: 0;
 		bottom: 0;
 		z-index: 20;
+		display: flex;
+		flex-direction: column;
 		width: min(26rem, 100%);
-		overflow-y: auto;
-		padding: 1rem;
+		overflow: hidden;
+		padding: 1rem 1rem 0;
 		padding-top: max(1rem, env(safe-area-inset-top));
 		background: var(--bg);
 		color: var(--fg);
@@ -2529,9 +2661,8 @@
 	}
 
 	.panel.wide {
-		display: flex;
-		flex-direction: column;
 		width: min(48rem, 100%);
+		padding-bottom: 1rem;
 		/* 屏幕太矮（例如手机转过来）放不下时，中间缩到最小以后整个面板滚动。 */
 		overflow-y: auto;
 	}
@@ -2574,19 +2705,24 @@
 
 		.detail-tabs button {
 			flex: 1;
+			min-height: 2.25rem;
 			padding: 0.4rem 0;
 			border: none;
 			border-radius: 6px;
 			background: transparent;
-			color: var(--muted);
+			color: color-mix(in srgb, var(--fg) 78%, var(--muted));
 			font: inherit;
 			font-size: 0.9rem;
 			cursor: pointer;
+			transition:
+				background-color 120ms ease,
+				color 120ms ease;
 		}
 
 		.detail-tabs button[aria-selected='true'] {
-			background: var(--chip);
-			color: var(--fg);
+			background: var(--accent);
+			color: var(--on-accent);
+			font-weight: 600;
 		}
 
 		.page-jumps {
@@ -2649,16 +2785,22 @@
 			width: 100%;
 			max-height: 75%;
 			border-radius: 12px 12px 0 0;
+			padding-top: 1rem;
+		}
+
+		.panel .settings {
 			padding-bottom: max(1rem, env(safe-area-inset-bottom));
 		}
 
 		.panel.wide {
 			height: 90%;
 			max-height: 90%;
+			padding-bottom: max(1rem, env(safe-area-inset-bottom));
 		}
 	}
 
 	.panel-head {
+		flex: none;
 		display: flex;
 		align-items: flex-start;
 		gap: 0.5rem;
@@ -2683,10 +2825,12 @@
 	.next-volume {
 		position: absolute;
 		left: 50%;
-		bottom: 5.5rem;
+		bottom: calc(max(1rem, env(safe-area-inset-bottom)) + 4.25rem);
+		z-index: 3;
 		display: flex;
 		align-items: center;
 		gap: 0.6rem;
+		max-width: calc(100% - 1.5rem);
 		transform: translateX(-50%);
 		margin: 0;
 		padding: 0.3rem 0.3rem 0.3rem 0.9rem;
@@ -2696,6 +2840,7 @@
 		color: var(--fg);
 		font-size: 0.9rem;
 		white-space: nowrap;
+		box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
 	}
 
 	.next-volume a {

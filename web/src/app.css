@@ -21,12 +21,22 @@ a {
 	color: inherit;
 }
 
+a,
+button {
+	touch-action: manipulation;
+}
+
 button,
 input,
 select,
 textarea {
 	font: inherit;
 	color: inherit;
+}
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
 }
 
 .ns-artist {
@@ -57,10 +67,33 @@ textarea {
 	background: var(--surface);
 	cursor: pointer;
 	text-decoration: none;
+	transition:
+		background-color 120ms ease,
+		border-color 120ms ease,
+		color 120ms ease;
 }
 
-.icon-button:hover {
-	color: var(--link);
+@media (hover: hover) {
+	.icon-button:hover:not(:disabled) {
+		border-color: var(--chip-border);
+		color: var(--link);
+	}
+}
+
+.icon-button.on,
+.icon-button[aria-pressed='true'] {
+	border-color: var(--accent);
+	background: var(--accent);
+	color: var(--on-accent);
+}
+
+@media (hover: hover) {
+	.icon-button.on:hover:not(:disabled),
+	.icon-button[aria-pressed='true']:hover:not(:disabled) {
+		border-color: var(--accent);
+		color: var(--on-accent);
+		filter: brightness(1.08);
+	}
 }
 
 .back-nav {
@@ -91,6 +124,17 @@ textarea {
 	border-color: var(--accent);
 	background: var(--accent);
 	color: var(--on-accent);
+}
+
+@media (hover: hover) {
+	.btn:hover:not(:disabled) {
+		border-color: var(--chip-border);
+	}
+
+	.btn.primary:hover:not(:disabled) {
+		border-color: var(--accent);
+		filter: brightness(1.08);
+	}
 }
 
 .btn.danger {

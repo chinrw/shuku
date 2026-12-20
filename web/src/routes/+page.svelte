@@ -1077,6 +1077,11 @@
 		color: var(--muted);
 	}
 
+	.search:focus-within {
+		border-color: var(--accent);
+		box-shadow: 0 0 0 1px var(--accent);
+	}
+
 	.search input {
 		flex: 1;
 		min-width: 0;
@@ -1084,6 +1089,10 @@
 		outline: none;
 		background: transparent;
 		color: var(--fg);
+	}
+
+	.search input:focus-visible {
+		outline: none;
 	}
 
 	.admin-link {
@@ -1149,10 +1158,18 @@
 
 	.suggestions li {
 		display: flex;
+		align-items: center;
 		justify-content: space-between;
 		gap: 0.75rem;
 		padding: 0.35rem 0.7rem;
 		cursor: pointer;
+	}
+
+	@media (pointer: coarse) {
+		.suggestions li {
+			min-height: 2.5rem;
+			padding: 0.5rem 0.75rem;
+		}
 	}
 
 	.suggestions li.active,
@@ -1236,12 +1253,22 @@
 	}
 
 	.facets .remove {
+		justify-content: center;
+		min-width: 1.75rem;
+		min-height: 1.75rem;
 		padding: 0 0.35rem;
 		border-color: transparent;
 		background: transparent;
 		color: var(--muted);
 		font-size: 0.95rem;
 		line-height: 1;
+	}
+
+	@media (pointer: coarse) {
+		.facets .remove {
+			min-width: 2rem;
+			min-height: 2rem;
+		}
 	}
 
 	.facets .remove:hover {

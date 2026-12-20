@@ -102,6 +102,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 0.3rem;
+		min-height: 2.25rem;
 		padding: 0 0.4rem;
 		color: var(--muted);
 		font-size: 0.85rem;
@@ -156,6 +157,7 @@
 
 	.warn {
 		background: var(--new);
+		color: var(--on-accent);
 	}
 
 	.about {

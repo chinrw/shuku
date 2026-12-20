@@ -157,8 +157,8 @@
 		['scroll', '滚动']
 	];
 	const directions: [Direction, string][] = [
-		['rtl', '从右往左'],
-		['ltr', '从左往右']
+		['rtl', '从右往左（日漫）'],
+		['ltr', '从左往右（国漫/美漫）']
 	];
 	const turnDirections: [TurnDirection, string][] = [
 		['follow', '跟随书本'],
@@ -397,12 +397,12 @@
 			<Setting label="阅读方式" help="翻页是一屏一屏地看，滚动是上下连续滚。条漫总是上下滚动。">
 				{@render choices('阅读方式', modes, prefs.mode, (key) => set('mode', key))}
 			</Setting>
-			<Setting label="书本方向" help="决定横屏双页排布和竖屏拆跨页的先后顺序。日本漫画一般从右往左读。">
+			<Setting label="书本方向" help="日漫一般从右往左读，国漫、美漫等从左往右读；决定横屏双页排布和竖屏拆跨页的先后顺序。">
 				{@render choices('书本方向', directions, prefs.direction, (key) => set('direction', key))}
 			</Setting>
 			<Setting
 				label="翻页方向"
-				help="选择如何翻到下一页，也会影响方向键和工具栏按钮。看日漫时，书本方向可以选“从右往左”，翻页方向仍可选“点右侧 / 左滑”。"
+				help="选择如何翻到下一页，也会影响方向键和工具栏按钮。看日漫时，书本方向选“从右往左（日漫）”，翻页方向仍可单独设为“点右侧 / 左滑”。"
 			>
 				{@render choices('翻页方向', turnDirections, prefs.turnDirection, (key) => set('turnDirection', key))}
 			</Setting>
