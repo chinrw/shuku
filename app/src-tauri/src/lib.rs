@@ -97,6 +97,21 @@ pub fn run() {
                     Ok(())
                 })
                 .build(),
+        )
+        // UpdateInstallerPlugin is intentionally omitted from build.rs/capabilities so only
+        // Rust's local-only `install_client_update` command can invoke it over JNI.
+        .plugin(
+            tauri::plugin::Builder::<_, ()>::new("update-installer")
+                .setup(|app, api| {
+                    use tauri::Manager;
+                    let handle = api.register_android_plugin(
+                        "io.github.chinrw.shuku",
+                        "UpdateInstallerPlugin",
+                    )?;
+                    app.manage(updates::UpdateInstaller(handle));
+                    Ok(())
+                })
+                .build(),
         );
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -114,6 +129,13 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            #[cfg(target_os = "android")]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    updates::cleanup_stale_updates_on_startup(handle).await;
+                });
+            }
             main_window(app.handle()).build()?;
             Ok(())
         })
@@ -187,6 +209,24 @@ mod tests {
                     assert!(!acl.allowed_commands.contains_key(command));
                 }
             }
+            for command in [
+                "client_info",
+                "check_client_update",
+                "install_client_update",
+            ] {
+                let grants = &acl.allowed_commands[command];
+                assert_eq!(grants.len(), 1);
+                assert!(matches!(grants[0].context, ExecutionContext::Local));
+                assert_eq!(grants[0].windows[0].as_str(), "main");
+                assert_eq!(grants[0].windows.len(), 1);
+                assert!(grants[0].webviews.is_empty());
+            }
+            assert!(
+                !acl.allowed_commands
+                    .keys()
+                    .any(|cmd| cmd.starts_with("plugin:update-installer|")),
+                "Android update-installer plugin must never be directly exposed to webviews"
+            );
         }
     }
 }

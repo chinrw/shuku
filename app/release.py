@@ -1,6 +1,7 @@
 """生成客户端清单；服务器的版本号、提交号和 Actions 运行次数都不是客户端版本。"""
 import argparse
 import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -46,6 +47,14 @@ def check_version(version, base):
             raise ValueError('client changes require a newer version than the base revision')
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def manifest(version, tag, assets):
     build = build_number(version)
     version = update_version(version)
@@ -73,7 +82,8 @@ def manifest(version, tag, assets):
     if (assets / LINUX).is_file():
         platforms['linux-x86_64'] = signed(LINUX)
     return {'channel': channel, 'tag': tag, 'version': version, 'build': build,
-            'android': base + APK, 'platforms': platforms}
+            'android': base + APK, 'android_sha256': sha256_file(assets / APK),
+            'platforms': platforms}
 
 
 if __name__ == '__main__':

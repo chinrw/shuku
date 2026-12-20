@@ -1,5 +1,7 @@
 """用小型安装包夹具验证两渠道清单；验签、安装另用原生 Updater 测试。"""
 import base64
+import hashlib
+import re
 import sys
 import tempfile
 import unittest
@@ -28,10 +30,13 @@ class ManifestTest(unittest.TestCase):
             sig = base64.b64encode(f'untrusted comment: test\nx\ntrusted comment: timestamp:1\tversion:0.1.3+1004\nx'.encode()).decode()
             for name in [release.WINDOWS, release.MAC]:
                 (assets / (name + '.sig')).write_text(sig)
+            expected_apk_sha256 = hashlib.sha256(b'installer fixture').hexdigest()
             for tag, channel in [('nightly', 'nightly'), ('v3.0.0', 'stable'), ('v4.0.0', 'stable')]:
                 data = release.manifest(version, tag, assets)
                 self.assertEqual((data['version'], data['build'], data['channel']), ('0.1.3+1004', 1004, channel))
                 self.assertTrue(data['android'].endswith('/' + tag + '/' + release.APK))
+                self.assertEqual(data['android_sha256'], expected_apk_sha256)
+                self.assertRegex(data['android_sha256'], r'^[0-9a-f]{64}$')
                 self.assertEqual(data['platforms']['darwin-x86_64'], data['platforms']['darwin-aarch64'])
                 self.assertNotIn('linux-x86_64', data['platforms'])
             # 相同三段版本、但签名没有绑定旧客户端收到的构建号时，不能发布。
@@ -117,6 +122,34 @@ class ManifestTest(unittest.TestCase):
                     (assets / (release.MAC + '.sig')).write_text(bad_sig)
                     with self.assertRaises(ValueError):
                         release.manifest(ver, tag, assets)
+
+    def test_android_sha256_matches_apk_and_requires_apk_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            version = '0.2.3'
+            full_ver = release.update_version(version)
+            sig = base64.b64encode(
+                f'untrusted comment: test\nx\ntrusted comment: timestamp:1\tversion:{full_ver}\nx'.encode()
+            ).decode()
+            for name in [release.WINDOWS, release.MAC, 'shuku-macos-universal.dmg']:
+                (assets / name).write_bytes(b'desktop fixture')
+            for name in [release.WINDOWS, release.MAC]:
+                (assets / (name + '.sig')).write_text(sig)
+
+            with self.assertRaises(ValueError):
+                release.manifest(version, 'nightly', assets)
+
+            apk_v1 = b'PK\x03\x04' + (b'shuku-apk-payload-' * 5000)
+            (assets / release.APK).write_bytes(apk_v1)
+            first = release.manifest(version, 'nightly', assets)
+            self.assertEqual(first['android_sha256'], hashlib.sha256(apk_v1).hexdigest())
+            self.assertTrue(re.fullmatch(r'[0-9a-f]{64}', first['android_sha256']))
+
+            apk_v2 = apk_v1 + b'\x00'
+            (assets / release.APK).write_bytes(apk_v2)
+            second = release.manifest(version, 'v0.2.3', assets)
+            self.assertEqual(second['android_sha256'], hashlib.sha256(apk_v2).hexdigest())
+            self.assertNotEqual(first['android_sha256'], second['android_sha256'])
 
 
 if __name__ == '__main__':
