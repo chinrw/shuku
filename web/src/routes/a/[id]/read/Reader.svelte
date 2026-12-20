@@ -5,9 +5,10 @@
 	import { beforeNavigate, goto, pushState, replaceState } from '$app/navigation';
 	import { page as route } from '$app/state';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { downloadUrl, pageUrl, putProgress } from '#lib/api.ts';
+	import { downloadUrl, pageUrl, putProgress, series, type Series } from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
+	import ChapterPicker from '#lib/ChapterPicker.svelte';
 	import FinishedButton from '#lib/FinishedButton.svelte';
 	import { effectiveProgress, markFinished, rememberProgress } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
@@ -26,7 +27,8 @@
 	import {
 		finishedSeriesEntryLabel,
 		nextSeriesEntryLabel,
-		previousSeriesEntryLabel
+		previousSeriesEntryLabel,
+		seriesUnitWord
 	} from '#lib/series.ts';
 	import {
 		MOTIONS,
@@ -212,6 +214,11 @@
 				nextChapterStatus = 'idle';
 				nextChapterFetchEpoch += 1;
 			}
+			if (seriesTocStatus === 'error') {
+				seriesTocStatus = 'idle';
+				seriesTocError = null;
+				seriesTocEpoch += 1;
+			}
 		};
 		window.addEventListener('online', onOnline);
 		return () => {
@@ -219,21 +226,56 @@
 		};
 	});
 
-	// 手机上详情面板分成三页（页面、信息、相似），一次只显示一块；宽屏上三块同时显示。
-	type DetailTab = 'pages' | 'info' | 'similar';
+	// On phones the detail panel splits into tabs (adding 目录 for series books);
+	// on wide screens a segmented toggle switches the middle pane between 页面 and 目录.
+	type DetailTab = 'pages' | 'chapters' | 'info' | 'similar';
+	type OverviewView = 'pages' | 'chapters';
 	let detailTab = $state<DetailTab>('pages');
-	const DETAIL_TABS: [DetailTab, string][] = [
-		['pages', '页面'],
-		['info', '信息'],
-		['similar', '相似']
-	];
+	let overviewView = $state<OverviewView>('pages');
+	const DETAIL_TABS: readonly [DetailTab, string][] = book.series
+		? [
+				['pages', '页面'],
+				['chapters', '目录'],
+				['info', '信息'],
+				['similar', '相似']
+			]
+		: [
+				['pages', '页面'],
+				['info', '信息'],
+				['similar', '相似']
+			];
 
-	// 详情面板里的页面缩略图停在正在看的那一页，不从第一页开始。
+	function selectDetailTab(tab: DetailTab) {
+		detailTab = tab;
+		if (tab === 'pages' || tab === 'chapters') overviewView = tab;
+	}
+
+	function selectOverviewView(view: OverviewView) {
+		overviewView = view;
+		if (detailTab === 'pages' || detailTab === 'chapters') detailTab = view;
+	}
+
+	let seriesToc = $state.raw<Series | null>(null);
+	let seriesTocStatus = $state<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+	let seriesTocError = $state<string | null>(null);
+	let seriesTocEpoch = $state(0);
+
+	function retrySeriesToc() {
+		seriesTocStatus = 'idle';
+		seriesTocError = null;
+		seriesTocEpoch += 1;
+	}
+
+	// Keep the active page thumbnail or current chapter tile centered when opening or switching views.
 	$effect(() => {
 		void detailTab;
+		void overviewView;
+		void seriesTocStatus;
 		if (panel !== 'detail' || !detailPages) return;
 		const box = detailPages;
-		tick().then(() => box.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'center' }));
+		tick().then(() =>
+			box.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'center', inline: 'nearest' })
+		);
 	});
 	let progressError = $state<string | null>(null);
 	// 关闭了 SSR，这里一定在浏览器里运行。先取一次真实值，免得第一次渲染按宽度 0 请求图片。
@@ -258,6 +300,45 @@
 	let readerWidth = $state(window.innerWidth);
 	let landscape = $derived(rotated ? innerHeight > innerWidth : innerWidth > innerHeight);
 	let phoneReader = $derived(readerWidth <= 599);
+	let showChapters = $derived(
+		book.series !== null && (phoneReader ? detailTab === 'chapters' : overviewView === 'chapters')
+	);
+
+	// Lazily load the full series directory only when the user opens the 目录 view.
+	$effect(() => {
+		void seriesTocEpoch;
+		const seriesId = book.series?.id;
+		if (!seriesId || panel !== 'detail' || !showChapters) return;
+		if (untrack(() => seriesTocStatus) !== 'idle') return;
+		seriesTocStatus = 'loading';
+		seriesTocError = null;
+		let cancelled = false;
+		series(fetch, seriesId).then(
+			(loaded) => {
+				if (cancelled) return;
+				seriesToc = loaded;
+				seriesTocStatus = 'loaded';
+			},
+			(error) => {
+				if (cancelled) return;
+				seriesTocError = errorText(error);
+				seriesTocStatus = 'error';
+			}
+		);
+		return () => {
+			cancelled = true;
+			if (untrack(() => seriesTocStatus) === 'loading') seriesTocStatus = 'idle';
+		};
+	});
+
+	let seriesItems = $derived(
+		(seriesToc?.items ?? []).map((item) => {
+			const progress = effectiveProgress(item.id, item.progress, item.page_count);
+			return progress === item.progress ? item : { ...item, progress };
+		})
+	);
+	let seriesFinished = $derived(seriesItems.filter((item) => item.progress?.finished).length);
+	let seriesUnit = $derived(seriesUnitWord(seriesToc?.unit ?? book.series?.unit));
 	// 滚动视图那一栏的最大宽度。条漫在电脑和 iPad 横屏上用设置里的宽度，两侧留黑；
 	// 竖屏（手机、iPad 竖放）占满宽度。
 	let columnWidth = $derived(
@@ -416,9 +497,13 @@
 	const nextVolume = book.series?.next ?? null;
 	let finishedVolume = $state(false);
 
-	function switchVolume(event: MouseEvent, targetId: number) {
-		if (!plainClick(event)) return;
+	function switchVolume(event: Event, targetId: number) {
+		if (event instanceof MouseEvent && !plainClick(event)) return;
 		event.preventDefault();
+		if (targetId === book.id) {
+			closePanel();
+			return;
+		}
 		closePanel(() => {
 			void goto(`/a/${targetId}/read`, { replace: true });
 		});
@@ -1981,7 +2066,7 @@
 						<button
 							role="tab"
 							aria-selected={detailTab === key}
-							onclick={() => (detailTab = key)}>{label}</button
+							onclick={() => selectDetailTab(key)}>{label}</button
 						>
 					{/each}
 				</div>
@@ -2037,13 +2122,59 @@
 						{@render edgeJump(true, 'btn sm jump', '回到第一页', true, true)}
 					</div>
 				{/if}
-				<div class="overview-pages" bind:this={detailPages}>
-					<PageGrid
-						archive={book.id}
-						{pages}
-						{current}
-						onpick={(page) => closePanel(() => jump(page))}
-					/>
+				{#if book.series}
+					<div class="overview-switch">
+						<div class="segmented compact" role="group" aria-label="视图切换">
+							<button
+								type="button"
+								class:on={overviewView === 'pages'}
+								aria-pressed={overviewView === 'pages'}
+								onclick={() => selectOverviewView('pages')}>页面</button
+							>
+							<button
+								type="button"
+								class:on={overviewView === 'chapters'}
+								aria-pressed={overviewView === 'chapters'}
+								onclick={() => selectOverviewView('chapters')}>目录</button
+							>
+						</div>
+						{#if overviewView === 'chapters' && seriesTocStatus === 'loaded'}
+							<span class="muted-sm tabular">
+								共 {seriesItems.length} {seriesUnit}{#if seriesFinished}，读完 {seriesFinished} {seriesUnit}{/if}
+							</span>
+						{/if}
+					</div>
+				{/if}
+				<div class="overview-pages" class:has-chapters={showChapters && book.series !== null} bind:this={detailPages}>
+					{#if showChapters && book.series}
+						{#if seriesTocStatus === 'loaded' && seriesToc}
+							<ChapterPicker
+								seriesId={seriesToc.id}
+								seriesName={seriesToc.name}
+								unit={seriesToc.unit ?? book.series.unit}
+								items={seriesItems}
+								activeId={book.id}
+								contained
+								onpick={(event, item) => switchVolume(event, item.id)}
+							/>
+						{:else if seriesTocStatus === 'error'}
+							<div class="toc-status" role="alert">
+								<p class="error">目录加载失败：{seriesTocError}</p>
+								<button type="button" class="btn sm" onclick={retrySeriesToc}>重试</button>
+							</div>
+						{:else}
+							<div class="toc-status">
+								<p class="muted-sm">正在加载目录…</p>
+							</div>
+						{/if}
+					{:else}
+						<PageGrid
+							archive={book.id}
+							{pages}
+							{current}
+							onpick={(page) => closePanel(() => jump(page))}
+						/>
+					{/if}
 				</div>
 				{#if !phoneReader}
 					<div class="detail-bottom">
@@ -2581,62 +2712,6 @@
 		font-variant-numeric: tabular-nums;
 	}
 
-	.segmented {
-		display: flex;
-		width: fit-content;
-		max-width: 100%;
-		padding: 2px;
-		gap: 2px;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: var(--sunken);
-	}
-
-	.segmented button {
-		min-height: 2.1rem;
-		padding: 0.3rem 0.85rem;
-		border: none;
-		border-radius: 6px;
-		background: transparent;
-		color: color-mix(in srgb, var(--fg) 78%, var(--muted));
-		font-size: 0.85rem;
-		cursor: pointer;
-		transition:
-			background-color 120ms ease,
-			color 120ms ease;
-	}
-
-	@media (hover: hover) {
-		.segmented button:not(.on):hover {
-			background: color-mix(in srgb, var(--surface) 75%, transparent);
-			color: var(--fg);
-		}
-	}
-
-	.segmented button.on {
-		background: var(--accent);
-		color: var(--on-accent);
-		font-weight: 600;
-	}
-
-	.segmented.compact {
-		flex-wrap: wrap;
-	}
-
-	.segmented.compact button {
-		flex-grow: 1;
-		min-width: 2.25rem;
-		padding: 0.3rem 0.5rem;
-		font-size: 0.82rem;
-		word-break: keep-all;
-	}
-
-	@media (pointer: coarse) {
-		.segmented button {
-			min-height: 2.3rem;
-		}
-	}
-
 	.scrim {
 		position: absolute;
 	}
@@ -2691,7 +2766,49 @@
 		display: none;
 	}
 
-	/* 手机上三块挤在一屏里每块都太小：改成三页，一次只显示一块，占满面板。 */
+	.overview-switch {
+		flex: none;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.4rem 0.75rem;
+		margin-top: 0.75rem;
+	}
+
+	.overview-pages {
+		flex: 1 1 0;
+		min-height: 5rem;
+		margin-top: 0.75rem;
+		overflow-y: auto;
+	}
+
+	.overview-pages.has-chapters {
+		display: flex;
+		flex-direction: column;
+		min-height: 11rem;
+		overflow: hidden;
+	}
+
+	.overview-switch + .overview-pages {
+		margin-top: 0.6rem;
+	}
+
+	.toc-status {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 0.6rem;
+		padding: 1.5rem 0.5rem;
+		text-align: center;
+	}
+
+	.toc-status p {
+		margin: 0;
+	}
+
+	/* 手机上三块挤在一屏里每块都太小：改成多页标签，一次只显示一块，占满面板。 */
 	@container reader (max-width: 599px) {
 		.detail-tabs {
 			display: flex;
@@ -2705,14 +2822,16 @@
 
 		.detail-tabs button {
 			flex: 1;
+			min-width: 0;
 			min-height: 2.25rem;
-			padding: 0.4rem 0;
+			padding: 0.4rem 0.2rem;
 			border: none;
 			border-radius: 6px;
 			background: transparent;
 			color: color-mix(in srgb, var(--fg) 78%, var(--muted));
 			font: inherit;
-			font-size: 0.9rem;
+			font-size: 0.85rem;
+			white-space: nowrap;
 			cursor: pointer;
 			transition:
 				background-color 120ms ease,
@@ -2725,6 +2844,10 @@
 			font-weight: 600;
 		}
 
+		.overview-switch {
+			display: none;
+		}
+
 		.page-jumps {
 			display: flex;
 			flex: none;
@@ -2735,6 +2858,8 @@
 		}
 
 		.panel[data-tab='pages'] .detail-top,
+		.panel[data-tab='chapters'] .detail-top,
+		.panel[data-tab='chapters'] .page-jumps,
 		.panel[data-tab='info'] .page-jumps,
 		.panel[data-tab='info'] .overview-pages,
 		.panel[data-tab='similar'] .page-jumps,
@@ -2752,8 +2877,13 @@
 			overflow-y: auto;
 		}
 
-		.overview-pages {
+		.overview-pages,
+		.overview-switch + .overview-pages {
 			margin-top: 0;
+		}
+
+		.overview-pages.has-chapters {
+			min-height: 0;
 		}
 	}
 
@@ -2762,13 +2892,6 @@
 		flex-wrap: wrap;
 		gap: 0.5rem;
 		margin-bottom: 1rem;
-	}
-
-	.overview-pages {
-		flex: 1 1 0;
-		min-height: 5rem;
-		margin-top: 0.75rem;
-		overflow-y: auto;
 	}
 
 	.actions .jump {
