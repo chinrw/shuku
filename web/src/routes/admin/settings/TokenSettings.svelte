@@ -100,13 +100,13 @@
 <section class="adm-card">
 	<CardHead
 		title="设备令牌"
-		help="每台设备一个令牌，可以单独吊销。agent 通过 /mcp 访问时总要带令牌（Authorization: Bearer）；网页端和 API 默认不要，打开“网页端也需要令牌”以后也要。"
+		help="每台设备或脚本可分配一个独立令牌，方便单独吊销。网页端和 HTTP API 默认免令牌访问；打开“网页端也需要令牌”后，网页端需用令牌登录，HTTP API 和 agent 请在请求头里带 Authorization: Bearer <token>。"
 	/>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	{#if status}
 		<Setting
 			label="网页端也需要令牌"
-			help="打开后，网页端和 API 也要先用令牌登录。要先在这台设备上登录才能打开，免得把自己挡在外面。"
+			help="打开后，网页端需先用令牌登录，HTTP API 请求也必须携带 Authorization: Bearer <token>。要先在这台设备上登录才能打开，免得把自己挡在外面。"
 		>
 			<div class="adm-tabs" role="group" aria-label="网页端也需要令牌">
 				<button

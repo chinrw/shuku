@@ -52,7 +52,7 @@ export function route(
 		return 'progress';
 	if (request.method !== 'GET') return null;
 	const path = url.pathname;
-	if (path === '/api' || path.startsWith('/api/') || path === '/mcp' || path.startsWith('/mcp/')) {
+	if (path === '/api' || path.startsWith('/api/')) {
 		// 图片地址的 `v` 是内容指纹，内容变了地址就变，所以可以一直用缓存。
 		const versioned = url.searchParams.has('v');
 		if (versioned && PAGE.test(path)) return 'page';

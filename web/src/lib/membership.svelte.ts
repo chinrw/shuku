@@ -56,7 +56,7 @@ export function memberMark(): number {
 
 /**
  * 拿到来自服务端数据库的最新归档详情后，清理早于该次请求、不在提交中、且与服务端现状冲突的本地覆盖，
- * 避免别的设备或 MCP 移出/加入分类后本地旧覆盖永久遮蔽真实状态。
+ * 避免别的设备或 HTTP API 移出/加入分类后本地旧覆盖永久遮蔽真实状态。
  */
 export function reconcileMembers(archive: number, serverCategories: readonly number[], mark: number) {
 	const overrides = changed.get(archive);

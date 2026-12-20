@@ -45,7 +45,7 @@
 		['expunged', '也搜索已删除的画廊']
 	];
 
-	const REVIEW_HELP = '候选在任务页的队列里能看到数量，用接口或 MCP 读取、改写后批准。';
+	const REVIEW_HELP = '候选在任务页的队列里能看到数量，可通过 HTTP API 读取、改写后批准。';
 	const onOff = (value: boolean) => (value ? '开' : '关');
 
 	function describe(cause: unknown) {

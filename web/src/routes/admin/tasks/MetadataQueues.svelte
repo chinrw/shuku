@@ -126,7 +126,7 @@
 		{/each}
 	{/if}
 	<p class="adm-note">
-		队列里的书不管自动运行开没开都会查。候选是“先放候选”时查到、等确认的结果，用接口或 MCP 读取、改写后批准。来源的开关在设置的<a href="/admin/settings#metadata">“元数据来源”</a>里。
+		队列里的书不管自动运行开没开都会查。候选是“先放候选”时查到、等确认的结果，可通过 HTTP API 读取、改写后批准。来源的开关在设置的<a href="/admin/settings#metadata">“元数据来源”</a>里。
 	</p>
 </section>
 

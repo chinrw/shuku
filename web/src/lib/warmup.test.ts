@@ -71,7 +71,7 @@ test('SW-6: warmUp disconnects PerformanceObserver automatically after windowMs 
 test('property: uncachedApiRequests deduplicates and only selects pre-takeover same-origin cacheable fetch APIs', () => {
 	const paths = [
 		'/api/search?q=a', '/api/recent', '/api/categories', '/api/archives/1',
-		'/api/archives/1/pages', '/api/archives/1/file', '/api/admin/status', '/mcp', '/login'
+		'/api/archives/1/pages', '/api/archives/1/file', '/api/admin/status', '/login'
 	];
 	const initiators = ['fetch', 'img', 'script', 'xmlhttprequest'];
 	forAll(

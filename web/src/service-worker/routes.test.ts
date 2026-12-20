@@ -48,7 +48,7 @@ describe('route', () => {
 			expect(route(get(path), origin), path).toBe('api');
 	});
 
-	it('leaves admin, auth, server info, downloads, MCP and writes alone', () => {
+	it('leaves admin, auth, server info, downloads and writes alone', () => {
 		for (const path of [
 			'/api/admin/status',
 			'/api/auth',
@@ -56,11 +56,10 @@ describe('route', () => {
 			'/api/reading/changes?since=42',
 			'/api/tags?q=a',
 			'/api/archives/7/file',
-			'/api/archives/7/metadata',
-			'/mcp'
+			'/api/archives/7/metadata'
 		])
 			expect(route(get(path), origin), path).toBeNull();
-		for (const path of ['/api/archives/7/file', '/mcp', '/api/admin/status'])
+		for (const path of ['/api/archives/7/file', '/api/admin/status'])
 			expect(route(get(path, 'navigate'), origin)).toBeNull();
 		expect(route({ method: 'PATCH', mode: 'cors', url: `${origin}/api/archives/7` }, origin)).toBeNull();
 		expect(route({ method: 'POST', mode: 'navigate', url: `${origin}/login` }, origin)).toBeNull();
@@ -84,7 +83,7 @@ describe('route', () => {
 		expect(route(get('/manifest.webmanifest'), origin)).toBe('static');
 	});
 
-	it('property: enforces origin isolation, API/MCP never navigate, and strict caching whitelist', () => {
+	it('property: enforces origin isolation, API never navigates, and strict caching whitelist', () => {
 		const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'];
 		const modes = ['cors', 'no-cors', 'navigate', 'same-origin'];
 		const origins = [origin, 'https://evil.example', 'http://shuku.example.ts.net'];
@@ -95,7 +94,7 @@ describe('route', () => {
 			'/api/archives/7/similar', '/api/archives/7/file', '/api/archives/7/metadata',
 			'/api/archives/7/progress', '/api/archives/7/finished', '/api/archives/7/pages/3',
 			'/api/archives/7/thumbnail', '/api/archives/7/pages/3/thumbnail',
-			'/mcp', '/mcp/call', '/a/7/read', '/login', '/_app/immutable/app.js'
+			'/a/7/read', '/login', '/_app/immutable/app.js'
 		];
 		const queries = ['', '?v=abc', '?v=abc&w=1080', '?v=abc&upscale=1', '?v=abc&w=1440&upscale=1', '?w=1080', '?upscale=1', '?q=test'];
 		forAll(
@@ -113,7 +112,7 @@ describe('route', () => {
 					expect(kind).toBeNull();
 					return;
 				}
-				if (path === '/api' || path.startsWith('/api/') || path === '/mcp' || path.startsWith('/mcp/')) {
+				if (path === '/api' || path.startsWith('/api/')) {
 					expect(kind).not.toBe('navigate');
 					expect(kind).not.toBe('static');
 				}
@@ -123,9 +122,7 @@ describe('route', () => {
 					path === '/api/auth' ||
 					path === '/api/batch' ||
 					path.endsWith('/file') ||
-					path.endsWith('/metadata') ||
-					path === '/mcp' ||
-					path.startsWith('/mcp/')
+					path.endsWith('/metadata')
 				) {
 					expect(kind).toBeNull();
 				}
