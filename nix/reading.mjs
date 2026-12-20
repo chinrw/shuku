@@ -23,7 +23,7 @@ async function startLibrary(t, args) {
 	assert.fail('服务未启动');
 }
 
-test('打包版书库', { timeout: 60_000 }, async (t) => {
+test('打包版书库', { timeout: 120_000 }, async (t) => {
 	const browser = await chromium.launch();
 	t.after(() => browser.close());
 	const page = await browser.newPage(mobile);
@@ -91,11 +91,17 @@ test('打包版书库', { timeout: 60_000 }, async (t) => {
 	await t.test('手机分话系列：最近阅读作品入口、续读、跨话同步、分组切换与单位显示', async (t) => {
 		await checkChapterSeriesMobile(browser, t);
 	});
+	await t.test('长系列快速选话：系列页紧凑网格、区间跳转、阅读器目录与宽窄屏切换', async (t) => {
+		await checkQuickChapterPicker(browser, t);
+	});
 	await t.test('手机竖屏拆跨页：比例阈值、书本与翻页方向解耦、单页临时整页与单本覆盖', async (t) => {
 		await checkPortraitSplitAndDirection(browser, t);
 	});
 	await t.test('CPU 超分：短页全部可见、离线刷新、拒绝错误倍率', async (t) => {
 		await checkUpscale(browser, t);
+	});
+	await t.test('超分体验：滚动原图优先无上限挂载、请求严格限窗与跨话预超分复用', async (t) => {
+		await checkUpscaleProgressiveAndCrossChapter(browser, t);
 	});
 });
 
@@ -154,6 +160,325 @@ async function checkUpscale(browser, t) {
 	assert.equal(response.headers.get('x-shuku-upscaled'), 'fallback');
 	assert.equal(response.headers.get('cache-control'), 'no-store');
 	assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(png, 'base64'));
+}
+
+async function checkUpscaleProgressiveAndCrossChapter(browser, t) {
+	const [cpu] = process.argv.slice(3);
+	const root = await mkdtemp(tmpdir() + '/shuku-upscale-prog-');
+	const helper = await browser.newPage(mobile);
+	const png = await helper.evaluate(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = 100;
+		canvas.height = 115;
+		const ctx = canvas.getContext('2d');
+		ctx.fillStyle = 'white';
+		ctx.fillRect(0, 0, 100, 115);
+		ctx.fillStyle = 'black';
+		ctx.fillRect(10, 10, 70, 25);
+		return canvas.toDataURL().split(',')[1];
+	});
+	await helper.close();
+
+	const makeFolder = async (rel, pages) => {
+		const dir = `${root}/books/${rel}`;
+		await mkdir(dir, { recursive: true });
+		for (let i = 0; i < pages; i++) await writeFile(`${dir}/${i}.png`, png, 'base64');
+	};
+	await Promise.all([
+		makeFolder('滚动长本', 12),
+		makeFolder('跨话系列/第01话', 3),
+		makeFolder('跨话系列/第02话', 3)
+	]);
+	const settingsPath = `${root}/settings.json`;
+	await writeFile(settingsPath, JSON.stringify({ scan: { series_from_top_dir: true } }));
+	const origin = await startLibrary(t, [
+		'--data-dir', `${root}/data`,
+		'--content-dir', `${root}/books`,
+		'--settings', settingsPath,
+		'--upscale-cpu-bin', cpu
+	]);
+	const api = async (path) => {
+		const response = await fetch(origin + path);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
+	const grouped = await api('/api/search?sort=title&group=series');
+	const longBook = grouped.items.find((item) => item.title === '滚动长本');
+	const crossSeries = grouped.items.find((item) => item.series?.name === '跨话系列').series;
+	const [ch1, ch2] = (await api(`/api/series/${crossSeries.id}`)).items;
+	assert.ok(longBook && ch1 && ch2);
+
+	const makeGate = () => {
+		let resolveFn = null;
+		let promise = Promise.resolve();
+		const hold = () => {
+			promise = new Promise((resolve) => { resolveFn = resolve; });
+		};
+		const release = () => {
+			const fn = resolveFn;
+			resolveFn = null;
+			promise = Promise.resolve();
+			fn?.();
+		};
+		t.after(release);
+		return { hold, release, wait: () => promise };
+	};
+	const makeTracker = () => {
+		const waiters = [];
+		const notify = () => {
+			for (let i = waiters.length - 1; i >= 0; i--) {
+				if (waiters[i].check()) {
+					const { resolve, timer } = waiters.splice(i, 1)[0];
+					clearTimeout(timer);
+					resolve();
+				}
+			}
+		};
+		const waitUntil = (check, label) => {
+			if (check()) return Promise.resolve();
+			return new Promise((resolve, reject) => {
+				const waiter = {
+					check,
+					resolve,
+					timer: setTimeout(() => {
+						const idx = waiters.indexOf(waiter);
+						if (idx >= 0) waiters.splice(idx, 1);
+						reject(new Error(`等待超时: ${label}`));
+					}, 15_000)
+				};
+				waiters.push(waiter);
+			});
+		};
+		return { notify, waitUntil };
+	};
+
+	const context = await browser.newContext({ ...mobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+	t.after(() => context.close());
+
+	// 1. 滚动模式原图优先 + 不受预超分上限限制的挂载 + ?upscale=1 严格限定于可见页与前向预取。
+	const scrollPage = await context.newPage();
+	await scrollPage.goto(origin);
+	await scrollPage.evaluate(() => localStorage.setItem('shuku.settings', JSON.stringify({
+		mode: 'scroll', upscale: true, upscalePrefetch: 1
+	})));
+
+	const scrollGate = makeGate();
+	const scrollTracker = makeTracker();
+	const upscaleRequested = new Set();
+	const upscaleCompleted = new Set();
+	const longPageRe = new RegExp(`^/api/archives/${longBook.id}/pages/(\\d+)$`);
+	await scrollPage.route(`**/api/archives/${longBook.id}/pages/*`, async (route) => {
+		const url = new URL(route.request().url());
+		const match = longPageRe.exec(url.pathname);
+		if (match && url.searchParams.get('upscale') === '1') {
+			upscaleRequested.add(Number(match[1]));
+			scrollTracker.notify();
+			await scrollGate.wait();
+		}
+		await route.continue();
+	});
+	scrollPage.on('response', (res) => {
+		const url = new URL(res.url());
+		const match = longPageRe.exec(url.pathname);
+		if (match && url.searchParams.get('upscale') === '1' && res.ok()) {
+			upscaleCompleted.add(Number(match[1]));
+			scrollTracker.notify();
+		}
+	});
+
+	scrollGate.hold();
+	await scrollPage.goto(`${origin}/a/${longBook.id}/read`);
+	await scrollPage.locator('.scroll').waitFor();
+	// 超分请求尚在排队时，可见页及邻近缓冲立即显示原图（naturalWidth === 100）并提示正在超分。
+	await scrollPage.waitForFunction(() => {
+		const byIdx = new Map(
+			[...document.querySelectorAll('.scroll-page img')].map((img) => [Number(img.dataset.index), img])
+		);
+		return [0, 1, 2, 3, 4].every((i) => {
+			const img = byIdx.get(i);
+			return img && img.complete && img.naturalWidth === 100 && !img.src.includes('upscale=1');
+		});
+	});
+	await scrollTracker.waitUntil(() => upscaleRequested.has(0), '首页 ?upscale=1 已发出');
+	await scrollPage.locator('.upscale-badge').waitFor();
+	assert.match(await scrollPage.locator('.upscale-badge').innerText(), /正在超分 2x/);
+
+	scrollGate.release();
+	await scrollPage.waitForFunction(() => {
+		const byIdx = new Map(
+			[...document.querySelectorAll('.scroll-page img')].map((img) => [Number(img.dataset.index), img])
+		);
+		return [0, 1].every((i) => {
+			const img = byIdx.get(i);
+			return img && img.complete && img.naturalWidth === 200 && img.src.includes('upscale=1');
+		});
+	});
+	await scrollPage.locator('.upscale-badge').waitFor({ state: 'detached' });
+	await scrollTracker.waitUntil(() => upscaleCompleted.has(2), '第 3 页前向预超分完成');
+	assert.ok(
+		[...upscaleRequested].every((i) => i <= 2),
+		`首页窗口下离屏页不应发起超分，实际请求: ${[...upscaleRequested].join(',')}`
+	);
+
+	// 滚到中段第 6 页（index=5）：原图挂载超过旧 5 页上限（达到 7+ 页），且可见页 5/6 先显原图再升 2x。
+	scrollGate.hold();
+	await scrollPage.evaluate(() => {
+		const scroller = document.querySelector('.scroll');
+		const slot = scroller.querySelector('.scroll-page[data-index="5"]');
+		scroller.scrollTop = slot.offsetTop + 15;
+	});
+	await scrollPage.waitForURL('**?page=5');
+	await scrollPage.waitForFunction(() => {
+		const imgs = [...document.querySelectorAll('.scroll-page img')];
+		if (imgs.length < 7) return false;
+		const byIdx = new Map(imgs.map((img) => [Number(img.dataset.index), img]));
+		return [3, 4, 5, 6, 7, 8, 9].every((i) => {
+			const img = byIdx.get(i);
+			return img && img.complete && img.naturalWidth === 100 && !img.src.includes('upscale=1');
+		});
+	});
+	await scrollTracker.waitUntil(() => upscaleRequested.has(5), '第 6 页 ?upscale=1 已发出');
+	await scrollPage.locator('.upscale-badge').waitFor();
+	assert.equal(await scrollPage.locator('.scroll-page[data-index="5"] img').evaluate((img) => img.naturalWidth), 100);
+
+	scrollGate.release();
+	await scrollPage.waitForFunction(() => {
+		const byIdx = new Map(
+			[...document.querySelectorAll('.scroll-page img')].map((img) => [Number(img.dataset.index), img])
+		);
+		return [5, 6].every((i) => {
+			const img = byIdx.get(i);
+			return img && img.complete && img.naturalWidth === 200 && img.src.includes('upscale=1');
+		});
+	});
+	await scrollPage.locator('.upscale-badge').waitFor({ state: 'detached' });
+	await scrollTracker.waitUntil(() => upscaleCompleted.has(7), '第 8 页前向预超分完成');
+	for (const forbidden of [3, 4, 8, 9, 10, 11]) {
+		assert.equal(
+			upscaleRequested.has(forbidden),
+			false,
+			`离屏页 ${forbidden} 不应触发 ?upscale=1（实际请求: ${[...upscaleRequested].join(',')}）`
+		);
+	}
+	await scrollPage.close();
+
+	// 2. 跨话预超分：懒加载下一话元数据、切话复用已完成与在途超分且无重复请求或误中止。
+	const crossPage = await context.newPage();
+	await crossPage.goto(origin);
+	await crossPage.evaluate(() => localStorage.setItem('shuku.settings', JSON.stringify({
+		mode: 'paged', upscale: true, upscalePrefetch: 2
+	})));
+
+	const ch2P1Gate = makeGate();
+	const crossTracker = makeTracker();
+	const ch1UpscaleDone = new Set();
+	let ch2MetaReqs = 0;
+	let ch2PagesReqs = 0;
+	const ch2NormalReqs = new Map();
+	const ch2UpscaleReqs = new Map();
+	const ch2UpscaleDone = new Map();
+	const ch2Aborted = [];
+	const ch1PageRe = new RegExp(`^/api/archives/${ch1.id}/pages/(\\d+)$`);
+	const ch2PageRe = new RegExp(`^/api/archives/${ch2.id}/pages/(\\d+)$`);
+	const bump = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
+
+	await crossPage.route(`**/api/archives/${ch2.id}/pages/1*`, async (route) => {
+		const url = new URL(route.request().url());
+		if (url.searchParams.get('upscale') === '1') {
+			await ch2P1Gate.wait();
+		}
+		await route.continue();
+	});
+	crossPage.on('request', (req) => {
+		const url = new URL(req.url());
+		if (url.pathname === `/api/archives/${ch2.id}`) {
+			ch2MetaReqs += 1;
+			crossTracker.notify();
+		} else if (url.pathname === `/api/archives/${ch2.id}/pages`) {
+			ch2PagesReqs += 1;
+			crossTracker.notify();
+		} else {
+			const m2 = ch2PageRe.exec(url.pathname);
+			if (m2) {
+				const idx = Number(m2[1]);
+				if (url.searchParams.get('upscale') === '1') bump(ch2UpscaleReqs, idx);
+				else bump(ch2NormalReqs, idx);
+				crossTracker.notify();
+			}
+		}
+	});
+	crossPage.on('response', (res) => {
+		const url = new URL(res.url());
+		if (!res.ok() || url.searchParams.get('upscale') !== '1') return;
+		const m1 = ch1PageRe.exec(url.pathname);
+		if (m1) {
+			ch1UpscaleDone.add(Number(m1[1]));
+			crossTracker.notify();
+		}
+		const m2 = ch2PageRe.exec(url.pathname);
+		if (m2) {
+			bump(ch2UpscaleDone, Number(m2[1]));
+			crossTracker.notify();
+		}
+	});
+	crossPage.on('requestfailed', (req) => {
+		const url = new URL(req.url());
+		if (ch2PageRe.test(url.pathname) && url.searchParams.get('upscale') === '1') {
+			ch2Aborted.push(`${url.pathname}${url.search}: ${req.failure()?.errorText}`);
+		}
+	});
+
+	await crossPage.goto(`${origin}/a/${ch1.id}/read`);
+	await crossPage.waitForFunction(() => {
+		const img = document.querySelector('img.page[data-index="0"]');
+		return img && img.complete && img.naturalWidth === 200 && img.src.includes('upscale=1');
+	});
+	await crossTracker.waitUntil(() => ch1UpscaleDone.has(1) && ch1UpscaleDone.has(2), '第 1 话后两页预超分完成');
+	assert.equal(ch2MetaReqs, 0, '第 1 话剩余页数够填满预超分预算时不应提前拉取第 2 话元数据');
+	assert.equal(ch2PagesReqs, 0);
+	assert.equal(ch2UpscaleReqs.get(0) ?? 0, 0);
+
+	// 翻到倒数第 2 页（page=1，剩余 1 < 2）：懒加载第 2 话元数据并预超分第 2 话第 1 页。
+	ch2P1Gate.hold();
+	await crossPage.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await crossPage.waitForURL('**?page=1');
+	await crossTracker.waitUntil(
+		() => ch2MetaReqs >= 1 && ch2PagesReqs >= 1 && (ch2UpscaleDone.get(0) ?? 0) >= 1,
+		'第 2 话元数据与首页预超分完成'
+	);
+	assert.equal((await api(`/api/archives/${ch2.id}`)).progress, null, '跨话预取不得写入第 2 话进度');
+
+	// 翻到末页（page=2，预算剩 2）：第 2 话第 2 页开始在途预超分（被门控住）；点击下一话切换后复用两项预取。
+	await crossPage.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await crossPage.waitForURL('**?page=2');
+	await crossTracker.waitUntil(() => (ch2UpscaleReqs.get(1) ?? 0) === 1, '第 2 话第 2 页开始在途预超分');
+	await crossPage.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await crossPage.locator('.next-volume a').tap();
+	await crossPage.waitForURL(`**/a/${ch2.id}/read`);
+	await crossPage.waitForFunction(() => {
+		const img = document.querySelector('img.page[data-index="0"]');
+		return img && img.complete && img.naturalWidth === 200 && img.src.includes('upscale=1');
+	});
+	assert.equal(ch2NormalReqs.get(0) ?? 0, 0, '已预超分完成的第 2 话首页应直接渲染 2x，不应回退请求原图');
+	assert.equal(ch2UpscaleReqs.get(0), 1, '切话后应复用已预超分的第 2 话首页，不应重复请求');
+	assert.deepEqual(ch2Aborted, [], '切话期间不应误中止仍在新窗口内的第 2 话在途预超分');
+	assert.equal(ch2UpscaleReqs.get(1), 1, '切话后应复用第 2 话第 2 页的在途预超分，不应重发第二条请求');
+
+	// 放行在途的第 2 话第 2 页；等第 3 页开始预超分（保证第 2 页已 markReady），翻到第 2 页直接出 2x。
+	ch2P1Gate.release();
+	await crossTracker.waitUntil(
+		() => (ch2UpscaleDone.get(1) ?? 0) === 1 && (ch2UpscaleReqs.get(2) ?? 0) >= 1,
+		'第 2 话第 2 页在途预超分完成并推进到第 3 页'
+	);
+	await crossPage.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await crossPage.waitForURL('**?page=1');
+	await crossPage.waitForFunction(() => {
+		const img = document.querySelector('img.page[data-index="1"]');
+		return img && img.complete && img.naturalWidth === 200 && img.src.includes('upscale=1');
+	});
+	assert.equal(ch2NormalReqs.get(1) ?? 0, 0);
+	assert.equal(ch2UpscaleReqs.get(1), 1);
+	assert.deepEqual(ch2Aborted, []);
 }
 
 async function checkReading(page, context, origin, api, items) {
@@ -343,11 +668,14 @@ async function checkChapterSeriesMobile(browser, t) {
 	assert.match(await firstRecent.innerText(), /接着 第04话/);
 	assert.equal(await recentBooks.nth(1).locator('button.title').innerText(), '独立单本');
 
-	// 点最近阅读标题进入系列页：检查「共 11 话，读完 3 话」和「开始阅读 · 第04话」。
+	// 点最近阅读标题进入系列页：检查「共 11 话，读完 3 话」、封面墙默认展示（不启快速选话工具栏）和「开始阅读 · 第04话」。
 	await firstRecent.locator('.title').tap();
 	await client.waitForURL(`**/s/${chapterSeries.id}`);
 	assert.equal(await client.locator('main .meta').innerText(), '共 11 话，读完 3 话');
 	assert.equal(await client.locator('main a.primary').innerText(), '开始阅读 · 第04话');
+	assert.equal(await client.locator('ol.volumes').count(), 1);
+	assert.equal(await client.locator('.chapter-grid').count(), 0);
+	assert.equal(await client.locator('.chapter-tools').count(), 0);
 
 	// 返回首页点封面直接续读第04话，翻到第2页（未读完）后再返回首页并再点封面回原页。
 	await client.goBack();
@@ -497,6 +825,262 @@ async function checkChapterSeriesMobile(browser, t) {
 	assert.equal(await direct.evaluate(() => history.length), beforeDepth, '直达阅读器返回兜底应 replace 而非 push');
 }
 
+async function checkQuickChapterPicker(browser, t) {
+	const root = await mkdtemp(tmpdir() + '/shuku-picker-');
+	const helper = await browser.newPage(mobile);
+	const png = await helper.evaluate(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = 200;
+		canvas.height = 300;
+		return canvas.toDataURL().split(',')[1];
+	});
+	await helper.close();
+	const makeFolder = async (rel, pages = 1) => {
+		const dir = `${root}/books/${rel}`;
+		await mkdir(dir, { recursive: true });
+		for (let i = 0; i < pages; i++) await writeFile(`${dir}/${i}.png`, png, 'base64');
+	};
+	// 65 话：第0话 + 第01~62话 + 第12.5话 + 番外 温泉回，覆盖 >24 紧凑网格、>50 分段与序号偏移精确跳话。
+	const folders = ['长篇作品/第0话', '长篇作品/第12.5话', '长篇作品/番外 温泉回'];
+	for (let n = 1; n <= 62; n++) folders.push(`长篇作品/第${String(n).padStart(2, '0')}话`);
+	await Promise.all([
+		...folders.map((rel) => makeFolder(rel, rel.endsWith('第54话') || rel.endsWith('第55话') ? 2 : 1)),
+		makeFolder('独立单本', 2)
+	]);
+
+	const settingsPath = `${root}/settings.json`;
+	await writeFile(settingsPath, JSON.stringify({ scan: { series_from_top_dir: true } }));
+	const args = ['--data-dir', `${root}/data`, '--content-dir', `${root}/books`, '--settings', settingsPath];
+	const origin = await startLibrary(t, args);
+	const api = async (path, init) => {
+		const response = await fetch(origin + path, init);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
+	const grouped = await api('/api/search?sort=title&group=series');
+	const longSeries = grouped.items.find((item) => item.series?.name === '长篇作品').series;
+	assert.equal(longSeries.unit, 'chapter');
+	const longItems = (await api(`/api/series/${longSeries.id}`)).items;
+	assert.equal(longItems.length, 65);
+	const solo = grouped.items.find((item) => item.title === '独立单本');
+	const findCh = (suffix) => longItems.find((item) => item.title === `长篇作品 ${suffix}`);
+	const ch12 = findCh('第12话');
+	const ch54 = findCh('第54话');
+	const ch55 = findCh('第55话');
+	const ch58 = findCh('第58话');
+	assert.ok(ch12 && ch54 && ch55 && ch58);
+
+	// 标记第54话已读完，使系列续读落到第二区间（51–65）的第55话。
+	await api(`/api/archives/${ch54.id}/progress`, {
+		method: 'PUT',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ page: 1, client_time: 1000 })
+	});
+
+	// 1. 系列页 /s/[id]：>24 话默认紧凑网格、50 话区间、定位当前、正/倒序、精确跳话、关键词筛选与切回封面墙。
+	const mobileCtx = await browser.newContext({ ...mobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+	t.after(() => mobileCtx.close());
+	const page = await mobileCtx.newPage();
+	await page.goto(`${origin}/s/${longSeries.id}`);
+	await page.locator('.chapter-grid').waitFor();
+	assert.equal(await page.locator('ol.volumes').count(), 0, '>24 话分话系列应默认使用紧凑网格');
+	const viewGroup = page.getByRole('group', { name: '视图方式' });
+	assert.equal(await viewGroup.getByRole('button', { name: '紧凑', exact: true }).getAttribute('aria-pressed'), 'true');
+	assert.equal(await viewGroup.getByRole('button', { name: '封面', exact: true }).getAttribute('aria-pressed'), 'false');
+
+	const rangeGroup = page.getByRole('group', { name: '区间选择' });
+	const pills = rangeGroup.locator('button.range-pill');
+	assert.deepEqual(
+		(await pills.allInnerTexts()).map((s) => s.trim()),
+		['1–50', '51–65']
+	);
+	assert.equal(await pills.nth(1).getAttribute('aria-pressed'), 'true');
+	assert.equal(await page.getByRole('button', { name: '定位当前', exact: true }).count(), 0);
+	assert.equal(await page.locator('.chapter-tile').count(), 15);
+	assert.equal((await page.locator('.chapter-tile[aria-current="page"]').innerText()).trim(), '第55话');
+
+	// 切到 1–50 区间，验证定位当前出现并能跳回包含第55话的区间。
+	await pills.nth(0).tap();
+	assert.equal(await pills.nth(0).getAttribute('aria-pressed'), 'true');
+	assert.equal(await page.locator('.chapter-tile').count(), 50);
+	assert.equal((await page.locator('.chapter-tile').first().innerText()).trim(), '第0话');
+	const locateBtn = page.getByRole('button', { name: '定位当前', exact: true });
+	await locateBtn.waitFor();
+	await locateBtn.tap();
+	assert.equal(await pills.nth(1).getAttribute('aria-pressed'), 'true');
+	assert.equal(await locateBtn.count(), 0);
+	assert.equal((await page.locator('.chapter-tile[aria-current="page"]').innerText()).trim(), '第55话');
+
+	// 切换倒序 / 正序，区间标签与首项随之切换。
+	const sortGroup = page.getByRole('group', { name: '排序方式' });
+	await sortGroup.getByRole('button', { name: '倒序', exact: true }).tap();
+	assert.equal(await sortGroup.getByRole('button', { name: '倒序', exact: true }).getAttribute('aria-pressed'), 'true');
+	assert.deepEqual(
+		(await pills.allInnerTexts()).map((s) => s.trim()),
+		['65–16', '15–1']
+	);
+	assert.equal((await page.locator('.chapter-tile').first().innerText()).trim(), '番外 温泉回');
+	assert.equal((await page.locator('.chapter-tile[aria-current="page"]').innerText()).trim(), '第55话');
+	await sortGroup.getByRole('button', { name: '正序', exact: true }).tap();
+	assert.deepEqual(
+		(await pills.allInnerTexts()).map((s) => s.trim()),
+		['1–50', '51–65']
+	);
+	assert.equal((await page.locator('.chapter-tile').first().innerText()).trim(), '第0话');
+
+	// 关键词筛选、小数话号与数字精确跳话 + Enter（即使第0话使序号偏移，搜 12 仍精确跳第12话而非第11话）。
+	const searchInput = page.locator('.chapter-search input');
+	await searchInput.fill('温泉');
+	assert.equal(await page.locator('.range-row').count(), 0);
+	assert.equal(await page.locator('.chapter-tile').count(), 1);
+	assert.equal((await page.locator('.chapter-tile').first().innerText()).trim(), '番外 温泉回');
+	await page.getByRole('button', { name: '清除搜索', exact: true }).tap();
+	assert.equal(await searchInput.inputValue(), '');
+	await page.locator('.range-row').waitFor();
+
+	await searchInput.fill('12.5');
+	assert.equal((await page.locator('.chapter-tile').first().innerText()).trim(), '第12.5话');
+	await searchInput.fill('12');
+	assert.equal((await page.locator('.chapter-tile').first().innerText()).trim(), '第12话');
+	await searchInput.press('Enter');
+	await page.waitForURL(`**/a/${ch12.id}/read`);
+	await page.locator('.paged').waitFor();
+
+	// 返回系列页，验证切回「封面」封面墙并可切回「紧凑」。
+	await page.goBack();
+	await page.waitForURL(`**/s/${longSeries.id}`);
+	await page.locator('.chapter-grid').waitFor();
+	await viewGroup.getByRole('button', { name: '封面', exact: true }).tap();
+	assert.equal(await viewGroup.getByRole('button', { name: '封面', exact: true }).getAttribute('aria-pressed'), 'true');
+	await page.locator('ol.volumes').waitFor();
+	assert.equal(await page.locator('.chapter-grid').count(), 0);
+	assert.equal(await page.locator('ol.volumes a.volume').count(), 15);
+	await viewGroup.getByRole('button', { name: '紧凑', exact: true }).tap();
+	await page.locator('.chapter-grid').waitFor();
+
+	// 2. 阅读器内独立单本无「目录」页签与视图切换（窄屏 + 宽屏）。
+	await page.goto(`${origin}/a/${solo.id}/read`);
+	await page.locator('.paged').waitFor();
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.locator('.detail-tabs').waitFor();
+	assert.deepEqual(
+		(await page.locator('.detail-tabs [role="tab"]').allInnerTexts()).map((s) => s.trim()),
+		['页面', '信息', '相似']
+	);
+	assert.equal(await page.locator('.overview-switch').count(), 0);
+
+	// 3. 阅读器内手机 320px + 125% 大字号：4 页签零溢出、目录懒加载、当前话高亮、SPA replace 切话单次返回退出。
+	await page.setViewportSize({ width: 320, height: 844 });
+	await page.goto(`${origin}/s/${longSeries.id}`);
+	await page.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+	await page.locator('.chapter-grid').waitFor();
+	await page.locator('.chapter-tile[aria-current="page"]').tap();
+	await page.waitForURL(`**/a/${ch55.id}/read`);
+	await page.locator('.paged').waitFor();
+
+	let mobileSeriesFetches = 0;
+	const onMobileReq = (req) => {
+		if (new URL(req.url()).pathname === `/api/series/${longSeries.id}`) mobileSeriesFetches += 1;
+	};
+	page.on('request', onMobileReq);
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.locator('.detail-tabs').waitFor();
+	assert.deepEqual(
+		(await page.locator('.detail-tabs [role="tab"]').allInnerTexts()).map((s) => s.trim()),
+		['页面', '目录', '信息', '相似']
+	);
+	const tabLayout = await page.evaluate(() => {
+		const panel = document.querySelector('.panel');
+		const tabs = document.querySelector('.detail-tabs');
+		const buttons = [...document.querySelectorAll('.detail-tabs [role="tab"]')];
+		const tabsRect = tabs.getBoundingClientRect();
+		const clipped = buttons.some((btn) => {
+			const r = btn.getBoundingClientRect();
+			return r.left < tabsRect.left - 1 || r.right > tabsRect.right + 1 || btn.scrollWidth > btn.clientWidth + 1;
+		});
+		return {
+			panelOverflow: panel.scrollWidth - panel.clientWidth,
+			tabsOverflow: tabs.scrollWidth - tabs.clientWidth,
+			clipped
+		};
+	});
+	assert.ok(tabLayout.panelOverflow <= 1, `阅读器详情窄屏大字号横向溢出: ${tabLayout.panelOverflow}px`);
+	assert.ok(tabLayout.tabsOverflow <= 1, `阅读器详情四页签横向溢出: ${tabLayout.tabsOverflow}px`);
+	assert.equal(tabLayout.clipped, false, '阅读器详情四页签按钮被裁切');
+	assert.equal(mobileSeriesFetches, 0, '停在「页面」页签时不应提前请求系列目录');
+
+	const tocLoaded = page.waitForResponse(`${origin}/api/series/${longSeries.id}`);
+	await page.getByRole('tab', { name: '目录', exact: true }).tap();
+	await tocLoaded;
+	assert.equal(mobileSeriesFetches, 1);
+	await page.locator('.overview-pages .chapter-grid').waitFor();
+	assert.equal(
+		await page.locator('.overview-pages .range-pill.active').innerText(),
+		'51–65'
+	);
+	const mobileCurrentTile = page.locator('.overview-pages .chapter-tile[aria-current="page"]');
+	assert.equal((await mobileCurrentTile.innerText()).trim(), '第55话');
+	assert.equal(await mobileCurrentTile.evaluate((el) => el.classList.contains('active')), true);
+	const tocOverflow = await page.evaluate(() => {
+		const panel = document.querySelector('.panel');
+		return panel ? panel.scrollWidth - panel.clientWidth : 999;
+	});
+	assert.ok(tocOverflow <= 1, `阅读器目录面板窄屏大字号横向溢出: ${tocOverflow}px`);
+	page.off('request', onMobileReq);
+
+	await page.locator('.overview-pages .chapter-tile', { hasText: '第58话' }).tap();
+	await page.waitForURL(`**/a/${ch58.id}/read`);
+	await page.locator('.paged').waitFor();
+	assert.equal(await page.locator('.panel').count(), 0);
+	await page.goBack();
+	await page.waitForURL(`**/s/${longSeries.id}`);
+
+	// 4. 宽屏桌面端：独立单本无切换；系列书默认「页面」，切到「目录」懒加载一次，点当前话直接关闭面板。
+	const desktopCtx = await browser.newContext({
+		viewport: { width: 1280, height: 800 },
+		serviceWorkers: 'block',
+		reducedMotion: 'reduce'
+	});
+	t.after(() => desktopCtx.close());
+	const desktop = await desktopCtx.newPage();
+	await desktop.goto(`${origin}/a/${solo.id}/read`);
+	await desktop.locator('.paged').waitFor();
+	await desktop.locator('.top [aria-label="详情"]').click();
+	await desktop.locator('.panel').waitFor();
+	assert.equal(await desktop.locator('.overview-switch').count(), 0);
+	assert.equal(await desktop.getByRole('button', { name: '目录', exact: true }).count(), 0);
+
+	await desktop.goto(`${origin}/a/${ch55.id}/read`);
+	await desktop.locator('.paged').waitFor();
+	let desktopSeriesFetches = 0;
+	desktop.on('request', (req) => {
+		if (new URL(req.url()).pathname === `/api/series/${longSeries.id}`) desktopSeriesFetches += 1;
+	});
+	await desktop.locator('.top [aria-label="详情"]').click();
+	const switchGroup = desktop.locator('.overview-switch').getByRole('group', { name: '视图切换' });
+	await switchGroup.waitFor();
+	assert.equal(await switchGroup.getByRole('button', { name: '页面', exact: true }).getAttribute('aria-pressed'), 'true');
+	assert.equal(await switchGroup.getByRole('button', { name: '目录', exact: true }).getAttribute('aria-pressed'), 'false');
+	assert.equal(desktopSeriesFetches, 0, '宽屏默认「页面」不应提前请求系列目录');
+
+	const desktopToc = desktop.waitForResponse(`${origin}/api/series/${longSeries.id}`);
+	await switchGroup.getByRole('button', { name: '目录', exact: true }).click();
+	await desktopToc;
+	assert.equal(desktopSeriesFetches, 1);
+	await desktop.locator('.overview-pages .chapter-grid').waitFor();
+	assert.match(await desktop.locator('.overview-switch').innerText(), /共 65 话，读完 1 话/);
+	const currentTile = desktop.locator('.overview-pages .chapter-tile[aria-current="page"]');
+	assert.equal((await currentTile.innerText()).trim(), '第55话');
+	await currentTile.click();
+	await desktop.locator('.panel').waitFor({ state: 'detached' });
+	assert.equal(new URL(desktop.url()).pathname, `/a/${ch55.id}/read`);
+
+	// 同阅读器实例再次打开详情：复用已加载目录，不重复请求 /api/series/{id}。
+	await desktop.locator('.top [aria-label="详情"]').click();
+	await desktop.locator('.overview-pages .chapter-grid').waitFor();
+	assert.equal(desktopSeriesFetches, 1);
+}
+
 async function checkPortraitSplitAndDirection(browser, t) {
 	const root = await mkdtemp(tmpdir() + '/shuku-split-');
 	const helper = await browser.newPage(mobile);
@@ -567,13 +1151,132 @@ async function checkPortraitSplitAndDirection(browser, t) {
 	await client.locator('.panel .settings').waitFor();
 	await client.setViewportSize({ width: 320, height: 844 });
 	await client.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
-	const overflow = await client.evaluate(() => {
-		const panel = document.querySelector('.panel');
-		return panel ? panel.scrollWidth - panel.clientWidth : 999;
-	});
-	assert.ok(overflow <= 1, `阅读设置窄屏大字号出现横向溢出: ${overflow}px`);
+	const bookSettings = client.locator('section[aria-label="这本书的阅读设置"]');
+	const deviceSettings = client.locator('section[aria-label="这台设备的阅读设置"]');
+	for (const colorScheme of ['dark', 'light']) {
+		await client.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+		await client.waitForFunction((scheme) => {
+			if (document.documentElement.style.colorScheme !== scheme) return false;
+			const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+			const buttons = [...document.querySelectorAll('.settings .segmented button.on')];
+			if (!accent || buttons.length === 0) return false;
+			const probe = document.createElement('span');
+			probe.style.color = accent;
+			document.body.append(probe);
+			const expected = getComputedStyle(probe).color;
+			probe.remove();
+			return buttons.every((btn) => getComputedStyle(btn).backgroundColor === expected);
+		}, colorScheme);
+		const overflow = await client.evaluate(() => {
+			const panel = document.querySelector('.panel');
+			return panel ? panel.scrollWidth - panel.clientWidth : 999;
+		});
+		assert.ok(overflow <= 1, `阅读设置窄屏大字号(${colorScheme})出现横向溢出: ${overflow}px`);
+
+		// 「书本方向」说明以日漫 / 国漫、美漫解释，单本区展示实时解析后的「跟随」值，「条漫」与「翻页方向」零溢出。
+		const bookDirHint = await bookSettings.getByRole('group', { name: '书本方向' }).locator('..').locator('.setting-hint').innerText();
+		assert.match(bookDirHint, /日漫.*右→左.*国漫、美漫.*左→右/);
+		assert.match(bookDirHint, /“跟随”当前为右→左/);
+		const deviceDirHint = await deviceSettings.getByRole('group', { name: '书本方向' }).locator('..').locator('.setting-hint').innerText();
+		assert.match(deviceDirHint, /日漫.*右→左.*国漫、美漫.*左→右/);
+		const webtoonGroup = bookSettings.getByRole('group', { name: '条漫' });
+		assert.ok(
+			await webtoonGroup.evaluate((group) => group.scrollWidth <= group.clientWidth + 1),
+			`单本「条漫」分段按钮(${colorScheme})出现横向溢出`
+		);
+		const turnDirection = client.getByRole('group', { name: '翻页方向' });
+		assert.ok(await turnDirection.evaluate((group) => group.scrollWidth <= group.clientWidth + 1));
+
+		// 分段选中态 .segmented button.on 必须与未选中兄弟和底槽有清晰对比度，文字在强调色上可读。
+		const contrastCheck = await client.evaluate(() => {
+			const toRgba = (css) => {
+				const canvas = document.createElement('canvas');
+				canvas.width = canvas.height = 1;
+				const ctx = canvas.getContext('2d');
+				ctx.clearRect(0, 0, 1, 1);
+				ctx.fillStyle = css;
+				ctx.fillRect(0, 0, 1, 1);
+				const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+				return [r, g, b, a / 255];
+			};
+			const lum = ([r, g, b]) => {
+				const [R, G, B] = [r, g, b].map((v) => {
+					const c = v / 255;
+					return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+				});
+				return 0.2126 * R + 0.7152 * G + 0.0722 * B;
+			};
+			const ratio = (a, b) => {
+				const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+				return (x + 0.05) / (y + 0.05);
+			};
+			const bad = [];
+			for (const group of document.querySelectorAll('.settings .segmented')) {
+				const active = group.querySelector('button.on');
+				const inactive = group.querySelector('button:not(.on)');
+				if (!active || !inactive) continue;
+				const activeStyle = getComputedStyle(active);
+				const inactiveStyle = getComputedStyle(inactive);
+				const groupStyle = getComputedStyle(group);
+				const activeBg = toRgba(activeStyle.backgroundColor);
+				const activeFg = toRgba(activeStyle.color);
+				const inactiveBg = toRgba(inactiveStyle.backgroundColor);
+				const trackBg = inactiveBg[3] > 0.5 ? inactiveBg : toRgba(groupStyle.backgroundColor);
+				const bgVsTrack = ratio(activeBg, trackBg);
+				const fgVsBg = ratio(activeFg, activeBg);
+				if (activeBg[3] < 0.99 || activeStyle.backgroundColor === inactiveStyle.backgroundColor || bgVsTrack < 3 || fgVsBg < 3) {
+					bad.push({ label: group.getAttribute('aria-label'), bgVsTrack, fgVsBg, active: activeStyle.backgroundColor, inactive: inactiveStyle.backgroundColor });
+				}
+			}
+			return bad;
+		});
+		assert.deepEqual(contrastCheck, [], `阅读设置分段按钮选中态对比度不足(${colorScheme})`);
+
+		// 滚动 .settings 时，.panel-head 保持固定在面板顶部且关闭按钮可命中。
+		const pinned = await client.evaluate(() => {
+			const settings = document.querySelector('.panel .settings');
+			const head = document.querySelector('.panel .panel-head');
+			const closeBtn = head.querySelector('[aria-label="关闭"]');
+			const beforeTop = head.getBoundingClientRect().top;
+			const scrollable = settings.scrollHeight > settings.clientHeight;
+			settings.scrollTop = settings.scrollHeight;
+			const scrolled = settings.scrollTop;
+			const afterRect = head.getBoundingClientRect();
+			const closeRect = closeBtn.getBoundingClientRect();
+			const hit = document.elementFromPoint(
+				(closeRect.left + closeRect.right) / 2,
+				(closeRect.top + closeRect.bottom) / 2
+			);
+			settings.scrollTop = 0;
+			return {
+				scrollable,
+				scrolled,
+				beforeTop,
+				afterTop: afterRect.top,
+				visible: closeBtn.checkVisibility({ checkOpacity: true }),
+				hittable: closeBtn.contains(hit)
+			};
+		});
+		assert.equal(pinned.scrollable, true, `320px/125%(${colorScheme})下设置列表应可滚动`);
+		assert.ok(pinned.scrolled > 0);
+		assert.ok(pinned.afterTop >= 0 && Math.abs(pinned.afterTop - pinned.beforeTop) <= 1, '滚动设置列表时 .panel-head 未保持固定');
+		assert.equal(pinned.visible && pinned.hittable, true, '滚动设置列表后关闭按钮应保持可见可点击');
+	}
+	// 验证更改设备默认「书本方向」后，单本「这本书」的「跟随」说明实时同步更新。
+	await deviceSettings.getByRole('group', { name: '书本方向' }).getByRole('button', { name: '左→右', exact: true }).tap();
+	assert.match(
+		await bookSettings.getByRole('group', { name: '书本方向' }).locator('..').locator('.setting-hint').innerText(),
+		/“跟随”当前为左→右/
+	);
+	await deviceSettings.getByRole('group', { name: '书本方向' }).getByRole('button', { name: '右→左', exact: true }).tap();
+	assert.match(
+		await bookSettings.getByRole('group', { name: '书本方向' }).locator('..').locator('.setting-hint').innerText(),
+		/“跟随”当前为右→左/
+	);
+	await client.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+	await client.waitForFunction(() => document.documentElement.style.colorScheme === 'dark');
+
 	const turnDirection = client.getByRole('group', { name: '翻页方向' });
-	assert.ok(await turnDirection.evaluate((group) => group.scrollWidth <= group.clientWidth + 1));
 	await turnDirection.getByRole('button', { name: '点左侧 / 右滑', exact: true }).waitFor();
 	await turnDirection.getByRole('button', { name: '点右侧 / 左滑', exact: true }).tap();
 	await client.setViewportSize({ width: 390, height: 844 });
@@ -605,7 +1308,6 @@ async function checkPortraitSplitAndDirection(browser, t) {
 
 	// 单本覆盖：把这本书的书本方向改为左→右，验证先左后右；再关掉这本书的竖屏拆跨页，刷新后仍保留且不影响另一本书。
 	await client.locator('.top [aria-label="阅读设置"]').tap();
-	const bookSettings = client.locator('section[aria-label="这本书的阅读设置"]');
 	await bookSettings.getByRole('group', { name: '书本方向' }).getByRole('button', { name: '左→右', exact: true }).tap();
 	await client.locator('.panel-head [aria-label="关闭"]').tap();
 	await client.locator('.panel').waitFor({ state: 'detached' });
@@ -631,4 +1333,67 @@ async function checkPortraitSplitAndDirection(browser, t) {
 	await waitCounter('1·右 / 2');
 	await client.locator('.paged').tap({ position: { x: 350, y: 300 } });
 	await waitCounter('1·左 / 2');
+
+	// 全屏底栏滑块（320px + 125% 浅色主题）：在拆跨页（1·右 / 2）上验证 input 实时预览、拖回原页后
+	// pointerup 立刻清除 scrubPage（从 1 / 2 恢复 1·右 / 2）以及 pointercancel 还原滑块，均不卡死后续翻页。
+	await client.setViewportSize({ width: 320, height: 844 });
+	await client.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+	await client.goto(`${origin}/a/${bookB.id}/read?page=0`);
+	await client.waitForFunction(() => document.documentElement.style.colorScheme === 'light');
+	await client.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+	await client.locator('.paged').waitFor();
+	await waitCounter('1·右 / 2');
+	await client.locator('.top [aria-label="全屏"]').tap();
+	await client.locator('.top').waitFor({ state: 'detached' });
+	await client.locator('.paged').tap({ position: { x: 160, y: 400 } });
+	const bar = client.locator('footer.bar');
+	const range = bar.locator('input[type="range"]');
+	const barCounter = bar.locator('.counter');
+	await range.waitFor();
+	assert.equal((await barCounter.innerText()).trim(), '1·右 / 2');
+	assert.ok(await bar.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), '全屏底栏在 320px/125% 下出现横向溢出');
+
+	// 1) input 实时预览目标页（不翻页）；拖回 current（0）后松手前显示 1 / 2，pointerup 后立刻清除 scrubPage 恢复 1·右 / 2。
+	await range.evaluate((el) => {
+		el.value = '1';
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+	});
+	assert.equal((await barCounter.innerText()).trim(), '2 / 2');
+	assert.equal(new URL(client.url()).searchParams.get('page'), '0');
+	await range.evaluate((el) => {
+		el.value = '0';
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+	});
+	assert.equal((await barCounter.innerText()).trim(), '1 / 2', '松手前 scrubPage=0 应覆盖拆跨页标签 1·右');
+	await range.evaluate((el) => {
+		el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+	});
+	assert.equal((await barCounter.innerText()).trim(), '1·右 / 2', '拖回原页后 pointerup 应立刻清除 scrubPage');
+	await client.locator('.paged').tap({ position: { x: 280, y: 400 } });
+	await client.waitForURL('**?page=0&half=2');
+	await client.waitForFunction(() =>
+		document.querySelector('footer.bar .counter')?.textContent?.trim() === '1·左 / 2' &&
+		document.querySelector('footer.bar input[type="range"]')?.value === '0'
+	);
+
+	// 2) input 预览后再触发 pointercancel，清除 scrubPage 并还原滑块，随后翻到第 2 页正常更新。
+	await range.evaluate((el) => {
+		el.value = '1';
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+	});
+	assert.equal((await barCounter.innerText()).trim(), '2 / 2');
+	await range.evaluate((el) => {
+		el.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }));
+	});
+	assert.equal((await barCounter.innerText()).trim(), '1·左 / 2');
+	assert.equal(await range.inputValue(), '0');
+	await client.locator('.paged').tap({ position: { x: 280, y: 400 } });
+	await client.waitForURL('**?page=1');
+	await client.waitForFunction(() =>
+		document.querySelector('footer.bar .counter')?.textContent?.trim() === '2 / 2' &&
+		document.querySelector('footer.bar input[type="range"]')?.value === '1'
+	);
+	await bar.locator('[aria-label="退出全屏"]').tap();
+	await client.locator('.top').waitFor();
+	assert.equal(await bar.count(), 0);
 }
