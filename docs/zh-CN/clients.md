@@ -32,7 +32,7 @@
 
 更新提示显示三段客户端版本，例如 `0.1.6`。切换渠道后，只有该渠道提供更高的版本才会提示更新。
 
-点“下载并安装更新”后，Windows 和 macOS 通过 Tauri Updater 校验版本绑定的签名，成功后替换并重启客户端。Android 打开所选渠道的 APK 下载地址，由用户在系统安装器中确认覆盖安装。两个渠道使用同一个 Android 包名（`io.github.chinrw.shuku`）、固定证书和递增的 `versionCode`，不必为了切换渠道先卸载。与固定证书不同的旧调试包不支持直接覆盖。
+点“下载并安装更新”后，Windows 和 macOS 通过 Tauri Updater 校验版本绑定的签名，成功后替换并重启客户端。Android 端会先检查一次性的“安装未知应用”权限（`REQUEST_INSTALL_PACKAGES`），通过后再在应用内经 HTTPS 下载所选渠道的 APK 并实时显示进度，校验 SHA-256 摘要（清单提供时）以及包名与 `versionCode`，交给系统 `PackageInstaller` 弹出确认安装界面，并在提交后立即删除应用私有缓存中的临时 APK（应用启动时也会自动清理残留的更新缓存）。两个渠道使用同一个 Android 包名（`io.github.chinrw.shuku`）、固定证书和递增的 `versionCode`，不必为了切换渠道先卸载。与固定证书不同的旧调试包不支持直接覆盖。
 
 Linux 官方 Release 仍然只提供服务端。自行分发的 AppImage 只有在所选渠道清单提供匹配架构的签名包时才能应用内更新；`.deb` 由包管理器更新。
 
@@ -64,7 +64,7 @@ Android 客户端和服务器网页都更新后，打开一本书的书库详情
 - 桌面客户端仍使用服务器提供的书库和阅读器，没有 Android 的本地离线书架。
 - 在网页端用新窗口打开的链接（来源网址等）仅桌面端通过 `on_new_window` 交给系统浏览器（仅放行 `http`/`https`）；Android 不支持该回调，这类链接会在当前 WebView 内打开，按返回键回到书库。
 - 还没有扫描控制台二维码添加服务器的功能。
-- Android 版在 CI 上构建并运行 JVM 单元测试（`OfflineLibraryTest.kt`、`OfflineReadingTest.kt`），但仪器测试（`OfflinePageTest.kt`）未接入 CI，也尚未在真机上完整测过。
+- Android 版在 CI 上构建并运行 JVM 单元测试（`OfflineLibraryTest.kt`、`OfflineReadingTest.kt`、`UpdateInstallerTest.kt`），但仪器测试（`OfflinePageTest.kt`）未接入 CI，也尚未在真机上完整测过。
 
 ## 开发和构建
 
@@ -91,7 +91,7 @@ cd app/src-tauri/gen/android
 外壳的工作方式：
 
 - 窗口先打开 `app/ui/index.html`。服务器、令牌和更新渠道偏好存在这个本地源的 `localStorage` 里，服务器的页面是别的源，读不到它们。
-- Tauri 2 权限能力配置（`app/src-tauri/capabilities/{launcher,android-lan,android-nav,android-offline}.json` 与 `app/src-tauri/build.rs`）把更新、Android 局域网授权、Android 延迟清理历史和 Android 离线书架等全部原生 IPC 命令严格限定在主窗口 `main` 的本地启动页，远端书库网页无法调用。
+- Tauri 2 权限能力配置（`app/src-tauri/capabilities/{launcher,android-lan,android-nav,android-offline}.json` 与 `app/src-tauri/build.rs`）把更新、Android 局域网授权、Android 延迟清理历史和 Android 离线书架等全部原生 IPC 命令严格限定在主窗口 `main` 的本地启动页，远端书库网页无法调用。Android 端的 `UpdateInstallerPlugin` 更是不暴露在 WebView 权限能力中，仅由 Rust 的 `install_client_update` 命令在内部调用。
 - 打开服务器时按常规方式导航（`location.assign`），Android 端同时为该服务器源登记延迟清栈（`plugin:nav|arm_history_clear`）：只有当目标页确实渲染出 Shuku 界面且仍停留在该服务器的首条历史记录时，才清理身后的启动页与旧服历史。因此打开途中遇到 503 或断网时按返回仍可回到启动页，正常进入书库根页后按返回可直接退出并保留 Android 预测性返回动画。有令牌时先到 `/login?next=<上次的路径>#token=<令牌>&_shuku_server=<服务器 ID>`，网页端的登录页只在存在 `window.shukuApp` 时从片段里取出令牌登录，片段不会发给服务器，也不进服务器日志。打开任意服务器都会把 `_shuku_server=<服务器 ID>` 附进片段以隔离同源多服务器配置；Android 还会给查询串加上 `_shuku_open=<时间戳>` 绕过旧版服务器缓存的入口 HTML（返回启动页时剥离）。保存与读取 `lastUrl` 时都会过滤阅读器路径（`/a/[id]/read`，含百分号编码形式）及畸形编码路径。
 - 外壳在每个页面加载前运行初始化脚本（`app/src-tauri/src/lib.rs`）：提取 `_shuku_server`（回退读取 `history.state.__shukuServer` 与 `sessionStorage['shuku.serverId']`），包装 `history.pushState`/`replaceState` 在单页导航中保留绑定，把 `?server=<服务器 ID>` 拼进 `home`，并仅在启动页或带有 Shuku 服务器上下文的页面挂载冻结对象 `window.shukuApp = Object.freeze({ home, android, offline })`（普通页内外部链接不挂载；原生 IPC 权限由 Tauri capability ACL 独立隔离）。`MainActivity.kt` 为每个 Activity 生命周期维护与 `WebView.canGoBack()` 同步的 `OnBackPressedCallback`，确保同进程重建 Activity（`ActivityRequested`）后返回键不失效，且在根页保留 Android 预测性返回动画。网页端（`web/src/lib/nativeApp.ts`，交互约定见[网页端文档（英文）](../web.md)）据此把书库页左上角的书库名改成 `home?server=<服务器 ID>&from=<当前地址>` 链接、在 `/login` 启用 `#token=` 登录并显示返回服务器列表链接，并在 `android && offline` 为真时通过 `offlineBookHref` 显示“保存到离线书架”入口。
 - Android 发布版（`AndroidManifest.xml`、`build.gradle.kts`）与 macOS 版（`app/src-tauri/Info.plist` 中设置 `NSAllowsArbitraryLoads: true`）均允许明文 HTTP，局域网里的服务器（含 `nas.lan` 等非 IP、非 `.local` 域名）可直接用 `http` 连接。
@@ -104,9 +104,9 @@ Dependabot 每周分别检查客户端 Cargo 和 Android Gradle 依赖（`.githu
 
 任何修改 `app/ui` 或 `app/src-tauri` 的提交（**包括人工 PR**）都必须把 `app/src-tauri/tauri.conf.json` 的 `version` 升为下一个三段版本（例如 `0.1.6`），否则 CI 中的 `app/release.py --base` 会直接失败。Stable 和 Nightly 发布同一版本时使用相同的构建号。Android 的 `versionName` 显示三段版本，`versionCode` 和 macOS 发布包的 `CFBundleVersion` 按 `主版本 × 1,000,000 + 次版本 × 1,000 + 补丁版本 + 1` 生成（次版本与补丁版本各占三位）。偏移量 1 让 `0.1.3` 对应 `1004`，可以覆盖原先构建号为 `1003` 的版本。
 
-两个渠道各随 Release 附带 `client-update.json`。Stable 使用最新正式 Release 的附件，Nightly 使用 `nightly` 的固定下载地址。为兼容旧版更新器，清单及桌面更新签名使用自动生成的完整版本（例如 `0.1.6+1007`）。清单还列出构建号、渠道、APK 地址及各桌面架构的签名和更新包地址。macOS 用户首次手动安装用 `.dmg`，应用内更新用签名的 `.app.tar.gz`。
+两个渠道各随 Release 附带 `client-update.json`。Stable 使用最新正式 Release 的附件，Nightly 使用 `nightly` 的固定下载地址。为兼容旧版更新器，清单及桌面更新签名使用自动生成的完整版本（例如 `0.1.6+1007`）。清单还列出构建号、渠道、APK 地址与可选的 `android_sha256` 校验值，以及各桌面架构的签名和更新包地址。macOS 用户首次手动安装用 `.dmg`，应用内更新用签名的 `.app.tar.gz`。
 
-发布 Android 客户端时必须沿用仓库已有的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`。CI 先用 `apksigner` 校验发布证书的 SHA-256 摘要，再用 `apkanalyzer` 校验 `application-id`、`version-code`、`version-name` 以及 `android.permission.ACCESS_LOCAL_NETWORK` 权限后才发布。无发布凭据的 PR 只验证构建，不发布调试签名 APK。
+发布 Android 客户端时必须沿用仓库已有的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`。CI 先用 `apksigner` 校验发布证书的 SHA-256 摘要，再用 `apkanalyzer` 校验 `application-id`、`version-code`、`version-name` 以及 `android.permission.ACCESS_LOCAL_NETWORK` 和 `android.permission.REQUEST_INSTALL_PACKAGES` 权限后才发布。无发布凭据的 PR 只验证构建，不发布调试签名 APK。
 
 桌面两个渠道共用一把 **Tauri updater 签名密钥**，不使用 Android keystore。CI 从仓库变量 `TAURI_UPDATER_PUBLIC_KEY` 读取 Tauri 生成的 `.pub` 文件内容，构建时内置到 `plugins.updater.pubkey`，不是安装时从远端取公钥；私钥和密码分别存在仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，另行离线备份。不要为新版本重新生成密钥，否则已安装的客户端无法验签。这个签名不代替 Apple 公证或 Windows Authenticode。
 
