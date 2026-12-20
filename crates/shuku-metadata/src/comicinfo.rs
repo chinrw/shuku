@@ -20,8 +20,14 @@ const SUMMARY_LIMIT: usize = 20_000;
 const SOURCE_LIMIT: usize = 2000;
 const TAG_LIMIT: usize = 500;
 const TAG_COUNT_LIMIT: usize = 1000;
+const WEB_URL_LIMIT: usize = 64;
 
 pub fn parse(bytes: &[u8]) -> Result<Metadata> {
+    inspect(bytes).map(|(metadata, _)| metadata)
+}
+
+/// 解析 `ComicInfo.xml` 并返回全部合法 `<Web>` 链接（保持出现顺序，上限 64 条），供只读来源审计使用。
+pub fn inspect(bytes: &[u8]) -> Result<(Metadata, Vec<String>)> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::XmlEncoding)?;
     // 不接受 DTD：实体展开能让几 KiB 的文件膨胀成几 GiB。ComicInfo.xml 本来就不带 DOCTYPE。
     let document = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))?;
@@ -55,16 +61,21 @@ pub fn parse(bytes: &[u8]) -> Result<Metadata> {
     // 过滤含控制字符或超长的异常标签，避免单个坏可选字段拖垮整本元数据写入。
     tags.retain(valid_tag);
     tags.truncate(TAG_COUNT_LIMIT);
-    // ComicInfo v2.0 允许空格或逗号分隔多个链接，取第一个合法非空 URL。
-    let source_url = field("Web").and_then(|web| {
-        web.split(|c: char| c == ',' || c.is_whitespace())
-            .find(|u| {
-                !u.is_empty()
-                    && u.chars().count() <= SOURCE_LIMIT
-                    && !u.chars().any(char::is_control)
-            })
-            .map(str::to_owned)
-    });
+    // ComicInfo v2.0 允许空格或逗号分隔多个链接，取第一个合法非空 URL，同时保留全部供审计。
+    let web_urls: Vec<String> = field("Web")
+        .map(|web| {
+            web.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|u| {
+                    !u.is_empty()
+                        && u.chars().count() <= SOURCE_LIMIT
+                        && !u.chars().any(char::is_control)
+                })
+                .take(WEB_URL_LIMIT)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let source_url = web_urls.first().cloned();
     let number = |name: &str| {
         let v = field(name)?;
         v.parse::<u32>().ok().or_else(|| {
@@ -80,7 +91,7 @@ pub fn parse(bytes: &[u8]) -> Result<Metadata> {
             number: number("Number").or_else(|| number("Volume"))?,
         })
     });
-    Ok(Metadata {
+    let metadata = Metadata {
         title: field("Title")
             .map(|s| truncate_trimmed(&s, TITLE_LIMIT))
             .filter(|s| !s.is_empty()),
@@ -90,7 +101,8 @@ pub fn parse(bytes: &[u8]) -> Result<Metadata> {
         tags,
         source_url,
         volume,
-    })
+    };
+    Ok((metadata, web_urls))
 }
 
 fn valid_tag(t: &Tag) -> bool {
@@ -190,5 +202,28 @@ mod tests {
         );
         assert!(parse(b"<ComicInfo><Title>").is_err() && parse(&[0xff, 0xfe, 0x00]).is_err());
         assert!(parse(b"<!DOCTYPE a [<!ENTITY x \"y\">]><ComicInfo/>").is_err());
+
+        // `inspect` returns all valid `<Web>` URLs in order (capped at 64) while `source_url` stays first.
+        let multi = "<ComicInfo><Web> https://e-hentai.org/g/1/aaaa/, https://18comic.vip/album/2  https://example.org/3 </Web></ComicInfo>";
+        let (meta, webs) = inspect(multi.as_bytes()).unwrap();
+        assert_eq!(
+            webs,
+            [
+                "https://e-hentai.org/g/1/aaaa/",
+                "https://18comic.vip/album/2",
+                "https://example.org/3",
+            ]
+        );
+        assert_eq!(
+            meta.source_url.as_deref(),
+            Some("https://e-hentai.org/g/1/aaaa/")
+        );
+        let many: String = (0..70)
+            .map(|i| format!("https://example.org/{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (_, capped) =
+            inspect(format!("<ComicInfo><Web>{many}</Web></ComicInfo>").as_bytes()).unwrap();
+        assert_eq!(capped.len(), 64);
     }
 }

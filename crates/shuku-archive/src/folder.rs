@@ -358,7 +358,11 @@ pub(super) fn hash_folder_ordered(dir: &Path, need_pages: bool) -> Result<Ordere
 }
 
 /// 流式计算文件夹单页的原始字节 SHA-256（不整页载入内存，拒绝符号链接与路径穿越）。
-pub(super) fn hash_folder_page(dir: &Path, page: &Page) -> Result<[u8; 32]> {
+pub(super) fn hash_folder_page_with_sink(
+    dir: &Path,
+    page: &Page,
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<[u8; 32]> {
     let name = &page.entry_name;
     let mut c = Path::new(name).components();
     let ok = matches!((c.next(), c.next()), (Some(std::path::Component::Normal(p)), None) if p == name.as_str());
@@ -371,7 +375,16 @@ pub(super) fn hash_folder_page(dir: &Path, page: &Page) -> Result<[u8; 32]> {
     }
     let mut buf = vec![0_u8; QUICK_SAMPLE_LEN];
     let mut sha = Sha256::new();
-    hash_stream(file, name, page.size, &mut buf, None, Some(&mut sha), None)?;
+    crate::fingerprint::hash_stream_sink(
+        file,
+        name,
+        page.size,
+        &mut buf,
+        None,
+        Some(&mut sha),
+        None,
+        Some(sink),
+    )?;
     Ok(sha.finalize().into())
 }
 

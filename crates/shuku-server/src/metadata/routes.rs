@@ -79,6 +79,8 @@ struct RunBody {
     url: Option<String>,
     #[serde(default = "yes")]
     apply: bool,
+    #[serde(default)]
+    save_candidate: bool,
 }
 fn yes() -> bool {
     true
@@ -89,11 +91,19 @@ async fn run(
     ValidPath(id): ValidPath<i64>,
     ValidJson(body): ValidJson<RunBody>,
 ) -> Result<Json<Value>> {
+    let provider = body.provider;
+    if body.save_candidate && body.apply {
+        return Err(Error::bad_request(
+            "save_candidate 不能与 apply: true 同时使用",
+        ));
+    }
+    if body.save_candidate && !provider.is_network() {
+        return Err(Error::bad_request("只有在线来源支持 save_candidate"));
+    }
     let url = body
         .url
         .map(|u| u.trim().to_owned())
         .filter(|u| !u.is_empty());
-    let provider = body.provider;
     let (found, needs_review, match_info) = match url {
         _ if provider.is_network() => {
             let net = app.run_network(provider, id, url).await?;
@@ -107,17 +117,44 @@ async fn run(
         ),
     };
     Ok(Json(
-        app.finalize_run(id, provider, body.apply, found, needs_review, match_info)
-            .await?,
+        app.finalize_run_with_options(
+            id,
+            provider,
+            body.apply,
+            body.save_candidate,
+            found,
+            needs_review,
+            match_info,
+        )
+        .await?,
     ))
 }
 
 impl App {
+    #[cfg(test)]
     pub(super) async fn finalize_run(
         &self,
         id: i64,
         provider: Provider,
         apply: bool,
+        found: Metadata,
+        needs_review: bool,
+        match_info: Option<shuku_metadata::ehentai::MatchInfo>,
+    ) -> Result<Value> {
+        self.finalize_run_with_options(id, provider, apply, false, found, needs_review, match_info)
+            .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal metadata preview/apply/stage helper"
+    )]
+    pub(super) async fn finalize_run_with_options(
+        &self,
+        id: i64,
+        provider: Provider,
+        apply: bool,
+        save_candidate: bool,
         found: Metadata,
         needs_review: bool,
         match_info: Option<shuku_metadata::ehentai::MatchInfo>,
@@ -135,8 +172,28 @@ impl App {
             };
             return Err(super::nothing_found(&hint));
         }
+        let stored_for_save = if save_candidate && !apply {
+            super::edit_from(found.clone(), false, false).validate()?;
+            Some(
+                serde_json::to_string(&StoredCandidate {
+                    metadata: found.clone(),
+                    needs_review,
+                    match_info: match_info.clone(),
+                })
+                .map_err(|e| Error::Write(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let applied = self
             .blocking(move |app| {
+                if let Some(json) = stored_for_save {
+                    app.write(|w| {
+                        let _ = w.archive(id)?.ok_or_else(Error::not_found)?;
+                        w.save_metadata_candidate(id, provider.as_str(), &json, crate::now_ms())?;
+                        Ok(())
+                    })?;
+                }
                 if apply {
                     app.apply_found(id, provider, found)
                 } else {
@@ -146,6 +203,9 @@ impl App {
             .await?;
         let mut body_json = metadata_json(&applied);
         if let Some(obj) = body_json.as_object_mut() {
+            if save_candidate && !apply {
+                obj.insert("saved_candidate".into(), json!(true));
+            }
             if needs_review {
                 obj.insert("needs_review".into(), json!(true));
             }
@@ -353,14 +413,45 @@ async fn clear_queue(
     .await
 }
 
+pub(crate) fn format_candidate_for_audit(c: &shuku_store::MetadataCandidate) -> Result<Value> {
+    let stored = parse_stored_candidate(&c.found)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("provider".into(), json!(c.provider));
+    obj.insert("fetched_at".into(), json!(c.fetched_at));
+    obj.insert("needs_review".into(), json!(stored.needs_review));
+    if let Some(info) = stored.match_info {
+        obj.insert(
+            "match_info".into(),
+            serde_json::to_value(info).map_err(|e| Error::Write(e.to_string()))?,
+        );
+    }
+    obj.insert("found".into(), metadata_json(&stored.metadata));
+    Ok(Value::Object(obj))
+}
+
 pub(super) fn candidate_json(
     reader: &shuku_store::Reader,
     c: &shuku_store::MetadataCandidate,
 ) -> Result<Value> {
     let stored = parse_stored_candidate(&c.found)?;
-    let current = reader.archive(c.archive_id)?.map(|a| {
-        json!({"title": a.metadata.title, "summary": a.metadata.summary, "source_url": a.metadata.source_url, "tags": tags_json(&a.tags)})
-    });
+    let current = reader
+        .archive_with_source_snapshot(c.archive_id)?
+        .map(|(a, snap)| {
+            json!({
+                "title": a.metadata.title,
+                "summary": a.metadata.summary,
+                "source_url": a.metadata.source_url,
+                "tags": tags_json(&a.tags),
+                "path": a.metadata.path,
+                "page_count": a.page_count,
+                "file_size": a.metadata.file_size,
+                "image_revision": a.image_revision,
+                "source_version": snap.source_version,
+                "source_placeholder": snap.source_placeholder,
+                "source_conflict": snap.source_conflict,
+                "conflict_reasons": snap.conflict_reasons,
+            })
+        });
     let mut obj = serde_json::Map::new();
     obj.insert("id".into(), json!(c.archive_id));
     obj.insert("provider".into(), json!(c.provider));
@@ -421,11 +512,19 @@ async fn put_candidate(
     ValidJson(found): ValidJson<Metadata>,
 ) -> Result<StatusCode> {
     let provider = Provider::network(&provider)?;
-    let json =
-        serde_json::to_string(&validated(found)?).map_err(|e| Error::Write(e.to_string()))?;
+    let clean = validated(found)?;
     let updated = app
         .blocking(move |app| {
-            app.write(|w| Ok(w.update_metadata_candidate(id, provider.as_str(), &json)?))
+            app.write(|w| {
+                let Some(existing) = w.metadata_candidate(id, provider.as_str())? else {
+                    return Ok(false);
+                };
+                let mut stored = parse_stored_candidate(&existing.found)?;
+                stored.metadata = clean;
+                let json =
+                    serde_json::to_string(&stored).map_err(|e| Error::Write(e.to_string()))?;
+                Ok(w.update_metadata_candidate(id, provider.as_str(), &json)?)
+            })
         })
         .await?;
     if !updated {

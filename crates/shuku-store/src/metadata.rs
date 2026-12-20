@@ -234,6 +234,21 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// 读取单条已有候选，供写事务内原子读改写使用。
+    pub fn metadata_candidate(
+        &self,
+        archive_id: i64,
+        provider: &str,
+    ) -> Result<Option<MetadataCandidate>> {
+        query_opt(
+            self.connection,
+            "SELECT archive_id, provider, found, fetched_at FROM metadata_candidate
+             WHERE archive_id = ?1 AND provider = ?2",
+            params![archive_id, provider],
+            candidate,
+        )
+    }
+
     /// 改一条已有候选的内容（例如 agent 译好的），不改查到的时间，返回它是否存在。
     pub fn update_metadata_candidate(
         &mut self,

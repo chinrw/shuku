@@ -466,15 +466,25 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
 
     // 2. page_sha256: exact uncompressed SHA-256 on ZIP and folder books, 0-based index.
     let expected_sha0 = {
-        use std::io::Write as _;
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        tmp.as_file().write_all(&img0).unwrap();
         let d = shuku_archive::ordered_page_sha256(e.p("loose")).unwrap();
         shuku_archive::sha256_hex(&d[0].1)
     };
+    let expected_sha1_0 = shuku_metadata::ehentai::image_hash(&img0);
+    let http_sha_zip = e
+        .j(&format!("/api/archives/{book_id}/pages/0/sha256"))
+        .await;
+    assert_eq!(http_sha_zip["sha256"], expected_sha0);
+    assert_eq!(http_sha_zip["sha1"], expected_sha1_0);
+    let http_sha_folder = e
+        .j(&format!("/api/archives/{loose_id}/pages/0/sha256"))
+        .await;
+    assert_eq!(http_sha_folder["sha256"], expected_sha0);
+    assert_eq!(http_sha_folder["sha1"], expected_sha1_0);
+
     let (err, sha_zip) = call_tool("page_sha256", json!({"id": book_id, "page": 0})).await;
     assert!(!err, "{sha_zip}");
     assert_eq!(sha_zip["sha256"], expected_sha0);
+    assert_eq!(sha_zip["sha1"], expected_sha1_0);
     assert_eq!(sha_zip["page"], 0);
     assert_eq!(sha_zip["page_count"], 2);
     assert!(!sha_zip.to_string().contains(&abs_dir));
@@ -482,6 +492,7 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
     let (err, sha_folder) = call_tool("page_sha256", json!({"id": loose_id, "page": 0})).await;
     assert!(!err, "{sha_folder}");
     assert_eq!(sha_folder["sha256"], expected_sha0);
+    assert_eq!(sha_folder["sha1"], expected_sha1_0);
 
     // 3. Edge cases: wrong ID (404), stale v (409), out-of-bounds page (404), broken page (422).
     e.gs("/api/archives/999999/pages/0/sha256", S::NOT_FOUND)

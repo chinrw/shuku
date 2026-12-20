@@ -92,6 +92,9 @@ pub enum Error {
         reason: String,
         /// E-Hentai returned a soft throttle notice alongside the final candidate set.
         slow_down: bool,
+        /// Top scored gallery candidates already fetched during the search so agents/humans can
+        /// review and select an explicit URL without spending another upstream search round-trip.
+        candidates: Vec<ehentai::ScoredCandidate>,
     },
     #[error("地址无效：{0}")]
     GalleryUrl(String),

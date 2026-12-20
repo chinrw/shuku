@@ -329,13 +329,25 @@ async fn online_queue_and_candidates_lifecycle() {
     assert_eq!(e.j(qu).await["counts"], v!({}));
 
     e.store().write(|w| {
-        let anilist = r#"{"tags": [{"namespace": "series", "value": "Sousou no Frieren"}, {"namespace": "", "value": "Magic"}], "summary": "The adventure is over.", "source_url": "https://anilist.co/manga/118586"}"#;
+        let anilist = r#"{"tags": [{"namespace": "series", "value": "Sousou no Frieren"}, {"namespace": "", "value": "Magic"}], "summary": "The adventure is over.", "source_url": "https://anilist.co/manga/118586", "needs_review": true, "match_info": {"confidence": "needs_review", "candidate_url": "https://anilist.co/manga/118586", "reason": "manual check", "candidates": [{"url": "https://anilist.co/manga/118586", "qualified": true, "signals": {"from_cover": false, "from_title": true, "title": "exact", "creator": "unknown", "volume": "unknown", "pages": "unknown", "language": "unknown", "scanlator": "unknown", "score": 80}}]}}"#;
         w.save_metadata_candidate(id, "anilist", anilist, 1_700_000_000_000)?;
         w.save_metadata_candidate(id, "bangumi", r#"{"tags": []}"#, 1_700_000_000_001)
     }).unwrap();
 
-    chk!(e.j("/api/metadata/candidates?provider=anilist").await; "items.0.id" => id,
-        "items.0.archive.title" => "葬送的芙莉莲 第01卷", "items.0.found.summary" => "The adventure is over.", "more" => false);
+    let cand_list = e.j("/api/metadata/candidates?provider=anilist").await;
+    chk!(cand_list; "items.0.id" => id,
+        "items.0.archive.title" => "葬送的芙莉莲 第01卷",
+        "items.0.archive.path" => "葬送的芙莉莲 第01卷.cbz",
+        "items.0.archive.page_count" => 2,
+        "items.0.archive.image_revision" => 0,
+        "items.0.archive.source_version" => 0,
+        "items.0.archive.source_conflict" => false,
+        "items.0.archive.source_placeholder" => null,
+        "items.0.needs_review" => true,
+        "items.0.match_info.confidence" => "needs_review",
+        "items.0.match_info.candidates.0.url" => "https://anilist.co/manga/118586",
+        "items.0.found.summary" => "The adventure is over.",
+        "more" => false);
 
     let uri = format!("/api/metadata/candidates/{id}/anilist");
     let bad_c = [
@@ -345,7 +357,28 @@ async fn online_queue_and_candidates_lifecycle() {
     e.bad_bodies("PUT", &uri, &bad_c).await;
     let put_c = v!({"tags": [{"namespace": "series", "value": "葬送的芙莉莲"}, {"namespace": "", "value": "魔法"}, {"namespace": "GENRE", "value": "Épique"}, {"namespace": "", "value": "魔法"}], "summary": "冒险结束了。", "source_url": "https://anilist.co/manga/118586"});
     e.ms("PUT", &uri, put_c, S::NO_CONTENT).await;
-    assert_eq!(e.j(&uri).await["found"]["summary"], "冒险结束了。");
+    // PUT updates `found` while preserving `needs_review` and `match_info` (including `candidates`).
+    let after_put = e.j(&uri).await;
+    chk!(after_put;
+        "found.summary" => "冒险结束了。",
+        "needs_review" => true,
+        "match_info.confidence" => "needs_review",
+        "match_info.reason" => "manual check",
+        "match_info.candidates.0.url" => "https://anilist.co/manga/118586",
+        "archive.path" => "葬送的芙莉莲 第01卷.cbz");
+
+    // `save_candidate` validation: rejected with `apply: true` and with local providers.
+    let meta_url = format!("/api/archives/{id}/metadata");
+    e.bad_bodies(
+        "POST",
+        &meta_url,
+        &[
+            v!({"provider": "ehentai", "apply": true, "save_candidate": true}),
+            v!({"provider": "filename", "apply": false, "save_candidate": true}),
+            v!({"provider": "comicinfo", "apply": false, "save_candidate": true}),
+        ],
+    )
+    .await;
 
     e.patch(
         &format!("/api/archives/{id}"),

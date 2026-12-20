@@ -21,16 +21,17 @@ pub use pool::{PooledReader, ReaderPool};
 pub use reader::{NearVersionBucket, Reader};
 pub use source::{
     ArchiveSourceRecord, CompactSourceRecord, LookupArchive, NormalizedUrl, PLACEHOLDER_NO_EH,
-    ParsedSourceInput, PathMatchKind, SourceEvidence, SourceEvidenceItem, SourceEvidenceKind,
-    SourceKind, SourceLookupResult, SourceOrigin, SourceRole, SourceSite, SourceStatus,
-    detect_source_conflicts, detect_source_record_conflicts, extract_archive_sources,
-    is_placeholder_source, normalize_source_url, parse_positive_gid, parse_source_input,
-    placeholder_source, sanitize_source_url, validate_sanitized_text,
+    ParsedSourceInput, PathMatchKind, SOURCE_CONFLICT_REASONS, SourceEvidence, SourceEvidenceItem,
+    SourceEvidenceKind, SourceKind, SourceLookupResult, SourceOrigin, SourceRole, SourceSite,
+    SourceStatus, detect_source_conflicts, detect_source_record_conflicts, extract_archive_sources,
+    is_placeholder_source, normalize_source_url, parse_conflict_reason, parse_positive_gid,
+    parse_source_input, placeholder_source, sanitize_source_url, validate_sanitized_text,
 };
 pub use source_review::{
-    ArchiveSourceSnapshot, ArchiveSourceState, SourceMigrationPreview, SourceMigrationSample,
-    SourceReviewAction, SourceReviewCounts, SourceReviewDiff, SourceReviewFilter, SourceReviewPage,
-    SourceReviewResult,
+    ArchiveAuditSeries, ArchiveSourceAuditData, ArchiveSourceAuditState, ArchiveSourceSnapshot,
+    ArchiveSourceState, RedirectedArchiveId, RelatedArchiveSummary, SourceBatchResult,
+    SourceMigrationPreview, SourceMigrationSample, SourceReviewAction, SourceReviewCounts,
+    SourceReviewDiff, SourceReviewFilter, SourceReviewPage, SourceReviewResult,
 };
 pub use store::{Store, Writer};
 

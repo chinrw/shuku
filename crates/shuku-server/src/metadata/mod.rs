@@ -28,6 +28,7 @@ use std::{
 };
 
 pub(crate) use network::MetadataNetwork;
+pub(crate) use routes::format_candidate_for_audit;
 
 const SETTING_KEY: &str = "metadata";
 pub(crate) const COMICINFO_LIMIT: u64 = 1024 * 1024;
@@ -711,6 +712,260 @@ pub(super) struct StoredCandidate {
     pub(super) match_info: Option<shuku_metadata::ehentai::MatchInfo>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AuditTag {
+    pub(crate) namespace: String,
+    pub(crate) value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FilenameAudit {
+    pub(crate) stem: String,
+    pub(crate) matched: bool,
+    pub(crate) title: Option<String>,
+    pub(crate) tags: Vec<AuditTag>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ComicInfoAudit {
+    pub(crate) status: &'static str,
+    pub(crate) title: Option<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) source_url: Option<String>,
+    pub(crate) web_urls: Vec<String>,
+    pub(crate) has_placeholder_web: bool,
+    pub(crate) has_unparseable_web: bool,
+    pub(crate) tags: Vec<AuditTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct EmbeddedMetadataAudit {
+    pub(crate) filename: FilenameAudit,
+    pub(crate) comicinfo: ComicInfoAudit,
+    pub(crate) comic18: crate::comic18::Comic18PreviewResponse,
+}
+
+fn audit_tags(tags: Vec<shuku_store::Tag>) -> Vec<AuditTag> {
+    tags.into_iter()
+        .map(|t| AuditTag {
+            namespace: t.namespace,
+            value: t.value,
+        })
+        .collect()
+}
+
+fn relative_stem(rel_path: &str, is_folder: bool) -> String {
+    let p = FilePath::new(rel_path);
+    let name = if is_folder {
+        p.file_name()
+    } else {
+        p.file_stem()
+    };
+    name.map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+fn open_folder_file_readonly(path: &FilePath) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+enum RawComicInfo {
+    Found(Vec<u8>),
+    NotFound,
+    Oversized,
+    ReadError,
+}
+
+fn read_comicinfo_bytes_readonly(path: &FilePath, is_folder: bool) -> RawComicInfo {
+    if is_folder {
+        let wanted = comicinfo::FILE_NAME.to_lowercase();
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return RawComicInfo::ReadError;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().to_lowercase() != wanted {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                return RawComicInfo::ReadError;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(file) = open_folder_file_readonly(&entry.path()) else {
+                return RawComicInfo::ReadError;
+            };
+            let mut bytes = Vec::new();
+            if file
+                .take(COMICINFO_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return RawComicInfo::ReadError;
+            }
+            if bytes.len() as u64 > COMICINFO_LIMIT {
+                return RawComicInfo::Oversized;
+            }
+            return RawComicInfo::Found(bytes);
+        }
+        RawComicInfo::NotFound
+    } else {
+        match shuku_archive::read_named_entry(path, comicinfo::FILE_NAME, COMICINFO_LIMIT) {
+            Ok(Some(bytes)) => RawComicInfo::Found(bytes),
+            Ok(None) => RawComicInfo::NotFound,
+            Err(shuku_archive::Error::CorruptEntry { reason, .. })
+                if reason.contains("上限") || reason.contains("太大") =>
+            {
+                RawComicInfo::Oversized
+            }
+            Err(_) => RawComicInfo::ReadError,
+        }
+    }
+}
+
+fn empty_comicinfo(status: &'static str, error: Option<&'static str>) -> ComicInfoAudit {
+    ComicInfoAudit {
+        status,
+        title: None,
+        summary: None,
+        source_url: None,
+        web_urls: Vec::new(),
+        has_placeholder_web: false,
+        has_unparseable_web: false,
+        tags: Vec::new(),
+        error,
+    }
+}
+
+/// Strictly read-only inspection of local embedded clues (`filename`, raw `ComicInfo.xml`, and
+/// `18comic_metadata.json`) without stripping already-populated archive fields, mutating disk/DB,
+/// or leaking credentials or absolute server paths.
+pub(crate) fn inspect_embedded_metadata(
+    app: &App,
+    archive: &shuku_store::Archive,
+    pages: &[shuku_store::Page],
+) -> EmbeddedMetadataAudit {
+    let settings = app.metadata_settings();
+    let is_folder_hint = pages.first().map(|p| p.data_offset == 0);
+    let stem = relative_stem(
+        &archive.metadata.path,
+        is_folder_hint.unwrap_or_else(|| {
+            app.0
+                .config
+                .content_dir
+                .join(&archive.metadata.path)
+                .is_dir()
+        }),
+    );
+    let parser = FilenameParser::new(&settings.filename.options)
+        .or_else(|_| FilenameParser::new(&FilenameOptions::default()));
+    let filename = match parser.ok().and_then(|p| p.parse(&stem)) {
+        Some(raw) => {
+            let clean = proposal(raw, true);
+            FilenameAudit {
+                stem,
+                matched: true,
+                title: clean.title,
+                tags: audit_tags(clean.tags),
+            }
+        }
+        None => FilenameAudit {
+            stem,
+            matched: false,
+            title: None,
+            tags: Vec::new(),
+        },
+    };
+
+    let comicinfo = inspect_comicinfo_readonly(app, archive, pages);
+    let comic18 = crate::comic18::build_preview_for(app, archive, pages);
+    EmbeddedMetadataAudit {
+        filename,
+        comicinfo,
+        comic18,
+    }
+}
+
+fn inspect_comicinfo_readonly(
+    app: &App,
+    archive: &shuku_store::Archive,
+    pages: &[shuku_store::Page],
+) -> ComicInfoAudit {
+    if archive.missing {
+        return empty_comicinfo("file_unavailable", None);
+    }
+    let Ok((source_rel, mtime)) = app.source_file(archive) else {
+        return empty_comicinfo("file_unavailable", None);
+    };
+    let path = app.0.config.content_dir.join(source_rel);
+    let is_folder = pages
+        .first()
+        .map_or_else(|| path.is_dir(), |p| p.data_offset == 0);
+    let Ok(before_stamp) =
+        crate::images::verify_source_readonly(app, archive, is_folder, source_rel, &path, mtime)
+    else {
+        return empty_comicinfo("file_unavailable", None);
+    };
+    let raw = read_comicinfo_bytes_readonly(&path, is_folder);
+    let Ok(after_stamp) =
+        crate::images::verify_source_readonly(app, archive, is_folder, source_rel, &path, mtime)
+    else {
+        return empty_comicinfo("file_unavailable", None);
+    };
+    if before_stamp != after_stamp {
+        return empty_comicinfo("file_unavailable", None);
+    }
+    let bytes = match raw {
+        RawComicInfo::Found(b) => b,
+        RawComicInfo::NotFound => return empty_comicinfo("not_found", None),
+        RawComicInfo::Oversized => {
+            return empty_comicinfo("invalid", Some("ComicInfo.xml 超过 1 MiB 大小上限"));
+        }
+        RawComicInfo::ReadError => {
+            return empty_comicinfo("invalid", Some("ComicInfo.xml 读取失败"));
+        }
+    };
+    let (meta, raw_webs) = match comicinfo::inspect(&bytes) {
+        Ok(pair) => pair,
+        Err(_) => return empty_comicinfo("invalid", Some("ComicInfo.xml 无法解析或编码无效")),
+    };
+    let clean = proposal(meta, true);
+    let mut web_urls = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let mut has_placeholder_web = false;
+    let mut has_unparseable_web = false;
+    for raw_web in raw_webs {
+        if shuku_store::is_placeholder_source(&raw_web) {
+            has_placeholder_web = true;
+        } else if let Some(sanitized) = shuku_store::sanitize_source_url(&raw_web) {
+            if seen_urls.insert(sanitized.clone()) {
+                web_urls.push(sanitized);
+            }
+        } else {
+            has_unparseable_web = true;
+        }
+    }
+    ComicInfoAudit {
+        status: "found",
+        title: clean.title,
+        summary: clean.summary,
+        source_url: web_urls.first().cloned(),
+        web_urls,
+        has_placeholder_web,
+        has_unparseable_web,
+        tags: audit_tags(clean.tags),
+        error: None,
+    }
+}
+
 fn metadata_json(m: &Metadata) -> Value {
     json!({"title": m.title, "summary": m.summary, "tags": tags_json(&m.tags), "source_url": m.source_url})
 }
@@ -853,6 +1108,7 @@ mod tests {
                 reason: (confidence == shuku_metadata::ehentai::MatchConfidence::NeedsReview)
                     .then(|| "跨语言候选缺少标题字面重合，建议复核".into()),
                 signals: None,
+                candidates: Vec::new(),
             }
         };
 
@@ -1240,5 +1496,105 @@ mod tests {
                 .as_deref(),
             Some("https://www.dlsite.com/maniax/work/=/product_id/RJ9.html")
         );
+    }
+
+    #[tokio::test]
+    async fn save_candidate_preview_and_uncertain_422_response_preserve_candidates() {
+        use axum::response::IntoResponse as _;
+
+        let (_root, app) = test_library().await;
+        let path = app.0.config.data_dir.join("shuku.sqlite");
+        shuku_store::open_connection(path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+                 VALUES(20,'stage.cbz','Stage Title','',1,1,'q20',24,1,1);",
+            )
+            .unwrap();
+
+        let scored = shuku_metadata::ehentai::ScoredCandidate {
+            url: "https://exhentai.org/g/900/aaaaaaaaaa/".into(),
+            title: Some("[Artist] Stage Book".into()),
+            title_jpn: Some("[Artist] ステージ本".into()),
+            pages: Some(24),
+            qualified: true,
+            rejection_reason: None,
+            tags: vec!["artist:artist".into()],
+            signals: shuku_metadata::ehentai::MatchSignals {
+                title: "exact".into(),
+                creator: "exact".into(),
+                volume: "unknown".into(),
+                pages: "exact".into(),
+                language: "match".into(),
+                scanlator: "unknown".into(),
+                from_cover: true,
+                from_title: false,
+                score: 120,
+                runner_up_score: None,
+            },
+        };
+        let info = shuku_metadata::ehentai::MatchInfo {
+            confidence: shuku_metadata::ehentai::MatchConfidence::NeedsReview,
+            candidate_url: scored.url.clone(),
+            candidate_title: scored.title.clone(),
+            candidate_title_jpn: scored.title_jpn.clone(),
+            candidate_pages: scored.pages,
+            reason: Some("建议复核".into()),
+            signals: Some(scored.signals.clone()),
+            candidates: vec![scored.clone()],
+        };
+        let found = Metadata {
+            title: Some("Staged New Title".into()),
+            source_url: Some(scored.url.clone()),
+            ..Metadata::default()
+        };
+
+        // `apply=false, save_candidate=true` stages StoredCandidate without touching the archive.
+        let preview = app
+            .finalize_run_with_options(20, Provider::Ehentai, false, true, found, true, Some(info))
+            .await
+            .unwrap();
+        assert_eq!(preview["saved_candidate"], true);
+        assert_eq!(preview["needs_review"], true);
+        assert_eq!(
+            preview["match_info"]["candidates"][0]["url"],
+            "https://exhentai.org/g/900/aaaaaaaaaa/"
+        );
+
+        let reader = app.reader().unwrap();
+        assert_eq!(
+            reader.archive(20).unwrap().unwrap().metadata.title,
+            "Stage Title"
+        );
+        let cand = reader.metadata_candidate(20, "ehentai").unwrap().unwrap();
+        let cand_json = routes::candidate_json(&reader, &cand).unwrap();
+        assert_eq!(cand_json["needs_review"], true);
+        assert_eq!(
+            cand_json["match_info"]["candidates"][0]["url"],
+            "https://exhentai.org/g/900/aaaaaaaaaa/"
+        );
+        assert_eq!(cand_json["archive"]["path"], "stage.cbz");
+        assert_eq!(cand_json["archive"]["page_count"], 24);
+        assert_eq!(cand_json["archive"]["image_revision"], 0);
+        assert_eq!(cand_json["archive"]["source_version"], 0);
+
+        // `Error::Metadata(Uncertain { candidates })` serializes 422 JSON with both `error` and `candidates`.
+        let err = Error::Metadata(shuku_metadata::Error::Uncertain {
+            reason: "有多个同样接近的候选".into(),
+            slow_down: false,
+            candidates: vec![scored],
+        });
+        let resp = err.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "有多个同样接近的候选");
+        assert_eq!(
+            body["candidates"][0]["url"],
+            "https://exhentai.org/g/900/aaaaaaaaaa/"
+        );
+        assert_eq!(body["candidates"][0]["qualified"], true);
     }
 }

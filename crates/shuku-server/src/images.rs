@@ -164,7 +164,11 @@ pub(crate) async fn page_sha256(
             return Err(broken_page());
         }
         let ap = to_archive_page(&page);
-        let digest = shuku_archive::page_sha256(&path, &ap).map_err(|e| match e {
+        let mut sha1 = shuku_metadata::ehentai::Sha1Hasher::new();
+        let digest = shuku_archive::page_sha256_with_sink(&path, &ap, &mut |chunk| {
+            sha1.update(chunk);
+        })
+        .map_err(|e| match e {
             shuku_archive::Error::CorruptEntry { .. } => broken_page(),
             shuku_archive::Error::Io(io) => file_error(io),
             other => other.into(),
@@ -184,6 +188,7 @@ pub(crate) async fn page_sha256(
             "width": page.width,
             "height": page.height,
             "sha256": shuku_archive::sha256_hex(&digest),
+            "sha1": sha1.finalize_hex(),
         })))
     })
     .await

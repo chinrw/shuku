@@ -1850,3 +1850,383 @@ async fn scenario_11_16_migration_preview_restart_batch_lookup_and_readonly_mcp(
     assert_eq!(mig["with_conflicts"], 2);
     assert_eq!(mig["with_placeholder_source"], 1);
 }
+
+#[tokio::test]
+async fn agent_source_audit_batch_snapshots_and_review_filters() {
+    let f = Fixture::new();
+    let img_a = Fixture::png_bytes(10, 20);
+    let img_b = Fixture::png_bytes(12, 24);
+    let xml_target = concat!(
+        "<ComicInfo>",
+        "<Title>XML Target Title</Title>",
+        "<Summary>XML Summary</Summary>",
+        "<Penciller>XmlArtist</Penciller>",
+        "<Web>https://user:secret@exhentai.org/g/9100/AbCdEf0123/?token=leak#frag ",
+        "nogalleryinehentai javascript:alert(1) https://18comic.vip/album/7777</Web>",
+        "</ComicInfo>"
+    );
+    let comic18_json = br#"{"album_id": 7777, "title": "18C Embedded", "authors": ["C18Author"], "tags": ["c18_tag"], "url": "https://18comic.vip/album/7777"}"#;
+    f.zip(
+        "(C104) [AuditCircle (AuditArtist)] Target Book [Chinese].cbz",
+        CompressionMethod::Deflated,
+        &[
+            ("01.png", &img_a),
+            ("02.png", &img_b),
+            ("ComicInfo.xml", xml_target.as_bytes()),
+            ("18comic_metadata.json", comic18_json),
+        ],
+    );
+    // Exact copy (to be merged so we can verify 307 redirect + batch `redirected`).
+    f.cp(
+        "(C104) [AuditCircle (AuditArtist)] Target Book [Chinese].cbz",
+        "target_copy.cbz",
+    );
+    // Repacked archive with same pages (same page_fingerprint, different content_hash).
+    f.zip(
+        "repack_peer.cbz",
+        CompressionMethod::Stored,
+        &[("01.png", &img_a), ("02.png", &img_b)],
+    );
+    // Folder book with ComicInfo.xml.
+    f.folder(
+        "[FolderArtist] Folder Book",
+        &[
+            ("01.png", &img_a),
+            (
+                "ComicInfo.xml",
+                b"<ComicInfo><Title>Folder XML</Title><Web>https://e-hentai.org/g/9100/abcdef0123/</Web></ComicInfo>",
+            ),
+        ],
+    );
+    // Archive that will be deleted from disk to verify `file_unavailable` on audit.
+    f.archive("vanished.cbz", 14, 26);
+    // Single-source unverified 18comic archive + confirmed stale EH archive for review filters.
+    f.archive("unv_18c.cbz", 16, 28);
+    f.archive("stale_eh.cbz", 18, 30);
+
+    let e = f.boot_scan().await;
+    e.sql_batch("UPDATE archive SET auto_copy = 0");
+    e.hash().await;
+    let (target_id, old_copy_id, repack_id, folder_id, vanished_id, unv_id, stale_id) = (
+        e.id("(C104) [AuditCircle (AuditArtist)] Target Book [Chinese].cbz"),
+        e.id("target_copy.cbz"),
+        e.id("repack_peer.cbz"),
+        e.id("[FolderArtist] Folder Book"),
+        e.id("vanished.cbz"),
+        e.id("unv_18c.cbz"),
+        e.id("stale_eh.cbz"),
+    );
+
+    // Merge old_copy_id -> target_id.
+    let target_hash = e
+        .store()
+        .archive(target_id)
+        .unwrap()
+        .unwrap()
+        .metadata
+        .content_hash
+        .unwrap();
+    e.post(
+        "/api/admin/duplicates/merge",
+        json!({"keep": target_id, "others": [old_copy_id], "hash": target_hash}),
+    )
+    .await;
+
+    let cat_id = e.create_cat(json!({"name": "AgentAuditCat"})).await;
+    e.store()
+        .write(|w| {
+            // Give target a DIFFERENT source_url so audit proves embedded ComicInfo `<Web>` is still surfaced raw!
+            w.set_source_url(target_id, Some("https://e-hentai.org/g/9200/1111111111/"))?;
+            w.add_tags(
+                target_id,
+                &[
+                    tag("language", "chinese"),
+                    tag("gid", "9100"),
+                ],
+            )?;
+            w.set_category_member(cat_id, target_id, true)?;
+            w.set_series(target_id, "auditseries", "AuditSeries", 1.0)?;
+            w.set_series(repack_id, "auditseries", "AuditSeries", 2.0)?;
+            w.save_metadata_candidate(
+                target_id,
+                "ehentai",
+                r#"{"title":"Cand Title","tags":[],"source_url":"https://exhentai.org/g/9100/abcdef0123/","needs_review":true}"#,
+                1_700_000_000_000,
+            )?;
+
+            // Shared EH GID 9100 on folder_id so folder_id appears in related_archives via shared_source.
+            w.set_source_url(folder_id, Some("https://e-hentai.org/g/9100/abcdef0123/"))?;
+
+            // Unverified single-source 18comic book.
+            w.set_source_url(unv_id, Some("https://18comic.vip/album/8888"))?;
+
+            // Confirmed EH primary on stale_id.
+            w.set_source_url(stale_id, Some("https://e-hentai.org/g/9300/2222222222/"))?;
+            let sid = w.archive_sources(stale_id)?[0].id;
+            w.apply_source_review(
+                stale_id,
+                0,
+                1,
+                &shuku_store::SourceReviewAction::UpdateSource {
+                    source_id: sid,
+                    role: Some(shuku_store::SourceRole::CurrentVersion),
+                    status: Some(shuku_store::SourceStatus::Confirmed),
+                    set_primary: Some(true),
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_summary: None,
+                },
+            )?;
+            Ok::<_, shuku_store::Error>(())
+        })
+        .unwrap();
+
+    // Make stale_id stale by replacing its file and rescanning, and remove vanished.cbz from disk.
+    e.archive("stale_eh.cbz", 24, 36);
+    e.set_mtime("stale_eh.cbz", 1_800_000_050);
+    e.rm("vanished.cbz");
+    e.scan().await;
+    e.refresh().await;
+
+    let abs_dir = e.config.content_dir.to_string_lossy().into_owned();
+    let zip_bytes_before =
+        fs::read(e.p("(C104) [AuditCircle (AuditArtist)] Target Book [Chinese].cbz")).unwrap();
+
+    // --- 1. GET /api/archives/{id}/sources/audit (include_embedded=true default) ---
+    let audit = e
+        .j(&format!("/api/archives/{target_id}/sources/audit"))
+        .await;
+    assert_eq!(audit["read_only"], true);
+    assert!(audit["data_version"].is_i64());
+    assert!(!audit.to_string().contains(&abs_dir));
+    assert!(!audit.to_string().contains("secret"));
+    assert!(!audit.to_string().contains("token=leak"));
+    assert_eq!(audit["snapshot"]["archive_id"], target_id);
+    assert_eq!(audit["snapshot"]["source_conflict"], true);
+    assert_eq!(audit["archive"]["copies"], json!(["target_copy.cbz"]));
+    assert_eq!(audit["archive"]["has_page_fingerprint"], true);
+    assert_eq!(audit["archive"]["languages"], json!(["chinese"]));
+    assert_eq!(audit["archive"]["categories"][0]["name"], "AgentAuditCat");
+    assert_eq!(audit["archive"]["series"]["name"], "AuditSeries");
+    assert_eq!(audit["archive"]["series"]["next"], repack_id);
+    assert!(
+        audit["archive"]["cover_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/api/archives/{target_id}/thumbnail?v="))
+    );
+    assert_eq!(audit["metadata_candidates"][0]["provider"], "ehentai");
+    assert_eq!(audit["metadata_candidates"][0]["needs_review"], true);
+
+    // Related archives cover both same_page_fingerprint (repack_id) and shared_source (folder_id).
+    let related = arr(&audit, "related_archives");
+    let rel_repack = related.iter().find(|r| r["id"] == repack_id).unwrap();
+    assert!(
+        arr(rel_repack, "signals")
+            .iter()
+            .any(|s| s == "same_page_fingerprint")
+    );
+    let rel_folder = related.iter().find(|r| r["id"] == folder_id).unwrap();
+    assert!(
+        arr(rel_folder, "signals")
+            .iter()
+            .any(|s| s == "shared_source")
+    );
+
+    // Embedded clues: filename + raw sanitized ComicInfo.xml + 18comic_metadata.json.
+    assert_eq!(audit["embedded"]["filename"]["matched"], true);
+    assert_eq!(audit["embedded"]["filename"]["title"], "Target Book");
+    assert_eq!(audit["embedded"]["comicinfo"]["status"], "found");
+    assert_eq!(audit["embedded"]["comicinfo"]["title"], "XML Target Title");
+    assert_eq!(
+        audit["embedded"]["comicinfo"]["source_url"],
+        "https://e-hentai.org/g/9100/abcdef0123/"
+    );
+    assert_eq!(
+        audit["embedded"]["comicinfo"]["web_urls"],
+        json!([
+            "https://e-hentai.org/g/9100/abcdef0123/",
+            "https://18comic.vip/album/7777"
+        ])
+    );
+    assert_eq!(audit["embedded"]["comicinfo"]["has_placeholder_web"], true);
+    assert_eq!(audit["embedded"]["comicinfo"]["has_unparseable_web"], true);
+    assert_eq!(audit["embedded"]["comic18"]["album_id"], 7777);
+    assert_eq!(audit["embedded"]["comic18"]["read_only"], true);
+
+    // include_embedded=false omits `embedded`.
+    let audit_no_emb = e
+        .j(&format!(
+            "/api/archives/{target_id}/sources/audit?include_embedded=false"
+        ))
+        .await;
+    assert!(audit_no_emb.get("embedded").is_none());
+
+    // Folder book audit reads ComicInfo.xml and reports `not_zip` for comic18.
+    let audit_folder = e
+        .j(&format!("/api/archives/{folder_id}/sources/audit"))
+        .await;
+    assert_eq!(audit_folder["embedded"]["comicinfo"]["status"], "found");
+    assert_eq!(audit_folder["embedded"]["comicinfo"]["title"], "Folder XML");
+    assert_eq!(
+        audit_folder["embedded"]["comicinfo"]["source_url"],
+        "https://e-hentai.org/g/9100/abcdef0123/"
+    );
+    assert_eq!(audit_folder["embedded"]["comic18"]["status"], "not_zip");
+
+    // Vanished file still returns 200 with `file_unavailable`.
+    let audit_vanished = e
+        .j(&format!("/api/archives/{vanished_id}/sources/audit"))
+        .await;
+    assert_eq!(audit_vanished["snapshot"]["missing"], true);
+    assert_eq!(
+        audit_vanished["embedded"]["comicinfo"]["status"],
+        "file_unavailable"
+    );
+
+    // Missing ID -> 404; merged old ID -> 307 preserving query string.
+    e.gs("/api/archives/999999/sources/audit", S::NOT_FOUND)
+        .await;
+    let redir = e
+        .gs(
+            &format!("/api/archives/{old_copy_id}/sources/audit?include_embedded=false"),
+            S::TEMPORARY_REDIRECT,
+        )
+        .await;
+    assert_eq!(
+        redir.headers["location"].to_str().unwrap(),
+        format!("/api/archives/{target_id}/sources/audit?include_embedded=false")
+    );
+
+    // Strictly read-only: ZIP bytes untouched.
+    assert_eq!(
+        fs::read(e.p("(C104) [AuditCircle (AuditArtist)] Target Book [Chinese].cbz")).unwrap(),
+        zip_bytes_before
+    );
+
+    // --- 2. POST /api/archives/sources/batch ---
+    let batch = e
+        .post(
+            "/api/archives/sources/batch",
+            json!({"ids": [target_id, old_copy_id, unv_id, target_id, 999_999]}),
+        )
+        .await;
+    assert_eq!(batch["read_only"], true);
+    assert!(batch["data_version"].is_i64());
+    let batch_ids: Vec<i64> = arr(&batch, "items")
+        .iter()
+        .map(|s| s["archive_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(batch_ids, [target_id, unv_id]);
+    assert_eq!(
+        batch["redirected"],
+        json!([{"id": old_copy_id, "target_id": target_id}])
+    );
+    assert_eq!(batch["not_found"], json!([999_999]));
+
+    // Validation errors on batch endpoint -> 400.
+    let too_many: Vec<i64> = (1..=201).collect();
+    for bad in [
+        json!({"ids": []}),
+        json!({"ids": too_many}),
+        json!({"ids": [target_id], "extra": true}),
+    ] {
+        e.ms("POST", "/api/archives/sources/batch", bad, S::BAD_REQUEST)
+            .await;
+    }
+
+    // --- 3. Extended GET /api/admin/sources/review filters ---
+    let q_unv_18c = e
+        .j("/api/admin/sources/review?filter=unverified&site=18comic")
+        .await;
+    assert_eq!(q_unv_18c["filter"], "unverified");
+    assert_eq!(q_unv_18c["site"], "18comic");
+    assert_eq!(
+        arr(&q_unv_18c, "items")
+            .iter()
+            .map(|i| i["archive_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [unv_id]
+    );
+
+    let q_stale = e.j("/api/admin/sources/review?filter=stale").await;
+    assert_eq!(q_stale["filter"], "stale");
+    assert_eq!(
+        arr(&q_stale, "items")
+            .iter()
+            .map(|i| i["archive_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [stale_id]
+    );
+
+    let q_reason = e
+        .j("/api/admin/sources/review?filter=conflicts&site=ehentai&conflict_reason=multiple_eh_gids&limit=1")
+        .await;
+    assert_eq!(q_reason["site"], "ehentai");
+    assert_eq!(q_reason["conflict_reason"], "multiple_eh_gids");
+    assert_eq!(
+        arr(&q_reason, "items")
+            .iter()
+            .map(|i| i["archive_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [target_id]
+    );
+    assert_eq!(q_reason["more"], false);
+
+    // Invalid filter/site/conflict_reason -> 400.
+    for bad_q in [
+        "/api/admin/sources/review?filter=bogus",
+        "/api/admin/sources/review?site=bogus",
+        "/api/admin/sources/review?conflict_reason=bogus",
+    ] {
+        e.gs(bad_q, S::BAD_REQUEST).await;
+    }
+
+    // --- 4. Auth enforcement on new endpoints when require_token=true ---
+    let (_, token) = e.create_token("audit-agent").await;
+    let bearer = format!("Bearer {token}");
+    e.req(
+        "PUT",
+        "/api/auth",
+        Some(json!({"require_token": true})),
+        &[("authorization", bearer.as_str())],
+    )
+    .await
+    .is(S::OK);
+
+    e.gs(
+        &format!("/api/archives/{target_id}/sources/audit"),
+        S::UNAUTHORIZED,
+    )
+    .await;
+    e.ms(
+        "POST",
+        "/api/archives/sources/batch",
+        json!({"ids": [target_id]}),
+        S::UNAUTHORIZED,
+    )
+    .await;
+
+    let ok_audit = e
+        .req(
+            "GET",
+            &format!("/api/archives/{target_id}/sources/audit?include_embedded=false"),
+            None,
+            &[("authorization", bearer.as_str())],
+        )
+        .await
+        .expect_json(S::OK);
+    assert_eq!(ok_audit["snapshot"]["archive_id"], target_id);
+
+    let ok_batch = e
+        .req(
+            "POST",
+            "/api/archives/sources/batch",
+            Some(json!({"ids": [target_id]})),
+            &[("authorization", bearer.as_str())],
+        )
+        .await
+        .expect_json(S::OK);
+    assert_eq!(ok_batch["items"][0]["archive_id"], target_id);
+}

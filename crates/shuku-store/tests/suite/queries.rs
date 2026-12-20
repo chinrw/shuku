@@ -871,3 +871,274 @@ fn copy_merge_preserves_inv_s9_and_review_queries_surface_all_conflict_states() 
     assert!(sample_ids.contains(&dual_confirmed), "{sample_ids:?}");
     assert!(mig.with_conflicts >= 2);
 }
+
+#[test]
+fn filtered_source_review_batch_snapshots_and_audit_data() {
+    use shuku_store::{
+        ArchiveSourceAuditState, SourceReviewAction, SourceReviewFilter, SourceRole, SourceSite,
+        SourceStatus, Tag,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("audit.sqlite");
+    let mut db = Store::open(&db_path).unwrap();
+    let (id_unv, id_stale, id_conf, id_copy_keep, id_copy_old, id_shared, id_fp, id_ev) = db
+        .write(|w| {
+            // Single-source unverified primary on 18comic (not in needs_review, MUST appear in unverified).
+            let mut m1 = metadata("single_18c.cbz");
+            m1.source_url = Some("https://18comic.vip/album/1001".into());
+            let id_unv = w.save_archive(None, &m1, &[])?;
+
+            // Confirmed EH primary that will become stale when image_revision bumps.
+            let mut m2 = metadata("stale_eh.cbz");
+            m2.source_url = Some("https://e-hentai.org/g/8001/aaaaaaaaaa/".into());
+            let id_stale = w.save_archive(None, &m2, &[])?;
+            let s_stale = w.archive_sources(id_stale)?[0].id;
+            w.apply_source_review(
+                id_stale,
+                0,
+                0,
+                &SourceReviewAction::UpdateSource {
+                    source_id: s_stale,
+                    role: Some(SourceRole::CurrentVersion),
+                    status: Some(SourceStatus::Confirmed),
+                    set_primary: Some(true),
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_summary: None,
+                },
+            )?;
+
+            // Target archive for rich audit_data: EH conflict + content_hash + page_fingerprint +
+            // category + series + metadata candidate + explicit evidence link.
+            let mut m3 = metadata("audit_target.cbz");
+            m3.content_hash = Some("hash_audit".into());
+            m3.source_url = Some("https://e-hentai.org/g/8002/bbbbbbbbbb/".into());
+            let id_conf = w.save_archive(None, &m3, &[])?;
+            w.add_tags(
+                id_conf,
+                &[Tag {
+                    namespace: "gid".into(),
+                    value: "8003".into(),
+                }],
+            )?;
+            let arch_conf = w.archive(id_conf)?.unwrap();
+            w.record_page_fingerprint(&arch_conf, &[0x11; 32], None)?;
+            let cat = w.create_category("AuditCat", "", false)?;
+            w.set_category_member(cat, id_conf, true)?;
+            w.save_metadata_candidate(id_conf, "ehentai", r#"{"tags":[]}"#, 1234)?;
+
+            // Related archive via shared EH GID 8002.
+            let mut m4 = metadata("shared_gid.cbz");
+            m4.source_url = Some("https://exhentai.org/g/8002/bbbbbbbbbb/".into());
+            let id_shared = w.save_archive(None, &m4, &[])?;
+
+            // Related archive via same page_fingerprint (and same content_hash).
+            let mut m5 = metadata("same_fp.cbz");
+            m5.content_hash = Some("hash_audit".into());
+            let id_fp = w.save_archive(None, &m5, &[])?;
+            let arch_fp = w.archive(id_fp)?.unwrap();
+            w.record_page_fingerprint(&arch_fp, &[0x11; 32], None)?;
+
+            // Related archive via evidence.related_archive_id.
+            let m6 = metadata("ev_peer.cbz");
+            let id_ev = w.save_archive(None, &m6, &[])?;
+            w.apply_source_review(
+                id_conf,
+                0,
+                1,
+                &SourceReviewAction::AddSource {
+                    url_or_gid: "https://example.org/peer/1".into(),
+                    role: SourceRole::UnverifiedLead,
+                    status: SourceStatus::Unverified,
+                    set_primary: false,
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_kind: None,
+                    evidence_summary: Some("linked peer".into()),
+                    evidence_ref: None,
+                    related_archive_id: Some(id_ev),
+                },
+            )?;
+
+            // Merged copy pair to test redirected reporting in batch lookup.
+            let mut mk = metadata("batch_keep.cbz");
+            mk.content_hash = Some("hash_batch".into());
+            let id_copy_keep = w.save_archive(None, &mk, &[])?;
+            let mut mo = metadata("batch_old.cbz");
+            mo.content_hash = Some("hash_batch".into());
+            let id_copy_old = w.save_archive(None, &mo, &[])?;
+            assert!(w.merge_copy(
+                id_copy_keep,
+                id_copy_old,
+                "hash_batch",
+                Some(1),
+                Some(2),
+                false
+            )?);
+
+            // Series containing id_conf and id_shared.
+            w.set_series(id_conf, "auditseries", "AuditSeries", 1.0)?;
+            w.set_series(id_shared, "auditseries", "AuditSeries", 2.0)?;
+
+            Ok::<_, Error>((
+                id_unv,
+                id_stale,
+                id_conf,
+                id_copy_keep,
+                id_copy_old,
+                id_shared,
+                id_fp,
+                id_ev,
+            ))
+        })
+        .unwrap();
+
+    // Bump image_revision on id_stale so its confirmed primary turns stale.
+    let conn = shuku_store::open_connection(&db_path).unwrap();
+    conn.execute(
+        "UPDATE archive SET image_revision = image_revision + 1 WHERE id = ?1",
+        [id_stale],
+    )
+    .unwrap();
+
+    let collect_filtered = |filter: SourceReviewFilter,
+                            site: Option<SourceSite>,
+                            reason: Option<&'static str>|
+     -> Vec<i64> {
+        let mut after = 0i64;
+        let mut out = Vec::new();
+        loop {
+            let page = db
+                .source_review_page_filtered(filter, site, reason, after, 1)
+                .unwrap();
+            assert_eq!(page.site, site);
+            assert_eq!(page.conflict_reason.as_deref(), reason);
+            for item in &page.items {
+                out.push(item.archive_id);
+            }
+            if !page.more {
+                assert!(page.next_after.is_none());
+                break;
+            }
+            after = page.next_after.unwrap();
+        }
+        out
+    };
+
+    // Unverified filter catches single-source unverified primaries and respects site filter.
+    let unv_all = collect_filtered(SourceReviewFilter::Unverified, None, None);
+    assert!(unv_all.contains(&id_unv), "{unv_all:?}");
+    assert!(unv_all.contains(&id_conf), "{unv_all:?}");
+    assert!(!unv_all.contains(&id_stale), "{unv_all:?}");
+    assert_eq!(
+        collect_filtered(
+            SourceReviewFilter::Unverified,
+            Some(SourceSite::Comic18),
+            None
+        ),
+        [id_unv]
+    );
+
+    // Stale filter catches only id_stale and composes with conflict_reason + site.
+    assert_eq!(
+        collect_filtered(SourceReviewFilter::Stale, None, None),
+        [id_stale]
+    );
+    assert_eq!(
+        collect_filtered(
+            SourceReviewFilter::Conflicts,
+            Some(SourceSite::Ehentai),
+            Some("primary_revision_stale")
+        ),
+        [id_stale]
+    );
+    assert_eq!(
+        collect_filtered(
+            SourceReviewFilter::Conflicts,
+            Some(SourceSite::Ehentai),
+            Some("multiple_eh_gids")
+        ),
+        [id_conf]
+    );
+    assert!(
+        collect_filtered(
+            SourceReviewFilter::Conflicts,
+            Some(SourceSite::Comic18),
+            Some("multiple_eh_gids")
+        )
+        .is_empty()
+    );
+
+    // Batch snapshots: deduplicated preserving request order, separating items / redirected / not_found.
+    let batch = db
+        .archive_source_snapshots_batch(&[
+            id_conf,
+            id_copy_old,
+            id_unv,
+            id_conf,
+            999_999,
+            id_copy_old,
+        ])
+        .unwrap();
+    assert!(batch.read_only);
+    let item_ids: Vec<i64> = batch.items.iter().map(|s| s.archive_id).collect();
+    assert_eq!(item_ids, [id_conf, id_unv]);
+    assert_eq!(batch.redirected.len(), 1);
+    assert_eq!(batch.redirected[0].id, id_copy_old);
+    assert_eq!(batch.redirected[0].target_id, id_copy_keep);
+    assert_eq!(batch.not_found, [999_999]);
+
+    // Audit data: single ReadTx snapshot with categories, series, candidates, and all 4 related signals.
+    let ArchiveSourceAuditState::Found(audit) = db.archive_source_audit_data(id_conf, 24).unwrap()
+    else {
+        panic!("expected audit data");
+    };
+    assert_eq!(audit.snapshot.archive_id, id_conf);
+    assert!(audit.has_page_fingerprint);
+    assert_eq!(audit.categories.len(), 1);
+    assert_eq!(audit.categories[0].1, "AuditCat");
+    let series = audit.series.as_ref().unwrap();
+    assert_eq!(series.name, "AuditSeries");
+    assert_eq!(series.volume, Some(1.0));
+    assert_eq!(series.previous, None);
+    assert_eq!(series.next, Some(id_shared));
+    assert_eq!(audit.metadata_candidates.len(), 1);
+
+    let rel_by_id = |target: i64| {
+        audit
+            .related_archives
+            .iter()
+            .find(|r| r.id == target)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing related archive {target}: {:?}",
+                    audit.related_archives
+                )
+            })
+    };
+    let rel_fp = rel_by_id(id_fp);
+    assert!(rel_fp.signals.contains(&"same_content_hash"));
+    assert!(rel_fp.signals.contains(&"same_page_fingerprint"));
+    let rel_shared = rel_by_id(id_shared);
+    assert!(rel_shared.signals.contains(&"shared_source"));
+    assert!(
+        rel_shared.shared_sources.iter().any(|s| s.contains("8002")),
+        "{:?}",
+        rel_shared.shared_sources
+    );
+    let rel_ev = rel_by_id(id_ev);
+    assert!(rel_ev.signals.contains(&"evidence_related"));
+
+    // Redirected & not-found states for archive_source_audit_data.
+    assert!(matches!(
+        db.archive_source_audit_data(id_copy_old, 24).unwrap(),
+        ArchiveSourceAuditState::Redirected(target) if target == id_copy_keep
+    ));
+    assert!(matches!(
+        db.archive_source_audit_data(999_999, 24).unwrap(),
+        ArchiveSourceAuditState::NotFound
+    ));
+}

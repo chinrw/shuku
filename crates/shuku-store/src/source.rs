@@ -13,6 +13,27 @@ use crate::{Reader, Result, Tag, exec, query_opt, query_vec, reader::ReadTx};
 
 pub const PLACEHOLDER_NO_EH: &str = "nogalleryinehentai";
 
+/// Machine-readable conflict codes emitted by [`detect_source_record_conflicts`].
+pub const SOURCE_CONFLICT_REASONS: &[&str] = &[
+    "multiple_eh_gids",
+    "conflicting_eh_tokens",
+    "multiple_urls",
+    "mixed_url_and_eh_gid",
+    "multiple_current_same_site",
+    "placeholder_source_url",
+    "unparseable_source_url",
+    "primary_revision_stale",
+    "unverified_sources_pending",
+];
+
+/// Validate a conflict reason query parameter against [`SOURCE_CONFLICT_REASONS`].
+pub fn parse_conflict_reason(raw: &str) -> Option<&'static str> {
+    SOURCE_CONFLICT_REASONS
+        .iter()
+        .copied()
+        .find(|&code| code == raw)
+}
+
 const EH_HOSTS: &[&str] = &[
     "e-hentai.org",
     "exhentai.org",

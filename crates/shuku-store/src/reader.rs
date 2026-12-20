@@ -1054,7 +1054,7 @@ fn group_series(names: HashMap<i64, String>, archives: &[LibraryArchive]) -> Vec
     series
 }
 
-fn read_pages(conn: &Connection, id: i64) -> Result<Vec<Page>> {
+pub(crate) fn read_pages(conn: &Connection, id: i64) -> Result<Vec<Page>> {
     let sql = "SELECT pages FROM page_list WHERE archive_id = ?1";
     match query_opt(conn, sql, [id], |r| r.get::<_, Vec<u8>>(0))? {
         Some(bytes) => Ok(postcard::from_bytes(&bytes)?),

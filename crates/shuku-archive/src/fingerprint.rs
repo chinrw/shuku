@@ -92,9 +92,28 @@ pub(crate) fn hash_stream(
     name: &str,
     size: u64,
     buf: &mut [u8],
+    b3: Option<&mut blake3::Hasher>,
+    sha: Option<&mut Sha256>,
+    crc: Option<&mut flate2::Crc>,
+) -> Result<()> {
+    hash_stream_sink(r, name, size, buf, b3, sha, crc, None)
+}
+
+pub(crate) type ByteSink<'a> = &'a mut dyn FnMut(&[u8]);
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal single-pass page streaming hash helper"
+)]
+pub(crate) fn hash_stream_sink(
+    r: impl Read,
+    name: &str,
+    size: u64,
+    buf: &mut [u8],
     mut b3: Option<&mut blake3::Hasher>,
     mut sha: Option<&mut Sha256>,
     mut crc: Option<&mut flate2::Crc>,
+    mut sink: Option<ByteSink<'_>>,
 ) -> Result<()> {
     let (mut src, mut len) = (r.take(size.saturating_add(1)), 0_u64);
     loop {
@@ -102,14 +121,18 @@ pub(crate) fn hash_stream(
         if n == 0 {
             break;
         }
+        let chunk = &buf[..n];
         if let Some(b) = b3.as_deref_mut() {
-            b.update(&buf[..n]);
+            b.update(chunk);
         }
         if let Some(s) = sha.as_deref_mut() {
-            s.update(&buf[..n]);
+            s.update(chunk);
         }
         if let Some(c) = crc.as_deref_mut() {
-            c.update(&buf[..n]);
+            c.update(chunk);
+        }
+        if let Some(f) = sink.as_deref_mut() {
+            f(chunk);
         }
         len += n as u64;
     }
@@ -142,14 +165,33 @@ pub(crate) fn hash_page(
     expected_crc: u32,
     buf: &mut [u8],
 ) -> Result<[u8; 32]> {
+    hash_page_sink(r, p, expected_crc, buf, None)
+}
+
+fn hash_page_sink(
+    r: impl Read,
+    p: &Page,
+    expected_crc: u32,
+    buf: &mut [u8],
+    sink: Option<ByteSink<'_>>,
+) -> Result<[u8; 32]> {
     let (mut sha, mut crc, n, s) = (Sha256::new(), flate2::Crc::new(), &p.entry_name, p.size);
     match p.method {
         CompressionMethod::Stored => {
-            hash_stream(r, n, s, buf, None, Some(&mut sha), Some(&mut crc))?
+            hash_stream_sink(r, n, s, buf, None, Some(&mut sha), Some(&mut crc), sink)?
         }
         CompressionMethod::Deflate => {
             let mut d = flate2::read::DeflateDecoder::new(TrackIo { r, io_err: false });
-            match hash_stream(&mut d, n, s, buf, None, Some(&mut sha), Some(&mut crc)) {
+            match hash_stream_sink(
+                &mut d,
+                n,
+                s,
+                buf,
+                None,
+                Some(&mut sha),
+                Some(&mut crc),
+                sink,
+            ) {
                 Ok(()) => {}
                 Err(Error::Io(_)) if !d.get_ref().io_err => {
                     return Err(corrupt(n, "压缩数据流损坏"));
@@ -396,9 +438,19 @@ pub fn ordered_page_sha256(path: impl AsRef<Path>) -> Result<Vec<(String, [u8; 3
 
 /// 流式计算单页原始解压字节的 SHA-256（ZIP 路径同步核对中央目录定位与 CRC32）。
 pub fn page_sha256(path: impl AsRef<Path>, page: &Page) -> Result<[u8; 32]> {
+    page_sha256_with_sink(path, page, &mut |_| {})
+}
+
+/// 流式计算单页原始解压字节的 SHA-256，并在同一遍流式校验中把每个原始字节块传给 `sink`
+/// （例如同步计算 SHA-1），不整页载入内存且保留 ZIP CRC32 与大小校验。
+pub fn page_sha256_with_sink(
+    path: impl AsRef<Path>,
+    page: &Page,
+    sink: &mut impl FnMut(&[u8]),
+) -> Result<[u8; 32]> {
     let path = path.as_ref();
     if path.is_dir() {
-        return folder::hash_folder_page(path, page);
+        return folder::hash_folder_page_with_sink(path, page, sink);
     }
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -433,11 +485,12 @@ pub fn page_sha256(path: impl AsRef<Path>, page: &Page) -> Result<[u8; 32]> {
     };
     file.seek(SeekFrom::Start(verified.data_offset))?;
     let mut buf = vec![0_u8; QUICK_SAMPLE_LEN];
-    hash_page(
+    hash_page_sink(
         file.by_ref().take(verified.compressed_size),
         &verified,
         crc,
         &mut buf,
+        Some(sink),
     )
 }
 

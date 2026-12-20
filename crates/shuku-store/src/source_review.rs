@@ -1,20 +1,22 @@
 //! Transactional human source review, read-only diff preview, paginated review queue,
 //! and read-only migration/audit preview.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Reader, Result, Writer, exec, query_one, query_opt, query_vec,
-    reader::ReadTx,
+    Archive, Error, MetadataCandidate, Page, Reader, Result, Writer, exec, query_one, query_opt,
+    query_vec,
+    reader::{ReadTx, read_archive, read_pages},
     source::{
         ArchiveSourceRecord, SourceEvidenceItem, SourceEvidenceKind, SourceKind, SourceRole,
         SourceSite, SourceStatus, bump_source_version, detect_source_record_conflicts,
         insert_evidence_row, is_placeholder_source, load_archive_sources,
         load_archive_sources_batch, normalize_source_url, now_ms, parse_positive_gid,
-        parse_source_input, placeholder_source, sync_source_index_rows, validate_sanitized_text,
+        parse_source_input, placeholder_source, sanitize_source_url, sync_source_index_rows,
+        validate_sanitized_text,
     },
 };
 
@@ -123,6 +125,8 @@ pub enum SourceReviewFilter {
     Conflicts,
     Placeholders,
     MultiSource,
+    Unverified,
+    Stale,
     Confirmed,
     Rejected,
 }
@@ -134,6 +138,8 @@ impl SourceReviewFilter {
             "conflicts" => Some(Self::Conflicts),
             "placeholders" => Some(Self::Placeholders),
             "multi_source" => Some(Self::MultiSource),
+            "unverified" => Some(Self::Unverified),
+            "stale" => Some(Self::Stale),
             "confirmed" => Some(Self::Confirmed),
             "rejected" => Some(Self::Rejected),
             _ => None,
@@ -146,6 +152,8 @@ impl SourceReviewFilter {
             Self::Conflicts => "conflicts",
             Self::Placeholders => "placeholders",
             Self::MultiSource => "multi_source",
+            Self::Unverified => "unverified",
+            Self::Stale => "stale",
             Self::Confirmed => "confirmed",
             Self::Rejected => "rejected",
         }
@@ -166,10 +174,73 @@ pub struct SourceReviewCounts {
 pub struct SourceReviewPage {
     pub data_version: i64,
     pub filter: SourceReviewFilter,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<SourceSite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_reason: Option<String>,
     pub next_after: Option<i64>,
     pub more: bool,
     pub counts: SourceReviewCounts,
     pub items: Vec<ArchiveSourceSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RedirectedArchiveId {
+    pub id: i64,
+    pub target_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceBatchResult {
+    pub read_only: bool,
+    pub data_version: i64,
+    pub items: Vec<ArchiveSourceSnapshot>,
+    pub redirected: Vec<RedirectedArchiveId>,
+    pub not_found: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RelatedArchiveSummary {
+    pub id: i64,
+    pub title: String,
+    pub path: String,
+    pub page_count: u32,
+    pub file_size: u64,
+    pub missing: bool,
+    pub source_url: Option<String>,
+    pub source_placeholder: Option<String>,
+    pub signals: Vec<&'static str>,
+    pub shared_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveAuditSeries {
+    pub id: i64,
+    pub name: String,
+    pub volume: Option<f64>,
+    pub previous: Option<i64>,
+    pub next: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveSourceAuditData {
+    pub data_version: i64,
+    pub snapshot: ArchiveSourceSnapshot,
+    pub archive: Archive,
+    pub pages: Vec<Page>,
+    pub broken_pages: u32,
+    pub has_page_fingerprint: bool,
+    pub categories: Vec<(i64, String)>,
+    pub series: Option<ArchiveAuditSeries>,
+    pub metadata_candidates: Vec<MetadataCandidate>,
+    pub related_archives: Vec<RelatedArchiveSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ArchiveSourceAuditState {
+    Found(Box<ArchiveSourceAuditData>),
+    Redirected(i64),
+    NotFound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -899,6 +970,235 @@ impl Reader {
         ReadTx::run(&self.connection, |tx| read_source_snapshot(tx, id))
     }
 
+    /// Read an archive and its source snapshot from the same WAL snapshot (INV-S4).
+    pub fn archive_with_source_snapshot(
+        &self,
+        id: i64,
+    ) -> Result<Option<(Archive, ArchiveSourceSnapshot)>> {
+        ReadTx::run(&self.connection, |tx| {
+            let Some(archive) = read_archive(tx, id)? else {
+                return Ok(None);
+            };
+            let ArchiveSourceState::Found(snapshot) = read_source_snapshot(tx, id)? else {
+                return Ok(None);
+            };
+            Ok(Some((archive, *snapshot)))
+        })
+    }
+
+    /// Batch-fetch source snapshots for a deduplicated list of archive IDs inside one WAL snapshot
+    /// (INV-S4), distinguishing merged redirects from missing IDs while preserving request order.
+    pub fn archive_source_snapshots_batch(&self, ids: &[i64]) -> Result<SourceBatchResult> {
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        ReadTx::run(&self.connection, |tx| {
+            let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            let snaps = load_snapshots_batch(tx, &unique)?;
+            let mut by_id: HashMap<i64, ArchiveSourceSnapshot> = snaps
+                .into_iter()
+                .map(|snap| (snap.archive_id, snap))
+                .collect();
+            let missing_ids: Vec<i64> = unique
+                .iter()
+                .copied()
+                .filter(|id| !by_id.contains_key(id))
+                .collect();
+            let mut redirects: HashMap<i64, i64> = HashMap::new();
+            for chunk in missing_ids.chunks(SQL_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT old_id, archive_id FROM archive_redirect WHERE old_id IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare_cached(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    redirects.insert(r.get(0)?, r.get(1)?);
+                }
+            }
+            let mut items = Vec::with_capacity(by_id.len());
+            let mut redirected = Vec::new();
+            let mut not_found = Vec::new();
+            for id in unique {
+                if let Some(snap) = by_id.remove(&id) {
+                    items.push(snap);
+                } else if let Some(target_id) = redirects.get(&id).copied() {
+                    redirected.push(RedirectedArchiveId { id, target_id });
+                } else {
+                    not_found.push(id);
+                }
+            }
+            Ok(SourceBatchResult {
+                read_only: true,
+                data_version,
+                items,
+                redirected,
+                not_found,
+            })
+        })
+    }
+
+    /// Read full single-archive source audit context inside one WAL snapshot (INV-S4):
+    /// source snapshot + archive metadata + pages + categories + series + pending metadata
+    /// candidates + bounded index-backed related archives.
+    pub fn archive_source_audit_data(
+        &self,
+        id: i64,
+        max_related: usize,
+    ) -> Result<ArchiveSourceAuditState> {
+        ReadTx::run(&self.connection, |tx| {
+            let Some(archive) = read_archive(tx, id)? else {
+                let redirected: Option<i64> = query_opt(
+                    tx,
+                    "SELECT archive_id FROM archive_redirect WHERE old_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                return Ok(match redirected {
+                    Some(target) => ArchiveSourceAuditState::Redirected(target),
+                    None => ArchiveSourceAuditState::NotFound,
+                });
+            };
+            let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            struct AuditExtras {
+                rescan_required: bool,
+                source_version: i64,
+                broken_pages: u32,
+                page_fp: Option<Vec<u8>>,
+                series_id: Option<i64>,
+                volume: Option<f64>,
+            }
+            let extras = query_one(
+                tx,
+                "SELECT rescan_required, source_version, broken_pages, page_fingerprint,
+                        series_id, volume
+                 FROM archive WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(AuditExtras {
+                        rescan_required: r.get(0)?,
+                        source_version: r.get(1)?,
+                        broken_pages: r.get(2)?,
+                        page_fp: r.get(3)?,
+                        series_id: r.get(4)?,
+                        volume: r.get(5)?,
+                    })
+                },
+            )?;
+            let AuditExtras {
+                rescan_required,
+                source_version,
+                broken_pages,
+                page_fp,
+                series_id,
+                volume,
+            } = extras;
+            let sources = load_archive_sources(tx, id, archive.image_revision)?;
+            let snapshot = build_snapshot(
+                ArchiveRow {
+                    archive_id: archive.id,
+                    title: archive.metadata.title.clone(),
+                    path: archive.metadata.path.clone(),
+                    page_count: archive.page_count,
+                    file_size: archive.metadata.file_size,
+                    missing: archive.missing,
+                    rescan_required,
+                    image_revision: archive.image_revision,
+                    source_version,
+                    raw_source_url: archive.metadata.source_url.clone(),
+                },
+                sources,
+            );
+            let pages = read_pages(tx, id)?;
+            let categories = query_vec(
+                tx,
+                "SELECT c.id, c.name
+                 FROM category_archive ca JOIN category c ON c.id = ca.category_id
+                 WHERE ca.archive_id = ?1 ORDER BY c.id",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let series = if !archive.missing
+                && let Some(sid) = series_id
+            {
+                let name: Option<String> =
+                    query_opt(tx, "SELECT name FROM series WHERE id = ?1", [sid], |r| {
+                        r.get(0)
+                    })?;
+                if let Some(name) = name {
+                    let volumes: Vec<i64> = query_vec(
+                        tx,
+                        "SELECT id FROM archive
+                         WHERE series_id = ?1 AND missing = 0
+                         ORDER BY volume, id",
+                        [sid],
+                        |r| r.get(0),
+                    )?;
+                    if volumes.len() >= 2 {
+                        let pos = volumes.iter().position(|&v| v == id);
+                        let previous = pos
+                            .and_then(|p| p.checked_sub(1))
+                            .and_then(|p| volumes.get(p))
+                            .copied();
+                        let next = pos
+                            .and_then(|p| p.checked_add(1))
+                            .and_then(|p| volumes.get(p))
+                            .copied();
+                        Some(ArchiveAuditSeries {
+                            id: sid,
+                            name,
+                            volume,
+                            previous,
+                            next,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let metadata_candidates = query_vec(
+                tx,
+                "SELECT archive_id, provider, found, fetched_at
+                 FROM metadata_candidate
+                 WHERE archive_id = ?1 ORDER BY provider",
+                [id],
+                |r| {
+                    Ok(MetadataCandidate {
+                        archive_id: r.get(0)?,
+                        provider: r.get(1)?,
+                        found: r.get(2)?,
+                        fetched_at: r.get(3)?,
+                    })
+                },
+            )?;
+            let related_archives = load_related_archives(
+                tx,
+                id,
+                archive.metadata.content_hash.as_deref(),
+                page_fp.as_deref(),
+                &snapshot.sources,
+                max_related,
+            )?;
+            Ok(ArchiveSourceAuditState::Found(Box::new(
+                ArchiveSourceAuditData {
+                    data_version,
+                    snapshot,
+                    archive,
+                    pages,
+                    broken_pages,
+                    has_page_fingerprint: page_fp.is_some(),
+                    categories,
+                    series,
+                    metadata_candidates,
+                    related_archives,
+                },
+            )))
+        })
+    }
+
     /// Strictly read-only diff preview of a source review action inside a single WAL snapshot.
     pub fn preview_source_review(
         &self,
@@ -930,107 +1230,22 @@ impl Reader {
         after: i64,
         limit: usize,
     ) -> Result<SourceReviewPage> {
+        self.source_review_page_filtered(filter, None, None, after, limit)
+    }
+
+    /// Indexed keyset-paginated list of archives matching a source review filter with optional
+    /// `site` and `conflict_reason` slicing inside one WAL snapshot (INV-S4).
+    pub fn source_review_page_filtered(
+        &self,
+        filter: SourceReviewFilter,
+        site: Option<SourceSite>,
+        conflict_reason: Option<&'static str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<SourceReviewPage> {
         ReadTx::run(&self.connection, |tx| {
             let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
             let counts = compute_review_counts(tx)?;
-
-            let candidate_ids: Vec<i64> = match filter {
-                SourceReviewFilter::Placeholders => query_vec(
-                    tx,
-                    "SELECT id FROM archive
-                     WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
-                     ORDER BY id LIMIT ?2",
-                    params![after, (limit + 1) as i64],
-                    |r| r.get(0),
-                )?,
-                SourceReviewFilter::MultiSource => query_vec(
-                    tx,
-                    "SELECT archive_id FROM archive_source
-                     WHERE status != 'rejected' AND archive_id > ?1
-                     GROUP BY archive_id HAVING count(*) > 1
-                     ORDER BY archive_id LIMIT ?2",
-                    params![after, (limit + 1) as i64],
-                    |r| r.get(0),
-                )?,
-                SourceReviewFilter::Confirmed => query_vec(
-                    tx,
-                    "SELECT DISTINCT archive_id FROM archive_source
-                     WHERE status != 'unverified' AND status = 'confirmed' AND archive_id > ?1
-                     ORDER BY archive_id LIMIT ?2",
-                    params![after, (limit + 1) as i64],
-                    |r| r.get(0),
-                )?,
-                SourceReviewFilter::Rejected => query_vec(
-                    tx,
-                    "SELECT DISTINCT archive_id FROM archive_source
-                     WHERE status != 'unverified' AND status = 'rejected' AND archive_id > ?1
-                     ORDER BY archive_id LIMIT ?2",
-                    params![after, (limit + 1) as i64],
-                    |r| r.get(0),
-                )?,
-                SourceReviewFilter::NeedsReview | SourceReviewFilter::Conflicts => {
-                    // Combine tiny partial-index scans (unverified leads/secondaries, placeholders,
-                    // confirmed sources whose file image_revision bumped) without scanning clean books.
-                    let mut set = BTreeSet::new();
-                    for id in query_vec(
-                        tx,
-                        "SELECT DISTINCT archive_id FROM archive_source
-                         WHERE status = 'unverified' AND is_primary = 0
-                           AND archive_id > ?1
-                         ORDER BY archive_id",
-                        [after],
-                        |r| r.get::<_, i64>(0),
-                    )? {
-                        set.insert(id);
-                    }
-                    for id in query_vec(
-                        tx,
-                        "SELECT id FROM archive
-                         WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
-                         ORDER BY id",
-                        [after],
-                        |r| r.get::<_, i64>(0),
-                    )? {
-                        set.insert(id);
-                    }
-                    for id in query_vec(
-                        tx,
-                        "SELECT DISTINCT s.archive_id
-                         FROM archive_source s JOIN archive a ON a.id = s.archive_id
-                         WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
-                           AND s.linked_image_revision != a.image_revision
-                           AND s.archive_id > ?1
-                         ORDER BY s.archive_id",
-                        [after],
-                        |r| r.get::<_, i64>(0),
-                    )? {
-                        set.insert(id);
-                    }
-                    for id in query_vec(
-                        tx,
-                        "SELECT DISTINCT s.archive_id
-                         FROM archive_source s
-                         WHERE s.status != 'unverified' AND s.status = 'confirmed'
-                           AND s.archive_id > ?1
-                           AND EXISTS (
-                               SELECT 1 FROM archive_source o
-                               WHERE o.archive_id = s.archive_id
-                                 AND o.id != s.id
-                                 AND o.status != 'rejected'
-                                 AND (
-                                     o.status = 'unverified'
-                                     OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
-                                 )
-                           )
-                         ORDER BY s.archive_id",
-                        [after],
-                        |r| r.get::<_, i64>(0),
-                    )? {
-                        set.insert(id);
-                    }
-                    set.into_iter().collect()
-                }
-            };
 
             let mut items = Vec::with_capacity(limit);
             let mut more = false;
@@ -1038,23 +1253,11 @@ impl Reader {
                 filter,
                 SourceReviewFilter::NeedsReview | SourceReviewFilter::Conflicts
             ) {
+                let candidate_ids = collect_suspect_review_ids(tx, after)?;
                 for chunk in candidate_ids.chunks(limit.max(64)) {
                     let snaps = load_snapshots_batch(tx, chunk)?;
                     for snap in snaps {
-                        let keep = match filter {
-                            SourceReviewFilter::Conflicts => snap.source_conflict,
-                            SourceReviewFilter::NeedsReview => {
-                                snap.source_conflict
-                                    || snap.source_placeholder.is_some()
-                                    || snap.sources.iter().any(|s| {
-                                        s.status == SourceStatus::Unverified
-                                            && (s.role == SourceRole::UnverifiedLead
-                                                || !s.is_primary)
-                                    })
-                            }
-                            _ => true,
-                        };
-                        if keep {
+                        if snapshot_matches_review(&snap, filter, site, conflict_reason) {
                             if items.len() == limit {
                                 more = true;
                                 break;
@@ -1067,12 +1270,37 @@ impl Reader {
                     }
                 }
             } else {
-                let mut ids = candidate_ids;
-                if ids.len() > limit {
-                    more = true;
-                    ids.truncate(limit);
+                let needs_post_filter = site.is_some()
+                    || conflict_reason.is_some()
+                    || matches!(filter, SourceReviewFilter::Stale);
+                let chunk_size = if needs_post_filter {
+                    (limit + 1).max(64)
+                } else {
+                    limit + 1
+                };
+                let mut cursor = after;
+                loop {
+                    let ids = next_review_candidate_chunk(tx, filter, cursor, chunk_size)?;
+                    if ids.is_empty() {
+                        break;
+                    }
+                    let exhausted = ids.len() < chunk_size;
+                    let last_id = *ids.last().expect("non-empty candidate chunk");
+                    let snaps = load_snapshots_batch(tx, &ids)?;
+                    for snap in snaps {
+                        if snapshot_matches_review(&snap, filter, site, conflict_reason) {
+                            if items.len() == limit {
+                                more = true;
+                                break;
+                            }
+                            items.push(snap);
+                        }
+                    }
+                    if more || exhausted {
+                        break;
+                    }
+                    cursor = last_id;
                 }
-                items = load_snapshots_batch(tx, &ids)?;
             }
 
             let next_after = if more {
@@ -1083,6 +1311,8 @@ impl Reader {
             Ok(SourceReviewPage {
                 data_version,
                 filter,
+                site,
+                conflict_reason: conflict_reason.map(str::to_owned),
                 next_after,
                 more,
                 counts,
@@ -1608,4 +1838,313 @@ fn load_snapshots_batch(tx: &Connection, ids: &[i64]) -> Result<Vec<ArchiveSourc
         }
     }
     Ok(out)
+}
+
+fn collect_suspect_review_ids(tx: &Connection, after: i64) -> Result<Vec<i64>> {
+    // Combine tiny partial-index scans (unverified leads/secondaries, placeholders,
+    // confirmed sources whose file image_revision bumped) without scanning clean books.
+    let mut set = BTreeSet::new();
+    for id in query_vec(
+        tx,
+        "SELECT DISTINCT archive_id FROM archive_source
+         WHERE status = 'unverified' AND is_primary = 0
+           AND archive_id > ?1
+         ORDER BY archive_id",
+        [after],
+        |r| r.get::<_, i64>(0),
+    )? {
+        set.insert(id);
+    }
+    for id in query_vec(
+        tx,
+        "SELECT id FROM archive
+         WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
+         ORDER BY id",
+        [after],
+        |r| r.get::<_, i64>(0),
+    )? {
+        set.insert(id);
+    }
+    for id in query_vec(
+        tx,
+        "SELECT DISTINCT s.archive_id
+         FROM archive_source s JOIN archive a ON a.id = s.archive_id
+         WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
+           AND s.linked_image_revision != a.image_revision
+           AND s.archive_id > ?1
+         ORDER BY s.archive_id",
+        [after],
+        |r| r.get::<_, i64>(0),
+    )? {
+        set.insert(id);
+    }
+    for id in query_vec(
+        tx,
+        "SELECT DISTINCT s.archive_id
+         FROM archive_source s
+         WHERE s.status != 'unverified' AND s.status = 'confirmed'
+           AND s.archive_id > ?1
+           AND EXISTS (
+               SELECT 1 FROM archive_source o
+               WHERE o.archive_id = s.archive_id
+                 AND o.id != s.id
+                 AND o.status != 'rejected'
+                 AND (
+                     o.status = 'unverified'
+                     OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
+                 )
+           )
+         ORDER BY s.archive_id",
+        [after],
+        |r| r.get::<_, i64>(0),
+    )? {
+        set.insert(id);
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn next_review_candidate_chunk(
+    tx: &Connection,
+    filter: SourceReviewFilter,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<i64>> {
+    match filter {
+        SourceReviewFilter::Placeholders => query_vec(
+            tx,
+            "SELECT id FROM archive
+             WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
+             ORDER BY id LIMIT ?2",
+            params![after, limit as i64],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::MultiSource => query_vec(
+            tx,
+            "SELECT archive_id FROM archive_source
+             WHERE status != 'rejected' AND archive_id > ?1
+             GROUP BY archive_id HAVING count(*) > 1
+             ORDER BY archive_id LIMIT ?2",
+            params![after, limit as i64],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::Unverified => query_vec(
+            tx,
+            "SELECT DISTINCT archive_id FROM archive_source
+             WHERE status = 'unverified' AND archive_id > ?1
+             ORDER BY archive_id LIMIT ?2",
+            params![after, limit as i64],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::Stale => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id
+             FROM archive_source s JOIN archive a ON a.id = s.archive_id
+             WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
+               AND s.linked_image_revision != a.image_revision
+               AND s.archive_id > ?1
+             ORDER BY s.archive_id LIMIT ?2",
+            params![after, limit as i64],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::Confirmed => query_vec(
+            tx,
+            "SELECT DISTINCT archive_id FROM archive_source
+             WHERE status != 'unverified' AND status = 'confirmed' AND archive_id > ?1
+             ORDER BY archive_id LIMIT ?2",
+            params![after, limit as i64],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::Rejected => query_vec(
+            tx,
+            "SELECT DISTINCT archive_id FROM archive_source
+             WHERE status != 'unverified' AND status = 'rejected' AND archive_id > ?1
+             ORDER BY archive_id LIMIT ?2",
+            params![after, limit as i64],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::NeedsReview | SourceReviewFilter::Conflicts => Ok(Vec::new()),
+    }
+}
+
+fn snapshot_matches_review(
+    snap: &ArchiveSourceSnapshot,
+    filter: SourceReviewFilter,
+    site: Option<SourceSite>,
+    conflict_reason: Option<&'static str>,
+) -> bool {
+    let base = match filter {
+        SourceReviewFilter::Conflicts => snap.source_conflict,
+        SourceReviewFilter::NeedsReview => {
+            snap.source_conflict
+                || snap.source_placeholder.is_some()
+                || snap.sources.iter().any(|s| {
+                    s.status == SourceStatus::Unverified
+                        && (s.role == SourceRole::UnverifiedLead || !s.is_primary)
+                })
+        }
+        SourceReviewFilter::Stale => snap.sources.iter().any(|s| s.stale_revision),
+        _ => true,
+    };
+    if !base {
+        return false;
+    }
+    if let Some(st) = site
+        && !snap.sources.iter().any(|s| s.site == st)
+    {
+        return false;
+    }
+    if let Some(reason) = conflict_reason
+        && !snap.conflict_reasons.contains(&reason)
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Default)]
+struct RelatedSignals {
+    same_content_hash: bool,
+    same_page_fingerprint: bool,
+    shared_sources: BTreeSet<String>,
+    evidence_related: bool,
+}
+
+impl RelatedSignals {
+    fn priority(&self) -> u8 {
+        if self.same_content_hash {
+            0
+        } else if self.same_page_fingerprint {
+            1
+        } else if !self.shared_sources.is_empty() {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn signal_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.same_content_hash {
+            out.push("same_content_hash");
+        }
+        if self.same_page_fingerprint {
+            out.push("same_page_fingerprint");
+        }
+        if !self.shared_sources.is_empty() {
+            out.push("shared_source");
+        }
+        if self.evidence_related {
+            out.push("evidence_related");
+        }
+        out
+    }
+}
+
+fn load_related_archives(
+    tx: &Connection,
+    archive_id: i64,
+    content_hash: Option<&str>,
+    page_fp: Option<&[u8]>,
+    sources: &[ArchiveSourceRecord],
+    max_related: usize,
+) -> Result<Vec<RelatedArchiveSummary>> {
+    if max_related == 0 {
+        return Ok(Vec::new());
+    }
+    let mut map: BTreeMap<i64, RelatedSignals> = BTreeMap::new();
+    let per_index_limit = max_related as i64;
+
+    if let Some(ch) = content_hash {
+        for other in query_vec(
+            tx,
+            "SELECT id FROM archive WHERE content_hash = ?1 AND id != ?2 ORDER BY id LIMIT ?3",
+            params![ch, archive_id, per_index_limit],
+            |r| r.get::<_, i64>(0),
+        )? {
+            map.entry(other).or_default().same_content_hash = true;
+        }
+    }
+    if let Some(fp) = page_fp {
+        for other in query_vec(
+            tx,
+            "SELECT id FROM archive WHERE missing = 0 AND page_fingerprint = ?1 AND id != ?2
+             ORDER BY id LIMIT ?3",
+            params![fp, archive_id, per_index_limit],
+            |r| r.get::<_, i64>(0),
+        )? {
+            map.entry(other).or_default().same_page_fingerprint = true;
+        }
+    }
+    let src_keys = query_vec(
+        tx,
+        "SELECT DISTINCT kind, key FROM archive_source_index
+         WHERE archive_id = ?1 ORDER BY kind, key",
+        [archive_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    for (kind, key) in src_keys {
+        let label = format!("{kind}:{key}");
+        for other in query_vec(
+            tx,
+            "SELECT DISTINCT archive_id FROM archive_source_index
+             WHERE kind = ?1 AND key = ?2 AND archive_id != ?3
+             ORDER BY archive_id LIMIT ?4",
+            params![kind, key, archive_id, per_index_limit],
+            |r| r.get::<_, i64>(0),
+        )? {
+            map.entry(other)
+                .or_default()
+                .shared_sources
+                .insert(label.clone());
+        }
+    }
+    for rec in sources {
+        for ev in &rec.evidence {
+            if let Some(rid) = ev.related_archive_id
+                && rid != archive_id
+            {
+                map.entry(rid).or_default().evidence_related = true;
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let all_ids: Vec<i64> = map.keys().copied().collect();
+    let mut summaries: Vec<(u8, RelatedArchiveSummary)> = Vec::new();
+    for chunk in all_ids.chunks(SQL_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, title, path, page_count, file_size, missing, source_url
+             FROM archive WHERE id IN ({placeholders})"
+        );
+        let mut stmt = tx.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let other_id: i64 = r.get(0)?;
+            let Some(sig) = map.get(&other_id) else {
+                continue;
+            };
+            let raw_url: Option<String> = r.get(6)?;
+            summaries.push((
+                sig.priority(),
+                RelatedArchiveSummary {
+                    id: other_id,
+                    title: r.get(1)?,
+                    path: r.get(2)?,
+                    page_count: r.get(3)?,
+                    file_size: r.get(4)?,
+                    missing: r.get(5)?,
+                    source_url: raw_url.as_deref().and_then(sanitize_source_url),
+                    source_placeholder: placeholder_source(raw_url.as_deref()),
+                    signals: sig.signal_names(),
+                    shared_sources: sig.shared_sources.iter().cloned().collect(),
+                },
+            ));
+        }
+    }
+    summaries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    summaries.truncate(max_related);
+    Ok(summaries.into_iter().map(|(_, s)| s).collect())
 }

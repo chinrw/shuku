@@ -1536,6 +1536,7 @@ mod tests {
                 candidate_pages: None,
                 reason: None,
                 signals: None,
+                candidates: Vec::new(),
             })
         };
 

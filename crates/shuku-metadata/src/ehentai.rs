@@ -20,7 +20,7 @@ use std::{
     sync::OnceLock,
 };
 
-pub use crate::ehentai_match::{MatchConfidence, MatchInfo, MatchSignals};
+pub use crate::ehentai_match::{MatchConfidence, MatchInfo, MatchSignals, ScoredCandidate};
 
 const API_URL: &str = "https://api.e-hentai.org/api.php";
 const EH: &str = "e-hentai.org";
@@ -145,10 +145,32 @@ pub struct Found {
 
 /// 文件内容的 SHA-1。E-Hentai 的以图搜图比对的就是原图文件的 SHA-1。
 pub fn image_hash(bytes: &[u8]) -> String {
-    Sha1::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let mut h = Sha1Hasher::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
+/// 流式 SHA-1 计算器（供单页散列接口在 O(1) 内存下同步计算 E-Hentai `f_shash`）。
+#[derive(Default)]
+pub struct Sha1Hasher(Sha1);
+
+impl Sha1Hasher {
+    pub fn new() -> Self {
+        Self(Sha1::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let mut s = String::with_capacity(40);
+        for b in self.0.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
 }
 
 /// 找画廊、取元数据。`translations` 不为空时把标签译成中文（ETagCN 命名空间写法）。
@@ -274,6 +296,7 @@ pub async fn lookup(
                     signals,
                     reason,
                     allow_cover_short_circuit: true,
+                    candidates,
                 } => {
                     return Ok(finalize_candidate(
                         pool.swap_remove(index),
@@ -281,6 +304,7 @@ pub async fn lookup(
                         MatchConfidence::High,
                         signals,
                         reason,
+                        candidates,
                         translations,
                     ));
                 }
@@ -289,6 +313,7 @@ pub async fn lookup(
                     confidence,
                     signals,
                     reason,
+                    candidates,
                     ..
                 } if slow_down => {
                     return Ok(finalize_candidate(
@@ -297,10 +322,11 @@ pub async fn lookup(
                         confidence,
                         signals,
                         reason,
+                        candidates,
                         translations,
                     ));
                 }
-                Selection::Uncertain(_) if slow_down => return Err(Error::Throttled),
+                Selection::Uncertain { .. } if slow_down => return Err(Error::Throttled),
                 _ => {}
             }
         } else if page.slow_down {
@@ -352,6 +378,7 @@ pub async fn lookup(
             confidence,
             signals,
             reason,
+            candidates,
             ..
         } => Ok(finalize_candidate(
             pool.swap_remove(index),
@@ -359,9 +386,14 @@ pub async fn lookup(
             confidence,
             signals,
             reason,
+            candidates,
             translations,
         )),
-        Selection::Uncertain(reason) => Err(Error::Uncertain { reason, slow_down }),
+        Selection::Uncertain { reason, candidates } => Err(Error::Uncertain {
+            reason,
+            slow_down,
+            candidates,
+        }),
     }
 }
 
@@ -428,6 +460,7 @@ async fn fetch_direct(
             candidate_pages,
             reason,
             signals: None,
+            candidates: Vec::new(),
         },
     })
 }
@@ -438,6 +471,7 @@ fn finalize_candidate(
     confidence: MatchConfidence,
     signals: MatchSignals,
     reason: Option<String>,
+    candidates: Vec<ScoredCandidate>,
     translations: Option<&Translations>,
 ) -> Found {
     if let Some(tr) = translations {
@@ -457,6 +491,7 @@ fn finalize_candidate(
             candidate_pages: info.filecount,
             reason,
             signals: Some(signals),
+            candidates,
         },
     }
 }
@@ -2011,5 +2046,96 @@ mod tests {
             inspect_response(true, "Your IP address has been temporarily banned"),
             UpstreamSignal::Banned
         );
+    }
+
+    #[tokio::test]
+    async fn uncertain_and_inferred_match_info_expose_ranked_candidates_and_streaming_sha1() {
+        // Streaming Sha1Hasher matches single-shot image_hash across chunk boundaries.
+        let mut h = Sha1Hasher::new();
+        h.update(b"ab");
+        h.update(b"");
+        h.update(b"c");
+        assert_eq!(h.finalize_hex(), image_hash(b"abc"));
+
+        let opts = EhOptions {
+            exhentai: true,
+            use_thumbnail: true,
+            ..Default::default()
+        };
+
+        // 1. Tie rejection carries BOTH candidates with qualified=true, tags, and signals.
+        let tie_html = html_rows(&[
+            (601, "aaaaaaaaaa", "[MyArtist] Winter Memory [Chinese]"),
+            (602, "bbbbbbbbbb", "[MyArtist] Winter Memory [Chinese]"),
+        ]);
+        let tie_gdata = r#"{"gmetadata":[
+            {"gid":601,"token":"aaaaaaaaaa","title":"[MyArtist] Winter Memory [Chinese]","title_jpn":"[MyArtist] 冬の記憶 [中国翻訳]","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]},
+            {"gid":602,"token":"bbbbbbbbbb","title":"[MyArtist] Winter Memory [Chinese]","title_jpn":"[MyArtist] 冬の記憶 [中国翻訳]","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]}
+        ]}"#;
+        let r = Lookup {
+            title: "[MyArtist] 冬の記憶 [中国翻訳]",
+            cover_hash: Some("55667788"),
+            page_count: Some(24),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&tie_html, tie_gdata, NONE], &opts, &r, None).await;
+        match res.unwrap_err() {
+            Error::Uncertain { candidates, .. } => {
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].url, "https://exhentai.org/g/601/aaaaaaaaaa/");
+                assert_eq!(candidates[1].url, "https://exhentai.org/g/602/bbbbbbbbbb/");
+                assert!(candidates[0].qualified && candidates[1].qualified);
+                assert!(candidates[0].rejection_reason.is_none());
+                assert_eq!(candidates[0].pages, Some(24));
+                assert!(candidates[0].tags.contains(&"artist:myartist".to_owned()));
+                assert!(candidates[0].signals.score > 0);
+            }
+            other => panic!("expected Uncertain with candidates, got {other:?}"),
+        }
+
+        // 2. Rejected conflict carries qualified=false and a concrete rejection_reason.
+        let vol_html = html_rows(&[(603, "cccccccccc", "[MyArtist] Winter Memory Vol. 1")]);
+        let vol_gdata = r#"{"gmetadata":[
+            {"gid":603,"token":"cccccccccc","title":"[MyArtist] Winter Memory Vol. 1","title_jpn":"[MyArtist] 冬の記憶 1","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]}
+        ]}"#;
+        let r_vol2 = Lookup {
+            title: "[MyArtist] 冬の記憶 2 [中国翻訳]",
+            cover_hash: Some("55667788"),
+            page_count: Some(24),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&vol_html, vol_gdata, NONE], &opts, &r_vol2, None).await;
+        match res.unwrap_err() {
+            Error::Uncertain { candidates, .. } => {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].url, "https://exhentai.org/g/603/cccccccccc/");
+                assert!(!candidates[0].qualified);
+                assert!(candidates[0].rejection_reason.is_some());
+            }
+            other => panic!("expected Uncertain with rejected candidate, got {other:?}"),
+        }
+
+        // 3. Inferred winner attaches ranked candidates list to `MatchInfo.candidates` (qualified first).
+        let pick_html = html_rows(&[
+            (604, "dddddddddd", "[Wrong] Unrelated"),
+            (605, "eeeeeeeeee", "[MyArtist] Winter Memory [Chinese]"),
+        ]);
+        let pick_gdata = r#"{"gmetadata":[
+            {"gid":604,"token":"dddddddddd","title":"[Wrong] Unrelated","title_jpn":"[別] 無関係","category":"Doujinshi","filecount":"60","tags":["artist:wrong"]},
+            {"gid":605,"token":"eeeeeeeeee","title":"[MyArtist] Winter Memory [Chinese]","title_jpn":"[MyArtist] 冬の記憶 [中国翻訳]","category":"Doujinshi","filecount":"24","tags":["artist:myartist","language:chinese"]}
+        ]}"#;
+        let (res, _) = run(&[&pick_html, pick_gdata], &opts, &r, None).await;
+        let found = res.expect("should pick gid 605");
+        assert_eq!(found.match_info.candidates.len(), 2);
+        assert_eq!(
+            found.match_info.candidates[0].url,
+            "https://exhentai.org/g/605/eeeeeeeeee/"
+        );
+        assert!(found.match_info.candidates[0].qualified);
+        assert_eq!(
+            found.match_info.candidates[1].url,
+            "https://exhentai.org/g/604/dddddddddd/"
+        );
+        assert!(!found.match_info.candidates[1].qualified);
     }
 }

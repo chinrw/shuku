@@ -7,8 +7,8 @@ mod jpeg;
 
 pub use fingerprint::{
     ArchiveFingerprints, content_hash, content_hash_file, fingerprint_folder, fingerprint_zip_file,
-    ordered_page_sha256, page_set_signature, page_sha256, quick_hash, quick_hash_file, sha256_hex,
-    verified_page_set, verified_page_set_serial,
+    ordered_page_sha256, page_set_signature, page_sha256, page_sha256_with_sink, quick_hash,
+    quick_hash_file, sha256_hex, verified_page_set, verified_page_set_serial,
 };
 pub use folder::{
     FolderInspection, FolderProbes, Identity, folder_content_hash, folder_quick_hash, identity,

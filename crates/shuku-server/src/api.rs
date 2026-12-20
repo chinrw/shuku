@@ -48,7 +48,16 @@ impl IntoResponse for Error {
         if status.is_server_error() {
             tracing::error!(error = %self, "请求失败");
         }
-        (status, Json(json!({"error": self.to_string()}))).into_response()
+        let body = match &self {
+            Self::Metadata(shuku_metadata::Error::Uncertain {
+                reason, candidates, ..
+            }) if !candidates.is_empty() => json!({
+                "error": reason,
+                "candidates": candidates,
+            }),
+            _ => json!({"error": self.to_string()}),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -66,6 +75,10 @@ fn cached_api_routes(app: &App) -> Router<App> {
                 .route(
                     "/api/archives/lookup",
                     axum::routing::post(crate::lookup::lookup),
+                )
+                .route(
+                    "/api/archives/sources/batch",
+                    axum::routing::post(crate::sources::batch_sources),
                 )
                 .route("/api/archives/files", get(crate::lookup::list_files))
                 .route(
@@ -585,12 +598,12 @@ struct ProgressView {
 }
 
 #[derive(Serialize)]
-struct TagGroupView {
-    namespace: String,
-    values: Vec<String>,
+pub(crate) struct TagGroupView {
+    pub(crate) namespace: String,
+    pub(crate) values: Vec<String>,
 }
 
-struct VolumeNumber(f64);
+pub(crate) struct VolumeNumber(pub(crate) f64);
 impl Serialize for VolumeNumber {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         if self.0.fract() == 0.0 {
@@ -899,7 +912,7 @@ pub(crate) fn require_archive(reader: &shuku_store::Reader, id: i64) -> Result<A
     reader.archive(id)?.ok_or_else(Error::not_found)
 }
 
-fn tag_groups<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<TagGroupView> {
+pub(crate) fn tag_groups<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<TagGroupView> {
     let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for tag in tags {
         groups

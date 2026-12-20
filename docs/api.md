@@ -113,7 +113,7 @@ To have an agent translate metadata fetched from an online provider, enable `rev
 
 `series` holds the archive's series, sort number, total member count, and display `unit` (`"volume"`, `"chapter"`, or `null` for bare numbers, unnumbered entries, or mixed volume/chapter series); it is `null` if the archive is not in a series. `volume` is the series sort number: a volume or chapter number (fractional for entries like `第10.2話`), `10000 + n` for extras (`番外` is `10000`, `番外2` is `10002`), or `20000` for unrecognized names under a top-level-directory series. A single-item series is not treated as a series and reports `null`. Scanning detects series from paths; see [server.md](server.md#series-and-volumes).
 
-List items carry all tags, `date_added`, and the projected primary `source_url` so the web UI can render list rows and tag popovers without fetching archive detail per item. Default `GET /api/search` (along with `/api/recent`, `/api/series/{id}`, and `/api/archives/{id}/similar`) stays lean and never embeds `source_records` or provenance evidence; inspect multi-source provenance via `GET /api/archives/{id}`, `GET /api/archives/{id}/sources`, `GET /api/admin/sources/review`, or `POST /api/archives/lookup`. LRR stored `date_added` and `source` as tags; Shuku stores them in columns on the archive table and the web UI displays them alongside tags. `tags` uses the same grouped format as archive detail.
+List items carry all tags, `date_added`, and the projected primary `source_url` so the web UI can render list rows and tag popovers without fetching archive detail per item. Default `GET /api/search` (along with `/api/recent`, `/api/series/{id}`, and `/api/archives/{id}/similar`) stays lean and never embeds `source_records` or provenance evidence; inspect multi-source provenance via `GET /api/archives/{id}`, `GET /api/archives/{id}/sources`, `GET /api/archives/{id}/sources/audit`, `POST /api/archives/sources/batch`, `GET /api/admin/sources/review`, or `POST /api/archives/lookup`. LRR stored `date_added` and `source` as tags; Shuku stores them in columns on the archive table and the web UI displays them alongside tags. `tags` uses the same grouped format as archive detail.
 
 Clients must use `cover_url` and page URLs verbatim instead of constructing them. The `v` query parameter is an opaque image version that cannot be derived from `quick_hash`. When a rescan bumps the version, old URLs return `404` on origin fetch and the client should reload the page list.
 
@@ -557,7 +557,7 @@ Bangumi and AniList query by series name: first the archive's `series:` tag (fro
 
 `POST /api/archives/{id}/metadata`
 
-Manually runs one provider against an archive. Body: `{"provider": "filename"}` (`filename`, `comicinfo`, `bangumi`, `anilist`, or another enabled provider). Online providers also accept `"url"` to fetch a specific entry without searching (`https://bgm.tv/subject/305429`, `https://anilist.co/manga/118586`); passing `"url"` to a local provider returns `400`. `"apply": false` previews what would be written without writing the archive or saving a candidate; the default `"apply": true` ignores `review` and applies directly, except that low-confidence inferred matches flagged for review return `422` (with the candidate URL) instead of writing silently, while `"apply": false` returns the preview with `"needs_review": true` and optional `"match_info"` (`confidence`, `candidate_url`, `candidate_title`, `candidate_title_jpn`, `candidate_pages`, optional `reason`, and per-dimension `signals`). Returns the fields applied (or to be applied), with `title: null` when titles are not replaced and `summary`/`source_url: null` when already populated:
+Manually runs one provider against an archive. Body: `{"provider": "filename"}` (`filename`, `comicinfo`, `bangumi`, `anilist`, or another enabled provider). Online providers also accept `"url"` to fetch a specific entry without searching (`https://bgm.tv/subject/305429`, `https://anilist.co/manga/118586`); passing `"url"` to a local provider returns `400`. `"apply": false` previews what would be written without modifying the archive; passing `"save_candidate": true` alongside `"apply": false` for an online provider also validates and persists the previewed payload (including `needs_review` and `match_info`) as a pending `metadata_candidate` and adds `"saved_candidate": true` to the response (combining `save_candidate: true` with `apply: true` or a local provider returns `400`). The default `"apply": true` ignores `review` and applies directly, except that low-confidence inferred matches flagged for review return `422` (with the candidate URL) instead of writing silently, while `"apply": false` returns the preview with `"needs_review": true` and optional `"match_info"` (`confidence`, `candidate_url`, `candidate_title`, `candidate_title_jpn`, `candidate_pages`, optional `reason`, per-dimension `signals`, and ranked `candidates` up to 12 evaluated search entries with `url`, `title`, `title_jpn`, `pages`, `qualified`, optional `rejection_reason`, `tags`, and `signals`). Returns the fields applied (or to be applied), with `title: null` when titles are not replaced and `summary`/`source_url: null` when already populated:
 
 ```json
 { "title": null, "summary": "Summary text", "tags": [{ "namespace": "artist", "value": "Someone" }],
@@ -566,7 +566,7 @@ Manually runs one provider against an archive. Body: `{"provider": "filename"}` 
 
 If the `Web` field in ComicInfo.xml matches a rejected source or a confirmed non-current version, both preview and apply omit that URL (`source_url: null`). Other metadata fields still apply.
 
-Authoritative direct paths (`url`, a confirmed `current_version`/`repacked_same_pages` source record, or a non-conflicting non-placeholder `source_url`) are preferred over unverified legacy `source:`/`gid:` tags and inferred multi-candidate searches. Non-explicit online lookups force `needs_review: true` (routing queue finishes to `metadata_candidate` and rejecting silent `apply: true` writes with `422`) when the archive carries a legacy placeholder or unresolved source conflict, when the fetched `source_url` matches a `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source, or when inferred candidate evidence is ambiguous. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL or `url` on a local provider; `429` when a provider's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty/unauthorized upstream response, upstream error, or network error; `500` when tag translation is enabled and the local dictionary cannot be loaded or parsed.
+Authoritative direct paths (`url`, a confirmed `current_version`/`repacked_same_pages` source record, or a non-conflicting non-placeholder `source_url`) are preferred over unverified legacy `source:`/`gid:` tags and inferred multi-candidate searches. Non-explicit online lookups force `needs_review: true` (routing queue finishes to `metadata_candidate` and rejecting silent `apply: true` writes with `422`) when the archive carries a legacy placeholder or unresolved source conflict, when the fetched `source_url` matches a `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source, or when inferred candidate evidence is ambiguous. When an inferred multi-candidate lookup fails as uncertain (tie, volume/page/language conflict, or insufficient corroboration), the `422` JSON body includes both `"error"` and `"candidates"` (the ranked evaluated candidate list) so callers can inspect options and retry with an explicit `"url"`. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL, `url` on a local provider, or invalid `save_candidate` combination; `429` when a provider's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty/unauthorized upstream response, upstream error, or network error; `500` when tag translation is enabled and the local dictionary cannot be loaded or parsed.
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -581,14 +581,18 @@ Lists queued archives ordered by `(archive_id, provider)`. Pass `provider` to fi
 
 `GET /api/metadata/candidates?provider=&after=&after_provider=&limit=`
 
-Lists pending candidates with the same ordering and pagination as the queue. Each entry includes `needs_review` (distinguishing low-confidence inferred matches from normal `review: true` queue entries), optional `match_info` (candidate URL, titles, page count, review reason, and per-dimension match signals), the archive's current metadata (`archive`, or `null` if deleted), and the editable fetched payload (`found`, same shape as the run response):
+Lists pending candidates with the same ordering and pagination as the queue. Each entry includes `needs_review` (distinguishing low-confidence inferred matches from normal `review: true` queue entries), optional `match_info` (candidate URL, titles, page count, review reason, per-dimension match signals, and ranked `candidates`), the archive's current metadata and source state (`archive`, or `null` if deleted — including `title`, `summary`, `source_url`, `tags`, `path`, `page_count`, `file_size`, `image_revision`, `source_version`, `source_placeholder`, `source_conflict`, and `conflict_reasons`), and the editable fetched payload (`found`, same shape as the run response):
 
 ```json
 { "more": false,
   "items": [{ "id": 42, "provider": "anilist", "fetched_at": 1761800000000,
               "needs_review": false,
               "archive": { "title": "Frieren Vol. 01", "summary": "", "source_url": null,
-                           "tags": [{ "namespace": "artist", "value": "Kanehito Yamada" }] },
+                           "tags": [{ "namespace": "artist", "value": "Kanehito Yamada" }],
+                           "path": "Frieren/Frieren Vol. 01.cbz", "page_count": 180,
+                           "file_size": 123456789, "image_revision": 0, "source_version": 0,
+                           "source_placeholder": null, "source_conflict": false,
+                           "conflict_reasons": [] },
               "found": { "title": null, "summary": "The adventure is over.",
                          "tags": [{ "namespace": "series", "value": "Sousou no Frieren" }],
                          "source_url": "https://anilist.co/manga/118586" } }] }
@@ -596,7 +600,7 @@ Lists pending candidates with the same ordering and pagination as the queue. Eac
 
 `GET /api/metadata/candidates/{id}/{provider}` fetches a single candidate in the same format.
 
-`PUT /api/metadata/candidates/{id}/{provider}` replaces the candidate's `found` payload (all fields optional; unknown fields return `400`; tags validated like archive edits) and returns `204`.
+`PUT /api/metadata/candidates/{id}/{provider}` replaces the candidate's `found` payload (all fields optional; unknown fields return `400`; tags validated like archive edits) while preserving stored `needs_review` and `match_info` metadata, and returns `204`.
 
 `POST /api/metadata/candidates/{id}/{provider}/approve` applies and deletes the candidate in one transaction. The request body may be omitted or supply a replacement `found` object to apply instead of the stored one; returns the applied metadata. `DELETE /api/metadata/candidates/{id}/{provider}` deletes the candidate without applying and returns `204`. Both return `404` if the candidate does not exist.
 
@@ -639,7 +643,7 @@ Returns per-provider queue and worker state plus optional local tag translation 
 
 ## Console
 
-The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/version-preview`) are not wrapped by this check.
+The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/sources/batch`, `POST /api/archives/version-preview`) are not wrapped by this check.
 
 `GET /api/admin/status`
 
@@ -707,7 +711,7 @@ Groups archives sharing the same full `content_hash`, ordered by `(pending DESC,
 
 Multiple paths in a group may already share one ID. To merge ZIP archives that still have separate IDs, send `POST /api/admin/duplicates/merge` with `{"keep": 7, "others": [9], "hash": "<group full BLAKE3>"}`. The server re-verifies hashes and merges in one transaction, returning `{"id": 7}` (or `409` if hashes or files changed). Merging also transfers all `archive_source` records and evidence from each merged archive onto `keep` in the same transaction, attaching `copy_merge` evidence (`related_archive_id: <old_id>`, `ref_label: "redirect:<old_id>"`) and inheriting a primary source only when `keep` had neither a primary nor any existing `source_url` (including placeholders). After merging, requests referencing an old ID behave as follows:
 
-- Any `GET /api/archives/{old_id}*` that would otherwise return `404` (including detail, `/sources`, `/pages`, `/file`, and `/similar`) returns `307 Temporary Redirect` to the kept ID, preserving the path suffix and query string.
+- Any `GET /api/archives/{old_id}*` that would otherwise return `404` (including detail, `/sources`, `/sources/audit`, `/pages`, `/file`, and `/similar`) returns `307 Temporary Redirect` to the kept ID, preserving the path suffix and query string.
 - Image endpoints (`GET /api/archives/{old_id}/thumbnail` and `/pages/*`) redirect conditionally: only when the kept archive's current `image_revision` still matches the `target_image_revision` stored at merge time (redirects created before migration 018 have `NULL` and do not match) and the request's `?v=` matches the old archive's pre-merge image version. When both match, the server rewrites `?v=` to the kept archive's current image version and returns `307 Temporary Redirect`; otherwise it returns `404` so clients reload the page list.
 - `PUT /api/archives/{old_id}/progress` and `PUT /api/archives/{old_id}/finished` resolve the old ID to the kept archive transparently inside the write transaction without redirecting.
 - Delete requests and `POST /api/archives/{old_id}/sources/review` against an old ID are never redirected to the kept archive (`POST .../sources/review` returns `409 Conflict`).
@@ -865,6 +869,36 @@ Returns the archive's `ArchiveSourceSnapshot` in a single WAL snapshot, ordered 
 }
 ```
 
+### Single-archive source audit context
+
+`GET /api/archives/{id}/sources/audit?include_embedded=`
+
+Read-only single-request context bundle for auditing an archive's sources. Loads all SQLite state inside one WAL snapshot (`read_only: true`, `data_version`, full `snapshot` as in `GET /api/archives/{id}/sources`, `archive` context with `summary`, `date_added`, `is_new`, `broken_pages`, `copies`, `quick_hash`, `content_hash`, `has_page_fingerprint`, `image_version`, `cover_url`, `languages`, grouped `tags`, `categories`, and `series`, pending `metadata_candidates`, and up to 24 index-backed `related_archives` linked by `same_content_hash`, `same_page_fingerprint`, `shared_source`, or `evidence_related`).
+
+When `include_embedded` is `true` (default; pass `false` to skip filesystem reads), the response also includes `embedded`, reading local clues read-only without mutating disk or database and without stripping fields already set on the archive:
+
+- `filename`: library-relative `stem`, `matched`, parsed `title`, and `tags`.
+- `comicinfo`: `status` (`"found"`, `"not_found"`, `"invalid"`, or `"file_unavailable"`), parsed `title`, `summary`, `tags`, sanitized `web_urls` (all valid `<Web>` URLs in order with credentials/query/fragments stripped, plus `source_url` as the first entry), `has_placeholder_web`, `has_unparseable_web`, and static sanitized `error` when invalid. Never leaks absolute filesystem paths or credentials.
+- `comic18`: embedded `18comic_metadata.json` read-only preview (same structure as `GET /api/archives/{id}/metadata/18comic-preview`).
+
+Merged old archive IDs return `307 Temporary Redirect` preserving `?include_embedded=...`; unknown IDs return `404`. If the archive file is absent or changed on disk, the endpoint still returns `200` with `embedded.comicinfo.status: "file_unavailable"`.
+
+### Batch archive source snapshots
+
+`POST /api/archives/sources/batch`
+
+Read-only batch fetch of `ArchiveSourceSnapshot` records inside one SQLite WAL snapshot (uses API token auth; not wrapped by same-origin CSRF middleware). Body: `{"ids": [11, 12, 99]}` with 1 to 200 archive IDs (empty, `> 200`, or unknown fields return `400`). Deduplicates IDs while preserving request order and partitions results into `items` (`ArchiveSourceSnapshot[]`), `redirected` (`[{"id": 12, "target_id": 11}]`), and `not_found` (`[99]`):
+
+```json
+{
+  "read_only": true,
+  "data_version": 42,
+  "items": [ "...ArchiveSourceSnapshot..." ],
+  "redirected": [{ "id": 12, "target_id": 11 }],
+  "not_found": [99]
+}
+```
+
 ### Transactional source review (preview and apply)
 
 `POST /api/archives/{id}/sources/review` (HTTP only; not exposed over MCP)
@@ -930,11 +964,13 @@ Error semantics:
 
 ### Paginated source review queue
 
-`GET /api/admin/sources/review?filter=&after=&limit=` (MCP: `list_source_reviews`, read-only)
+`GET /api/admin/sources/review?filter=&site=&conflict_reason=&after=&limit=` (MCP: `list_source_reviews`, read-only)
 
 Keyset-paginates archives matching a review filter in a single WAL snapshot.
 
-- `filter`: `needs_review` (default — conflicts, placeholders, or unverified non-primary/lead records), `conflicts`, `placeholders`, `multi_source`, `confirmed`, or `rejected` (`400` otherwise).
+- `filter`: `needs_review` (default — conflicts, placeholders, or unverified non-primary/lead records), `conflicts`, `placeholders`, `multi_source`, `unverified` (any archive with at least one `unverified` source record, including single-source unverified primaries), `stale` (confirmed `current_version`/`repacked_same_pages` record whose `linked_image_revision != archive.image_revision`), `confirmed`, or `rejected` (`400` otherwise).
+- `site`: optional site filter (`ehentai`, `18comic`, `bangumi`, `anilist`, `nhentai`, or `url`; echoed in the response when set; invalid values return `400`).
+- `conflict_reason`: optional exact conflict code filter (such as `multiple_urls`, `multiple_current_same_site`, `placeholder_source_url`, `unparseable_source_url`, `primary_revision_stale`, `unverified_sources_pending`, or gallery-ID/token conflict codes; echoed in the response when set; invalid values return `400`).
 - `after`: archive ID cursor (default `0`; negative values return `400`).
 - `limit`: default `50`, range `1` to `200` (`400` otherwise).
 
@@ -1126,19 +1162,25 @@ How `matches` vs `related_matches` preserves backward compatibility:
 
 Keyset-paginates archives by primary key (`after` defaults to `0`, `limit` defaults to `100`, range `1` to `500`, `include_missing` defaults to `false`), returning `data_version`, optional `coverage`, `total`, `next_after`, `more`, and `items` with library-relative primary `path`, `copies`, `file_size`, `mtime`, `page_count`, `quick_hash`, `content_hash`, `image_revision`, `missing`, and `rescan_required`.
 
-### Single-page raw-byte SHA-256
+### Single-page raw-byte digests (`SHA-256` and `SHA-1`)
 
 `GET /api/archives/{id}/pages/{n}/sha256?v=` (MCP: `page_sha256`)
 
-Streams the uncompressed bytes of 0-based page `n` (with ZIP CRC32 verification and pre/post disk-identity checks, never returning raw image bytes or absolute paths) and returns:
+Streams the uncompressed bytes of 0-based page `n` once (with ZIP CRC32 verification and pre/post disk-identity checks, never returning raw image bytes or absolute paths) and returns both `sha256` (64 lowercase hex chars) and `sha1` (40 lowercase hex chars, useful for external cover/page hash lookups):
 
 ```json
 { "id": 42, "page": 0, "page_count": 76, "version": "<image-version>",
   "entry_name": "001.jpg", "size": 123456, "width": 1200, "height": 1700,
-  "sha256": "<64-hex>" }
+  "sha256": "<64-hex>", "sha1": "<40-hex>" }
 ```
 
 Errors: `404` on unknown archive ID, out-of-bounds page, or merged old ID with missing/stale `?v=` (valid `?v=` on a merged old ID with an unchanged target `image_revision` returns `307 Temporary Redirect`, which MCP follows automatically); `409` on stale `?v=` for an active archive or modified file on disk; `422` on a broken or CRC32-corrupt page.
+
+### Embedded `18comic_metadata.json` preview
+
+`GET /api/archives/{id}/metadata/18comic-preview` (MCP: `preview_18comic_metadata`)
+
+Strictly read-only preview of an embedded `18comic_metadata.json` member inside a ZIP archive (capped at 1 MiB, never modifying the ZIP or SQLite). Reports `read_only: true`, `trusted_download_receipt: false`, `status` (`"ready"`, `"conflict"`, `"invalid"`, `"not_found"`, `"not_zip"`, or `"file_unavailable"`), parsed `album_id`, `members`, `existing`, `to_add` (preserving user titles and existing differing `source_url`), `invalid_tags`, `conflicts`, and `missing_evidence`. Merged old archive IDs return `307 Temporary Redirect`; unknown IDs return `404`.
 
 ### Safe version-link and reading-progress preview
 

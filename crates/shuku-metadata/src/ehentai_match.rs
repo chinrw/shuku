@@ -15,6 +15,8 @@ use std::{collections::HashMap, sync::OnceLock};
 
 /// Minimum score lead required over the runner-up to avoid treating a close pair as a tie.
 const TIE_MARGIN: i32 = 10;
+const MAX_SCORED_CANDIDATES: usize = 12;
+const MAX_CANDIDATE_TAGS: usize = 64;
 
 /// Confidence tier of an E-Hentai lookup result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,25 @@ pub struct MatchSignals {
     pub runner_up_score: Option<i32>,
 }
 
+/// Structured summary of an evaluated E-Hentai/ExHentai search candidate exposed for agent/human
+/// review on ambiguous (`Uncertain`) or multi-candidate inferred lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoredCandidate {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_jpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    pub qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub signals: MatchSignals,
+}
+
 /// Structured match summary returned on preview and review-queue candidates so any user or
 /// external agent can verify the candidate gallery URL, titles, page count, and match evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +82,8 @@ pub struct MatchInfo {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signals: Option<MatchSignals>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ScoredCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,8 +108,12 @@ pub(crate) enum Selection {
         reason: Option<String>,
         /// True when cover-stage result is clean enough to skip the fallback title search.
         allow_cover_short_circuit: bool,
+        candidates: Vec<ScoredCandidate>,
     },
-    Uncertain(String),
+    Uncertain {
+        reason: String,
+        candidates: Vec<ScoredCandidate>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,10 +349,15 @@ pub(crate) fn select_best(
     candidates: &[CandidateInfo],
 ) -> Selection {
     if candidates.is_empty() {
-        return Selection::Uncertain("没有找到可比较的候选画廊".into());
+        return Selection::Uncertain {
+            reason: "没有找到可比较的候选画廊".into(),
+            candidates: Vec::new(),
+        };
     }
     let local = LocalClues::build(title, tags, page_count);
     let mut ranked: Vec<(usize, i32, Evidence)> = Vec::new();
+    let mut evaluated: Vec<(bool, i32, u64, ScoredCandidate)> =
+        Vec::with_capacity(candidates.len());
     let mut saw_volume_conflict = false;
     let mut saw_extra_conflict = false;
     let mut saw_page_conflict = false;
@@ -333,25 +365,48 @@ pub(crate) fn select_best(
     for (idx, cand) in candidates.iter().enumerate() {
         let clues = CandidateClues::build(cand);
         let ev = evaluate(&local, &clues, cand.from_cover, cand.from_title);
-        if ev.volume == VolumeMatch::Conflict {
+        let cand_score = score(&ev);
+        let rejection_reason = if ev.volume == VolumeMatch::Conflict {
             saw_volume_conflict = true;
-            continue;
-        }
-        if ev.extra_conflict {
+            Some("volume_conflict")
+        } else if ev.extra_conflict {
             saw_extra_conflict = true;
-            continue;
-        }
-        if ev.pages == PageMatch::Conflict {
+            Some("extra_or_collection_conflict")
+        } else if ev.pages == PageMatch::Conflict
+            && !(ev.title == TitleMatch::Exact && ev.creator == CreatorMatch::Match)
+        {
             saw_page_conflict = true;
-            if !(ev.title == TitleMatch::Exact && ev.creator == CreatorMatch::Match) {
-                continue;
+            Some("page_count_conflict")
+        } else {
+            if ev.pages == PageMatch::Conflict {
+                saw_page_conflict = true;
             }
+            if !is_qualified(&ev) {
+                Some("insufficient_corroboration")
+            } else {
+                None
+            }
+        };
+        let qualified = rejection_reason.is_none();
+        if qualified {
+            ranked.push((idx, cand_score, ev));
         }
-        if !is_qualified(&ev) {
-            continue;
-        }
-        ranked.push((idx, score(&ev), ev));
+        evaluated.push((
+            qualified,
+            cand_score,
+            cand.gid,
+            build_scored_candidate(cand, &ev, cand_score, qualified, rejection_reason),
+        ));
     }
+
+    evaluated.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    evaluated.truncate(MAX_SCORED_CANDIDATES);
+    let scored_candidates: Vec<ScoredCandidate> =
+        evaluated.into_iter().map(|(_, _, _, sc)| sc).collect();
 
     if ranked.is_empty() {
         let reason = if saw_volume_conflict {
@@ -363,7 +418,10 @@ pub(crate) fn select_best(
         } else {
             "候选缺少足够的标题或作者佐证，无法自动确认匹配（请核对后指定画廊地址）"
         };
-        return Selection::Uncertain(reason.into());
+        return Selection::Uncertain {
+            reason: reason.into(),
+            candidates: scored_candidates,
+        };
     }
 
     ranked.sort_by(|a, b| {
@@ -376,7 +434,10 @@ pub(crate) fn select_best(
     if let Some(second_score) = runner_up_score
         && best_score - second_score < TIE_MARGIN
     {
-        return Selection::Uncertain("找到多个相近候选，无法自动区分，请核对后指定画廊地址".into());
+        return Selection::Uncertain {
+            reason: "找到多个相近候选，无法自动区分，请核对后指定画廊地址".into(),
+            candidates: scored_candidates,
+        };
     }
 
     let confidence = classify_confidence(&best_ev);
@@ -387,24 +448,60 @@ pub(crate) fn select_best(
             best_ev.scanlator,
             ScanlatorMatch::Mismatch | ScanlatorMatch::MissingOnCandidate
         );
-    let signals = MatchSignals {
-        title: best_ev.title.as_str().into(),
-        creator: best_ev.creator.as_str().into(),
-        volume: best_ev.volume.as_str().into(),
-        pages: best_ev.pages.as_str().into(),
-        language: best_ev.language.as_str().into(),
-        scanlator: best_ev.scanlator.as_str().into(),
-        from_cover: best_ev.from_cover,
-        from_title: best_ev.from_title,
-        score: best_score,
-        runner_up_score,
-    };
+    let signals = make_signals(&best_ev, best_score, runner_up_score);
     Selection::Picked {
         index: best_idx,
         confidence,
         signals,
         reason,
         allow_cover_short_circuit,
+        candidates: scored_candidates,
+    }
+}
+
+fn make_signals(ev: &Evidence, cand_score: i32, runner_up_score: Option<i32>) -> MatchSignals {
+    MatchSignals {
+        title: ev.title.as_str().into(),
+        creator: ev.creator.as_str().into(),
+        volume: ev.volume.as_str().into(),
+        pages: ev.pages.as_str().into(),
+        language: ev.language.as_str().into(),
+        scanlator: ev.scanlator.as_str().into(),
+        from_cover: ev.from_cover,
+        from_title: ev.from_title,
+        score: cand_score,
+        runner_up_score,
+    }
+}
+
+fn build_scored_candidate(
+    cand: &CandidateInfo,
+    ev: &Evidence,
+    cand_score: i32,
+    qualified: bool,
+    rejection_reason: Option<&'static str>,
+) -> ScoredCandidate {
+    let tags = cand
+        .tags
+        .iter()
+        .take(MAX_CANDIDATE_TAGS)
+        .map(|t| {
+            if t.namespace.is_empty() {
+                t.value.clone()
+            } else {
+                format!("{}:{}", t.namespace, t.value)
+            }
+        })
+        .collect();
+    ScoredCandidate {
+        url: format!("https://{}/g/{}/{}/", cand.site, cand.gid, cand.token),
+        title: cand.title.clone(),
+        title_jpn: cand.title_jpn.clone(),
+        pages: cand.filecount,
+        qualified,
+        rejection_reason: rejection_reason.map(str::to_owned),
+        tags,
+        signals: make_signals(ev, cand_score, None),
     }
 }
 

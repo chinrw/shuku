@@ -71,6 +71,15 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
         .reader()?
         .archive_with_pages(id)?
         .ok_or_else(Error::not_found)?;
+    Ok(build_preview_for(app, &archive, &pages))
+}
+
+pub(crate) fn build_preview_for(
+    app: &App,
+    archive: &shuku_store::Archive,
+    pages: &[shuku_store::Page],
+) -> Comic18PreviewResponse {
+    let id = archive.id;
 
     let existing_source_sanitized = archive
         .metadata
@@ -91,7 +100,7 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
     };
 
     if archive.missing {
-        return Ok(Comic18PreviewResponse {
+        return Comic18PreviewResponse {
             read_only: true,
             trusted_download_receipt: false,
             user_title_preserved: true,
@@ -108,13 +117,13 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             conflicts: Vec::new(),
             missing_evidence: vec!["archive_missing".into(), RECEIPT_DISCLAIMER.into()],
             invalid_tags: Vec::new(),
-        });
+        };
     }
 
-    let (source_rel, mtime) = match app.source_file(&archive) {
+    let (source_rel, mtime) = match app.source_file(archive) {
         Ok(pair) => pair,
         Err(_) => {
-            return Ok(Comic18PreviewResponse {
+            return Comic18PreviewResponse {
                 read_only: true,
                 trusted_download_receipt: false,
                 user_title_preserved: true,
@@ -131,7 +140,7 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                 conflicts: vec!["source_file_changed_on_disk".into()],
                 missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
                 invalid_tags: Vec::new(),
-            });
+            };
         }
     };
     let path = app.0.config.content_dir.join(source_rel);
@@ -139,10 +148,10 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
         .first()
         .map_or_else(|| path.is_dir(), |p| p.data_offset == 0);
     let before_stamp =
-        match verify_source_readonly(app, &archive, is_folder, source_rel, &path, mtime) {
+        match verify_source_readonly(app, archive, is_folder, source_rel, &path, mtime) {
             Ok(s) => s,
             Err(_) => {
-                return Ok(Comic18PreviewResponse {
+                return Comic18PreviewResponse {
                     read_only: true,
                     trusted_download_receipt: false,
                     user_title_preserved: true,
@@ -159,11 +168,11 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                     conflicts: vec!["source_file_changed_on_disk".into()],
                     missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
                     invalid_tags: Vec::new(),
-                });
+                };
             }
         };
     if is_folder || path.is_dir() {
-        return Ok(Comic18PreviewResponse {
+        return Comic18PreviewResponse {
             read_only: true,
             trusted_download_receipt: false,
             user_title_preserved: true,
@@ -180,14 +189,14 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             conflicts: Vec::new(),
             missing_evidence: vec!["not_a_zip".into(), RECEIPT_DISCLAIMER.into()],
             invalid_tags: Vec::new(),
-        });
+        };
     }
 
     let inspection =
         match shuku_archive::inspect_named_entries(&path, comic18::FILE_NAME, comic18::MAX_SIZE) {
             Ok(i) => i,
             Err(shuku_archive::Error::UnsupportedFormat) => {
-                return Ok(Comic18PreviewResponse {
+                return Comic18PreviewResponse {
                     read_only: true,
                     trusted_download_receipt: false,
                     user_title_preserved: true,
@@ -204,10 +213,10 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                     conflicts: Vec::new(),
                     missing_evidence: vec!["not_a_zip".into(), RECEIPT_DISCLAIMER.into()],
                     invalid_tags: Vec::new(),
-                });
+                };
             }
             Err(err) => {
-                return Ok(Comic18PreviewResponse {
+                return Comic18PreviewResponse {
                     read_only: true,
                     trusted_download_receipt: false,
                     user_title_preserved: true,
@@ -224,15 +233,15 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                     conflicts: vec![format!("zip_read_error:{err}")],
                     missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
                     invalid_tags: Vec::new(),
-                });
+                };
             }
         };
 
     let after_stamp =
-        match verify_source_readonly(app, &archive, is_folder, source_rel, &path, mtime) {
+        match verify_source_readonly(app, archive, is_folder, source_rel, &path, mtime) {
             Ok(s) => s,
             Err(_) => {
-                return Ok(Comic18PreviewResponse {
+                return Comic18PreviewResponse {
                     read_only: true,
                     trusted_download_receipt: false,
                     user_title_preserved: true,
@@ -249,11 +258,11 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                     conflicts: vec!["source_file_changed_on_disk".into()],
                     missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
                     invalid_tags: Vec::new(),
-                });
+                };
             }
         };
     if before_stamp != after_stamp {
-        return Ok(Comic18PreviewResponse {
+        return Comic18PreviewResponse {
             read_only: true,
             trusted_download_receipt: false,
             user_title_preserved: true,
@@ -270,11 +279,11 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             conflicts: vec!["source_file_changed_on_disk".into()],
             missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
             invalid_tags: Vec::new(),
-        });
+        };
     }
 
     if inspection.members.is_empty() {
-        return Ok(Comic18PreviewResponse {
+        return Comic18PreviewResponse {
             read_only: true,
             trusted_download_receipt: false,
             user_title_preserved: true,
@@ -291,11 +300,11 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             conflicts: Vec::new(),
             missing_evidence: vec!["entry_not_found".into(), RECEIPT_DISCLAIMER.into()],
             invalid_tags: Vec::new(),
-        });
+        };
     }
 
     if inspection.members.len() > 1 {
-        return Ok(Comic18PreviewResponse {
+        return Comic18PreviewResponse {
             read_only: true,
             trusted_download_receipt: false,
             user_title_preserved: true,
@@ -312,11 +321,11 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             conflicts: vec!["duplicate_metadata_members".into()],
             missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
             invalid_tags: Vec::new(),
-        });
+        };
     }
 
     if inspection.oversized {
-        return Ok(Comic18PreviewResponse {
+        return Comic18PreviewResponse {
             read_only: true,
             trusted_download_receipt: false,
             user_title_preserved: true,
@@ -333,14 +342,14 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             conflicts: vec!["metadata_entry_oversized".into()],
             missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
             invalid_tags: Vec::new(),
-        });
+        };
     }
 
     let bytes = inspection.bytes.as_deref().unwrap_or(&[]);
     let parsed = match comic18::parse_json(bytes) {
         Ok(p) => p,
         Err(msg) => {
-            return Ok(Comic18PreviewResponse {
+            return Comic18PreviewResponse {
                 read_only: true,
                 trusted_download_receipt: false,
                 user_title_preserved: true,
@@ -357,7 +366,7 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
                 conflicts: vec![format!("invalid_json_format:{msg}")],
                 missing_evidence: vec![RECEIPT_DISCLAIMER.into()],
                 invalid_tags: Vec::new(),
-            });
+            };
         }
     };
 
@@ -473,7 +482,7 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
         "preview_ready"
     };
 
-    Ok(Comic18PreviewResponse {
+    Comic18PreviewResponse {
         read_only: true,
         trusted_download_receipt: false,
         user_title_preserved: true,
@@ -493,7 +502,7 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
             tags: to_add_tags,
         },
         existing: ExistingState {
-            title: archive.metadata.title,
+            title: archive.metadata.title.clone(),
             source_url: existing_source_sanitized,
             matched_tags,
             total_tags: archive.tags.len(),
@@ -501,5 +510,5 @@ fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
         conflicts,
         missing_evidence,
         invalid_tags: parsed.invalid_tags,
-    })
+    }
 }
