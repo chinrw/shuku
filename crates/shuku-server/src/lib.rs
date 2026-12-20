@@ -18,7 +18,6 @@ mod images;
 mod info;
 mod logs;
 mod lookup;
-mod mcp;
 mod metadata;
 mod near_versions;
 mod preflight;

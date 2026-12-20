@@ -61,7 +61,7 @@ impl IntoResponse for Error {
     }
 }
 
-/// 缓存无状态的 `/api/*` 与 `/mcp` 路由表，供 HTTP 服务与 MCP 进程内调用复用。
+/// 缓存无状态的 `/api/*` 路由表。
 fn cached_api_routes(app: &App) -> Router<App> {
     static ROUTES: OnceLock<Router<App>> = OnceLock::new();
     ROUTES
@@ -121,7 +121,6 @@ fn cached_api_routes(app: &App) -> Router<App> {
                 .merge(app.metadata_router())
                 .merge(app.batch_router())
                 .merge(app.auth_router())
-                .merge(app.mcp_router())
                 .merge(app.admin_router())
                 .route("/api", any(|| async { Error::not_found() }))
                 .route("/api/", any(|| async { Error::not_found() }))
@@ -137,19 +136,6 @@ fn cached_api_routes(app: &App) -> Router<App> {
 }
 
 impl App {
-    pub(crate) fn api_router(&self) -> Router {
-        cached_api_routes(self)
-            .layer(axum::middleware::from_fn_with_state(
-                self.clone(),
-                crate::copies::redirect_old_link,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                self.clone(),
-                crate::auth::authenticate,
-            ))
-            .with_state(self.clone())
-    }
-
     pub fn router(&self) -> Router {
         use tower_http::services::{ServeDir, ServeFile};
         let web = &self.0.config.web_dir;

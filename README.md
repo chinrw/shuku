@@ -115,11 +115,11 @@ Shuku watches the content directory for changes by default and supports schedule
 
 The admin console at `/admin` shows library status, scan issues, logs, and task controls. Missing files keep their entries and appear in the issues list until you remove them. You can edit titles, summaries, sources, and tags on single books or in bulk, review and merge byte-identical duplicate copies, or check for page-level duplicates before import via `POST /api/archives/check-duplicate` without uploading files.
 
-Per-device tokens are optional for the web interface and HTTP API. Shuku also exposes a Streamable HTTP MCP server at `/mcp` (always token-protected) so agents can search the library, edit metadata, manage categories, and review fetched metadata candidates.
+Per-device tokens are optional for the web interface and HTTP API, allowing external tools or agents to search the library, inspect and audit sources, edit metadata, manage categories, and review fetched metadata candidates over standard HTTP endpoints.
 
 ## Metadata and LANraragi migration
 
-Built-in metadata sources are off by default and configured in `/admin`, including filename parsing, `ComicInfo.xml`, Bangumi, and AniList. Online sources can place results in a candidate review queue so a person or an MCP agent can edit, translate, and approve changes before writing them to the library.
+Built-in metadata sources are off by default and configured in `/admin`, including filename parsing, `ComicInfo.xml`, Bangumi, and AniList. Online sources can place results in a candidate review queue so a person or an external agent can edit, translate, and approve changes before writing them to the library.
 
 Shuku began as a replacement for LANraragi (LRR). The `shuku-migrate-lrr` tool imports titles, tags, descriptions, dates added, sources, categories, Tankoubon groupings, and reading progress from LRR's Redis database. You can repeat the import before or after scanning, and both servers can read the same content directory while you check the new library. See the [migration instructions](docs/server.md#migrating-from-lanraragi).
 
@@ -130,7 +130,7 @@ Shuku does not implement LRR's HTTP API, run its Perl plugins, or preserve its a
 | Document | Covers |
 | --- | --- |
 | [Server guide](docs/server.md) | CLI options, scan and series rules, device tokens, HTTPS/PWA, metadata, LRR migration, release bundles |
-| [HTTP API and MCP](docs/api.md) | REST endpoints, search syntax, preflight duplicate check, real-time reading sync, MCP tools |
+| [HTTP API](docs/api.md) | REST endpoints, search syntax, preflight duplicate check, source auditing, real-time reading sync |
 | [NixOS module](docs/nixos.md) | Flake outputs, multi-instance service options, declarative console settings, package and VM checks |
 | [Desktop and Android clients](docs/clients.md) | Installers, in-app updates, server switching, Android offline shelf, building from source |
 | [Development guide](AGENTS.md) | Contributor conventions, threat model, test commands, and links to internal docs ([design](docs/design.md), [storage](docs/storage.md), [web](docs/web.md), [invariants](docs/invariants.md)) |

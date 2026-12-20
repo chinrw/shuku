@@ -11,7 +11,7 @@ macro_rules! chk {
 }
 
 pub mod admin_ops;
-pub mod auth_mcp;
+pub mod auth;
 pub mod copies_preflight;
 pub mod images;
 pub mod library_ops;

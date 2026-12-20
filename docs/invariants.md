@@ -320,11 +320,9 @@ Three properties hold together: (1) snapshot refreshes from SQLite commits (incl
    - `Item::series_resume_id` returns the next volume ID in `series.volumes` only when the archive belongs to a series, `progress.finished` is true, and `progress.page.saturating_add(1) >= page_count`; otherwise it returns `None` (matching `INV-WEB-6`). `Snapshot::patch_to` emits a single-book `ReadingPatch` only when `new_count`, `category_counts`, the ID order of `recent`, the ID order of `recent_grouped`, and `series_resume_id` for that archive are all unchanged; `refresh_pending` compares `recent_grouped` alongside `recent`, `new_count`, `category_counts`, and shard maps.
    - Verified by `incremental_read_sets_match_a_fresh_snapshot_after_each_batch` (`crates/shuku-server/tests/suite/search_api.rs`, testing `/api/recent?limit=100&group=series` after randomized batches) and `home_and_page_turn_do_not_walk_all_progress` (`crates/shuku-server/src/snapshot.rs`).
 
-### `INV-V13` MCP routing, safety boundary, and JSON-RPC parameter checks
+### `INV-V13` (Retired) Legacy `/mcp` transport boundary
 
-All MCP tools forward the caller's credentials through the in-process HTTP router and expose no file-deletion tool; response truncation never splits a UTF-8 code point; invalid parameters (including an empty `provider`) return JSON-RPC `-32602`; and JSON-RPC batches are bounded.
-
-In `crates/shuku-server/src/mcp.rs`, the declarative `tools!` table defines all 33 tools without any file-deletion or source-review write action (the three multi-source tools `get_archive_sources`, `list_source_reviews`, and `preview_source_migration` are strictly read-only with `readOnlyHint: true`) and dispatches every tool via `call_api` to the cached `api_router()` with the caller's credentials intact. The `cand` closure rejects empty or non-alphanumeric `provider` values with `-32602`, batch requests are capped at `MAX_BATCH = 64` (rejecting larger or empty batches with `-32600`), and output truncation backs up to `is_char_boundary` to guarantee valid UTF-8.
+The `/mcp` JSON-RPC endpoint (`crates/shuku-server/src/mcp.rs`) has been removed; external clients and agents call the standard `/api` HTTP endpoints directly with the same authentication and same-origin guardrails (`INV-V9`). This section ID is retained only to preserve historical numbering from the `9ff2e41` baseline summary below.
 
 ### `INV-V14` Immediate watcher reload on `scan_hidden` changes
 
@@ -542,7 +540,7 @@ In `web/src/service-worker/index.ts`, `web/src/service-worker/bounded.ts`, `web/
 
 #### `INV-SW-4` Service worker cache route allowlist
 
-Cross-origin requests, write endpoints (apart from logout/progress interception), `/api/admin/*`, `/api/auth*`, `/api/info`, `/api/archives/*/file`, and `/mcp*` are never cached, and image requests with distinct `v` or `w` query parameters never collide.
+Cross-origin requests, write endpoints (apart from logout/progress interception), `/api/admin/*`, `/api/auth*`, `/api/info`, and `/api/archives/*/file` are never cached, and image requests with distinct `v` or `w` query parameters never collide.
 
 `web/src/service-worker/routes.ts` maintains an explicit positive allowlist, and `web/src/service-worker/index.ts` keys cached images by full URL.
 
@@ -698,7 +696,7 @@ These outcomes record the initial audit at commit `9ff2e41` for provenance, not 
 | `INV-V10` | Long-strip JPEG clamp, 304 order, and source checks (later `FolderProbes`) | Boundary violation | P0 | Fixed; upstream AVIF boundary |
 | `INV-V11` | Single-FD download, strong `ETag` `If-Range`, and 416 handling | Counterexample | P1 | Fixed; HTTP-date compatibility boundary |
 | `INV-V12` | Linearizable snapshots, WAL lock safety, and recent reads (later `recent_grouped`) | Boundary violation | P1 | Fixed and verified |
-| `INV-V13` | MCP routing safety, empty `provider` `-32602`, and `MAX_BATCH = 64` | Boundary violation | P2 | Fixed and verified |
+| `INV-V13` | MCP routing safety, empty `provider` `-32602`, and `MAX_BATCH = 64` | Boundary violation | P2 | Retired (endpoint removed) |
 | `INV-V14` | Immediate watcher rebuild on `scan_hidden` change | Counterexample | P1 | Fixed and verified |
 | `INV-V15` | Canonicalized `delete_with_file` and atomic folder staging | Verified | — | Verified |
 | `INV-M1` | Metadata writes only add tags | Verified | — | Verified |

@@ -1614,7 +1614,7 @@ async fn scenario_15_legacy_client_compatibility_and_lean_search() {
 }
 
 #[tokio::test]
-async fn scenario_11_16_migration_preview_restart_batch_lookup_and_readonly_mcp() {
+async fn scenario_11_16_migration_preview_restart_and_batch_lookup() {
     let f = Fixture::new();
     f.archive("a_confirmed.cbz", 10, 20);
     f.archive("b_conflict.cbz", 11, 20);
@@ -1666,7 +1666,7 @@ async fn scenario_11_16_migration_preview_restart_batch_lookup_and_readonly_mcp(
     )
     .await;
 
-    // Merge id_other -> id_keep so we also verify MCP 307 redirect following on get_archive_sources.
+    // Merge id_other -> id_keep so we also verify 307 redirect on GET /api/archives/{id}/sources.
     let hash = e
         .store()
         .archive(id_keep)
@@ -1729,85 +1729,18 @@ async fn scenario_11_16_migration_preview_restart_batch_lookup_and_readonly_mcp(
     assert_eq!(sa_after_restart["source_conflict"], false);
     assert_eq!(sa_after_restart["primary_source_id"], s6001);
 
-    // --- Scenario (16): batch lookup & read-only MCP (zero new write tools) ---
-    let (_, token) = e.app.create_device_token("sources-mcp-agent").unwrap();
-    let bearer = format!("Bearer {token}");
-    let auth_h = [("authorization", bearer.as_str())];
-    let mcp = |id: i64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-
-    let list = e
-        .req(
-            "POST",
-            "/mcp",
-            Some(mcp(1, "tools/list", json!({}))),
-            &auth_h,
+    // --- Scenario (16): batch lookup & read-only HTTP source inspection ---
+    // 1. POST /api/archives/lookup
+    let lu = e
+        .post(
+            "/api/archives/lookup",
+            json!({
+                "gids": ["6001", "6002", "6003", "999999"],
+                "source_urls": ["https://example.org/lead/6005"],
+                "paths": ["d_merge_other.cbz"]
+            }),
         )
-        .await
-        .expect_json(S::OK);
-    let tools = arr(&list["result"], "tools");
-
-    // All 4 multi-source / lookup MCP tools exist and are strictly readOnlyHint=true.
-    for name in [
-        "lookup_archives",
-        "get_archive_sources",
-        "list_source_reviews",
-        "preview_source_migration",
-    ] {
-        let tool = tools
-            .iter()
-            .find(|t| t["name"] == name)
-            .unwrap_or_else(|| panic!("missing MCP tool {name}"));
-        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
-    }
-
-    // Verify exact write-tool list has ZERO new write tools (no source review/write tool in MCP).
-    let mut write_tools: Vec<&str> = tools
-        .iter()
-        .filter(|t| t["annotations"]["readOnlyHint"] != true)
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    write_tools.sort_unstable();
-    assert_eq!(
-        write_tools,
-        [
-            "approve_metadata_candidate",
-            "batch_edit",
-            "create_category",
-            "edit_archive",
-            "fetch_metadata",
-            "queue_metadata",
-            "reject_metadata_candidate",
-            "rename_tag",
-            "set_category_member",
-            "update_metadata_candidate",
-        ]
-    );
-
-    let call = |name: &str, args: Value| {
-        let req = mcp(2, "tools/call", json!({"name": name, "arguments": args}));
-        async {
-            let reply = e
-                .req("POST", "/mcp", Some(req), &auth_h)
-                .await
-                .expect_json(S::OK);
-            let res = &reply["result"];
-            let is_err = res["isError"].as_bool().unwrap();
-            let text = res["content"][0]["text"].as_str().unwrap();
-            (is_err, serde_json::from_str::<Value>(text).unwrap())
-        }
-    };
-
-    // 1. lookup_archives
-    let (err, lu) = call(
-        "lookup_archives",
-        json!({
-            "gids": ["6001", "6002", "6003", "999999"],
-            "source_urls": ["https://example.org/lead/6005"],
-            "paths": ["d_merge_other.cbz"]
-        }),
-    )
-    .await;
-    assert!(!err, "{lu}");
+        .await;
     assert_eq!(lu["schema_version"], 2);
     assert_eq!(lu["gids"][0]["ownership"], "current_confirmed");
     assert_eq!(lu["gids"][1]["status"], "not_found");
@@ -1819,23 +1752,26 @@ async fn scenario_11_16_migration_preview_restart_batch_lookup_and_readonly_mcp(
     assert_eq!(lu["paths"][0]["matches"][0]["id"], id_keep);
     assert_eq!(lu["paths"][0]["matches"][0]["match_kind"], "copy");
 
-    // 2. get_archive_sources (direct ID AND merged old ID via 307 redirect)
-    let (err, src_a) = call("get_archive_sources", json!({"id": id_a})).await;
-    assert!(!err, "{src_a}");
+    // 2. GET /api/archives/{id}/sources (direct ID AND merged old ID via 307 redirect)
+    let src_a = e.j(&format!("/api/archives/{id_a}/sources")).await;
     assert_eq!(src_a["archive_id"], id_a);
     assert_eq!(arr(&src_a, "sources").len(), 2);
 
-    let (err, src_redir) = call("get_archive_sources", json!({"id": id_other})).await;
-    assert!(!err, "{src_redir}");
-    assert_eq!(src_redir["archive_id"], id_keep);
+    let src_redir = e
+        .gs(
+            &format!("/api/archives/{id_other}/sources"),
+            S::TEMPORARY_REDIRECT,
+        )
+        .await;
+    assert_eq!(
+        src_redir.headers["location"].to_str().unwrap(),
+        format!("/api/archives/{id_keep}/sources")
+    );
 
-    // 3. list_source_reviews
-    let (err, rev_list) = call(
-        "list_source_reviews",
-        json!({"filter": "needs_review", "limit": 10}),
-    )
-    .await;
-    assert!(!err, "{rev_list}");
+    // 3. GET /api/admin/sources/review
+    let rev_list = e
+        .j("/api/admin/sources/review?filter=needs_review&limit=10")
+        .await;
     assert_eq!(rev_list["filter"], "needs_review");
     let rev_ids: Vec<i64> = arr(&rev_list, "items")
         .iter()
@@ -1843,9 +1779,8 @@ async fn scenario_11_16_migration_preview_restart_batch_lookup_and_readonly_mcp(
         .collect();
     assert_eq!(rev_ids, [id_b, id_c]);
 
-    // 4. preview_source_migration
-    let (err, mig) = call("preview_source_migration", json!({"limit": 10})).await;
-    assert!(!err, "{mig}");
+    // 4. GET /api/admin/sources/migration-preview
+    let mig = e.j("/api/admin/sources/migration-preview?limit=10").await;
     assert_eq!(mig["read_only"], true);
     assert_eq!(mig["with_conflicts"], 2);
     assert_eq!(mig["with_placeholder_source"], 1);

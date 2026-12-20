@@ -115,11 +115,11 @@ Shuku 默认监视内容目录并在文件变化后触发扫描，也支持为�
 
 控制台（`/admin`）显示书库状态、扫描问题、日志与后台任务。文件消失后记录会留在库里并列在问题页，直到手动清理。你可以在网页端单本或批量编辑标题、简介、来源和标签，核对并合并逐字节相同的重复副本，或通过 `POST /api/archives/check-duplicate` 在不上传文件的情况下做入库前页面级查重。
 
-网页端和 HTTP API 可按需开启设备令牌认证。服务端还在 `/mcp` 提供 Streamable HTTP 协议的 MCP 接口（强制要求令牌），供 agent 搜索书库、编辑元数据、管理分类以及审核在线来源抓回的候选元数据。
+网页端和 HTTP API 可按需开启设备令牌认证，外部工具或 agent 可直接通过标准 HTTP 接口搜索书库、审计与核对来源、编辑元数据、管理分类以及审核在线来源抓回的候选元数据。
 
 ## 元数据与从 LANraragi 迁移
 
-内置元数据来源默认关闭，可在 `/admin` 按需启用，包括文件名解析、`ComicInfo.xml`、Bangumi 和 AniList 等。在线来源支持开启候选审核队列，查到的结果先暂存，由人工或 MCP agent 修改、翻译并批准后再写入书库。
+内置元数据来源默认关闭，可在 `/admin` 按需启用，包括文件名解析、`ComicInfo.xml`、Bangumi 和 AniList 等。在线来源支持开启候选审核队列，查到的结果先暂存，由人工或外部 agent 修改、翻译并批准后再写入书库。
 
 Shuku 最初是为了取代 LANraragi（LRR）而写的。迁移工具 `shuku-migrate-lrr` 从 LRR 的 Redis 导入标题、标签、简介、加入时间、来源、分类、Tankoubon 和阅读进度，可在扫描前后反复运行。两个服务可以共读同一个内容目录并行运行，确认无误后再下线 LRR。用法见[迁移说明](docs/zh-CN/server.md#从-lanraragi-迁移)。
 
@@ -130,7 +130,7 @@ Shuku 不兼容 LRR 的 HTTP API 和 Perl 插件，也不保留 LRR 的归档 ID
 | 文档 | 内容 |
 | --- | --- |
 | [服务端手册](docs/zh-CN/server.md) | 启动参数、扫描与系列规则、设备令牌、HTTPS/PWA、元数据、LRR 迁移与发布包 |
-| [HTTP API 与 MCP](docs/zh-CN/api.md) | REST 接口、搜索语法、入库前查重、阅读进度实时同步与 MCP 工具 |
+| [HTTP API](docs/zh-CN/api.md) | REST 接口、搜索语法、入库前查重、来源审计与阅读进度实时同步 |
 | [NixOS 模块](docs/zh-CN/nixos.md) | Flake 输出、多实例服务选项、声明式控制台设置与构建检查 |
 | [桌面和 Android 客户端](docs/zh-CN/clients.md) | 安装包、应用内更新、服务器切换、Android 离线书架与源码构建 |
 | [开发约定（英文）](AGENTS.md) | 贡献约定、部署威胁模型、验证命令与内部工程文档（[设计](docs/design.md)、[存储](docs/storage.md)、[网页端](docs/web.md)、[不变量](docs/invariants.md)，均为英文） |

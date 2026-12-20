@@ -1,8 +1,8 @@
-# HTTP API 与 MCP
+# HTTP API
 
 [English](../api.md) | 简体中文
 
-服务端和网页客户端共同遵守本文件定义的接口。所有接口都在 `/api` 下（MCP 在 `/mcp`），请求和响应都是 JSON（图片和原文件下载接口除外）。出错时返回合适的状态码和 `{"error": "说明"}`。认证见[认证](#认证)，默认不需要令牌；`Host` 不是 IP、`localhost`、`*.localhost`、不带点的主机名或控制台设置里允许的域名时，所有路径都返回 421（防 DNS rebinding）。
+服务端、网页客户端、桌面/移动端应用和外部工具共同遵守本文件定义的接口。所有接口都在 `/api` 下，请求和响应都是 JSON（图片和原文件下载接口除外）。出错时返回合适的状态码和 `{"error": "说明"}`。认证见[认证](#认证)，默认不需要令牌；`Host` 不是 IP、`localhost`、`*.localhost`、不带点的主机名或控制台设置里允许的域名时，所有路径都返回 421（防 DNS rebinding）。
 
 ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Unix 毫秒，只有 `date_added` 是 Unix 秒（沿用 LRR 的数据）。
 
@@ -10,13 +10,12 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 每台设备（浏览器、阅读程序、agent）一个令牌，可以单独吊销。令牌形如 `shuku_` 加 64 个十六进制字符，只在新建时显示一次，服务端只存它的 BLAKE3 摘要。
 
-- `/mcp` 总是要令牌。
-- `/api` 默认不要，适合局域网内使用。控制台打开“网页端也需要令牌”（`require_token`）以后，除了 `GET /api/auth`、`GET /api/info` 和 `/api/auth/session`（`POST` 和 `DELETE`），都要令牌。
+- `/api` 默认不要令牌，适合局域网内使用。控制台打开“网页端也需要令牌”（`require_token`）以后，除了 `GET /api/auth`、`GET /api/info` 和 `/api/auth/session`（`POST` 和 `DELETE`），都要令牌。
 - 网页和网页端的静态文件不要令牌；网页端收到 401 时转到 `/login`。
 
 令牌放在 `Authorization: Bearer <令牌>` 头里，`Bearer` 不分大小写；网页端登录后由服务端放进 `HttpOnly`、`SameSite=Strict`、`Path=/`、`Max-Age` 为 400 天（34560000 秒）的 cookie，名字是 `shuku_token_<监听端口>`，同一台机器上的几个实例互不覆盖。请求带了 `Authorization` 头而令牌无效、已吊销或者头的格式不对时，即使这个接口不需要令牌也返回 401，好让程序发现令牌失效。401 响应带 `WWW-Authenticate: Bearer`。需要令牌时，响应里含 `public` 的 `Cache-Control` 会改成 `private`（例如图片接口），共享缓存不会把一台设备取到的图片转给别的设备。
 
-认证接口的所有非安全方法（`PUT`、`POST`、`DELETE`）和控制台、MCP、分类、收藏标签、编辑删除、批量修改、元数据接口一样受同源检查保护（见[控制台](#控制台)），跨站浏览器请求返回 403。
+认证接口的所有非安全方法（`PUT`、`POST`、`DELETE`）和控制台、分类、收藏标签、编辑删除、来源审核、批量修改、元数据接口一样受同源检查保护（见[控制台](#控制台)），跨站浏览器请求返回 403。
 
 `GET /api/info`：服务器信息，总是不需要令牌，带 `Access-Control-Allow-Origin: *`，桌面和 Android 客户端添加服务器时用它确认地址并看要不要令牌。
 
@@ -45,38 +44,6 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 `DELETE /api/admin/tokens/{id}`：吊销，返回 204；不存在时返回 404。
 
 令牌也可以在服务器上用命令行管理，服务运行时也能用，马上生效：`shuku token create <设备名>`、`shuku token list`、`shuku token revoke <ID>`。
-
-## MCP
-
-`POST /mcp` 是给 agent 用的 MCP 服务（Streamable HTTP 传输，协议版本 `2025-06-18`，也接受 `2025-03-26` 和 `2024-11-05`）。总是要令牌，并受同源检查保护（跨站浏览器 `POST` 返回 403）。每次 POST 一条 JSON-RPC 2.0 消息，请求回一条 JSON，通知（以及不带 `method` 的响应消息）回 202；`2025-03-26` 版的批量请求（数组）也接受，按顺序回每个请求的结果（全部是通知时回 202），单批最多 64 条。
-
-JSON-RPC 错误码：
-
-- `-32700`：请求体不是合法 JSON。
-- `-32600`：批量数组为空、超过 64 条，或消息格式不对（非对象、`jsonrpc` 不是 `"2.0"`、`id` 不是字符串或数字、`method` 缺失或不是字符串、`params` 不是对象或 `null`）；什么都不做。
-- `-32601`：不支持的 JSON-RPC 方法（仅支持 `initialize`、`ping`、`tools/list`、`tools/call`）。
-- `-32602`：工具不存在、缺少必填参数、参数类型不对或传入了工具不认识的参数；什么都不做。
-
-不开 SSE 流，也没有会话，`GET /mcp` 返回 405。
-
-每个工具对应 `/api` 下的一个接口：调用工具时服务端在进程内带着调用方的认证凭据请求那个接口，校验、认证和写入规则和网页端一样。对于 `GET` 工具，如果 `/api/` 下返回同源 `307 Temporary Redirect`（例如合并后旧 ID 带有效 `?v=` 的版本校验重定向），MCP 会自动跟随一次；过期或无效版本仍返回 `isError: true`。接口的 JSON 响应原样放进工具结果的文本里（无响应体的成功响应如 204 写成 `{"status": 204}`），超过 200,000 字节时在 UTF-8 字符边界截断并附提示。接口返回 4xx、5xx 时工具结果的 `isError` 为 `true`，文本是错误 JSON。
-
-部分工具只暴露对应 `/api` 接口的参数子集：`search` 不暴露 `tag`、`offset` 和 `include_files`；`random_archive` 不暴露 `tag`；`batch_edit` 不暴露 `finished` 和 `search.tags`。
-
-| 工具 | 接口 |
-| --- | --- |
-| `search`、`random_archive`、`recent`、`tag_facets`、`suggest_tags` | 搜索、随机、最近阅读、标签统计和补全 |
-| `get_archive`、`get_archive_sources`、`get_archive_pages`、`page_sha256`、`get_series`、`list_categories` | 详情、单本多来源与证据明细（只读）、页面清单、0 起始单页原始字节 SHA-256、系列、分类列表 |
-| `lookup_archives`、`list_source_reviews`、`preview_source_migration`、`list_archive_files`、`version_preview` | 精确批量查来源/路径 v2、来源审核队列分页（只读）、多来源迁移与冲突审计预览（只读）、分页列出主文件与附本、版本与阅读进度迁移只读预览 |
-| `list_duplicates`、`near_versions` | 重复组稳定分页、有界本地近似版本报告 |
-| `edit_archive`、`batch_edit`、`rename_tag` | 编辑、批量修改、标签改名 |
-| `create_category`、`set_category_member` | 新建分类、加进或移出分类 |
-| `fetch_metadata`、`metadata_status`、`metadata_queue`、`queue_metadata` | 运行元数据来源、来源状态、查找队列 |
-| `metadata_candidates`、`get_metadata_candidate`、`update_metadata_candidate`、`approve_metadata_candidate`、`reject_metadata_candidate` | 候选的列出、读取、改写、批准和拒绝 |
-
-多来源支持仅新增 **3 个只读 MCP 工具**（`get_archive_sources`、`list_source_reviews`、`preview_source_migration`，均标记 `readOnlyHint: true`），**不新增任何 MCP 写工具**：`POST /api/archives/{id}/sources/review` 不向 MCP 暴露，确保主来源切换、来源确认和拒绝始终受显式人工审核约束。
-
-请 agent 帮忙翻译在线来源查到的元数据时，先在控制台给那个来源打开 `review`，用 `queue_metadata` 把书放进队列，再让 agent 用 `metadata_candidates` 读候选、`update_metadata_candidate` 写回译好的标签和简介、`approve_metadata_candidate` 批准。
 
 ## 共用对象
 
@@ -131,9 +98,9 @@ JSON-RPC 错误码：
 - `offset`：在 `after` 之后再跳过这么多条，书库页按页码翻页用，默认 0。
 - `limit`：默认 50，范围 1 到 200。
 - `group`：`series` 时同一系列在结果里只留序号最小的一名成员，`total` 也按留下的算，书库页据此给每个系列只显示一张卡。搜到系列里的部分成员时留下的是其中序号最小的那一本。此时每个系列项还会按整个系列的全部可见成员计算续读目标（全未读取第一本；否则取 `(progress.client_time, id)` 最大的一本，仅当该本已读完且停在末页且存在下一本时推进到下一本）；若续读目标与该列表项的 `id` 不同，则附带 `"resume": { "id", "title", "page_count", "progress", "cover_url" }`（否则省略，与 `GET /api/recent?group=series` 一致）。省略或为空时每名成员单独列出。其他值返回 400。
-- `include_files`：仅 HTTP 支持，默认 `false`。例如，`GET /api/search?filter=missing_source&sort=date&include_files=true` 会给每个列表项增加三个字段：`path`（主文件相对内容目录的路径）、`file_size`（字节数）和 `copy_count`（登记的附本数，不含主文件）。散图归档的路径是目录名，大小为目录内图片的总字节数。服务端只查本页，在同一个 SQLite 快照中读取这三个字段，不检查磁盘文件。如果记录已被删除、标为缺失、等待重扫，或文件版本与搜索快照不符，该项会省略全部三个字段，列表项本身、`total` 和游标不变。
+- `include_files`：默认 `false`。例如，`GET /api/search?filter=missing_source&sort=date&include_files=true` 会给每个列表项增加三个字段：`path`（主文件相对内容目录的路径）、`file_size`（字节数）和 `copy_count`（登记的附本数，不含主文件）。散图归档的路径是目录名，大小为目录内图片的总字节数。服务端只查本页，在同一个 SQLite 快照中读取这三个字段，不检查磁盘文件。如果记录已被删除、标为缺失、等待重扫，或文件版本与搜索快照不符，该项会省略全部三个字段，列表项本身、`total` 和游标不变。
 
-要按入库时间从新到旧列出缺来源的书，调用 `GET /api/search?filter=missing_source&sort=date&limit=50`，或给 MCP 的 `search` 传 `{"filter":"missing_source","sort":"date","limit":50}`。把上一页的 `next_after` 作为下一页的 `after`，直到 `next_after` 为 null。只查近期时，遇到第一条 `date_added` 早于起始时间（Unix 秒）的记录就可以停止。`total` 仍是所有匹配的本数，不限于这段时间。修改来源后，筛选结果在下次快照刷新时更新。
+要按入库时间从新到旧列出缺来源的书，调用 `GET /api/search?filter=missing_source&sort=date&limit=50`。把上一页的 `next_after` 作为下一页的 `after`，直到 `next_after` 为 null。只查近期时，遇到第一条 `date_added` 早于起始时间（Unix 秒）的记录就可以停止。`total` 仍是所有匹配的本数，不限于这段时间。修改来源后，筛选结果在下次快照刷新时更新。
 
 ### 搜索语句语法
 
@@ -227,7 +194,7 @@ JSON-RPC 错误码：
 
 ## 入库前查重
 
-`POST /api/archives/check-duplicate` 是只读查询，沿用本实例的 API 认证，不经过同源 CSRF 检查。调用方不必上传漫画、提供暂存路径或调用 MCP。查询覆盖这个 Shuku 实例所有未标为缺失的归档，包括多卷系列里的每一卷，不受书库分页、分类和搜索条件限制。
+`POST /api/archives/check-duplicate` 是只读查询，沿用本实例的 API 认证，不经过同源 CSRF 检查。调用方不必上传漫画或提供暂存路径。查询覆盖这个 Shuku 实例所有未标为缺失的归档，包括多卷系列里的每一卷，不受书库分页、分类和搜索条件限制。
 
 请求体的 `page_sha256` 是每页图片文件解压后的原始字节的 SHA-256，编码为 64 位十六进制，大小写均可。每页填一次，哪怕两页相同。只取 Shuku 支持的图片（jpg、jpeg、jfif、png、gif、webp、avif、jxl、bmp），不取目录、`__MACOSX` 和 `._` 条目、`ComicInfo.xml` 或其他附带文件。至少需要一页；空列表、非法摘要或错误的 JSON 返回 400。
 
@@ -403,7 +370,7 @@ JSON-RPC 错误码：
 - 多路径归档必须传 `path`（其值来自详情的 `files`），漏传或传入不属于这本书的路径返回 409。只删除指定文件，其他路径和书库记录保留。删除前服务端会复核该文件仍是普通文件且完整 `content_hash` 与记录一致，否则返回 409。
 - 单路径归档不能传 `path`（传入返回 409，提醒客户端先刷新详情确认是否删除整本）。先从磁盘上删除原文件，再删记录，记录的删除范围同上。散放图片的文件夹只删页面清单里的图片，文件夹里别的文件和子目录不动，删完是空文件夹时把文件夹也删掉；页面先全部挪进文件夹里的 `.shuku-deleting` 再一起删，中途挪不动时放回原处。页面清单里的图片都已经不在、文件夹因为还有别的文件留着时，只删记录。
 - 文件已经不在时只删记录，但内容目录是空的（可能没挂载）时不删并返回 409。
-- 未设 `file=true` 却传了 `path` 返回 400。成功返回 204，记录不存在返回 404。下列情况也返回 409，什么都不删：扫描正在进行；服务不能写原文件所在的目录（例如内容目录只读挂载）；单路径归档的文件大小、修改时间或快速指纹和上次扫描时不同（同一路径上可能换了另一个文件，扫描后再删）；上级目录被换成了指向内容目录以外的符号链接。删除后立即重建内存快照。MCP 不提供这个操作。
+- 未设 `file=true` 却传了 `path` 返回 400。成功返回 204，记录不存在返回 404。下列情况也返回 409，什么都不删：扫描正在进行；服务不能写原文件所在的目录（例如内容目录只读挂载）；单路径归档的文件大小、修改时间或快速指纹和上次扫描时不同（同一路径上可能换了另一个文件，扫描后再删）；上级目录被换成了指向内容目录以外的符号链接。删除后立即重建内存快照。
 
 `POST /api/admin/tags/rename`
 
@@ -643,7 +610,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ## 控制台
 
-网页端的 `/admin` 页用下面这些接口。它们和其他接口一样默认不要令牌；删除失踪记录和标签改名见[编辑和删除](#编辑和删除)。为了不让别的网页借浏览器触发操作，服务端对所有受保护路由（控制台、认证、MCP、分类、收藏标签、归档编辑删除、来源审核、批量修改和元数据接口）上的非安全 HTTP 方法（`POST`、`PUT`、`PATCH`、`DELETE`）执行同源检查：`Sec-Fetch-Site` 不是 `same-origin` 或 `none`，或者 `Origin` 与 `Host` 不一致（忽略大小写及默认 80/443 端口）时返回 403；两个头都没有的请求（如 curl）照常处理。`PUT /api/archives/{id}/progress`、`PUT /api/archives/{id}/finished` 和只读查询/预览接口（`POST /api/archives/check-duplicate`、`POST /api/archives/lookup`、`POST /api/archives/sources/batch`、`POST /api/archives/version-preview`）不经过这项检查。
+网页端的 `/admin` 页用下面这些接口。它们和其他接口一样默认不要令牌；删除失踪记录和标签改名见[编辑和删除](#编辑和删除)。为了不让别的网页借浏览器触发操作，服务端对所有受保护路由（控制台、认证、分类、收藏标签、归档编辑删除、来源审核、批量修改和元数据接口）上的非安全 HTTP 方法（`POST`、`PUT`、`PATCH`、`DELETE`）执行同源检查：`Sec-Fetch-Site` 不是 `same-origin` 或 `none`，或者 `Origin` 与 `Host` 不一致（忽略大小写及默认 80/443 端口）时返回 403；两个头都没有的请求（如 curl）照常处理。`PUT /api/archives/{id}/progress`、`PUT /api/archives/{id}/finished` 和只读查询/预览接口（`POST /api/archives/check-duplicate`、`POST /api/archives/lookup`、`POST /api/archives/sources/batch`、`POST /api/archives/version-preview`）不经过这项检查。
 
 `GET /api/admin/status`
 
@@ -777,9 +744,9 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 单本多来源详情
 
-`GET /api/archives/{id}/sources`（MCP：`get_archive_sources`，只读）
+`GET /api/archives/{id}/sources`
 
-在单个 SQLite WAL 快照内返回该归档的 `ArchiveSourceSnapshot`。`sources` 按 `is_primary` 优先，其次 `confirmed` / `unverified` / `rejected`，再按 `site`、`key`、`id` 稳定排序。已合并旧 ID 返回 `307 Temporary Redirect` 指向保留归档（MCP 自动跟随一次）；归档不存在返回 404。
+在单个 SQLite WAL 快照内返回该归档的 `ArchiveSourceSnapshot`。`sources` 按 `is_primary` 优先，其次 `confirmed` / `unverified` / `rejected`，再按 `site`、`key`、`id` 稳定排序。已合并旧 ID 返回 `307 Temporary Redirect` 指向保留归档；归档不存在返回 404。
 
 ```json
 {
@@ -901,7 +868,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 事务性来源审核（预览与写入）
 
-`POST /api/archives/{id}/sources/review`（仅 HTTP，不暴露到 MCP）
+`POST /api/archives/{id}/sources/review`
 
 执行只读差异预览（`"apply": false`，默认）或提交显式人工审核决定（`"apply": true`），必须传入 `expected_image_revision` 与 `expected_source_version` 双重乐观并发校验。请求体或 `action` 中出现未知字段返回 400。
 
@@ -964,7 +931,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 来源审核队列分页
 
-`GET /api/admin/sources/review?filter=&site=&conflict_reason=&after=&limit=`（MCP：`list_source_reviews`，只读）
+`GET /api/admin/sources/review?filter=&site=&conflict_reason=&after=&limit=`
 
 在单个 WAL 快照内按归档 ID 游标分页列出符合筛选条件的归档。
 
@@ -994,7 +961,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 只读多来源迁移与冲突预览
 
-`GET /api/admin/sources/migration-preview?limit=`（MCP：`preview_source_migration`，只读）
+`GET /api/admin/sources/migration-preview?limit=`
 
 在单个 WAL 快照内只读汇总全库多来源覆盖率、冲突数、跳过原因与有界冲突样例，不修改数据库。`limit` 控制 `conflict_samples` 条数上限（默认 `50`，范围 `0` 到 `200`；超过 `200` 返回 400）。
 
@@ -1035,7 +1002,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 精确批量查来源与路径
 
-`POST /api/archives/lookup`（MCP：`lookup_archives`）
+`POST /api/archives/lookup`
 
 在单个 SQLite WAL 快照内通过 B-tree 索引（`archive_source_index`、`archive.path`、`archive_copy.path`）批量精确反查本地归档，不扫描全库也不逐书回查。请求体可组合传入 `gids`（正整数或数字串）、`source_urls` 和库内相对 `paths`，三者总计 1 到 1000 条（超限、非法 ID、非 HTTP(S) URL 或路径穿越返回 400）。匹配来自 `archive_source` 同步的有效（`status != "rejected"`）来源记录（涵盖 `archive.source_url`、`source:`/`gid:` 标签及人工添加/审核来源）；已拒绝（`rejected`）来源不会命中。精确 ID 不做前缀匹配（`123` 不会匹配 `1234`）；伪域名（如 `example.org.evil.com`、`example.org@evil.com`）会被拒绝；URL 中的账密、查询参数和片段在索引与响应中均剥离不泄露。
 
@@ -1158,13 +1125,13 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 分页列出主文件与附本
 
-`GET /api/archives/files?after=&limit=&include_missing=`（MCP：`list_archive_files`）
+`GET /api/archives/files?after=&limit=&include_missing=`
 
 按归档主键游标分页（`after` 默认 0，`limit` 默认 100、范围 1 到 500，`include_missing` 默认 `false`），返回 `data_version`、可选 `coverage`、`total`、`next_after`、`more` 和每本的库内相对 `path`、`copies`、`file_size`、`mtime`、`page_count`、`quick_hash`、`content_hash`、`image_revision`、`missing`、`rescan_required`。
 
 ### 单页原始字节摘要（`SHA-256` 与 `SHA-1`）
 
-`GET /api/archives/{id}/pages/{n}/sha256?v=`（MCP：`page_sha256`）
+`GET /api/archives/{id}/pages/{n}/sha256?v=`
 
 按 0 起始页码 `n` 单遍流式计算该页原始解压图片字节的 `sha256`（64 位小写十六进制）与 `sha1`（40 位小写十六进制，便于外部封面/单页哈希检索；ZIP 路径同时核对中央目录定位与 CRC32，并在计算前后只读校验磁盘身份，不返回图片字节和绝对路径）：
 
@@ -1174,26 +1141,26 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
   "sha256": "<64 位十六进制>", "sha1": "<40 位十六进制>" }
 ```
 
-错误语义：归档不存在、页码越界，或已合并旧 ID 缺少/传入错误 `?v=` 返回 404（已合并旧 ID 传入有效 `?v=` 且目标 `image_revision` 未变时返回 `307 Temporary Redirect`，MCP 自动跟随一次）；在库归档传入过期 `?v=` 或磁盘文件已变化返回 409；坏页或 CRC32 损坏返回 422。
+错误语义：归档不存在、页码越界，或已合并旧 ID 缺少/传入错误 `?v=` 返回 404（已合并旧 ID 传入有效 `?v=` 且目标 `image_revision` 未变时返回 `307 Temporary Redirect`）；在库归档传入过期 `?v=` 或磁盘文件已变化返回 409；坏页或 CRC32 损坏返回 422。
 
 ### 内嵌 `18comic_metadata.json` 只读预览
 
-`GET /api/archives/{id}/metadata/18comic-preview`（MCP：`preview_18comic_metadata`）
+`GET /api/archives/{id}/metadata/18comic-preview`
 
 严格只读地预览 ZIP 归档内嵌的 `18comic_metadata.json`（上限 1 MiB，绝不修改 ZIP 或 SQLite）。返回 `read_only: true`、`trusted_download_receipt: false`、`status`（`"ready"`、`"conflict"`、`"invalid"`、`"not_found"`、`"not_zip"` 或 `"file_unavailable"`）、解析出的 `album_id`、`members`、`existing`、`to_add`（保留用户标题和已有不同的 `source_url`）、`invalid_tags`、`conflicts` 与 `missing_evidence`。已合并旧 ID 返回 `307 Temporary Redirect`，不存在的 ID 返回 404。
 
 ### 安全版本关联与阅读进度迁移预览
 
-`POST /api/archives/version-preview`（MCP：`version_preview`）
+`POST /api/archives/version-preview`
 
 请求体：`{"source_id": 137167, "target_id": 137210, "source_image_revision": 0, "target_image_revision": 0}`（版本号可选；两侧相同返回 400，不存在返回 404，任一侧已合并重定向返回 409）。只读比对两侧有序逐页 SHA-256（LCS 对齐识别插页、删页与页序重排）、横向跨页数变化、语言/翻译线索、阅读进度与读完状态、分类、合辑（Tankoubon）及位置冲突、系列、标签、来源、附本和书签（`bookmarks.supported: false`）。页数相等不代表页序一致；当两侧都有阅读进度时，`progress_plan.status` 返回 `"conflict_both_have_progress"` 且 `proposed_target_page: null`、`requires_manual_decision: true`，绝不默认取最大页码或覆盖任一侧；不同版本返回 `exact_copy_merge_eligible: false`，仅输出可审核计划，由调用方决定后续操作。
 
 ### 本地近似版本只读报告
 
-`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=`（MCP：`near_versions`）
+`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=`
 
 严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对最多 20 组计算磁盘逐页 SHA-256 重合证据。区分 `identical_file`、`repacked_same_pages`、`suspected_revision`、`different_translation` 与 `uncertain_same_source`，每组附带 `page_evidence`、`uncertainty_reasons` 和 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
 
 ## 静态文件
 
-`/api` 和 `/mcp` 以外的路径由服务端从网页端的构建目录（`web/build`）提供。`/`、`/index.html` 以及未知非 API 路径的 SPA 回退响应固定带 `Cache-Control: no-store`（忽略 `If-Modified-Since`），避免升级后浏览器停在旧页面。`/_app/immutable` 下的静态资源直接从对应目录提供，不回退到 `index.html`。
+`/api` 以外的路径由服务端从网页端的构建目录（`web/build`）提供。`/`、`/index.html` 以及未知非 API 路径的 SPA 回退响应固定带 `Cache-Control: no-store`（忽略 `If-Modified-Since`），避免升级后浏览器停在旧页面。`/_app/immutable` 下的静态资源直接从对应目录提供，不回退到 `index.html`。

@@ -34,7 +34,7 @@ The desktop and Android client (`app/src-tauri/Cargo.toml`) is a separate Cargo 
 | --- | --- |
 | Scanning, archive reading, fingerprints, copy deduplication, series grouping, LRR migration, metadata sources, or future scope | [Server design](docs/design.md); runtime options and directory examples in [Server guide](docs/server.md) ([简体中文](docs/zh-CN/server.md)). |
 | Database migrations, write queue, snapshots, search ranking, or performance | [Storage and search](docs/storage.md), including benchmarks and regression checks. |
-| HTTP endpoints, authentication, image caching, or MCP | [HTTP API and MCP](docs/api.md) ([简体中文](docs/zh-CN/api.md)). |
+| HTTP endpoints, authentication, or image caching | [HTTP API](docs/api.md) ([简体中文](docs/zh-CN/api.md)). |
 | Library layout, reader, themes, or offline caching | [Web client conventions](docs/web.md). |
 | Desktop and Android shells, offline downloads, updater channels, packaging, or release rules | [Desktop and Android clients](docs/clients.md) ([简体中文](docs/zh-CN/clients.md)). |
 | NixOS deployment, multi-instance setup, or module and browser checks | [NixOS module](docs/nixos.md) ([简体中文](docs/zh-CN/nixos.md)). |

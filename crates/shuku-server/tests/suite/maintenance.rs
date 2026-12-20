@@ -1,6 +1,6 @@
 use super::{Env, Fixture, arr};
 use axum::http::StatusCode as S;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs;
 use zip::CompressionMethod;
 
@@ -357,7 +357,7 @@ async fn p1_version_preview_handles_dual_progress_order_inserts_spreads_translat
 }
 
 #[tokio::test]
-async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
+async fn p1_list_archive_files_and_page_sha256_edge_cases() {
     let f = Fixture::new();
     let img0 = Fixture::png_bytes(10, 20);
     let img1 = Fixture::png_bytes(12, 24);
@@ -368,7 +368,7 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
     );
     f.cp("book.cbz", "copy-book.cbz");
     f.zip(
-        "mcp-broken-page.cbz",
+        "broken-page.cbz",
         CompressionMethod::Stored,
         &[("01.jpg", &[0u8; 64]), ("02.png", &img1)],
     );
@@ -381,81 +381,20 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
         a.metadata.quick_hash
     };
     e.hash().await;
-    let (book_id, broken_id, loose_id) =
-        (e.id("book.cbz"), e.id("mcp-broken-page.cbz"), e.id("loose"));
+    let (book_id, broken_id, loose_id) = (e.id("book.cbz"), e.id("broken-page.cbz"), e.id("loose"));
     assert_eq!(e.find("copy-book.cbz"), Some(book_id));
 
-    let (_, token) = e.app.create_device_token("readonly-agent").unwrap();
-    let bearer = format!("Bearer {token}");
-    let auth_h = [("authorization", bearer.as_str())];
-
-    let mcp_call = |id: i64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-
-    // Unauthenticated MCP stays rejected (401).
-    e.ms(
-        "POST",
-        "/mcp",
-        mcp_call(1, "tools/list", json!({})),
-        S::UNAUTHORIZED,
-    )
-    .await;
-
-    // Verify all newly added tools are strictly readOnlyHint=true and no write tools were added.
-    let list_reply = e
-        .req(
-            "POST",
-            "/mcp",
-            Some(mcp_call(1, "tools/list", json!({}))),
-            &auth_h,
-        )
-        .await
-        .expect_json(S::OK);
-    let tools = arr(&list_reply["result"], "tools");
-    for name in [
-        "lookup_archives",
-        "list_archive_files",
-        "get_archive_pages",
-        "page_sha256",
-        "version_preview",
-        "list_duplicates",
-        "near_versions",
-        "preview_18comic_metadata",
-    ] {
-        let tool = tools
-            .iter()
-            .find(|t| t["name"] == name)
-            .unwrap_or_else(|| panic!("missing MCP tool {name}"));
-        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
-    }
-
-    let call_tool = |name: &str, args: Value| {
-        let req = mcp_call(2, "tools/call", json!({"name": name, "arguments": args}));
-        async {
-            let reply = e
-                .req("POST", "/mcp", Some(req), &auth_h)
-                .await
-                .expect_json(S::OK);
-            let res = &reply["result"];
-            let is_err = res["isError"].as_bool().unwrap();
-            let text = res["content"][0]["text"].as_str().unwrap();
-            (is_err, serde_json::from_str::<Value>(text).unwrap())
-        }
-    };
-
-    // 1. list_archive_files: paginated, includes primary & copy, never leaks absolute content_dir.
-    let (err, files_p1) = call_tool("list_archive_files", json!({"limit": 2})).await;
-    assert!(!err, "{files_p1}");
+    // 1. /api/archives/files: paginated, includes primary & copy, never leaks absolute content_dir.
+    let files_p1 = e.j("/api/archives/files?limit=2").await;
     assert_eq!(files_p1["total"], 3);
     assert_eq!(files_p1["more"], true);
     let abs_dir = e.config.content_dir.to_string_lossy().into_owned();
     assert!(!files_p1.to_string().contains(&abs_dir));
     let next_after = files_p1["next_after"].as_i64().unwrap();
-    let (err, files_p2) = call_tool(
-        "list_archive_files",
-        json!({"after": next_after, "limit": 2}),
-    )
-    .await;
-    assert!(!err && files_p2["more"] == false);
+    let files_p2 = e
+        .j(&format!("/api/archives/files?after={next_after}&limit=2"))
+        .await;
+    assert_eq!(files_p2["more"], false);
     let all_items: Vec<_> = arr(&files_p1, "items")
         .iter()
         .chain(arr(&files_p2, "items").iter())
@@ -464,33 +403,24 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
     let book_row = all_items.iter().find(|x| x["id"] == book_id).unwrap();
     assert_eq!(book_row["copies"], json!(["copy-book.cbz"]));
 
-    // 2. page_sha256: exact uncompressed SHA-256 on ZIP and folder books, 0-based index.
+    // 2. /api/archives/{id}/pages/{n}/sha256: exact uncompressed SHA-256 & SHA-1 on ZIP and folder books.
     let expected_sha0 = {
         let d = shuku_archive::ordered_page_sha256(e.p("loose")).unwrap();
         shuku_archive::sha256_hex(&d[0].1)
     };
     let expected_sha1_0 = shuku_metadata::ehentai::image_hash(&img0);
-    let http_sha_zip = e
+    let sha_zip = e
         .j(&format!("/api/archives/{book_id}/pages/0/sha256"))
         .await;
-    assert_eq!(http_sha_zip["sha256"], expected_sha0);
-    assert_eq!(http_sha_zip["sha1"], expected_sha1_0);
-    let http_sha_folder = e
-        .j(&format!("/api/archives/{loose_id}/pages/0/sha256"))
-        .await;
-    assert_eq!(http_sha_folder["sha256"], expected_sha0);
-    assert_eq!(http_sha_folder["sha1"], expected_sha1_0);
-
-    let (err, sha_zip) = call_tool("page_sha256", json!({"id": book_id, "page": 0})).await;
-    assert!(!err, "{sha_zip}");
     assert_eq!(sha_zip["sha256"], expected_sha0);
     assert_eq!(sha_zip["sha1"], expected_sha1_0);
     assert_eq!(sha_zip["page"], 0);
     assert_eq!(sha_zip["page_count"], 2);
     assert!(!sha_zip.to_string().contains(&abs_dir));
 
-    let (err, sha_folder) = call_tool("page_sha256", json!({"id": loose_id, "page": 0})).await;
-    assert!(!err, "{sha_folder}");
+    let sha_folder = e
+        .j(&format!("/api/archives/{loose_id}/pages/0/sha256"))
+        .await;
     assert_eq!(sha_folder["sha256"], expected_sha0);
     assert_eq!(sha_folder["sha1"], expected_sha1_0);
 
@@ -513,28 +443,19 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
     )
     .await;
 
-    let (is_err, _) = call_tool(
-        "page_sha256",
-        json!({"id": book_id, "page": 0, "v": "stale"}),
-    )
-    .await;
-    assert!(is_err);
-    let (is_err, _) = call_tool("page_sha256", json!({"id": broken_id, "page": 0})).await;
-    assert!(is_err);
-
-    // 4. Redirected old ID: valid old v -> HTTP 307 & MCP follows; stale/missing v -> 404.
+    // 4. Redirected old ID: valid old v -> HTTP 307 pointing at kept archive; stale/missing v -> 404.
     let redir = e
         .gs(
             &format!("/api/archives/{old_copy_id}/pages/0/sha256?v={old_copy_v}"),
             S::TEMPORARY_REDIRECT,
         )
         .await;
-    assert!(
-        redir.headers["location"]
-            .to_str()
-            .unwrap()
-            .starts_with(&format!("/api/archives/{book_id}/pages/0/sha256?v="))
-    );
+    let loc = redir.headers["location"].to_str().unwrap();
+    assert!(loc.starts_with(&format!("/api/archives/{book_id}/pages/0/sha256?v=")));
+    let followed = e.j(loc).await;
+    assert_eq!(followed["id"], book_id);
+    assert_eq!(followed["sha256"], expected_sha0);
+    assert_eq!(followed["sha1"], expected_sha1_0);
     e.gs(
         &format!("/api/archives/{old_copy_id}/pages/0/sha256?v=wrong"),
         S::NOT_FOUND,
@@ -545,14 +466,6 @@ async fn p1_native_readonly_mcp_and_page_sha256_edge_cases() {
         S::NOT_FOUND,
     )
     .await;
-    let (err, followed) = call_tool(
-        "page_sha256",
-        json!({"id": old_copy_id, "page": 0, "v": old_copy_v}),
-    )
-    .await;
-    assert!(!err, "{followed}");
-    assert_eq!(followed["id"], book_id);
-    assert_eq!(followed["sha256"], expected_sha0);
 }
 
 #[tokio::test]

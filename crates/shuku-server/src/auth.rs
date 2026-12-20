@@ -1,4 +1,4 @@
-//! 设备令牌。`/mcp` 总是要令牌；`/api` 在打开 `require_token` 后需要令牌（登录与信息页除外）。
+//! 设备令牌。`/api` 在打开 `require_token` 后需要令牌（登录与信息页除外）。
 
 use crate::{App, Error, Result, ValidJson, ValidPath, lock, now_ms};
 use axum::{
@@ -244,14 +244,13 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let mcp = path == "/mcp" || path.starts_with("/mcp/");
     let api = path == "/api" || path.starts_with("/api/");
     let open = (path == "/api/auth" || path == "/api/info")
         && request.method() == axum::http::Method::GET
         || path == "/api/auth/session";
-    let required = mcp || (api && !open && app.auth_settings().require_token);
+    let required = api && !open && app.auth_settings().require_token;
     let device = match presented(request.headers(), &app.cookie_name()) {
-        Some((token, bearer)) if (mcp || api) && (bearer || required) => {
+        Some((token, bearer)) if api && (bearer || required) => {
             match app.blocking(move |app| app.device_for(&token)).await {
                 Ok(Some(device)) => Some(device),
                 Ok(None) => return unauthorized("令牌无效或已吊销"),

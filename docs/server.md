@@ -61,7 +61,7 @@ All CLI flags have environment variable equivalents, with CLI flags taking prece
 
 `scan` accepts `watch`, `scan_hidden`, `scan_interval_hours`, `extra_skip`, and `series_from_top_dir`. `server` accepts `name`, `detect_webtoons`, `allowed_hosts`, `upscale_cache_max_mb`, and `upscale_mode` (`"gpu"`, `"cpu"`, or `"hybrid"`). Unknown keys or out-of-range values stop the server from starting. You can still change these settings in the admin console at runtime, and the next restart reapplies the values written in the file. The NixOS module uses `--settings` for declarative configuration; see [nixos.md](nixos.md).
 
-By default, the web client and `/api` do not require a token, while `/mcp` always does. To require tokens for the web client too, create a device token in the admin settings page, sign in on that device, and turn on "Require token for web". If no device can sign in, create one on the server and paste it into `/login`:
+By default, the web client and `/api` do not require a token. To require tokens, create a device token in the admin settings page, sign in on that device, and turn on "Require token for web". If no device can sign in, create one on the server and paste it into `/login`:
 
 ```bash
 shuku --data-dir /path/to/shuku-data token create "Living room iPad"
@@ -71,10 +71,10 @@ shuku --data-dir /path/to/shuku-data token revoke 1
 
 Token commands read and write SQLite directly without loading the library snapshot and do not need `--content-dir`. They work while the server is running and take effect immediately.
 
-Agents access the library over `http://<host>:3002/mcp`; see the MCP section of [api.md](api.md) for the tool list. Create a token for the agent in the admin console and configure it in your client, for example Claude Code:
+External scripts and agents access the library over the HTTP API under `http://<host>:3002/api`; see [api.md](api.md) for the endpoints. When token authentication is enabled, create a device token in the admin console and pass it in the `Authorization` header:
 
 ```bash
-claude mcp add --transport http shuku http://nas:3002/mcp --header "Authorization: Bearer shuku_…"
+curl -H "Authorization: Bearer shuku_…" http://nas:3002/api/admin/sources/review
 ```
 
 The server accepts requests only when the `Host` header is an IP address, `localhost`, `*.localhost`, or a single-label hostname with no dots (such as `nas:3002`). Other hostnames return `421` to prevent DNS rebinding when authentication is off. To access Shuku via a dotted hostname (Tailscale MagicDNS, `.local`, or a custom domain), open the admin console via IP first and add the hostname under "Allowed hosts".

@@ -1,8 +1,8 @@
-# HTTP API and MCP
+# HTTP API
 
 English | [简体中文](zh-CN/api.md)
 
-The server and web client share this interface. Every endpoint lives under `/api` (except MCP at `/mcp`) and uses JSON for requests and responses, apart from image and file download endpoints. Errors return an HTTP status code and `{"error": "message"}`. Authentication is off by default; see [Authentication](#authentication). Any request whose `Host` header is not an IP address, `localhost`, `*.localhost`, a dotless hostname, or an entry in `allowed_hosts` returns `421` to block DNS rebinding.
+The server, web client, apps, and external tools share this interface. Every endpoint lives under `/api` and uses JSON for requests and responses, apart from image and file download endpoints. Errors return an HTTP status code and `{"error": "message"}`. Authentication is off by default; see [Authentication](#authentication). Any request whose `Host` header is not an IP address, `localhost`, `*.localhost`, a dotless hostname, or an entry in `allowed_hosts` returns `421` to block DNS rebinding.
 
 All IDs are SQLite archive primary keys encoded as JSON numbers. Timestamps are Unix milliseconds, except `date_added`, which is Unix seconds (kept from LRR).
 
@@ -10,11 +10,10 @@ All IDs are SQLite archive primary keys encoded as JSON numbers. Timestamps are 
 
 Each device (browser, reader app, or agent) gets its own token and can be revoked independently. A token starts with `shuku_` followed by 64 hex characters. It is shown once on creation; the server stores only its BLAKE3 digest.
 
-- `/mcp` always requires a token.
 - `/api` requires no token by default for LAN use. Once `require_token` is enabled in the console, every `/api` endpoint requires a token except `GET /api/auth`, `GET /api/info`, and `/api/auth/session` (`POST` and `DELETE`).
 - The web UI and its static assets do not require a token; the web UI redirects to `/login` on `401`.
 
-Clients send the token in `Authorization: Bearer <token>` (`Bearer` is case-insensitive). Browser logins store it in an `HttpOnly`, `SameSite=Strict`, `Path=/` cookie named `shuku_token_<listen_port>` with a 400-day `Max-Age` (`34560000` seconds), so multiple instances on the same host do not overwrite each other. If a request to `/api` or `/mcp` includes an `Authorization` header with an invalid token, revoked token, or malformed scheme, the server returns `401` even on open endpoints so clients can detect token revocation. All `401` responses include `WWW-Authenticate: Bearer`. When a request requires a token, any `Cache-Control` header containing `public` is rewritten to `private` (such as on image responses) so shared caches do not serve one device's images to another.
+Clients send the token in `Authorization: Bearer <token>` (`Bearer` is case-insensitive). Browser logins store it in an `HttpOnly`, `SameSite=Strict`, `Path=/` cookie named `shuku_token_<listen_port>` with a 400-day `Max-Age` (`34560000` seconds), so multiple instances on the same host do not overwrite each other. If a request to `/api` includes an `Authorization` header with an invalid token, revoked token, or malformed scheme, the server returns `401` even on open endpoints so clients can detect token revocation. All `401` responses include `WWW-Authenticate: Bearer`. When a request requires a token, any `Cache-Control` header containing `public` is rewritten to `private` (such as on image responses) so shared caches do not serve one device's images to another.
 
 Non-safe requests (`PUT`, `POST`, `DELETE`) on authentication endpoints undergo the same-origin check described under [Console](#console), returning `403` for cross-site browser requests.
 
@@ -45,38 +44,6 @@ Non-safe requests (`PUT`, `POST`, `DELETE`) on authentication endpoints undergo 
 `DELETE /api/admin/tokens/{id}` revokes a token and returns `204`, or `404` if it does not exist.
 
 You can also manage tokens from the server CLI while the server is running; changes take effect immediately: `shuku token create <device-name>`, `shuku token list`, `shuku token revoke <id>`.
-
-## MCP
-
-`POST /mcp` exposes an MCP endpoint for agents using Streamable HTTP transport (protocol version `2025-06-18`; also accepts `2025-03-26` and `2024-11-05`). It always requires a token and enforces the same-origin check on `POST` (`403` on cross-site browser requests). Each `POST` sends a JSON-RPC 2.0 message: requests receive a JSON reply, and notifications (or JSON-RPC responses without `method`) receive `202`. Batch arrays from `2025-03-26` are accepted up to 64 messages (`MAX_BATCH = 64`), returning replies in order (or `202` if the batch contains only notifications).
-
-JSON-RPC error codes:
-
-- `-32700`: body is not valid JSON.
-- `-32600`: empty batch array, batch larger than 64 messages, or malformed message (not an object, `jsonrpc` is not `"2.0"`, `id` is neither string nor number, `method` is missing or not a string, or `params` is neither an object nor `null`). Nothing is executed.
-- `-32601`: unsupported JSON-RPC method (supported methods are `initialize`, `ping`, `tools/list`, and `tools/call`).
-- `-32602`: unknown tool, missing required argument, wrong argument type, or unknown tool parameter. Nothing is executed.
-
-There are no SSE streams and no sessions; `GET /mcp` returns `405`.
-
-Each tool calls the matching `/api` route in-process with the caller's credentials, so validation, auth, and write behavior match the web UI. For `GET` tools, a single same-origin `307 Temporary Redirect` under `/api/` (such as a merged archive ID redirect with a valid `?v=` token) is followed automatically; stale or invalid versions still return `isError: true`. The `/api` JSON body is returned verbatim as tool result text (empty 2xx bodies such as `204` become `{"status": 204}`), truncated at 200,000 bytes on a UTF-8 character boundary with a truncation note. When `/api` returns 4xx or 5xx, the tool result sets `isError: true` with the error JSON text.
-
-A few tools expose a subset of their corresponding `/api` parameters: `search` omits `tag`, `offset`, and `include_files`, `random_archive` omits `tag`, and `batch_edit` omits `finished` and `search.tags`.
-
-| Tools | Corresponding `/api` scope |
-| --- | --- |
-| `search`, `random_archive`, `recent`, `tag_facets`, `suggest_tags` | Search, random pick, recent reads, tag facets, autocomplete |
-| `get_archive`, `get_archive_sources`, `get_archive_pages`, `page_sha256`, `get_series`, `list_categories` | Archive detail, multi-source provenance/evidence (read-only), page manifest, 0-based page raw-byte SHA-256, series, category list |
-| `lookup_archives`, `list_source_reviews`, `preview_source_migration`, `list_archive_files`, `version_preview` | Exact batch source/path lookup v2, paginated source review queue (read-only), source migration/audit preview (read-only), paginated primary/copy file list, read-only version/progress preview |
-| `list_duplicates`, `near_versions` | Stable duplicates pagination and bounded local near-version report |
-| `edit_archive`, `batch_edit`, `rename_tag` | Archive edits, batch edits, tag rename |
-| `create_category`, `set_category_member` | Create category, add or remove static category member |
-| `fetch_metadata`, `metadata_status`, `metadata_queue`, `queue_metadata` | Run provider, provider status, background queue |
-| `metadata_candidates`, `get_metadata_candidate`, `update_metadata_candidate`, `approve_metadata_candidate`, `reject_metadata_candidate` | List, fetch, edit, approve, and reject candidates |
-
-Multi-source review introduces **three read-only MCP tools** (`get_archive_sources`, `list_source_reviews`, and `preview_source_migration`, all with `readOnlyHint: true`) and **zero new MCP write tools**: `POST /api/archives/{id}/sources/review` is intentionally not exposed over MCP so source confirmation, primary reassignment, and rejection stay gated on explicit human review.
-
-To have an agent translate metadata fetched from an online provider, enable `review` for that provider in the console, enqueue archives with `queue_metadata`, and let the agent inspect results via `metadata_candidates`, write translated tags and summaries back with `update_metadata_candidate`, and commit them with `approve_metadata_candidate`.
 
 ## Common objects
 
@@ -131,9 +98,9 @@ Clients must use `cover_url` and page URLs verbatim instead of constructing them
 - `offset`: number of items to skip after `after` (default `0`), used for page-number jumps.
 - `limit`: default `50`, range `1` to `200`.
 - `group`: `series` keeps only the member with the lowest sequence number per series (`total` counts the kept entries, so the library shows one card per series; if only a subset of members match, the matching member with the lowest sequence number is kept). Each grouped series item also computes the whole-series resume target across all visible members of that series (the first member when unread; otherwise the member with the highest `(progress.client_time, id)`, advancing to the next member only when it is finished on its last page and a next member exists); whenever that target differs from the item's `id`, the item includes `"resume": { "id", "title", "page_count", "progress", "cover_url" }` (otherwise `resume` is omitted, matching `GET /api/recent?group=series`). Omit or pass empty to list every member individually. Other values return `400`.
-- `include_files`: HTTP only, default `false`. For example, `GET /api/search?filter=missing_source&sort=date&include_files=true` adds three fields to each item: `path` (primary path relative to the content directory), `file_size` (bytes), and `copy_count` (registered copies excluding the primary). For a loose-image folder, the path names the directory and the size is the sum of its images. The server reads these fields for this page in one SQLite snapshot without checking the filesystem. If an archive was deleted, marked missing, flagged for rescan, or replaced since the search snapshot, all three fields are omitted for that item. The item, `total`, and cursor are unchanged.
+- `include_files`: default `false`. For example, `GET /api/search?filter=missing_source&sort=date&include_files=true` adds three fields to each item: `path` (primary path relative to the content directory), `file_size` (bytes), and `copy_count` (registered copies excluding the primary). For a loose-image folder, the path names the directory and the size is the sum of its images. The server reads these fields for this page in one SQLite snapshot without checking the filesystem. If an archive was deleted, marked missing, flagged for rescan, or replaced since the search snapshot, all three fields are omitted for that item. The item, `total`, and cursor are unchanged.
 
-To list archives without a source, use `GET /api/search?filter=missing_source&sort=date&limit=50` or call MCP `search` with `{"filter":"missing_source","sort":"date","limit":50}`. Pass `next_after` as `after` until it is null. For a date window, stop at the first `date_added` older than the cutoff (Unix seconds). `total` counts all matches, not just the window. Source edits affect the filter on the next snapshot refresh.
+To list archives without a source, use `GET /api/search?filter=missing_source&sort=date&limit=50`. Pass `next_after` as `after` until it is null. For a date window, stop at the first `date_added` older than the cutoff (Unix seconds). `total` counts all matches, not just the window. Source edits affect the filter on the next snapshot refresh.
 
 ### Search query syntax
 
@@ -227,7 +194,7 @@ Both endpoints return the same format. Facets sort by count descending then tag 
 
 ## Pre-ingest duplicate check
 
-`POST /api/archives/check-duplicate` is a read-only lookup that uses the instance's API auth and is not wrapped by the same-origin CSRF check. Callers do not upload archives, pass staging paths, or use MCP. It searches every non-missing archive in the instance, including all members of multi-volume series, without pagination, category, or search limits.
+`POST /api/archives/check-duplicate` is a read-only lookup that uses the instance's API auth and is not wrapped by the same-origin CSRF check. Callers do not upload archives or pass staging paths. It searches every non-missing archive in the instance, including all members of multi-volume series, without pagination, category, or search limits.
 
 `page_sha256` is the list of SHA-256 digests (64 hex characters, case-insensitive) of the raw decompressed image bytes for every page. Include each page once even if two pages have identical bytes. Include only Shuku-supported image formats (`jpg`, `jpeg`, `jfif`, `png`, `gif`, `webp`, `avif`, `jxl`, `bmp`); skip directories, `__MACOSX`, `._*` entries, `ComicInfo.xml`, and other non-image files. At least one page is required; an empty list, invalid digest, or invalid JSON returns `400`.
 
@@ -403,7 +370,7 @@ Deleted records are removed from the console's missing list. Returns `409` for t
 - Multi-path archives must pass `path` (from `files` in archive detail); omitting `path` or naming a path that does not belong to the archive returns `409`. Only the selected file is deleted while the remaining paths and archive record stay. Before deleting a file on a multi-path archive, the server verifies it is still a regular file whose full `content_hash` matches the record (`409` otherwise).
 - Single-path archives reject `path` with `409` so clients refresh detail before confirming whole-archive deletion. The server deletes the original file from disk first, then deletes the database record. For a loose-image folder, only images in the page list are removed (other files and subdirectories stay); if the folder becomes empty it is removed too. Pages are first moved into `.shuku-deleting` inside the folder before removal and restored if any move fails. If all page images are already gone while unrelated files keep the folder present, only the record is deleted.
 - If the file is already absent on disk, only the record is deleted, unless the content directory is empty (`409`).
-- Passing `path` without `file=true` returns `400`. Returns `204` on success, `404` if not found. Also returns `409` without deleting anything when a scan is running, the server cannot write to the file's directory (such as a read-only mount), a single-path file's size/mtime/quick hash differs from the last scan, or a parent directory was replaced with a symlink escaping the content directory. Rebuilds the in-memory snapshot immediately. Not exposed over MCP.
+- Passing `path` without `file=true` returns `400`. Returns `204` on success, `404` if not found. Also returns `409` without deleting anything when a scan is running, the server cannot write to the file's directory (such as a read-only mount), a single-path file's size/mtime/quick hash differs from the last scan, or a parent directory was replaced with a symlink escaping the content directory. Rebuilds the in-memory snapshot immediately.
 
 `POST /api/admin/tags/rename`
 
@@ -643,7 +610,7 @@ Returns per-provider queue and worker state plus optional local tag translation 
 
 ## Console
 
-The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, MCP, categories, saved tags, archive edit/delete, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/sources/batch`, `POST /api/archives/version-preview`) are not wrapped by this check.
+The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, categories, saved tags, archive edit/delete, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/sources/batch`, `POST /api/archives/version-preview`) are not wrapped by this check.
 
 `GET /api/admin/status`
 
@@ -777,9 +744,9 @@ Conflict detection (`source_conflict` and `conflict_reasons`) is role- and statu
 
 ### Single-archive sources
 
-`GET /api/archives/{id}/sources` (MCP: `get_archive_sources`, read-only)
+`GET /api/archives/{id}/sources`
 
-Returns the archive's `ArchiveSourceSnapshot` in a single WAL snapshot, ordered with `is_primary` first, then `confirmed` / `unverified` / `rejected`, then `site`, `key`, and `id`. Merged old archive IDs return `307 Temporary Redirect` to the kept archive (followed once by MCP); unknown IDs return `404`.
+Returns the archive's `ArchiveSourceSnapshot` in a single WAL snapshot, ordered with `is_primary` first, then `confirmed` / `unverified` / `rejected`, then `site`, `key`, and `id`. Merged old archive IDs return `307 Temporary Redirect` to the kept archive; unknown IDs return `404`.
 
 ```json
 {
@@ -901,7 +868,7 @@ Read-only batch fetch of `ArchiveSourceSnapshot` records inside one SQLite WAL s
 
 ### Transactional source review (preview and apply)
 
-`POST /api/archives/{id}/sources/review` (HTTP only; not exposed over MCP)
+`POST /api/archives/{id}/sources/review`
 
 Performs a read-only diff preview (`"apply": false`, the default) or commits an explicit human review decision (`"apply": true`) with optimistic concurrency checks on both `expected_image_revision` and `expected_source_version`. Unknown fields in the request body or `action` object return `400`.
 
@@ -964,7 +931,7 @@ Error semantics:
 
 ### Paginated source review queue
 
-`GET /api/admin/sources/review?filter=&site=&conflict_reason=&after=&limit=` (MCP: `list_source_reviews`, read-only)
+`GET /api/admin/sources/review?filter=&site=&conflict_reason=&after=&limit=`
 
 Keyset-paginates archives matching a review filter in a single WAL snapshot.
 
@@ -994,7 +961,7 @@ Keyset-paginates archives matching a review filter in a single WAL snapshot.
 
 ### Read-only source migration and audit preview
 
-`GET /api/admin/sources/migration-preview?limit=` (MCP: `preview_source_migration`, read-only)
+`GET /api/admin/sources/migration-preview?limit=`
 
 Reports library-wide multi-source coverage, conflict counts, skipped reasons, and bounded conflict samples in a single WAL snapshot without modifying SQLite. `limit` caps `conflict_samples` (default `50`, range `0` to `200`; `> 200` returns `400`).
 
@@ -1035,7 +1002,7 @@ All endpoints in this section are strictly read-only: they never modify SQLite r
 
 ### Exact batch source and path lookup
 
-`POST /api/archives/lookup` (MCP: `lookup_archives`)
+`POST /api/archives/lookup`
 
 Looks up local archives in a single SQLite WAL snapshot using B-tree indexes (`archive_source_index`, `archive.path`, `archive_copy.path`) without full-library scans or per-book queries. Accepts any non-empty combination of `gids` (exact positive integers or digit strings), `source_urls`, and library-relative `paths`, capped at `1,000` total entries (`400` on empty/oversized input, malformed IDs, invalid/non-HTTP(S) URLs, or path traversal). Matches active (`status != "rejected"`) records synced from `archive_source` (covering `archive.source_url`, `source:`/`gid:` tags, and manually added/reviewed sources); rejected sources never match. Exact IDs never prefix-match (`123` never matches `1234`); spoofed hostnames (such as `example.org.evil.com` or `example.org@evil.com`) are rejected; embedded URL credentials, query strings, and fragments are stripped from both the index and responses.
 
@@ -1158,13 +1125,13 @@ How `matches` vs `related_matches` preserves backward compatibility:
 
 ### Paginated primary and copy file list
 
-`GET /api/archives/files?after=&limit=&include_missing=` (MCP: `list_archive_files`)
+`GET /api/archives/files?after=&limit=&include_missing=`
 
 Keyset-paginates archives by primary key (`after` defaults to `0`, `limit` defaults to `100`, range `1` to `500`, `include_missing` defaults to `false`), returning `data_version`, optional `coverage`, `total`, `next_after`, `more`, and `items` with library-relative primary `path`, `copies`, `file_size`, `mtime`, `page_count`, `quick_hash`, `content_hash`, `image_revision`, `missing`, and `rescan_required`.
 
 ### Single-page raw-byte digests (`SHA-256` and `SHA-1`)
 
-`GET /api/archives/{id}/pages/{n}/sha256?v=` (MCP: `page_sha256`)
+`GET /api/archives/{id}/pages/{n}/sha256?v=`
 
 Streams the uncompressed bytes of 0-based page `n` once (with ZIP CRC32 verification and pre/post disk-identity checks, never returning raw image bytes or absolute paths) and returns both `sha256` (64 lowercase hex chars) and `sha1` (40 lowercase hex chars, useful for external cover/page hash lookups):
 
@@ -1174,26 +1141,26 @@ Streams the uncompressed bytes of 0-based page `n` once (with ZIP CRC32 verifica
   "sha256": "<64-hex>", "sha1": "<40-hex>" }
 ```
 
-Errors: `404` on unknown archive ID, out-of-bounds page, or merged old ID with missing/stale `?v=` (valid `?v=` on a merged old ID with an unchanged target `image_revision` returns `307 Temporary Redirect`, which MCP follows automatically); `409` on stale `?v=` for an active archive or modified file on disk; `422` on a broken or CRC32-corrupt page.
+Errors: `404` on unknown archive ID, out-of-bounds page, or merged old ID with missing/stale `?v=` (valid `?v=` on a merged old ID with an unchanged target `image_revision` returns `307 Temporary Redirect`); `409` on stale `?v=` for an active archive or modified file on disk; `422` on a broken or CRC32-corrupt page.
 
 ### Embedded `18comic_metadata.json` preview
 
-`GET /api/archives/{id}/metadata/18comic-preview` (MCP: `preview_18comic_metadata`)
+`GET /api/archives/{id}/metadata/18comic-preview`
 
 Strictly read-only preview of an embedded `18comic_metadata.json` member inside a ZIP archive (capped at 1 MiB, never modifying the ZIP or SQLite). Reports `read_only: true`, `trusted_download_receipt: false`, `status` (`"ready"`, `"conflict"`, `"invalid"`, `"not_found"`, `"not_zip"`, or `"file_unavailable"`), parsed `album_id`, `members`, `existing`, `to_add` (preserving user titles and existing differing `source_url`), `invalid_tags`, `conflicts`, and `missing_evidence`. Merged old archive IDs return `307 Temporary Redirect`; unknown IDs return `404`.
 
 ### Safe version-link and reading-progress preview
 
-`POST /api/archives/version-preview` (MCP: `version_preview`)
+`POST /api/archives/version-preview`
 
 Body: `{"source_id": 137167, "target_id": 137210, "source_image_revision": 0, "target_image_revision": 0}` (revisions optional; `400` if IDs match, `404` if missing, `409` if either ID was already merged/redirected). Compares both versions read-only across ordered per-page SHA-256 digests (LCS alignment for insertions, deletions, and reordered pages), landscape spread counts, language/translation markers, reading progress, categories, Tankoubon memberships/positions, series, tags, sources, copies, and bookmarks (`bookmarks.supported: false`). Equal page counts never imply identical page order; when both versions carry reading progress, `progress_plan.status` is `"conflict_both_have_progress"` with `proposed_target_page: null` and `requires_manual_decision: true` (never taking `max(page)` or overwriting either side). Returns `exact_copy_merge_eligible: false` for distinct versions; callers still own any approval or manual edits.
 
 ### Bounded local near-version report
 
-`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=` (MCP: `near_versions`)
+`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=`
 
 Read-only local comparison grouped strictly by existing SQLite indexes (`content_hash`, `page_fingerprint`, and `archive_source_index`), avoiding library-wide all-pairs scans. `limit` defaults to `20` (range `1` to `100`); `verify_pages=true` computes bounded on-disk page SHA-256 overlap for up to 20 groups. Classifies each group into `identical_file`, `repacked_same_pages`, `suspected_revision`, `different_translation`, or `uncertain_same_source` with `page_evidence`, `uncertainty_reasons`, and `auto_action: "none"`. Archives that share only title, file size, or cover are never flagged as duplicates, and no merges or deletions are performed.
 
 ## Static files
 
-Paths outside `/api` and `/mcp` are served from `web_dir` (`web/build`). `/`, `/index.html`, and the SPA fallback to `index.html` for unknown non-API paths always return `Cache-Control: no-store` (ignoring `If-Modified-Since`) so upgrades do not serve stale HTML. `/_app/immutable` serves hashed static assets directly without falling back to `index.html`.
+Paths outside `/api` are served from `web_dir` (`web/build`). `/`, `/index.html`, and the SPA fallback to `index.html` for unknown non-API paths always return `Cache-Control: no-store` (ignoring `If-Modified-Since`) so upgrades do not serve stale HTML. `/_app/immutable` serves hashed static assets directly without falling back to `index.html`.

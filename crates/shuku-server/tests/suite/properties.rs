@@ -172,31 +172,11 @@ async fn prop_emptied_folder_zero_zip_webtoon_and_metadata_invariants() {
     e.scan().await;
     let id = e.id("book.cbz");
     chk!(e.book(id).await; "title" => "Valid Title", "tags" => [{"namespace": "artist", "values": ["Good Artist"]}]);
-    let (_, token) = e.app.create_device_token("agent").unwrap();
-    let bearer = format!("Bearer {token}");
-    let call_cand = |provider: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_metadata_candidate", "arguments": {"id": id, "provider": provider}}});
-    for bad in ["", "  ", "../x", "a/b"] {
-        let reply = e
-            .req(
-                "POST",
-                "/mcp",
-                Some(call_cand(bad)),
-                &[("authorization", &bearer)],
-            )
-            .await
-            .expect_json(S::OK);
-        assert_eq!(reply["error"]["code"], -32602, "provider={bad:?}: {reply}");
-    }
-    let unk = e
-        .req(
-            "POST",
-            "/mcp",
-            Some(call_cand("unknown")),
-            &[("authorization", &bearer)],
-        )
-        .await
-        .expect_json(S::OK);
-    assert_eq!(unk["result"]["isError"], true, "{unk}");
+    e.gs(
+        &format!("/api/metadata/candidates/{id}/unknown"),
+        S::BAD_REQUEST,
+    )
+    .await;
 
     let e = Env::new().await;
     e.set("metadata", json!({"translation": {"enabled": true}}))

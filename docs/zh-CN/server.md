@@ -61,7 +61,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 
 `scan` 可以有 `watch`、`scan_hidden`、`scan_interval_hours`、`extra_skip`、`series_from_top_dir`，`server` 可以有 `name`、`detect_webtoons`、`allowed_hosts`、`upscale_cache_max_mb`、`upscale_mode`（`"gpu"`、`"cpu"` 或 `"hybrid"`）。文件里有不认识的字段或超出范围的值时服务不启动。服务运行时仍可以在控制台改，下次启动会被文件里的值盖回去。NixOS 模块用它把这些设置写进配置，见 [nixos.md](nixos.md)。
 
-默认网页端和 `/api` 不需要令牌，只给 agent 用的 `/mcp` 总是需要。要让网页端也需要令牌，先在控制台设置页的“设备令牌”里新建一个、在这台设备上登录，再打开“网页端也需要令牌”。没有设备能登录时，在服务器上运行令牌命令新建后再到 `/login` 输入：
+默认网页端和 `/api` 不需要令牌。要开启令牌认证，先在控制台设置页的“设备令牌”里新建一个、在这台设备上登录，再打开“网页端也需要令牌”。没有设备能登录时，在服务器上运行令牌命令新建后再到 `/login` 输入：
 
 ```bash
 shuku --data-dir /path/to/shuku-data token create "客厅 iPad"
@@ -71,10 +71,10 @@ shuku --data-dir /path/to/shuku-data token revoke 1
 
 令牌命令直接读写 SQLite，不加载书库内存快照，不需要 `--content-dir`，只需 `--data-dir`（或 `SHUKU_DATA_DIR`）；服务运行时也能用，马上生效。
 
-agent 通过 `http://<服务器>:3002/mcp` 访问书库，工具列表见 [API 文档](api.md) 的 MCP 一节。先在控制台为它新建一个令牌，再把地址和令牌配置进 agent，例如 Claude Code：
+外部脚本和 agent 可直接通过 `http://<服务器>:3002/api` 下的 HTTP API 访问书库，接口说明见 [API 文档](api.md)。开启令牌认证后，在控制台新建设备令牌并通过 `Authorization` 头传入：
 
 ```bash
-claude mcp add --transport http shuku http://nas:3002/mcp --header "Authorization: Bearer shuku_…"
+curl -H "Authorization: Bearer shuku_…" http://nas:3002/api/admin/sources/review
 ```
 
 服务端只接受 Host 是 IP 地址、`localhost`、`*.localhost` 或不带点的主机名（例如 `nas:3002`）的请求，其他域名返回 421。这是为了防 DNS rebinding：没有认证时，任意网页都能把自己的域名解析到局域网地址来读书库。用带点的名字访问（Tailscale 的完整域名、`.local`、自己的域名）时，先用 IP 打开控制台，在设置页的“允许的域名”里加上它。
