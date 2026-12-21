@@ -13,28 +13,32 @@ export class ScrollPosition {
 
 	/** 初次定位和主动跳页都可能触发异步 scroll，不能再用屏幕中线覆盖指定页。 */
 	jump(index: number) {
-		this.#anchor = this.slots[index];
-		this.#anchor.scrollIntoView();
+		const slot = this.slots[index];
+		if (!slot) return;
+		this.#anchor = slot;
+		slot.scrollIntoView();
 	}
 
 	/** 只有真的滚动过才改进度。窗口变高时，浏览器也会把原位置钳到新的底端。 */
 	middle(): number | null {
+		if (this.slots.length === 0) return null;
 		const { scrollTop, clientHeight, scrollHeight } = this.view;
-		const end = scrollHeight - clientHeight;
+		const end = Math.max(0, scrollHeight - clientHeight);
 		const before = typeof this.#anchor === 'number' ? this.#anchor : this.#anchor.offsetTop;
 		const top = Math.min(Math.max(scrollTop, 0), end);
 		// offsetTop 是整数，scrollTop 可能带小数。
 		if (Math.abs(top - Math.min(before, end)) < 1) return null;
 		this.#anchor = top;
-		return this.#boundary(top + clientHeight / 2, false) - 1;
+		return Math.max(0, this.#boundary(top + clientHeight / 2, false) - 1);
 	}
 
 	/** 通常按视口上沿定位；末尾多张短图可能都只能滚到同一个位置，这时按选中的页码走。 */
 	adjacent(current: number, direction: 1 | -1): number | null {
+		if (this.slots.length === 0) return null;
 		const { scrollTop, scrollHeight, clientHeight } = this.view;
-		const end = scrollHeight - clientHeight;
+		const end = Math.max(0, scrollHeight - clientHeight);
 		let target: number;
-		if (scrollTop >= end - 1 && this.slots[current].offsetTop >= end - 1) {
+		if (scrollTop >= end - 1 && (this.slots[current]?.offsetTop ?? 0) >= end - 1) {
 			target = current + direction;
 		} else {
 			const edge = this.#boundary(scrollTop + direction, direction < 0);

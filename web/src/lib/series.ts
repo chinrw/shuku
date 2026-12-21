@@ -49,6 +49,10 @@ export function nextSeriesEntryLabel(unit?: SeriesUnit | null): string {
 	return `下一${seriesUnitWord(unit)}`;
 }
 
+export function firstSeriesEntryLabel(unit?: SeriesUnit | null): string {
+	return `已是这一${seriesUnitWord(unit)}第一页`;
+}
+
 export function finishedSeriesEntryLabel(unit?: SeriesUnit | null): string {
 	return `这一${seriesUnitWord(unit)}读完了`;
 }

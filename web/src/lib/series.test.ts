@@ -3,6 +3,7 @@ import type { ArchiveItem } from './api';
 import { forAll } from './prop.test-util';
 import {
 	finishedSeriesEntryLabel,
+	firstSeriesEntryLabel,
 	formatSeriesCount,
 	nextSeriesEntryLabel,
 	nextVolume,
@@ -137,6 +138,10 @@ describe('series labels and units', () => {
 		expect(nextSeriesEntryLabel('chapter')).toBe('下一话');
 		expect(nextSeriesEntryLabel('volume')).toBe('下一卷');
 		expect(nextSeriesEntryLabel(null)).toBe('下一本');
+		expect(firstSeriesEntryLabel('chapter')).toBe('已是这一话第一页');
+		expect(firstSeriesEntryLabel('volume')).toBe('已是这一卷第一页');
+		expect(firstSeriesEntryLabel(null)).toBe('已是这一本第一页');
+		expect(firstSeriesEntryLabel(undefined)).toBe('已是这一本第一页');
 		expect(finishedSeriesEntryLabel('chapter')).toBe('这一话读完了');
 		expect(finishedSeriesEntryLabel('volume')).toBe('这一卷读完了');
 		expect(finishedSeriesEntryLabel(null)).toBe('这一本读完了');
