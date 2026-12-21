@@ -26,6 +26,7 @@
 	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
 	import {
 		finishedSeriesEntryLabel,
+		firstSeriesEntryLabel,
 		nextSeriesEntryLabel,
 		previousSeriesEntryLabel,
 		seriesUnitWord
@@ -486,15 +487,18 @@
 
 	function go(page: number, delta = 0, second = false) {
 		if (page < 0 || page >= pages.length || (page === current && second === secondHalf)) return;
+		atStartVolume = false;
+		finishedVolume = false;
 		turnSign = delta * (turnRtl ? -1 : 1);
 		enteredBackwards = page !== current && delta < 0 && splitPortrait;
 		if (delta) turns += 1;
 		record(page, second);
 	}
 
-	// 翻过最后一页时提示下一卷；同系列切话用 SPA replace 复用当前历史槽位，不堆叠返回栈。
+	// 翻过首尾页时提示上一卷/下一卷；同系列切话用 SPA replace 复用当前历史槽位，不堆叠返回栈。
 	const previousVolume = book.series?.previous ?? null;
 	const nextVolume = book.series?.next ?? null;
+	let atStartVolume = $state(false);
 	let finishedVolume = $state(false);
 
 	function switchVolume(event: Event, targetId: number) {
@@ -547,12 +551,14 @@
 	}
 
 	function step(delta: number) {
+		if (pages.length === 0) return;
 		const target = turnPage(current, secondHalf, delta, spreads[spreadIndex + delta]?.[0], splitPage);
 		if (target) go(target.page, delta, target.second);
 		// 双页时最后一屏只记它的第一页，翻过最后一屏才算读完，补记最后一页，
 		// “读完”筛选和系列页的续读才认。
 		if (!target && delta > 0 && current < pages.length - 1) go(pages.length - 1);
 		finishedVolume = !target && delta > 0 && nextVolume !== null;
+		atStartVolume = !target && delta < 0 && previousVolume !== null;
 	}
 
 	// 手机和平板默认按显示需要的宽度取服务端缩小的 JPEG：几千万像素的原图在手机上要解码一两秒、
@@ -1337,6 +1343,10 @@
 		mounted = next;
 	});
 
+	function scrollSlot(index: number): HTMLElement | null {
+		return scroller?.querySelector<HTMLElement>(`:scope > .scroll-page[data-index="${index}"]`) ?? null;
+	}
+
 	// Keep prefetches that entered the viewport. Prioritize visible upscales over forward lookahead.
 	$effect(() => {
 		void retryUpscaleEpoch;
@@ -1382,7 +1392,7 @@
 			if (cancelled || prefetchTasks.length === 0) return;
 			await Promise.all(
 				visibleSnapshot.map((index) => {
-					const image = scroller?.children[index]?.querySelector('img');
+					const image = scrollSlot(index)?.querySelector('img');
 					if (image) return settledImage(image);
 				})
 			);
@@ -1414,7 +1424,7 @@
 	});
 
 	function trackScroll(node: HTMLElement) {
-		const slots = Array.from(node.children) as HTMLElement[];
+		const slots = Array.from(node.querySelectorAll<HTMLElement>(':scope > .scroll-page'));
 		position = new ScrollPosition(node, slots);
 		position.jump(untrack(() => current));
 		// 始终用 150% 视口边距加载原图缓冲，快速滚动不受预超分页数限制。
@@ -1475,6 +1485,8 @@
 
 	// 滚动模式下明确选了某页就直接记下：整本放得进一屏时滚不动，观察器不会再报。
 	function jump(page: number) {
+		atStartVolume = false;
+		finishedVolume = false;
 		if (mode !== 'scroll') {
 			go(spreads[pageToSpread[page]]?.[0] ?? page);
 			return;
@@ -1533,6 +1545,12 @@
 	});
 	$effect(() => {
 		if (current !== pages.length - 1) dismissedScrollNext = false;
+	});
+	$effect(() => {
+		if (mode !== 'paged') {
+			atStartVolume = false;
+			finishedVolume = false;
+		}
 	});
 
 	const yesNo: readonly [boolean, string][] = [
@@ -1831,6 +1849,22 @@
 				}}
 				{@attach trackScroll}
 			>
+				{#if previousVolume !== null}
+					<div class="prev-volume-bar">
+						<a
+							class="prev-volume-link"
+							data-sveltekit-preload-data="off"
+							href="/a/{previousVolume}/read"
+							onclick={(event) => {
+								event.stopPropagation();
+								switchVolume(event, previousVolume);
+							}}
+						>
+							<Icon name="chevron-left" size={16} />
+							<span>{previousSeriesEntryLabel(book.series?.unit)}</span>
+						</a>
+					</div>
+				{/if}
 				{#each pages as page, index (index)}
 					{@const size = pageSize(index)}
 					<div
@@ -2147,6 +2181,43 @@
 				{/if}
 				<div class="overview-pages" class:has-chapters={showChapters && book.series !== null} bind:this={detailPages}>
 					{#if showChapters && book.series}
+						{#if previousVolume !== null || nextVolume !== null}
+							{@const navUnit = seriesToc?.unit ?? book.series.unit}
+							<nav class="chapter-quick-nav" aria-label="相邻{seriesUnit}">
+								{#if previousVolume !== null}
+									<a
+										class="btn sm quick-nav-btn"
+										data-sveltekit-preload-data="off"
+										href="/a/{previousVolume}/read"
+										onclick={(event) => switchVolume(event, previousVolume)}
+									>
+										<Icon name="chevron-left" size={16} />
+										<span>{previousSeriesEntryLabel(navUnit)}</span>
+									</a>
+								{:else}
+									<button type="button" class="btn sm quick-nav-btn" disabled>
+										<Icon name="chevron-left" size={16} />
+										<span>{previousSeriesEntryLabel(navUnit)}</span>
+									</button>
+								{/if}
+								{#if nextVolume !== null}
+									<a
+										class="btn sm quick-nav-btn"
+										data-sveltekit-preload-data="off"
+										href="/a/{nextVolume}/read"
+										onclick={(event) => switchVolume(event, nextVolume)}
+									>
+										<span>{nextSeriesEntryLabel(navUnit)}</span>
+										<Icon name="chevron-right" size={16} />
+									</a>
+								{:else}
+									<button type="button" class="btn sm quick-nav-btn" disabled>
+										<span>{nextSeriesEntryLabel(navUnit)}</span>
+										<Icon name="chevron-right" size={16} />
+									</button>
+								{/if}
+							</nav>
+						{/if}
 						{#if seriesTocStatus === 'loaded' && seriesToc}
 							<ChapterPicker
 								seriesId={seriesToc.id}
@@ -2194,10 +2265,31 @@
 		<p class="toast">进度没有保存：{progressError}</p>
 	{/if}
 
+	{#if mode === 'paged' && previousVolume !== null && atStartVolume}
+		<p class="volume-prompt prev-volume" role="status">
+			<span class="prompt-text">{firstSeriesEntryLabel(book.series?.unit)}</span>
+			<a
+				class="btn primary"
+				data-sveltekit-preload-data="off"
+				href="/a/{previousVolume}/read"
+				onclick={(event) => switchVolume(event, previousVolume)}>{previousSeriesEntryLabel(book.series?.unit)}</a
+			>
+			<button
+				class="bar-button"
+				onclick={() => {
+					atStartVolume = false;
+				}}
+				aria-label="关闭"
+			>
+				<Icon name="close" />
+			</button>
+		</p>
+	{/if}
+
 	<!-- 滚动模式没有“再翻一页”，滚到最后一页就提示。 -->
 	{#if nextVolume !== null && (finishedVolume || (mode === 'scroll' && current === pages.length - 1 && !dismissedScrollNext))}
-		<p class="next-volume" role="status">
-			{finishedSeriesEntryLabel(book.series?.unit)}
+		<p class="volume-prompt next-volume" role="status">
+			<span class="prompt-text">{finishedSeriesEntryLabel(book.series?.unit)}</span>
 			<a
 				class="btn primary"
 				data-sveltekit-preload-data="off"
@@ -2560,6 +2652,63 @@
 		overscroll-behavior: contain;
 	}
 
+	.prev-volume-bar {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		max-width: var(--column, 960px);
+		margin: 0 auto;
+		padding: 0.65rem 0.75rem;
+	}
+
+	.prev-volume-link {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
+		min-height: 2.25rem;
+		padding: 0.35rem 0.95rem;
+		border: 1px solid var(--border);
+		border-radius: 999px;
+		background: var(--sunken);
+		color: var(--fg);
+		font-size: 0.85rem;
+		font-weight: 500;
+		line-height: 1.2;
+		text-decoration: none;
+		white-space: nowrap;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
+	}
+
+	.reader.immersive .prev-volume-link {
+		border-color: rgb(255 255 255 / 0.22);
+		background: rgb(255 255 255 / 0.1);
+		color: rgb(255 255 255 / 0.92);
+	}
+
+	@media (hover: hover) {
+		.prev-volume-link:hover {
+			border-color: var(--chip-border);
+			color: var(--link);
+		}
+
+		.reader.immersive .prev-volume-link:hover {
+			border-color: rgb(255 255 255 / 0.4);
+			background: rgb(255 255 255 / 0.16);
+			color: #fff;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.prev-volume-link {
+			min-height: 2.5rem;
+		}
+	}
+
 	.scroll-page {
 		width: 100%;
 		max-width: var(--column, 960px);
@@ -2786,8 +2935,61 @@
 	.overview-pages.has-chapters {
 		display: flex;
 		flex-direction: column;
+		gap: 0.55rem;
 		min-height: 11rem;
 		overflow: hidden;
+	}
+
+	.overview-pages.has-chapters > :global(.chapter-picker.contained) {
+		flex: 1 1 0;
+		height: auto;
+		min-height: 0;
+	}
+
+	.chapter-quick-nav {
+		flex: none;
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.45rem;
+		width: 100%;
+		min-width: 0;
+	}
+
+	.btn.quick-nav-btn {
+		justify-content: center;
+		width: 100%;
+		min-width: 0;
+		min-height: 2.25rem;
+		padding: 0.35rem 0.6rem;
+		background: var(--surface);
+		color: var(--fg);
+		font-weight: 500;
+		white-space: nowrap;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
+	}
+
+	.btn.quick-nav-btn:disabled {
+		background: color-mix(in srgb, var(--sunken) 65%, var(--bg));
+		border-color: color-mix(in srgb, var(--border) 70%, transparent);
+		color: var(--muted);
+		opacity: 0.7;
+		font-weight: 400;
+	}
+
+	@media (hover: hover) {
+		.btn.quick-nav-btn:not(:disabled):hover {
+			border-color: var(--chip-border);
+			color: var(--link);
+		}
+	}
+
+	@media (pointer: coarse) {
+		.btn.quick-nav-btn {
+			min-height: 2.6rem;
+		}
 	}
 
 	.overview-switch + .overview-pages {
@@ -2945,7 +3147,7 @@
 		white-space: pre-wrap;
 	}
 
-	.next-volume {
+	.volume-prompt {
 		position: absolute;
 		left: 50%;
 		bottom: calc(max(1rem, env(safe-area-inset-bottom)) + 4.25rem);
@@ -2953,6 +3155,7 @@
 		display: flex;
 		align-items: center;
 		gap: 0.6rem;
+		width: max-content;
 		max-width: calc(100% - 1.5rem);
 		transform: translateX(-50%);
 		margin: 0;
@@ -2962,12 +3165,31 @@
 		background: var(--sunken);
 		color: var(--fg);
 		font-size: 0.9rem;
-		white-space: nowrap;
 		box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
 	}
 
-	.next-volume a {
+	.volume-prompt .prompt-text {
+		min-width: 0;
+		line-height: 1.3;
+	}
+
+	.volume-prompt a {
+		flex: none;
 		padding: 0.3rem 0.8rem;
+		white-space: nowrap;
+	}
+
+	@container reader (max-width: 365px) {
+		.volume-prompt {
+			gap: 0.4rem;
+			max-width: calc(100% - 1rem);
+			padding: 0.25rem 0.25rem 0.25rem 0.7rem;
+			font-size: 0.85rem;
+		}
+
+		.volume-prompt a {
+			padding: 0.3rem 0.65rem;
+		}
 	}
 
 	.toast {

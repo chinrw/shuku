@@ -94,6 +94,9 @@ test('打包版书库', { timeout: 120_000 }, async (t) => {
 	await t.test('长系列快速选话：系列页紧凑网格、区间跳转、阅读器目录与宽窄屏切换', async (t) => {
 		await checkQuickChapterPicker(browser, t);
 	});
+	await t.test('上一话便捷跳转：翻页首话提示、滚动顶部上一话栏与目录快捷切话', async (t) => {
+		await checkPreviousChapterNavigation(browser, t);
+	});
 	await t.test('手机竖屏拆跨页：比例阈值、书本与翻页方向解耦、单页临时整页与单本覆盖', async (t) => {
 		await checkPortraitSplitAndDirection(browser, t);
 	});
@@ -479,6 +482,24 @@ async function checkUpscaleProgressiveAndCrossChapter(browser, t) {
 	assert.equal(ch2NormalReqs.get(1) ?? 0, 0);
 	assert.equal(ch2UpscaleReqs.get(1), 1);
 	assert.deepEqual(ch2Aborted, []);
+
+	// 3. 滚动模式 + 超分 + 第 2 话顶部 .prev-volume-bar：验证槽位索引不偏移且可见页正常升级 2x。
+	const ch2Scroll = await context.newPage();
+	await ch2Scroll.goto(origin);
+	await ch2Scroll.evaluate(() => localStorage.setItem('shuku.settings', JSON.stringify({
+		mode: 'scroll', upscale: true, upscalePrefetch: 1
+	})));
+	await ch2Scroll.goto(`${origin}/a/${ch2.id}/read?page=0`);
+	await ch2Scroll.locator('.scroll .prev-volume-bar').waitFor();
+	await ch2Scroll.waitForFunction(() => {
+		const imgs = [...document.querySelectorAll('.scroll-page img')];
+		const byIdx = new Map(imgs.map((img) => [Number(img.dataset.index), img]));
+		return [0, 1].every((i) => {
+			const img = byIdx.get(i);
+			return img && img.complete && img.naturalWidth === 200 && img.src.includes('upscale=1');
+		});
+	});
+	await ch2Scroll.close();
 }
 
 async function checkReading(page, context, origin, api, items) {
@@ -864,11 +885,14 @@ async function checkQuickChapterPicker(browser, t) {
 	assert.equal(longItems.length, 65);
 	const solo = grouped.items.find((item) => item.title === '独立单本');
 	const findCh = (suffix) => longItems.find((item) => item.title === `长篇作品 ${suffix}`);
+	const ch0 = findCh('第0话');
 	const ch12 = findCh('第12话');
 	const ch54 = findCh('第54话');
 	const ch55 = findCh('第55话');
+	const ch56 = findCh('第56话');
 	const ch58 = findCh('第58话');
-	assert.ok(ch12 && ch54 && ch55 && ch58);
+	const chLast = findCh('番外 温泉回');
+	assert.ok(ch0 && ch12 && ch54 && ch55 && ch56 && ch58 && chLast);
 
 	// 标记第54话已读完，使系列续读落到第二区间（51–65）的第55话。
 	await api(`/api/archives/${ch54.id}/progress`, {
@@ -1021,12 +1045,66 @@ async function checkQuickChapterPicker(browser, t) {
 	const mobileCurrentTile = page.locator('.overview-pages .chapter-tile[aria-current="page"]');
 	assert.equal((await mobileCurrentTile.innerText()).trim(), '第55话');
 	assert.equal(await mobileCurrentTile.evaluate((el) => el.classList.contains('active')), true);
-	const tocOverflow = await page.evaluate(() => {
-		const panel = document.querySelector('.panel');
-		return panel ? panel.scrollWidth - panel.clientWidth : 999;
-	});
-	assert.ok(tocOverflow <= 1, `阅读器目录面板窄屏大字号横向溢出: ${tocOverflow}px`);
+	// 验证目录顶部「上一话 / 下一话」快捷栏在 320px/125% 深浅色下零溢出、等宽不裁切，且 SPA replace 切话单次返回退出。
+	const checkQuickNavLayout = async (client, label) => {
+		const stats = await client.evaluate(() => {
+			const panel = document.querySelector('.panel');
+			const nav = document.querySelector('.overview-pages .chapter-quick-nav');
+			const picker = document.querySelector('.overview-pages .chapter-picker');
+			const items = [...nav.children];
+			const navRect = nav.getBoundingClientRect();
+			const pickerRect = picker?.getBoundingClientRect();
+			const widths = items.map((el) => el.getBoundingClientRect().width);
+			const clipped = items.some((el) => {
+				const r = el.getBoundingClientRect();
+				return r.left < navRect.left - 1 || r.right > navRect.right + 1 || el.scrollWidth > el.clientWidth + 1;
+			});
+			const hittable = items.every((el) => {
+				if (el.disabled) return true;
+				const r = el.getBoundingClientRect();
+				const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+				return el.contains(hit);
+			});
+			return {
+				panelOverflow: panel ? panel.scrollWidth - panel.clientWidth : 999,
+				navOverflow: nav.scrollWidth - nav.clientWidth,
+				abovePicker: !pickerRect || navRect.bottom <= pickerRect.top + 1,
+				equalWidth: widths.length === 2 && Math.abs(widths[0] - widths[1]) <= 1.5,
+				clipped,
+				hittable
+			};
+		});
+		assert.ok(stats.panelOverflow <= 1, `${label}: 面板横向溢出 ${stats.panelOverflow}px`);
+		assert.ok(stats.navOverflow <= 1, `${label}: 目录快捷栏横向溢出 ${stats.navOverflow}px`);
+		assert.equal(stats.abovePicker, true, `${label}: 目录快捷栏应位于 ChapterPicker 上方`);
+		assert.equal(stats.equalWidth, true, `${label}: 上一话与下一话按钮应保持对称等宽`);
+		assert.equal(stats.clipped, false, `${label}: 目录快捷栏按钮被裁切`);
+		assert.equal(stats.hittable, true, `${label}: 目录快捷栏可用按钮应可直接命中`);
+	};
+	for (const colorScheme of ['dark', 'light']) {
+		await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+		await page.waitForFunction((scheme) => document.documentElement.style.colorScheme === scheme, colorScheme);
+		await checkQuickNavLayout(page, `手机目录快捷栏(${colorScheme})`);
+	}
+	await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+	const mobileQuickNav = page.locator('.overview-pages .chapter-quick-nav');
+	assert.equal(await mobileQuickNav.getByRole('link', { name: '上一话', exact: true }).getAttribute('href'), `/a/${ch54.id}/read`);
+	assert.equal(await mobileQuickNav.getByRole('link', { name: '下一话', exact: true }).getAttribute('href'), `/a/${ch56.id}/read`);
 	page.off('request', onMobileReq);
+
+	await mobileQuickNav.getByRole('link', { name: '上一话', exact: true }).tap();
+	await page.waitForURL(`**/a/${ch54.id}/read`);
+	await page.locator('.paged').waitFor();
+	assert.equal(await page.locator('.panel').count(), 0);
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.getByRole('tab', { name: '目录', exact: true }).tap();
+	await page.locator('.overview-pages .chapter-grid').waitFor();
+	await mobileQuickNav.getByRole('link', { name: '下一话', exact: true }).tap();
+	await page.waitForURL(`**/a/${ch55.id}/read`);
+	await page.locator('.paged').waitFor();
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.getByRole('tab', { name: '目录', exact: true }).tap();
+	await page.locator('.overview-pages .chapter-grid').waitFor();
 
 	await page.locator('.overview-pages .chapter-tile', { hasText: '第58话' }).tap();
 	await page.waitForURL(`**/a/${ch58.id}/read`);
@@ -1034,6 +1112,27 @@ async function checkQuickChapterPicker(browser, t) {
 	assert.equal(await page.locator('.panel').count(), 0);
 	await page.goBack();
 	await page.waitForURL(`**/s/${longSeries.id}`);
+
+	// 首话与末话边界：不可用方向呈禁用态且两侧仍保持对称零溢出。
+	await page.goto(`${origin}/a/${ch0.id}/read`);
+	await page.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+	await page.locator('.paged').waitFor();
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.getByRole('tab', { name: '目录', exact: true }).tap();
+	await page.locator('.overview-pages .chapter-quick-nav').waitFor();
+	assert.equal(await mobileQuickNav.getByRole('button', { name: '上一话', exact: true }).isDisabled(), true);
+	assert.equal(await mobileQuickNav.getByRole('link', { name: '下一话', exact: true }).count(), 1);
+	await checkQuickNavLayout(page, '手机首话目录快捷栏');
+
+	await page.goto(`${origin}/a/${chLast.id}/read`);
+	await page.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+	await page.locator('.paged').waitFor();
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.getByRole('tab', { name: '目录', exact: true }).tap();
+	await page.locator('.overview-pages .chapter-quick-nav').waitFor();
+	assert.equal(await mobileQuickNav.getByRole('link', { name: '上一话', exact: true }).count(), 1);
+	assert.equal(await mobileQuickNav.getByRole('button', { name: '下一话', exact: true }).isDisabled(), true);
+	await checkQuickNavLayout(page, '手机末话目录快捷栏');
 
 	// 4. 宽屏桌面端：独立单本无切换；系列书默认「页面」，切到「目录」懒加载一次，点当前话直接关闭面板。
 	const desktopCtx = await browser.newContext({
@@ -1050,7 +1149,10 @@ async function checkQuickChapterPicker(browser, t) {
 	assert.equal(await desktop.locator('.overview-switch').count(), 0);
 	assert.equal(await desktop.getByRole('button', { name: '目录', exact: true }).count(), 0);
 
-	await desktop.goto(`${origin}/a/${ch55.id}/read`);
+	await desktop.goto(`${origin}/s/${longSeries.id}`);
+	await desktop.locator('.chapter-grid').waitFor();
+	await desktop.locator('.chapter-tile[aria-current="page"]').click();
+	await desktop.waitForURL(`**/a/${ch55.id}/read`);
 	await desktop.locator('.paged').waitFor();
 	let desktopSeriesFetches = 0;
 	desktop.on('request', (req) => {
@@ -1061,6 +1163,7 @@ async function checkQuickChapterPicker(browser, t) {
 	await switchGroup.waitFor();
 	assert.equal(await switchGroup.getByRole('button', { name: '页面', exact: true }).getAttribute('aria-pressed'), 'true');
 	assert.equal(await switchGroup.getByRole('button', { name: '目录', exact: true }).getAttribute('aria-pressed'), 'false');
+	assert.equal(await desktop.locator('.overview-pages .chapter-quick-nav').count(), 0);
 	assert.equal(desktopSeriesFetches, 0, '宽屏默认「页面」不应提前请求系列目录');
 
 	const desktopToc = desktop.waitForResponse(`${origin}/api/series/${longSeries.id}`);
@@ -1069,16 +1172,222 @@ async function checkQuickChapterPicker(browser, t) {
 	assert.equal(desktopSeriesFetches, 1);
 	await desktop.locator('.overview-pages .chapter-grid').waitFor();
 	assert.match(await desktop.locator('.overview-switch').innerText(), /共 65 话，读完 1 话/);
+	await checkQuickNavLayout(desktop, '桌面目录快捷栏');
+	const desktopQuickNav = desktop.locator('.overview-pages .chapter-quick-nav');
+	assert.equal(await desktopQuickNav.getByRole('link', { name: '上一话', exact: true }).getAttribute('href'), `/a/${ch54.id}/read`);
+	assert.equal(await desktopQuickNav.getByRole('link', { name: '下一话', exact: true }).getAttribute('href'), `/a/${ch56.id}/read`);
 	const currentTile = desktop.locator('.overview-pages .chapter-tile[aria-current="page"]');
 	assert.equal((await currentTile.innerText()).trim(), '第55话');
 	await currentTile.click();
 	await desktop.locator('.panel').waitFor({ state: 'detached' });
 	assert.equal(new URL(desktop.url()).pathname, `/a/${ch55.id}/read`);
 
-	// 同阅读器实例再次打开详情：复用已加载目录，不重复请求 /api/series/{id}。
+	// 同阅读器实例再次打开详情：复用已加载目录，不重复请求 /api/series/{id}；通过目录快捷「上一话」SPA replace 切话并单次返回退出。
 	await desktop.locator('.top [aria-label="详情"]').click();
 	await desktop.locator('.overview-pages .chapter-grid').waitFor();
 	assert.equal(desktopSeriesFetches, 1);
+	await desktopQuickNav.getByRole('link', { name: '上一话', exact: true }).click();
+	await desktop.waitForURL(`**/a/${ch54.id}/read`);
+	await desktop.locator('.paged').waitFor();
+	assert.equal(await desktop.locator('.panel').count(), 0);
+	await desktop.goBack();
+	await desktop.waitForURL(`**/s/${longSeries.id}`);
+}
+
+async function checkPreviousChapterNavigation(browser, t) {
+	const root = await mkdtemp(tmpdir() + '/shuku-prev-ch-');
+	const helper = await browser.newPage(mobile);
+	const png = await helper.evaluate(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = 400;
+		canvas.height = 600;
+		return canvas.toDataURL().split(',')[1];
+	});
+	await helper.close();
+
+	const makeFolder = async (rel, pages = 3) => {
+		const dir = `${root}/books/${rel}`;
+		await mkdir(dir, { recursive: true });
+		for (let i = 0; i < pages; i++) await writeFile(`${dir}/${i}.png`, png, 'base64');
+	};
+	await Promise.all([
+		makeFolder('回翻作品/第01话', 3),
+		makeFolder('回翻作品/第02话', 3),
+		makeFolder('回翻作品/第03话', 1),
+		makeFolder('独立单本', 3)
+	]);
+
+	const settingsPath = `${root}/settings.json`;
+	await writeFile(settingsPath, JSON.stringify({ scan: { series_from_top_dir: true } }));
+	const origin = await startLibrary(t, [
+		'--data-dir', `${root}/data`,
+		'--content-dir', `${root}/books`,
+		'--settings', settingsPath
+	]);
+	const api = async (path) => {
+		const response = await fetch(origin + path);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
+	const grouped = await api('/api/search?sort=title&group=series');
+	const workSeries = grouped.items.find((item) => item.series?.name === '回翻作品').series;
+	const [ch1, ch2, ch3] = (await api(`/api/series/${workSeries.id}`)).items;
+	const solo = grouped.items.find((item) => item.title === '独立单本');
+	assert.ok(ch1 && ch2 && ch3 && solo);
+
+	const context = await browser.newContext({ ...mobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+	t.after(() => context.close());
+	const page = await context.newPage();
+
+	// 1. 翻页模式：第 2 话首页倒翻弹出对称上一话提示，可关闭或前翻自动收起，点击「上一话」走 SPA replace 单次返回退出。
+	await page.goto(`${origin}/s/${workSeries.id}`);
+	await page.locator(`a.volume[href="/a/${ch2.id}/read"]`).tap();
+	await page.waitForURL(`**/a/${ch2.id}/read`);
+	await page.locator('.paged').waitFor();
+	assert.equal(await page.locator('.prev-volume').count(), 0);
+
+	// 默认从右往左：轻点右侧三分之一倒翻，在首页触发「已是这一话第一页」+「上一话」。
+	await page.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	const prevPrompt = page.locator('.prev-volume');
+	await prevPrompt.waitFor();
+	assert.match(await prevPrompt.innerText(), /已是这一话第一页/);
+	assert.equal(await prevPrompt.getByRole('link', { name: '上一话', exact: true }).getAttribute('href'), `/a/${ch1.id}/read`);
+	assert.equal(await page.locator('.next-volume').count(), 0);
+
+	// 在 320px / 125% 深浅色下验证首话提示零溢出、按钮完整可见可点击。
+	await page.setViewportSize({ width: 320, height: 844 });
+	await page.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+	for (const colorScheme of ['dark', 'light']) {
+		await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+		await page.waitForFunction((scheme) => document.documentElement.style.colorScheme === scheme, colorScheme);
+		const fit = await page.evaluate(() => {
+			const el = document.querySelector('.prev-volume');
+			const r = el.getBoundingClientRect();
+			const link = el.querySelector('a');
+			const close = el.querySelector('button[aria-label="关闭"]');
+			const lr = link.getBoundingClientRect();
+			const cr = close.getBoundingClientRect();
+			const lHit = document.elementFromPoint((lr.left + lr.right) / 2, (lr.top + lr.bottom) / 2);
+			const cHit = document.elementFromPoint((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
+			return {
+				overflow: el.scrollWidth - el.clientWidth,
+				inside: r.left >= -1 && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1,
+				hittable: link.contains(lHit) && close.contains(cHit)
+			};
+		});
+		assert.ok(fit.overflow <= 1, `翻页首话提示(${colorScheme})横向溢出: ${fit.overflow}px`);
+		assert.equal(fit.inside, true, `翻页首话提示(${colorScheme})超出视口`);
+		assert.equal(fit.hittable, true, `翻页首话提示(${colorScheme})按钮不可点击`);
+	}
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.evaluate(() => { document.documentElement.style.fontSize = '100%'; });
+	await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+
+	// 点击关闭按钮收起提示。
+	await prevPrompt.locator('[aria-label="关闭"]').tap();
+	await prevPrompt.waitFor({ state: 'detached' });
+
+	// 再次倒翻弹出提示，向前翻页自动收起。
+	await page.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await prevPrompt.waitFor();
+	await page.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await page.waitForURL('**?page=1');
+	await prevPrompt.waitFor({ state: 'detached' });
+
+	// 退回第 1 页不弹出提示，继续倒翻再次弹出，点击「上一话」SPA replace 切到第 1 话。
+	await page.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await page.waitForURL('**?page=0');
+	assert.equal(await prevPrompt.count(), 0);
+	await page.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await prevPrompt.waitFor();
+	await prevPrompt.getByRole('link', { name: '上一话', exact: true }).tap();
+	await page.waitForURL(`**/a/${ch1.id}/read`);
+	await page.locator('.paged').waitFor();
+	// 第 1 话无上一话：首页倒翻不得弹出提示。
+	await page.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	assert.equal(await prevPrompt.count(), 0);
+	// 单次返回直接退出阅读器回到系列页。
+	await page.goBack();
+	await page.waitForURL(`**/s/${workSeries.id}`);
+
+	// 单页末话：倒翻弹出上一话提示，前翻立即清除上一话提示（不残留）。
+	await page.locator(`a.volume[href="/a/${ch3.id}/read"]`).tap();
+	await page.waitForURL(`**/a/${ch3.id}/read`);
+	await page.locator('.paged').waitFor();
+	await page.locator('.paged').tap({ position: { x: 350, y: 300 } });
+	await prevPrompt.waitFor();
+	await page.locator('.paged').tap({ position: { x: 40, y: 300 } });
+	await prevPrompt.waitFor({ state: 'detached' });
+	await page.goBack();
+	await page.waitForURL(`**/s/${workSeries.id}`);
+
+	// 2. 滚动模式：第 2 话顶部内联 .prev-volume-bar 不盖图、不偏移页码、不产生负进度，滚顶点击 SPA replace 切回第 1 话。
+	await page.evaluate(() => localStorage.setItem('shuku.settings', JSON.stringify({ mode: 'scroll' })));
+	await page.goto(`${origin}/s/${workSeries.id}`);
+	await page.locator(`a.volume[href="/a/${ch2.id}/read"]`).tap();
+	await page.waitForURL(`**/a/${ch2.id}/read`);
+	await page.locator('.scroll').waitFor();
+	await page.locator('.scroll .prev-volume-bar').waitFor();
+	const scrollInit = await page.evaluate(() => {
+		const scroller = document.querySelector('.scroll');
+		const bar = scroller.querySelector(':scope > .prev-volume-bar');
+		const slots = [...scroller.querySelectorAll(':scope > .scroll-page')];
+		const barRect = bar.getBoundingClientRect();
+		const slot0Rect = slots[0].getBoundingClientRect();
+		return {
+			slotCount: slots.length,
+			indices: slots.map((el) => Number(el.dataset.index)),
+			barBeforeFirst: bar.nextElementSibling === slots[0],
+			noOverlap: barRect.bottom <= slot0Rect.top + 1,
+			slot0Offset: slots[0].offsetTop,
+			scrollTop: scroller.scrollTop
+		};
+	});
+	assert.equal(scrollInit.slotCount, 3);
+	assert.deepEqual(scrollInit.indices, [0, 1, 2]);
+	assert.equal(scrollInit.barBeforeFirst, true);
+	assert.equal(scrollInit.noOverlap, true, '.prev-volume-bar 不得覆盖第一页图片');
+	assert.ok(scrollInit.slot0Offset > 0, '.prev-volume-bar 应位于第一页上方');
+	assert.ok(
+		Math.abs(scrollInit.scrollTop - scrollInit.slot0Offset) <= 2,
+		`初次打开滚动阅读器应精准定位到第一页 (scrollTop=${scrollInit.scrollTop}, slot0=${scrollInit.slot0Offset})`
+	);
+	assert.equal((await page.locator('.top .counter').innerText()).trim(), '1 / 3');
+
+	// 滚到 scrollTop = 0 露出顶部「上一话」，页码保持 1 / 3 且地址不含负页码。
+	await page.evaluate(() => {
+		const scroller = document.querySelector('.scroll');
+		scroller.scrollTop = 0;
+		scroller.dispatchEvent(new Event('scroll'));
+	});
+	await delay(100);
+	assert.equal((await page.locator('.top .counter').innerText()).trim(), '1 / 3');
+	assert.ok(!new URL(page.url()).searchParams.get('page')?.startsWith('-'));
+	const barLink = page.locator('.prev-volume-bar a');
+	assert.equal((await barLink.innerText()).trim(), '上一话');
+	assert.equal(await barLink.getAttribute('href'), `/a/${ch1.id}/read`);
+	assert.equal(
+		await barLink.evaluate((el) => {
+			const r = el.getBoundingClientRect();
+			const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+			return r.top >= 0 && r.bottom <= innerHeight && el.contains(hit);
+		}),
+		true,
+		'滚到顶部后 .prev-volume-bar 链接应可见且可点击'
+	);
+
+	// 点击顶部「上一话」走 SPA replace 切到第 1 话，第 1 话不渲染 .prev-volume-bar，单次返回直回系列页。
+	await barLink.tap();
+	await page.waitForURL(`**/a/${ch1.id}/read`);
+	await page.locator('.scroll').waitFor();
+	assert.equal(await page.locator('.prev-volume-bar').count(), 0, '首话滚动模式不应渲染 .prev-volume-bar');
+	await page.goBack();
+	await page.waitForURL(`**/s/${workSeries.id}`);
+
+	// 独立单本滚动模式不渲染 .prev-volume-bar。
+	await page.goto(`${origin}/a/${solo.id}/read`);
+	await page.locator('.scroll').waitFor();
+	assert.equal(await page.locator('.prev-volume-bar').count(), 0, '独立单本滚动模式不应渲染 .prev-volume-bar');
 }
 
 async function checkPortraitSplitAndDirection(browser, t) {

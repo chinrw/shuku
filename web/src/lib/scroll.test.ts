@@ -7,10 +7,10 @@ import {
 	scrollVisibleUpscaleOrder
 } from './upscale';
 
-function reader(heights: number[], clientHeight: number) {
-	const scrollHeight = Math.max(clientHeight, heights.reduce((sum, height) => sum + height, 0));
+function reader(heights: number[], clientHeight: number, header = 0) {
+	const scrollHeight = Math.max(clientHeight, header + heights.reduce((sum, height) => sum + height, 0));
 	const view = { scrollTop: 0, clientHeight, scrollHeight };
-	let offset = 0;
+	let offset = header;
 	const slots = heights.map((height) => {
 		const offsetTop = offset;
 		offset += height;
@@ -121,6 +121,66 @@ it('moves back to the top of a tall last image before moving to the previous ima
 	expect(position.adjacent(1, -1)).toBe(1);
 	position.jump(1);
 	expect(position.adjacent(1, -1)).toBe(0);
+});
+
+it('clamps middle() to 0 and keeps jump(0)/adjacent(0, -1) safe when a header precedes slots[0]', () => {
+	// Tall header relative to viewport: at scrollTop = 0, midpoint (50) is above slots[0].offsetTop (120).
+	const { view, slots, position } = reader([600, 600, 600], 100, 120);
+	expect(slots[0].offsetTop).toBe(120);
+	position.jump(0);
+	expect(view.scrollTop).toBe(120);
+	expect(position.middle()).toBeNull();
+	expect(position.adjacent(0, -1)).toBeNull();
+
+	// Scrolling up to reveal the top header must clamp middle() to 0 (never -1) and keep adjacent(0, -1) null.
+	view.scrollTop = 0;
+	expect(position.middle()).toBe(0);
+	expect(position.middle()).toBeNull();
+	expect(position.adjacent(0, -1)).toBeNull();
+
+	// Explicit jump(0) anchors back cleanly onto slots[0] without reporting a scroll progress change.
+	position.jump(0);
+	expect(view.scrollTop).toBe(120);
+	expect(position.middle()).toBeNull();
+
+	// Short book fitting inside one viewport with a top header still navigates all pages cleanly.
+	const short = reader([120, 100, 90], 800, 56);
+	short.position.jump(0);
+	expect(short.view.scrollTop).toBe(0);
+	expect(short.position.middle()).toBeNull();
+	expect(short.position.adjacent(0, -1)).toBeNull();
+	expect(short.position.adjacent(0, 1)).toBe(1);
+	expect(short.position.adjacent(1, 1)).toBe(2);
+	expect(short.position.adjacent(2, 1)).toBeNull();
+	expect(short.position.adjacent(2, -1)).toBe(1);
+	expect(short.position.adjacent(1, -1)).toBe(0);
+
+	// Arbitrary non-zero headers never produce negative middle() or out-of-range adjacent() indices.
+	forAll(
+		'scroll-header-offset',
+		(rng) => ({
+			header: rng.int(1, 240),
+			heights: rng.array(1, 30, (r) => r.int(10, 400)),
+			height: rng.int(40, 800),
+			offset: rng.int(0, 10_000) / 4
+		}),
+		({ header, heights, height, offset }) => {
+			const ctx = reader(heights, height, header);
+			ctx.position.jump(0);
+			expect(ctx.position.middle()).toBeNull();
+			expect(ctx.position.adjacent(0, -1)).toBeNull();
+			const top = Math.min(offset, ctx.view.scrollHeight - ctx.view.clientHeight);
+			ctx.view.scrollTop = top;
+			const raw = ctx.slots.findLastIndex((slot) => slot.offsetTop <= top + height / 2);
+			const expected = Math.max(0, raw);
+			const initial = Math.min(ctx.slots[0].offsetTop, ctx.view.scrollHeight - ctx.view.clientHeight);
+			expect(ctx.position.middle()).toBe(Math.abs(top - initial) < 1 ? null : expected);
+			const prev = ctx.position.adjacent(0, -1);
+			if (prev !== null) expect(prev).toBeGreaterThanOrEqual(0);
+			ctx.position.jump(heights.length - 1);
+			expect(ctx.position.adjacent(heights.length - 1, 1)).toBeNull();
+		}
+	);
 });
 
 it('a jump near the end of a long scroll only queries logarithmically many offsets', () => {
