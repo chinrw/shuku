@@ -304,3 +304,229 @@ test('属性 UPD：乱序渠道切换与检查响应始终以最后一次请求�
 		}
 	}, { runs: 40 });
 });
+
+test('静默启动检查进行中时不禁用检查更新按钮，同渠道点击立即升级为手动检查并复用请求', async () => {
+	const cases = [
+		{
+			name: 'current',
+			settle: (resolve) => resolve({ status: 'current' }),
+			expectedStatus: '没有可用的新版本。',
+			expectedInstallHidden: true
+		},
+		{
+			name: 'unavailable',
+			settle: (resolve) => resolve({ status: 'unavailable' }),
+			expectedStatus: '此渠道尚无适用的客户端更新包。',
+			expectedInstallHidden: true
+		},
+		{
+			name: 'available',
+			settle: (resolve) => resolve({ status: 'available', version: '0.2.5+2006' }),
+			expectedStatus: '可更新到 0.2.5',
+			expectedInstallHidden: false
+		},
+		{
+			name: 'error',
+			settle: (_resolve, reject) => reject(new Error('GitHub request timed out')),
+			expectedStatus: '检查失败：GitHub request timed out',
+			expectedInstallHidden: true
+		}
+	];
+
+	for (const c of cases) {
+		let checkCalls = 0;
+		let resolveStartup;
+		let rejectStartup;
+		const el = page(async (cmd) => {
+			if (cmd === 'client_info') return { channel: 'nightly', version: '0.2.4', managed: false };
+			if (cmd === 'check_client_update') {
+				checkCalls++;
+				return new Promise((resolve, reject) => {
+					resolveStartup = resolve;
+					rejectStartup = reject;
+				});
+			}
+			assert.fail(cmd);
+		});
+
+		const started = setupUpdates(() => {});
+		await new Promise((resolve) => setImmediate(resolve));
+
+		// Silent startup check is in flight: button remains enabled and status remains hidden.
+		assert.equal(checkCalls, 1, c.name);
+		assert.equal(el('check-update').disabled, false, c.name);
+		assert.equal(el('update-status').hidden, true, c.name);
+		assert.equal(el('update-status').textContent, '', c.name);
+
+		// Clicking check-update on the same channel promotes the in-flight request without a second IPC call.
+		const manualDone = el('check-update').listeners.click();
+		assert.equal(checkCalls, 1, c.name);
+		assert.equal(el('check-update').disabled, true, c.name);
+		assert.equal(el('update-status').hidden, false, c.name);
+		assert.equal(el('update-status').textContent, '正在检查…', c.name);
+
+		c.settle(resolveStartup, rejectStartup);
+		await Promise.all([started, manualDone]);
+
+		assert.equal(checkCalls, 1, c.name);
+		assert.equal(el('check-update').disabled, false, c.name);
+		assert.equal(el('update-status').hidden, false, c.name);
+		assert.equal(el('update-status').textContent, c.expectedStatus, c.name);
+		assert.equal(el('install-update').hidden, c.expectedInstallHidden, c.name);
+	}
+});
+
+test('静默启动检查失败且未手动点击时保持静默无未处理异常，后续点击发起全新检查', async () => {
+	const unhandled = [];
+	const onUnhandled = (reason) => unhandled.push(reason);
+	process.on('unhandledRejection', onUnhandled);
+	try {
+		const checkArgs = [];
+		let rejectStartup;
+		const el = page(async (cmd, args) => {
+			if (cmd === 'client_info') return { channel: 'stable', version: '0.2.4', managed: false };
+			if (cmd === 'check_client_update') {
+				checkArgs.push(args);
+				if (checkArgs.length === 1) {
+					return new Promise((_resolve, reject) => { rejectStartup = reject; });
+				}
+				return { status: 'current' };
+			}
+			assert.fail(cmd);
+		});
+
+		const started = setupUpdates(() => {});
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(el('check-update').disabled, false);
+
+		rejectStartup(new Error('offline'));
+		await started;
+		await new Promise((resolve) => setImmediate(resolve));
+
+		assert.deepEqual(unhandled, []);
+		assert.equal(el('check-update').disabled, false);
+		assert.equal(el('update-status').textContent, '');
+		assert.equal(el('update-status').hidden, true);
+		assert.equal(el('install-update').hidden, true);
+
+		// A subsequent manual click starts a fresh check on the current channel.
+		await el('check-update').listeners.click();
+		assert.deepEqual(checkArgs, [{ channel: null }, { channel: 'stable' }]);
+		assert.equal(el('check-update').disabled, false);
+		assert.equal(el('update-status').textContent, '没有可用的新版本。');
+		assert.equal(el('update-status').hidden, false);
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+test('静默启动检查未完成时切换渠道会发起新渠道检查并忽略过期启动结果', async () => {
+	const checkArgs = [];
+	let resolveStartup;
+	let resolveStable;
+	const el = page(async (cmd, args) => {
+		if (cmd === 'client_info') return { channel: 'nightly', version: '0.2.4', managed: false };
+		if (cmd === 'check_client_update') {
+			checkArgs.push(args);
+			if (checkArgs.length === 1) {
+				return new Promise((resolve) => { resolveStartup = resolve; });
+			}
+			return new Promise((resolve) => { resolveStable = resolve; });
+		}
+		assert.fail(cmd);
+	});
+
+	const started = setupUpdates(() => {});
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(el('check-update').disabled, false);
+
+	// Switch channel while startup check is still pending.
+	el('channel').value = 'stable';
+	el('channel').listeners.change();
+	assert.deepEqual(checkArgs, [{ channel: null }, { channel: 'stable' }]);
+	assert.equal(el('check-update').disabled, true);
+	assert.equal(el('update-status').textContent, '正在检查…');
+
+	// Stale startup check settles first: must not overwrite status or re-enable check button early.
+	resolveStartup({ status: 'available', version: '0.2.5+2006' });
+	await started;
+	assert.equal(el('check-update').disabled, true);
+	assert.equal(el('update-status').textContent, '正在检查…');
+	assert.equal(el('install-update').hidden, true);
+
+	// New channel check settles.
+	resolveStable({ status: 'unavailable' });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(el('check-update').disabled, false);
+	assert.equal(el('update-status').textContent, '此渠道尚无适用的客户端更新包。');
+	assert.equal(el('install-update').hidden, true);
+});
+
+test('静默启动检查已完成后再点击检查更新会发起全新请求', async () => {
+	const checkArgs = [];
+	const el = page(async (cmd, args) => {
+		if (cmd === 'client_info') return { channel: 'stable', version: '0.2.4', managed: false };
+		if (cmd === 'check_client_update') {
+			checkArgs.push(args);
+			if (checkArgs.length === 1) return { status: 'current' };
+			return { status: 'available', version: '0.2.5+2006' };
+		}
+		assert.fail(cmd);
+	});
+
+	await setupUpdates(() => {});
+	assert.equal(checkArgs.length, 1);
+	assert.equal(el('check-update').disabled, false);
+	assert.equal(el('update-status').hidden, true);
+
+	await el('check-update').listeners.click();
+	assert.deepEqual(checkArgs, [{ channel: null }, { channel: 'stable' }]);
+	assert.equal(el('check-update').disabled, false);
+	assert.equal(el('update-status').textContent, '可更新到 0.2.5');
+	assert.equal(el('install-update').hidden, false);
+});
+
+test('已保存渠道偏好时静默启动检查可同渠道升级，且升级后换渠道仍能忽略过期启动结果', async () => {
+	const checkArgs = [];
+	let rejectStartup;
+	let resolveNightly;
+	const el = page(async (cmd, args) => {
+		if (cmd === 'client_info') return { channel: 'nightly', version: '0.2.4', managed: false };
+		if (cmd === 'check_client_update') {
+			checkArgs.push(args);
+			if (checkArgs.length === 1) {
+				return new Promise((_resolve, reject) => { rejectStartup = reject; });
+			}
+			return new Promise((resolve) => { resolveNightly = resolve; });
+		}
+		assert.fail(cmd);
+	}, 'stable');
+
+	const started = setupUpdates(() => {});
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(el('channel').value, 'stable');
+	assert.equal(el('check-update').disabled, false);
+
+	// Same stored channel ('stable') promotes in-flight startup check without duplicate IPC.
+	const promoted = el('check-update').listeners.click();
+	assert.deepEqual(checkArgs, [{ channel: 'stable' }]);
+	assert.equal(el('check-update').disabled, true);
+	assert.equal(el('update-status').textContent, '正在检查…');
+
+	// Switching channel supersedes the promoted startup check.
+	el('channel').value = 'nightly';
+	el('channel').listeners.change();
+	assert.deepEqual(checkArgs, [{ channel: 'stable' }, { channel: 'nightly' }]);
+	assert.equal(el('check-update').disabled, true);
+
+	// Stale promoted startup error must not overwrite status or re-enable check button.
+	rejectStartup(new Error('stale timeout'));
+	await Promise.all([started, promoted]);
+	assert.equal(el('check-update').disabled, true);
+	assert.equal(el('update-status').textContent, '正在检查…');
+
+	resolveNightly({ status: 'current' });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(el('check-update').disabled, false);
+	assert.equal(el('update-status').textContent, '没有可用的新版本。');
+});
