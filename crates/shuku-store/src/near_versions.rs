@@ -1,7 +1,7 @@
 //! Indexed near-version candidate grouping, DB-level classification, and revision-bound review
 //! persistence.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,7 @@ pub struct NearVersionBucket {
     pub key: String,
     pub members: Vec<(Archive, Option<Vec<u8>>)>,
     pub review: Option<NearVersionReviewStatus>,
+    pub edition_group_id: Option<i64>,
 }
 
 /// Paginated near-version bucket query result from a single WAL snapshot.
@@ -439,6 +440,76 @@ fn live_revs_from_members(members: &[(Archive, Option<Vec<u8>>)]) -> Vec<NearVer
         .collect();
     revs.sort_unstable();
     revs
+}
+
+/// Return `Some(group_id)` if all `>= 2` live members belong to the exact same edition group.
+fn shared_edition_group_id(
+    ids: impl IntoIterator<Item = i64>,
+    edition_members: &HashMap<i64, i64>,
+) -> Option<i64> {
+    let mut iter = ids.into_iter();
+    let first = *edition_members.get(&iter.next()?)?;
+    let mut count = 1usize;
+    for id in iter {
+        if edition_members.get(&id) != Some(&first) {
+            return None;
+        }
+        count += 1;
+    }
+    (count >= 2).then_some(first)
+}
+
+/// Collect `(signal, key)` buckets that contain at least one edition-grouped archive so
+/// `near_version_page` never runs member lookups on ungrouped buckets.
+fn load_edition_candidate_keys(
+    tx: &Connection,
+    include_ch: bool,
+    include_pf: bool,
+    include_src: bool,
+) -> Result<HashSet<(String, String)>> {
+    let mut keys = HashSet::new();
+    if include_ch {
+        let rows = query_vec(
+            tx,
+            "SELECT DISTINCT a.content_hash
+             FROM edition_group_member m
+             JOIN archive a ON a.id = m.archive_id
+             WHERE a.content_hash IS NOT NULL",
+            [],
+            |r| r.get::<_, String>(0),
+        )?;
+        for hash in rows {
+            keys.insert(("content_hash".to_owned(), hash));
+        }
+    }
+    if include_pf {
+        let rows = query_vec(
+            tx,
+            "SELECT DISTINCT a.page_fingerprint
+             FROM edition_group_member m
+             JOIN archive a ON a.id = m.archive_id
+             WHERE a.missing = 0 AND a.page_fingerprint IS NOT NULL",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?;
+        for fp in rows {
+            keys.insert(("page_fingerprint".to_owned(), bytes_hex(&fp)));
+        }
+    }
+    if include_src {
+        let rows = query_vec(
+            tx,
+            "SELECT DISTINCT s.kind, s.key
+             FROM edition_group_member m
+             JOIN archive_source_index s ON s.archive_id = m.archive_id",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for (kind, key) in rows {
+            keys.insert((format!("source:{kind}"), key));
+        }
+    }
+    Ok(keys)
 }
 
 /// Resolve the live sorted `(id, image_revision)` member list for one `(signal, group_key)` bucket
@@ -775,6 +846,7 @@ impl Reader {
             }
 
             let reviews = load_all_reviews(tx)?;
+            let edition_members = crate::editions::load_edition_group_member_map(tx)?;
             let mut visible_keys: Vec<(String, String, Vec<i64>)> = Vec::new();
             let mut reviewed_hidden: u64 = 0;
 
@@ -786,6 +858,11 @@ impl Reader {
                 classification,
                 None | Some(NearVersionClassification::RepackedSamePages)
             );
+            let edition_candidates = if !include_reviewed && !edition_members.is_empty() {
+                load_edition_candidate_keys(tx, include_ch, include_pf, classification.is_none())?
+            } else {
+                HashSet::new()
+            };
 
             // 1. `content_hash` buckets (always `IdenticalFile`).
             if include_ch {
@@ -798,16 +875,26 @@ impl Reader {
                 )?;
                 for hash in ch_keys {
                     let signal = "content_hash".to_owned();
-                    if !include_reviewed
-                        && let Some(rev) = reviews.get(&(signal.clone(), hash.clone()))
-                    {
-                        let live = resolve_bucket_member_revs(tx, &signal, &hash, max_members)?;
-                        if live.len() <= 1 {
-                            continue;
-                        }
-                        if rev.members == live {
-                            reviewed_hidden += 1;
-                            continue;
+                    if !include_reviewed {
+                        let lookup = (signal.clone(), hash.clone());
+                        let rev = reviews.get(&lookup);
+                        let check_editions = edition_candidates.contains(&lookup);
+                        if rev.is_some() || check_editions {
+                            let live = resolve_bucket_member_revs(tx, &signal, &hash, max_members)?;
+                            if live.len() <= 1 {
+                                continue;
+                            }
+                            let review_active = rev.is_some_and(|r| r.members == live);
+                            let edition_resolved = check_editions
+                                && shared_edition_group_id(
+                                    live.iter().map(|m| m.id),
+                                    &edition_members,
+                                )
+                                .is_some();
+                            if review_active || edition_resolved {
+                                reviewed_hidden += 1;
+                                continue;
+                            }
                         }
                     }
                     visible_keys.push((signal, hash, Vec::new()));
@@ -838,28 +925,38 @@ impl Reader {
                     }
                     let signal = "page_fingerprint".to_owned();
                     let key = bytes_hex(&fp);
-                    if !include_reviewed
-                        && let Some(rev) = reviews.get(&(signal.clone(), key.clone()))
-                    {
-                        let live = query_vec(
-                            tx,
-                            "SELECT id, image_revision FROM archive
-                             WHERE missing = 0 AND page_fingerprint = ?1
-                             ORDER BY id LIMIT ?2",
-                            params![&fp, max_members as i64],
-                            |r| {
-                                Ok(NearVersionMemberRev {
-                                    id: r.get(0)?,
-                                    image_revision: r.get(1)?,
-                                })
-                            },
-                        )?;
-                        if live.len() <= 1 {
-                            continue;
-                        }
-                        if rev.members == live {
-                            reviewed_hidden += 1;
-                            continue;
+                    if !include_reviewed {
+                        let lookup = (signal.clone(), key.clone());
+                        let rev = reviews.get(&lookup);
+                        let check_editions = edition_candidates.contains(&lookup);
+                        if rev.is_some() || check_editions {
+                            let live = query_vec(
+                                tx,
+                                "SELECT id, image_revision FROM archive
+                                 WHERE missing = 0 AND page_fingerprint = ?1
+                                 ORDER BY id LIMIT ?2",
+                                params![&fp, max_members as i64],
+                                |r| {
+                                    Ok(NearVersionMemberRev {
+                                        id: r.get(0)?,
+                                        image_revision: r.get(1)?,
+                                    })
+                                },
+                            )?;
+                            if live.len() <= 1 {
+                                continue;
+                            }
+                            let review_active = rev.is_some_and(|r| r.members == live);
+                            let edition_resolved = check_editions
+                                && shared_edition_group_id(
+                                    live.iter().map(|m| m.id),
+                                    &edition_members,
+                                )
+                                .is_some();
+                            if review_active || edition_resolved {
+                                reviewed_hidden += 1;
+                                continue;
+                            }
                         }
                     }
                     visible_keys.push((signal, key, Vec::new()));
@@ -879,16 +976,27 @@ impl Reader {
                     )?;
                     for (kind, key) in src_keys {
                         let signal = format!("source:{kind}");
-                        if !include_reviewed
-                            && let Some(rev) = reviews.get(&(signal.clone(), key.clone()))
-                        {
-                            let live = resolve_bucket_member_revs(tx, &signal, &key, max_members)?;
-                            if live.len() <= 1 {
-                                continue;
-                            }
-                            if rev.members == live {
-                                reviewed_hidden += 1;
-                                continue;
+                        if !include_reviewed {
+                            let lookup = (signal.clone(), key.clone());
+                            let rev = reviews.get(&lookup);
+                            let check_editions = edition_candidates.contains(&lookup);
+                            if rev.is_some() || check_editions {
+                                let live =
+                                    resolve_bucket_member_revs(tx, &signal, &key, max_members)?;
+                                if live.len() <= 1 {
+                                    continue;
+                                }
+                                let review_active = rev.is_some_and(|r| r.members == live);
+                                let edition_resolved = check_editions
+                                    && shared_edition_group_id(
+                                        live.iter().map(|m| m.id),
+                                        &edition_members,
+                                    )
+                                    .is_some();
+                                if review_active || edition_resolved {
+                                    reviewed_hidden += 1;
+                                    continue;
+                                }
                             }
                         }
                         visible_keys.push((signal, key, Vec::new()));
@@ -910,24 +1018,32 @@ impl Reader {
                                 continue;
                             }
                             let signal = format!("source:{kind}");
-                            if !include_reviewed
-                                && let Some(rev) = reviews.get(&(signal.clone(), key.clone()))
-                            {
-                                let live: Vec<NearVersionMemberRev> = ids
-                                    .iter()
-                                    .filter_map(|id| {
-                                        lite.get(id).map(|a| NearVersionMemberRev {
-                                            id: *id,
-                                            image_revision: a.image_revision,
+                            if !include_reviewed {
+                                let rev = reviews.get(&(signal.clone(), key.clone()));
+                                let edition_resolved = !edition_members.is_empty()
+                                    && shared_edition_group_id(
+                                        ids.iter().copied().filter(|id| lite.contains_key(id)),
+                                        &edition_members,
+                                    )
+                                    .is_some();
+                                if rev.is_some() || edition_resolved {
+                                    let live: Vec<NearVersionMemberRev> = ids
+                                        .iter()
+                                        .filter_map(|id| {
+                                            lite.get(id).map(|a| NearVersionMemberRev {
+                                                id: *id,
+                                                image_revision: a.image_revision,
+                                            })
                                         })
-                                    })
-                                    .collect();
-                                if live.len() <= 1 {
-                                    continue;
-                                }
-                                if rev.members == live {
-                                    reviewed_hidden += 1;
-                                    continue;
+                                        .collect();
+                                    if live.len() <= 1 {
+                                        continue;
+                                    }
+                                    let review_active = rev.is_some_and(|r| r.members == live);
+                                    if review_active || edition_resolved {
+                                        reviewed_hidden += 1;
+                                        continue;
+                                    }
                                 }
                             }
                             visible_keys.push((signal, key, ids));
@@ -976,11 +1092,17 @@ impl Reader {
                     let review = reviews
                         .get(&(signal.clone(), key.clone()))
                         .map(|rev| review_status(rev, &live));
+                    let edition_group_id = if edition_members.is_empty() {
+                        None
+                    } else {
+                        shared_edition_group_id(members.iter().map(|(a, _)| a.id), &edition_members)
+                    };
                     buckets.push(NearVersionBucket {
                         signal,
                         key,
                         members,
                         review,
+                        edition_group_id,
                     });
                 }
             }
@@ -1078,6 +1200,7 @@ fn near_version_page_for_archive(
     }
 
     let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    let edition_members = crate::editions::load_edition_group_member_map(tx)?;
     let mut matched: Vec<NearVersionBucket> = Vec::with_capacity(raw_keys.len());
     let mut reviewed_hidden: u64 = 0;
 
@@ -1093,7 +1216,14 @@ fn near_version_page_for_archive(
         }
         let live = live_revs_from_members(&members);
         let review = load_review(tx, &signal, &key)?.map(|rev| review_status(&rev, &live));
-        if !include_reviewed && review.as_ref().is_some_and(|r| !r.stale) {
+        let edition_group_id = if edition_members.is_empty() {
+            None
+        } else {
+            shared_edition_group_id(members.iter().map(|(a, _)| a.id), &edition_members)
+        };
+        if !include_reviewed
+            && (review.as_ref().is_some_and(|r| !r.stale) || edition_group_id.is_some())
+        {
             reviewed_hidden += 1;
             continue;
         }
@@ -1102,6 +1232,7 @@ fn near_version_page_for_archive(
             key,
             members,
             review,
+            edition_group_id,
         });
     }
 

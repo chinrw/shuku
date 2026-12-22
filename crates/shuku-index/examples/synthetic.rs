@@ -323,6 +323,7 @@ fn main() {
             is_new: dataset.meta[i].2,
             has_source: false,
             series: None,
+            edition_group: None,
         })
         .collect();
     let dense_started = Instant::now();
@@ -397,6 +398,7 @@ fn generate() -> (Vec<ArchiveRecord>, usize) {
                 is_new: dataset.meta[i].2,
                 has_source: false,
                 series: None,
+                edition_group: None,
             }
         })
         .collect();

@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(next.progress_sets().new_count, 0);
         let p = next.item(1).unwrap().progress.unwrap();
         assert_eq!((p.page, p.client_time, p.finished), (0, 200, true));
-        assert_eq!(next.recently_read(100, false).len(), 1);
+        assert_eq!(next.recently_read(100, false, false).len(), 1);
         assert!(std::sync::Arc::ptr_eq(&first.index, &next.index));
     }
 

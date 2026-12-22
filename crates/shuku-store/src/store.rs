@@ -450,6 +450,7 @@ impl Writer<'_> {
     pub fn delete_archive(&mut self, id: i64) -> Result<()> {
         let sql = "SELECT tag_id FROM archive_tag WHERE archive_id = ?1";
         let tags = query_vec(self.connection, sql, [id], |r| r.get(0))?;
+        crate::editions::cleanup_edition_group_on_archive_delete(self.connection, id)?;
         if self.exec("DELETE FROM archive WHERE id = ?1", [id])? == 0 {
             return Err(Error::ArchiveNotFound(id));
         }

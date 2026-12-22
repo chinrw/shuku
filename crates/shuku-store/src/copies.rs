@@ -222,6 +222,7 @@ impl Writer<'_> {
             }
         }
         crate::source::transfer_sources_on_copy_merge(self.connection, keep, other)?;
+        crate::editions::reconcile_edition_groups_on_copy_merge(self.connection, keep, other)?;
         exec(
             self.connection,
             "UPDATE archive AS a SET copy_stamp=?3, summary=coalesce(nullif(a.summary,''), b.summary),

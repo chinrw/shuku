@@ -248,6 +248,7 @@ fn search_filters_pagination_any_and_dense() {
                 is_new: true,
                 has_source: false,
                 series: Some((7, 1)),
+                edition_group: None,
             },
             DenseArchive {
                 id: 20,
@@ -258,6 +259,7 @@ fn search_filters_pagination_any_and_dense() {
                 is_new: false,
                 has_source: true,
                 series: Some((7, 1)),
+                edition_group: None,
             },
         ],
     )
@@ -305,7 +307,8 @@ fn search_filters_pagination_any_and_dense() {
                 page_count: 1,
                 is_new: false,
                 has_source: true,
-                series: None
+                series: None,
+                edition_group: None,
             }]
         )
         .err(),
@@ -558,4 +561,98 @@ fn facets_suggest_tags_and_similar_contracts() {
         grouped.collapse_series = true;
         assert_eq!(ids(&index, &grouped), [3]);
     }
+}
+
+#[test]
+fn edition_folding_prefers_primary_or_best_ranked_and_supports_with_editions() {
+    let records = vec![
+        ArchiveRecord {
+            id: 1,
+            title: "Work [JP Raw]".into(),
+            date_added: 100,
+            tags: vec!["language:japanese".into(), "artist:alpha".into()],
+            page_count: 20,
+            edition_group: Some((10, true)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 2,
+            title: "Work [CN Scan A]".into(),
+            date_added: 200,
+            tags: vec!["language:chinese".into(), "artist:alpha".into()],
+            page_count: 22,
+            edition_group: Some((10, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 3,
+            title: "Work [CN Scan B]".into(),
+            date_added: 300,
+            tags: vec!["language:chinese".into(), "artist:alpha".into()],
+            page_count: 24,
+            edition_group: Some((10, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 4,
+            title: "Standalone".into(),
+            date_added: 150,
+            tags: vec!["language:chinese".into(), "artist:alpha".into()],
+            page_count: 15,
+            edition_group: None,
+            ..Default::default()
+        },
+    ];
+    let index = Index::build(records).unwrap();
+
+    // Full library with collapse_editions=true always prefers primary (id=1) regardless of sort.
+    for sort in [Sort::Title, Sort::DateAddedNewest, Sort::Pages] {
+        let q = Query {
+            sort,
+            collapse_editions: true,
+            ..Query::default()
+        };
+        let res = index.search(&q).unwrap();
+        assert_eq!(res.total, 2);
+        assert!(res.ids.contains(&1));
+        assert!(res.ids.contains(&4));
+    }
+
+    // Filtered query matching only non-primary editions (2, 3) picks best-ranked under active sort.
+    let q_cn_date = Query {
+        include: vec![Term::Tag("language:chinese".into())],
+        sort: Sort::DateAddedNewest,
+        collapse_editions: true,
+        ..Query::default()
+    };
+    assert_eq!(index.search(&q_cn_date).unwrap().ids, vec![3, 4]);
+
+    let q_cn_title = Query {
+        include: vec![Term::Tag("language:chinese".into())],
+        sort: Sort::Title,
+        collapse_editions: true,
+        ..Query::default()
+    };
+    assert_eq!(index.search(&q_cn_title).unwrap().ids, vec![4, 2]);
+
+    // collapse_editions=false returns all matching editions.
+    let q_unfolded = Query {
+        include: vec![Term::Tag("language:chinese".into())],
+        sort: Sort::DateAddedNewest,
+        collapse_editions: false,
+        ..Query::default()
+    };
+    assert_eq!(index.search(&q_unfolded).unwrap().ids, vec![3, 2, 4]);
+
+    // with_editions swaps primary to id=2 and then clears edition groups without rebuilding core.
+    let switched = index.with_editions([(1, 10, false), (2, 10, true), (3, 10, false)]);
+    let q_all = Query {
+        sort: Sort::DateAddedNewest,
+        collapse_editions: true,
+        ..Query::default()
+    };
+    assert_eq!(switched.search(&q_all).unwrap().ids, vec![2, 4]);
+
+    let cleared = switched.with_editions([]);
+    assert_eq!(cleared.search(&q_all).unwrap().ids, vec![3, 2, 4, 1]);
 }

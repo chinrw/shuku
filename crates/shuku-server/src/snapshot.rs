@@ -3,10 +3,12 @@
 use crate::{App, Result, db::Database, lock, now_ms};
 use arc_swap::ArcSwap;
 use shuku_index::{Index, ParsedQuery, Query, ReadCondition, Term};
-use shuku_store::{Category, LibraryArchive, LibraryTag, Progress, Reader, Series, Tag, Writer};
+use shuku_store::{
+    Category, EditionGroup, LibraryArchive, LibraryTag, Progress, Reader, Series, Tag, Writer,
+};
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -30,6 +32,64 @@ pub(crate) struct Snapshot {
     categories: Arc<Vec<Category>>,
     category_counts: Arc<Vec<u64>>,
     read_categories: Arc<Vec<ReadCategory>>,
+    editions: Arc<EditionState>,
+}
+
+pub(crate) struct EditionState {
+    groups: Vec<EditionGroup>,
+    by_archive: HashMap<i64, usize>,
+}
+
+impl EditionState {
+    fn new(groups: Vec<EditionGroup>, listing: &Listing) -> Self {
+        let mut filtered = Vec::with_capacity(groups.len());
+        let mut by_archive = HashMap::new();
+        for group in groups {
+            let members: Vec<i64> = group
+                .members
+                .into_iter()
+                .filter(|&id| listing.archive(id).is_some())
+                .collect();
+            if members.len() < 2 {
+                continue;
+            }
+            let primary_id = if members.contains(&group.primary_id) {
+                group.primary_id
+            } else {
+                members[0]
+            };
+            let idx = filtered.len();
+            for &id in &members {
+                by_archive.insert(id, idx);
+            }
+            filtered.push(EditionGroup {
+                id: group.id,
+                primary_id,
+                members,
+            });
+        }
+        Self {
+            groups: filtered,
+            by_archive,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    fn group_of(&self, archive_id: i64) -> Option<&EditionGroup> {
+        let &idx = self.by_archive.get(&archive_id)?;
+        Some(&self.groups[idx])
+    }
+
+    fn index_members(&self) -> impl Iterator<Item = (i64, i64, bool)> + '_ {
+        self.groups.iter().flat_map(|g| {
+            g.members
+                .iter()
+                .map(move |&id| (id, g.id, id == g.primary_id))
+        })
+    }
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -124,8 +184,10 @@ impl Listing {
 
 // 每次提交只复制涉及的分片。已经开始的搜索继续使用原快照，不必持锁遍历索引。
 const SHARDS: usize = 256;
-// Separate sharding for per-series latest archive IDs so series updates never CoW archive shards.
+// Separate sharding for per-series and per-edition-group latest archive IDs so group updates
+// never CoW archive progress shards.
 const SERIES_SHARDS: usize = 64;
+const EDITION_SHARDS: usize = 64;
 
 // 相邻 ID 尽量留在同一片。这样全量构建后拼出的阅读筛选列表接近有序，
 // 不必在索引里把 256 路交错的文档号重新排序。片数固定，稀疏大 ID 也不会撑大数组。
@@ -135,6 +197,10 @@ fn progress_shard(id: i64) -> usize {
 
 fn series_shard(id: i64) -> usize {
     (id as usize) % SERIES_SHARDS
+}
+
+fn edition_shard(id: i64) -> usize {
+    (id as usize) % EDITION_SHARDS
 }
 
 #[derive(Clone, Default)]
@@ -152,10 +218,19 @@ pub(crate) struct ProgressSets {
     /// members. Stores only the winning `archive_id` in isolated shards so repeated page turns
     /// within the current winning volume perform zero CoW.
     series_latest: Vec<Arc<HashMap<i64, i64>>>,
+    /// Per-edition-group archive ID with the largest `(client_time, archive_id)` among visible
+    /// members with `client_time > 0`.
+    edition_latest: Vec<Arc<HashMap<i64, i64>>>,
     recent: Vec<(i64, i64)>,
     /// 按系列归并后的最近阅读榜（前 `LIST_LIMIT` 个不同作品或单本），存 `(client_time, archive_id, series_id)`。
     /// 构建时先全量按系列归并再截断；增量更新只需在该有界列表内查同系列，未上榜系列的旧值必不大于末位。
     recent_grouped: Vec<(i64, i64, Option<i64>)>,
+    /// Edition-deduplicated recent reads `(client_time, archive_id, edition_group_id)` (empty when
+    /// no edition groups exist).
+    recent_editions: Vec<(i64, i64, Option<i64>)>,
+    /// Series + edition deduplicated recent reads `(client_time, archive_id, series_id, edition_group_id)`
+    /// (empty when no edition groups exist).
+    recent_both: Vec<(i64, i64, Option<i64>, Option<i64>)>,
     pub(crate) new_count: usize,
     // 只跟踪这一组快照的进度访问量，跨 HTTP 阻塞线程和写队列计数。
     #[cfg(test)]
@@ -192,12 +267,12 @@ fn promote_recent(list: &mut Vec<(i64, i64)>, old_key: Option<(i64, i64)>, key: 
 fn promote_grouped(
     list: &mut Vec<(i64, i64, Option<i64>)>,
     id: i64,
-    series: Option<i64>,
+    group: Option<i64>,
     time: i64,
 ) {
     let key = (time, id);
-    let existing = match series {
-        Some(sid) => list.iter().position(|e| e.2 == Some(sid)),
+    let existing = match group {
+        Some(gid) => list.iter().position(|e| e.2 == Some(gid)),
         None => list.iter().position(|e| e.2.is_none() && e.1 == id),
     };
     if let Some(at) = existing {
@@ -208,18 +283,103 @@ fn promote_grouped(
     }
     let at = list.partition_point(|e| (e.0, e.1) > key);
     if at < crate::api::LIST_LIMIT {
-        list.insert(at, (time, id, series));
+        list.insert(at, (time, id, group));
         list.truncate(crate::api::LIST_LIMIT);
     }
 }
 
+/// Update `recent_both` incrementally. Returns `true` if a full rebuild is needed because a book
+/// belonging to both a series and an edition group displaced two distinct entries from a full list.
+fn promote_both(
+    list: &mut Vec<(i64, i64, Option<i64>, Option<i64>)>,
+    id: i64,
+    series: Option<i64>,
+    edition: Option<i64>,
+    time: i64,
+) -> bool {
+    let key = (time, id);
+    let was_full = list.len() >= crate::api::LIST_LIMIT;
+    let matches = |e: &(i64, i64, Option<i64>, Option<i64>)| {
+        series.is_some_and(|s| e.2 == Some(s))
+            || edition.is_some_and(|g| e.3 == Some(g))
+            || (series.is_none()
+                && edition.is_none()
+                && e.2.is_none()
+                && e.3.is_none()
+                && e.1 == id)
+    };
+    let mut best_existing: Option<(i64, i64)> = None;
+    let mut match_count = 0usize;
+    for e in list.iter() {
+        if matches(e) {
+            match_count += 1;
+            let ek = (e.0, e.1);
+            if best_existing.is_none_or(|b| ek > b) {
+                best_existing = Some(ek);
+            }
+        }
+    }
+    if best_existing.is_some_and(|b| key <= b) {
+        return false;
+    }
+    if was_full && match_count > 1 {
+        return true;
+    }
+    list.retain(|e| !matches(e));
+    let at = list.partition_point(|e| (e.0, e.1) > key);
+    if at < crate::api::LIST_LIMIT {
+        list.insert(at, (time, id, series, edition));
+        list.truncate(crate::api::LIST_LIMIT);
+    }
+    false
+}
+
+fn build_recent_both(
+    standalone_heap: BinaryHeap<Reverse<(i64, i64)>>,
+    grouped: HashMap<(Option<i64>, Option<i64>), (i64, i64)>,
+) -> Vec<(i64, i64, Option<i64>, Option<i64>)> {
+    let mut candidates: Vec<(i64, i64, Option<i64>, Option<i64>)> =
+        Vec::with_capacity(standalone_heap.len() + grouped.len());
+    for Reverse((time, id)) in standalone_heap {
+        candidates.push((time, id, None, None));
+    }
+    for ((sid, eid), (time, id)) in grouped {
+        candidates.push((time, id, sid, eid));
+    }
+    candidates.sort_unstable_by_key(|a| Reverse((a.0, a.1)));
+    let mut out = Vec::with_capacity(crate::api::LIST_LIMIT.min(candidates.len()));
+    let mut seen_series = HashSet::new();
+    let mut seen_editions = HashSet::new();
+    for (time, id, sid, eid) in candidates {
+        if sid.is_some_and(|s| seen_series.contains(&s))
+            || eid.is_some_and(|e| seen_editions.contains(&e))
+        {
+            continue;
+        }
+        if let Some(s) = sid {
+            seen_series.insert(s);
+        }
+        if let Some(e) = eid {
+            seen_editions.insert(e);
+        }
+        out.push((time, id, sid, eid));
+        if out.len() >= crate::api::LIST_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
 impl ProgressSets {
-    fn build(map: HashMap<i64, Progress>, listing: &Listing) -> Self {
+    fn build(map: HashMap<i64, Progress>, listing: &Listing, editions: &EditionState) -> Self {
         let mut sets = Self {
             shards: vec![Arc::default(); SHARDS],
             series_latest: vec![Arc::default(); SERIES_SHARDS],
+            edition_latest: vec![Arc::default(); EDITION_SHARDS],
             recent: Vec::new(),
             recent_grouped: Vec::new(),
+            recent_editions: Vec::new(),
+            recent_both: Vec::new(),
             new_count: listing.marked_new,
             #[cfg(test)]
             visits: Arc::default(),
@@ -227,10 +387,18 @@ impl ProgressSets {
         let mut recent = BinaryHeap::new();
         let mut recent_grouped = BinaryHeap::new();
         let mut series_latest: HashMap<i64, (i64, i64)> = HashMap::new();
+        let has_editions = !editions.is_empty();
+        let mut recent_editions = BinaryHeap::new();
+        let mut edition_recent_best: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut edition_resume_best: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut both_standalone = BinaryHeap::new();
+        let mut both_grouped: HashMap<(Option<i64>, Option<i64>), (i64, i64)> = HashMap::new();
+
         let mut add = |archive: &LibraryArchive, progress: Progress| {
             let key = (progress.client_time, archive.id);
             push_top(&mut recent, key);
-            if let Some((sid, _)) = archive.series {
+            let sid = archive.series.map(|(s, _)| s);
+            if let Some(sid) = sid {
                 series_latest
                     .entry(sid)
                     .and_modify(|best| {
@@ -241,6 +409,43 @@ impl ProgressSets {
                     .or_insert(key);
             } else {
                 push_top(&mut recent_grouped, (key, None));
+            }
+            if has_editions {
+                let eid = editions.group_of(archive.id).map(|g| g.id);
+                if let Some(eid) = eid {
+                    edition_recent_best
+                        .entry(eid)
+                        .and_modify(|best| {
+                            if key > *best {
+                                *best = key;
+                            }
+                        })
+                        .or_insert(key);
+                    if progress.client_time > 0 {
+                        edition_resume_best
+                            .entry(eid)
+                            .and_modify(|best| {
+                                if key > *best {
+                                    *best = key;
+                                }
+                            })
+                            .or_insert(key);
+                    }
+                } else {
+                    push_top(&mut recent_editions, (key, None));
+                }
+                if sid.is_none() && eid.is_none() {
+                    push_top(&mut both_standalone, key);
+                } else {
+                    both_grouped
+                        .entry((sid, eid))
+                        .and_modify(|best| {
+                            if key > *best {
+                                *best = key;
+                            }
+                        })
+                        .or_insert(key);
+                }
             }
             sets.insert(archive, progress);
         };
@@ -272,7 +477,119 @@ impl ProgressSets {
             .into_iter()
             .map(|Reverse(((time, id), sid))| (time, id, sid))
             .collect();
+        if has_editions {
+            for (eid, key) in edition_recent_best {
+                push_top(&mut recent_editions, (key, Some(eid)));
+            }
+            for (eid, key) in edition_resume_best {
+                Arc::make_mut(&mut sets.edition_latest[edition_shard(eid)]).insert(eid, key.1);
+            }
+            sets.recent_editions = recent_editions
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse(((time, id), eid))| (time, id, eid))
+                .collect();
+            sets.recent_both = build_recent_both(both_standalone, both_grouped);
+        }
         sets
+    }
+
+    fn rebuild_edition_views(&mut self, listing: &Listing, editions: &EditionState) {
+        self.edition_latest = vec![Arc::default(); EDITION_SHARDS];
+        if editions.is_empty() {
+            self.recent_editions.clear();
+            self.recent_both.clear();
+            return;
+        }
+        let mut recent_editions = BinaryHeap::new();
+        let mut edition_recent_best: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut edition_resume_best: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut both_standalone = BinaryHeap::new();
+        let mut both_grouped: HashMap<(Option<i64>, Option<i64>), (i64, i64)> = HashMap::new();
+        for shard in &self.shards {
+            for (&id, progress) in &shard.map {
+                let Some(archive) = listing.archive(id) else {
+                    continue;
+                };
+                let key = (progress.client_time, id);
+                let sid = archive.series.map(|(s, _)| s);
+                let eid = editions.group_of(id).map(|g| g.id);
+                if let Some(eid) = eid {
+                    edition_recent_best
+                        .entry(eid)
+                        .and_modify(|best| {
+                            if key > *best {
+                                *best = key;
+                            }
+                        })
+                        .or_insert(key);
+                    if progress.client_time > 0 {
+                        edition_resume_best
+                            .entry(eid)
+                            .and_modify(|best| {
+                                if key > *best {
+                                    *best = key;
+                                }
+                            })
+                            .or_insert(key);
+                    }
+                } else {
+                    push_top(&mut recent_editions, (key, None));
+                }
+                if sid.is_none() && eid.is_none() {
+                    push_top(&mut both_standalone, key);
+                } else {
+                    both_grouped
+                        .entry((sid, eid))
+                        .and_modify(|best| {
+                            if key > *best {
+                                *best = key;
+                            }
+                        })
+                        .or_insert(key);
+                }
+            }
+        }
+        for (eid, key) in edition_recent_best {
+            push_top(&mut recent_editions, (key, Some(eid)));
+        }
+        for (eid, key) in edition_resume_best {
+            Arc::make_mut(&mut self.edition_latest[edition_shard(eid)]).insert(eid, key.1);
+        }
+        self.recent_editions = recent_editions
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(((time, id), eid))| (time, id, eid))
+            .collect();
+        self.recent_both = build_recent_both(both_standalone, both_grouped);
+    }
+
+    fn rebuild_recent_both(&mut self, listing: &Listing, editions: &EditionState) {
+        let mut both_standalone = BinaryHeap::new();
+        let mut both_grouped: HashMap<(Option<i64>, Option<i64>), (i64, i64)> = HashMap::new();
+        for shard in &self.shards {
+            for (&id, progress) in &shard.map {
+                let Some(archive) = listing.archive(id) else {
+                    continue;
+                };
+                let key = (progress.client_time, id);
+                let sid = archive.series.map(|(s, _)| s);
+                let eid = editions.group_of(id).map(|g| g.id);
+                if sid.is_none() && eid.is_none() {
+                    push_top(&mut both_standalone, key);
+                } else {
+                    both_grouped
+                        .entry((sid, eid))
+                        .and_modify(|best| {
+                            if key > *best {
+                                *best = key;
+                            }
+                        })
+                        .or_insert(key);
+                }
+            }
+        }
+        self.recent_both = build_recent_both(both_standalone, both_grouped);
     }
 
     fn get(&self, id: i64) -> Option<&Progress> {
@@ -285,6 +602,12 @@ impl ProgressSets {
         #[cfg(test)]
         self.visits.fetch_add(1, Ordering::Relaxed);
         self.series_latest[series_shard(sid)].get(&sid).copied()
+    }
+
+    fn edition_latest_id(&self, gid: i64) -> Option<i64> {
+        #[cfg(test)]
+        self.visits.fetch_add(1, Ordering::Relaxed);
+        self.edition_latest[edition_shard(gid)].get(&gid).copied()
     }
 
     fn iter(&self) -> impl Iterator<Item = (&i64, &Progress)> {
@@ -351,7 +674,14 @@ impl ProgressSets {
     }
 
     // 翻页只接受更晚的时间，手动标记保留原时间。榜内的书只可能前移，榜外只需比较尾项。
-    fn promote(&mut self, archive: &LibraryArchive, old: Option<&Progress>, time: i64) {
+    fn promote(
+        &mut self,
+        archive: &LibraryArchive,
+        listing: &Listing,
+        editions: &EditionState,
+        old: Option<&Progress>,
+        time: i64,
+    ) {
         let id = archive.id;
         let old_key = old.map(|previous| (previous.client_time, id));
         promote_recent(&mut self.recent, old_key, (time, id));
@@ -359,14 +689,33 @@ impl ProgressSets {
         promote_grouped(&mut self.recent_grouped, id, series, time);
         if let Some(sid) = series {
             let current_best = self.series_latest_id(sid);
-            if current_best == Some(id) {
-                return;
+            if current_best != Some(id) {
+                let beats_current = current_best
+                    .and_then(|best_id| self.get(best_id).map(|p| (p.client_time, best_id)))
+                    .is_none_or(|best_key| (time, id) > best_key);
+                if beats_current {
+                    Arc::make_mut(&mut self.series_latest[series_shard(sid)]).insert(sid, id);
+                }
             }
-            let beats_current = current_best
-                .and_then(|best_id| self.get(best_id).map(|p| (p.client_time, best_id)))
-                .is_none_or(|best_key| (time, id) > best_key);
-            if beats_current {
-                Arc::make_mut(&mut self.series_latest[series_shard(sid)]).insert(sid, id);
+        }
+        if !editions.is_empty() {
+            let eid = editions.group_of(id).map(|g| g.id);
+            promote_grouped(&mut self.recent_editions, id, eid, time);
+            if promote_both(&mut self.recent_both, id, series, eid, time) {
+                self.rebuild_recent_both(listing, editions);
+            }
+            if time > 0
+                && let Some(gid) = eid
+            {
+                let current_best = self.edition_latest_id(gid);
+                if current_best != Some(id) {
+                    let beats_current = current_best
+                        .and_then(|best_id| self.get(best_id).map(|p| (p.client_time, best_id)))
+                        .is_none_or(|best_key| (time, id) > best_key);
+                    if beats_current {
+                        Arc::make_mut(&mut self.edition_latest[edition_shard(gid)]).insert(gid, id);
+                    }
+                }
             }
         }
     }
@@ -524,7 +873,8 @@ impl Snapshot {
             library.series,
             series_units,
         ));
-        let progress = Arc::new(ProgressSets::build(library.progress, &listing));
+        let editions = Arc::new(EditionState::new(library.edition_groups, &listing));
+        let progress = Arc::new(ProgressSets::build(library.progress, &listing, &editions));
         let categories = Arc::new(library.categories);
         let (counts, read_categories) = compute_category_counts(&index, &progress, &categories);
         let elapsed_ms = start.elapsed().as_millis();
@@ -550,6 +900,7 @@ impl Snapshot {
             categories,
             category_counts: Arc::new(counts),
             read_categories: Arc::new(read_categories),
+            editions,
         })
     }
 
@@ -583,6 +934,11 @@ impl Snapshot {
                 .and_then(|(sid, _)| snap.series_with_unit(sid))
                 .and_then(|(s, _)| snap.series_resume_target(s))
         };
+        let edition_resume = |snap: &Self| {
+            snap.editions
+                .group_of(id)
+                .map(|g| snap.edition_resume_target(g))
+        };
         if self.progress.new_count != next.progress.new_count
             || self.category_counts != next.category_counts
             || self
@@ -596,7 +952,19 @@ impl Snapshot {
                 .recent_grouped
                 .iter()
                 .map(|p| p.1))
+            || self.progress.recent_editions.iter().map(|p| p.1).ne(next
+                .progress
+                .recent_editions
+                .iter()
+                .map(|p| p.1))
+            || self.progress.recent_both.iter().map(|p| p.1).ne(next
+                .progress
+                .recent_both
+                .iter()
+                .map(|p| p.1))
             || series_resume(self) != series_resume(next)
+            || edition_resume(self) != edition_resume(next)
+            || edition_resume(next) == Some(id)
         {
             return None;
         }
@@ -620,7 +988,7 @@ impl Snapshot {
             let time = progress.client_time;
             let read = progress.page.saturating_add(1);
             let old = sets.insert(archive, progress);
-            sets.promote(archive, old.as_ref(), time);
+            sets.promote(archive, &self.listing, &self.editions, old.as_ref(), time);
             if !self.read_categories.is_empty() {
                 let before = old.map_or(0, |p| p.page.saturating_add(1));
                 if before != read {
@@ -682,22 +1050,59 @@ impl Snapshot {
             .count()
     }
 
-    pub(crate) fn recently_read(&self, limit: usize, collapse_series: bool) -> Vec<Item<'_>> {
-        if collapse_series {
-            self.progress
+    pub(crate) fn recently_read(
+        &self,
+        limit: usize,
+        collapse_series: bool,
+        collapse_editions: bool,
+    ) -> Vec<Item<'_>> {
+        let collapse_editions = collapse_editions && !self.editions.is_empty();
+        match (collapse_series, collapse_editions) {
+            (true, true) => self
+                .progress
+                .recent_both
+                .iter()
+                .take(limit)
+                .filter_map(|&(_, id, _, _)| self.item(id))
+                .collect(),
+            (false, true) => self
+                .progress
+                .recent_editions
+                .iter()
+                .take(limit)
+                .filter_map(|&(_, id, _)| self.item(id))
+                .collect(),
+            (true, false) => self
+                .progress
                 .recent_grouped
                 .iter()
                 .take(limit)
                 .filter_map(|&(_, id, _)| self.item(id))
-                .collect()
-        } else {
-            self.progress
+                .collect(),
+            (false, false) => self
+                .progress
                 .recent
                 .iter()
                 .take(limit)
                 .filter_map(|&(_, id)| self.item(id))
-                .collect()
+                .collect(),
         }
+    }
+
+    pub(crate) fn edition_group_of(&self, id: i64) -> Option<&EditionGroup> {
+        self.editions.group_of(id)
+    }
+
+    /// Most recently read visible edition (`progress.client_time > 0`, tie-break `id DESC`),
+    /// falling back to `group.primary_id` when no member has positive `client_time`.
+    pub(crate) fn edition_resume_target(&self, group: &EditionGroup) -> i64 {
+        self.progress
+            .edition_latest_id(group.id)
+            .unwrap_or(group.primary_id)
+    }
+
+    pub(crate) fn edition_resume_item(&self, group: &EditionGroup) -> Option<Item<'_>> {
+        self.item(self.edition_resume_target(group))
     }
 
     pub(crate) fn item(&self, id: i64) -> Option<Item<'_>> {
@@ -915,10 +1320,12 @@ impl App {
         let cur = self.snapshot();
         // 锁外从 SQLite 独立重算，翻页无需等全表校准。期间已有提交时丢弃旧结果。
         let raw = self.reader()?.progress()?;
-        let progress = ProgressSets::build(raw, &cur.listing);
+        let progress = ProgressSets::build(raw, &cur.listing, &cur.editions);
         let next = cur.with_parts(Arc::new(progress), cur.categories.clone());
         let changed = next.progress.recent != cur.progress.recent
             || next.progress.recent_grouped != cur.progress.recent_grouped
+            || next.progress.recent_editions != cur.progress.recent_editions
+            || next.progress.recent_both != cur.progress.recent_both
             || next.progress.new_count != cur.progress.new_count
             || next.category_counts != cur.category_counts
             || next
@@ -927,7 +1334,8 @@ impl App {
                 .iter()
                 .zip(&cur.progress.shards)
                 .any(|(a, b)| a.map != b.map)
-            || next.progress.series_latest != cur.progress.series_latest;
+            || next.progress.series_latest != cur.progress.series_latest
+            || next.progress.edition_latest != cur.progress.edition_latest;
         let _refresh = lock(&self.0.snapshots.refresh);
         if !Arc::ptr_eq(&cur, &self.snapshot()) {
             self.0.snapshots.changed.notify_one();
@@ -948,6 +1356,26 @@ impl App {
             .snapshots
             .current
             .store(Arc::new(cur.with_parts(cur.progress.clone(), categories)));
+        Ok(())
+    }
+
+    /// Immediately swap only edition-group state, index folding metadata, and edition progress views
+    /// without reloading archives or rebuilding the core search index.
+    pub(crate) fn refresh_editions(&self) -> Result<()> {
+        let _refresh = lock(&self.0.snapshots.refresh);
+        let raw = self.reader()?.visible_edition_groups()?;
+        let cur = self.snapshot();
+        let editions = Arc::new(EditionState::new(raw, &cur.listing));
+        let index = Arc::new(cur.index.with_editions(editions.index_members()));
+        let mut progress = (*cur.progress).clone();
+        progress.rebuild_edition_views(&cur.listing, &editions);
+        let next = Snapshot {
+            index,
+            editions,
+            progress: Arc::new(progress),
+            ..(*cur).clone()
+        };
+        self.0.snapshots.publish(next, None);
         Ok(())
     }
 
@@ -1052,7 +1480,7 @@ mod tests {
         assert!(result.blocking_recv().unwrap().unwrap().accepted);
         let after = app.snapshot();
         assert_eq!(after.progress.new_count, 0);
-        assert_eq!(after.recently_read(1, false)[0].archive.id, 1);
+        assert_eq!(after.recently_read(1, false, false)[0].archive.id, 1);
         assert_eq!(after.category_counts(), [1]);
         check("单本翻页", 16);
         assert!(Arc::ptr_eq(&before.index, &after.index));

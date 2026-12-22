@@ -109,6 +109,7 @@ pub fn build_dense_from_records(records: &[ArchiveRecord]) -> Index {
             is_new: r.is_new,
             has_source: r.has_source,
             series: r.series,
+            edition_group: r.edition_group,
         })
         .collect();
     Index::build_from_dense(&vocab, &views).unwrap()

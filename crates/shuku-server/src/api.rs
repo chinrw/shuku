@@ -19,11 +19,13 @@ impl IntoResponse for Error {
             Self::Store(
                 shuku_store::Error::ArchiveNotFound(_)
                 | shuku_store::Error::CategoryNotFound(_)
-                | shuku_store::Error::TagNotFound(_),
+                | shuku_store::Error::TagNotFound(_)
+                | shuku_store::Error::EditionGroupNotFound(_),
             ) => StatusCode::NOT_FOUND,
             Self::Store(
                 shuku_store::Error::DynamicCategory(_)
                 | shuku_store::Error::CategoryKindChange(_)
+                | shuku_store::Error::InvalidEditionGroup(_)
                 | shuku_store::Error::InvalidSourceReview(_),
             ) => StatusCode::BAD_REQUEST,
             Self::Store(
@@ -115,6 +117,7 @@ fn cached_api_routes(app: &App) -> Router<App> {
                 .route("/api/archives/{id}/progress", put(write_progress))
                 .route("/api/archives/{id}/finished", put(write_finished))
                 .merge(app.edit_router())
+                .merge(app.editions_router())
                 .merge(app.sources_router())
                 .merge(app.categories_router())
                 .merge(app.saved_tags_router())
@@ -238,6 +241,7 @@ struct SearchParams {
     offset: Option<usize>,
     limit: Option<usize>,
     group: Option<String>,
+    group_editions: Option<bool>,
     #[serde(default)]
     include_files: bool,
 }
@@ -246,6 +250,7 @@ struct SearchParams {
 struct RecentParams {
     limit: Option<usize>,
     group: Option<String>,
+    group_editions: Option<bool>,
 }
 
 fn parse_group(group: Option<&str>) -> Result<bool> {
@@ -304,6 +309,7 @@ async fn search(
     let (sort, reverse) = parse_sort(p.sort.as_deref(), p.order.as_deref())?;
     let filters = parse_filters(&p.filter)?;
     let collapse_series = parse_group(p.group.as_deref())?;
+    let collapse_editions = p.group_editions.unwrap_or(true);
     app.blocking(move |app| {
         let snap = app.snapshot();
         let (mut query, degraded) = build_query(&snap, &p.q, p.category, &filters, &tags)?;
@@ -313,6 +319,7 @@ async fn search(
         query.offset = p.offset.unwrap_or(0);
         query.limit = limit;
         query.collapse_series = collapse_series;
+        query.collapse_editions = collapse_editions;
         let res = snap.index.search(&query).map_err(Error::bad_request)?;
         let mut files = if p.include_files && !res.ids.is_empty() {
             Some(app.reader()?.file_summaries(&res.ids)?)
@@ -397,10 +404,11 @@ async fn recent(
 ) -> Result<Json<Value>> {
     let limit = list_limit(p.limit, 20)?;
     let collapse_series = parse_group(p.group.as_deref())?;
+    let collapse_editions = p.group_editions.unwrap_or(true);
     app.blocking(move |app| {
         let snap = app.snapshot();
         let items: Vec<_> = snap
-            .recently_read(limit, collapse_series)
+            .recently_read(limit, collapse_series, collapse_editions)
             .iter()
             .map(|item| {
                 let mut view = list_item(&snap, item);
@@ -577,7 +585,7 @@ pub(crate) async fn categories(State(app): State<App>) -> Result<Json<Value>> {
 }
 
 #[derive(Serialize)]
-struct ProgressView {
+pub(crate) struct ProgressView {
     page: u32,
     client_time: i64,
     finished: bool,
@@ -619,6 +627,14 @@ struct ResumeView {
 }
 
 #[derive(Serialize)]
+struct EditionGroupBadge {
+    group_id: i64,
+    count: usize,
+    primary_id: i64,
+    resume: Option<ResumeView>,
+}
+
+#[derive(Serialize)]
 struct ListItem {
     categories: Vec<i64>,
     id: i64,
@@ -633,6 +649,8 @@ struct ListItem {
     series: Option<SeriesSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume: Option<ResumeView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editions: Option<EditionGroupBadge>,
 }
 
 fn resume_view(item: &crate::snapshot::Item<'_>) -> ResumeView {
@@ -691,6 +709,12 @@ fn list_item(snap: &crate::snapshot::Snapshot, item: &crate::snapshot::Item<'_>)
                 unit: item.series_unit,
             }),
         resume: None,
+        editions: snap.edition_group_of(id).map(|g| EditionGroupBadge {
+            group_id: g.id,
+            count: g.members.len(),
+            primary_id: g.primary_id,
+            resume: snap.edition_resume_item(g).map(|next| resume_view(&next)),
+        }),
     }
 }
 
@@ -789,6 +813,9 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
         _ => None,
     };
     let snap = app.snapshot();
+    let editions = reader
+        .archive_edition_group(id)?
+        .map(|g| crate::editions::hydrate_edition_group(app, g));
     let series = reader.archive_series(id)?.map(|s| {
         let pos = s.volumes.iter().position(|&v| v == id);
         let at = |d: isize| {
@@ -860,6 +887,7 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
         "categories": categories,
         "cover_url": crate::images::cover_url(id, &archive.metadata.quick_hash, archive.image_revision),
         "series": series,
+        "editions": editions,
     }))
 }
 
@@ -915,7 +943,7 @@ pub(crate) fn tag_groups<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<Tag
         .collect()
 }
 
-fn progress_view(value: Option<&Progress>) -> Option<ProgressView> {
+pub(crate) fn progress_view(value: Option<&Progress>) -> Option<ProgressView> {
     value.map(|v| ProgressView {
         page: v.page,
         client_time: v.client_time,

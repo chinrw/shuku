@@ -1,6 +1,7 @@
 //! Shuku 的 SQLite 存储层。
 
 mod copies;
+mod editions;
 mod metadata;
 mod models;
 mod near_versions;
@@ -11,11 +12,15 @@ pub mod source;
 pub mod source_review;
 mod store;
 
+pub use editions::{
+    CreateEditionGroupOutcome, EDITION_LABEL_LIMIT, EditionGroupRecord, EditionMemberRecord,
+    MAX_EDITION_GROUP_MEMBERS, UpdateEditionGroupOutcome,
+};
 pub use models::{
     Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
     BrokenArchive, Category, CompressionMethod, DeviceToken, DuplicateFile, DuplicateGroup,
-    DuplicatesCursor, DuplicatesPage, FileSummary, Library, LibraryArchive, LibraryStats,
-    LibraryTag, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate,
+    DuplicatesCursor, DuplicatesPage, EditionGroup, FileSummary, Library, LibraryArchive,
+    LibraryStats, LibraryTag, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate,
     MissingArchive, Page, PreviewTargetState, Progress, ScanEntry, Series, Tag,
 };
 pub use near_versions::{
@@ -98,6 +103,7 @@ const MIGRATIONS: &[Migration] = &[
         include_str!("migrations/021_near_version_reviews.sql"),
         None,
     ),
+    (include_str!("migrations/022_edition_groups.sql"), None),
 ];
 
 fn upgrade_metadata_queue(connection: &Connection) -> Result<()> {
@@ -137,6 +143,10 @@ pub enum Error {
     CategoryKindChange(i64),
     #[error("标签 {0} 不存在")]
     TagNotFound(String),
+    #[error("edition group {0} not found")]
+    EditionGroupNotFound(i64),
+    #[error("{0}")]
+    InvalidEditionGroup(String),
     #[error("{0}")]
     InvalidSourceReview(String),
     #[error("{0}")]

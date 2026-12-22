@@ -80,13 +80,15 @@ You can also manage tokens from the server CLI while the server is running; chan
 
 `series` holds the archive's series, sort number, total member count, and display `unit` (`"volume"`, `"chapter"`, or `null` for bare numbers, unnumbered entries, or mixed volume/chapter series); it is `null` if the archive is not in a series. `volume` is the series sort number: a volume or chapter number (fractional for entries like `第10.2話`), `10000 + n` for extras (`番外` is `10000`, `番外2` is `10002`), or `20000` for unrecognized names under a top-level-directory series. A single-item series is not treated as a series and reports `null`. Scanning detects series from paths; see [server.md](server.md#series-and-volumes).
 
+When an archive belongs to a visible parallel [edition group](#edition-groups) (`>= 2` non-missing members), `ArchiveItem` includes an `"editions"` badge (`{ "group_id": 1, "count": 3, "primary_id": 42, "resume": { "id": 45, "title": "...", "page_count": 180, "progress": Progress | null, "cover_url": "..." } }`), omitted for standalone books. `editions.resume` points to the visible edition with the highest `progress.client_time` (`> 0`, tie-breaking by `id` descending), falling back to `primary_id` when no member has positive `client_time`.
+
 List items carry all tags, `date_added`, and the projected primary `source_url` so the web UI can render list rows and tag popovers without fetching archive detail per item. Default `GET /api/search` (along with `/api/recent`, `/api/series/{id}`, and `/api/archives/{id}/similar`) stays lean and never embeds `source_records` or provenance evidence; inspect multi-source provenance via `GET /api/archives/{id}`, `GET /api/archives/{id}/sources`, `GET /api/archives/{id}/sources/audit`, `POST /api/archives/sources/batch`, `GET /api/admin/sources/review`, or `POST /api/archives/lookup`. LRR stored `date_added` and `source` as tags; Shuku stores them in columns on the archive table and the web UI displays them alongside tags. `tags` uses the same grouped format as archive detail.
 
 Clients must use `cover_url` and page URLs verbatim instead of constructing them. The `v` query parameter is an opaque image version that cannot be derived from `quick_hash`. When a rescan bumps the version, old URLs return `404` on origin fetch and the client should reload the page list.
 
 ## Search
 
-`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&include_files=`
+`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&group_editions=&include_files=`
 
 - `q`: LRR-style search query (see [Search query syntax](#search-query-syntax)). Empty returns all archives.
 - `category`: category ID, intersected with `q`. Static categories filter by membership; dynamic categories apply their saved query (an unparseable dynamic query yields empty results). Returns `400` if the category does not exist.
@@ -98,6 +100,7 @@ Clients must use `cover_url` and page URLs verbatim instead of constructing them
 - `offset`: number of items to skip after `after` (default `0`), used for page-number jumps.
 - `limit`: default `50`, range `1` to `200`.
 - `group`: `series` keeps only the member with the lowest sequence number per series (`total` counts the kept entries, so the library shows one card per series; if only a subset of members match, the matching member with the lowest sequence number is kept). Each grouped series item also computes the whole-series resume target across all visible members of that series (the first member when unread; otherwise the member with the highest `(progress.client_time, id)`, advancing to the next member only when it is finished on its last page and a next member exists); whenever that target differs from the item's `id`, the item includes `"resume": { "id", "title", "page_count", "progress", "cover_url" }` (otherwise `resume` is omitted, matching `GET /api/recent?group=series`). Omit or pass empty to list every member individually. Other values return `400`.
+- `group_editions`: default `true`. Collapses multiple matching members of the same parallel [edition group](#edition-groups) into one representative card (`total` counts the collapsed results): prefers the group's `primary_id` whenever it is in the matched set, otherwise picks the best-ranked matched member under the active `sort` and `order` (so filtered searches accurately show matched editions). Pass `group_editions=false` to list every edition individually. When both `group=series` and `group_editions=true` are active, edition folding runs before series folding.
 - `include_files`: default `false`. For example, `GET /api/search?filter=missing_source&sort=date&include_files=true` adds three fields to each item: `path` (primary path relative to the content directory), `file_size` (bytes), and `copy_count` (registered copies excluding the primary). For a loose-image folder, the path names the directory and the size is the sum of its images. The server reads these fields for this page in one SQLite snapshot without checking the filesystem. If an archive was deleted, marked missing, flagged for rescan, or replaced since the search snapshot, all three fields are omitted for that item. The item, `total`, and cursor are unchanged.
 
 To list archives without a source, use `GET /api/search?filter=missing_source&sort=date&limit=50`. Pass `next_after` as `after` until it is null. For a date window, stop at the first `date_added` older than the cutoff (Unix seconds). `total` counts all matches, not just the window. Source edits affect the filter on the next snapshot refresh.
@@ -290,7 +293,8 @@ All three statuses return HTTP `200`. `pending_archives` counts registered non-m
   ],
   "categories": [2],
   "cover_url": "/api/archives/42/thumbnail?v=<image-version>",
-  "series": { "id": 3, "name": "Series Name", "previous": 41, "next": 43, "unit": "volume" }
+  "series": { "id": 3, "name": "Series Name", "previous": 41, "next": 43, "unit": "volume" },
+  "editions": null
 }
 ```
 
@@ -304,6 +308,8 @@ All three statuses return HTTP `200`. `pending_archives` counts registered non-m
 
 For an archive in a series, `series` contains `id`, `name`, `previous` and `next` (adjacent member IDs in sequence order, or `null` at the ends), and `unit` (read from the current snapshot's series-unit cache, so `null` until the snapshot refreshes after ingest). Standalone archives have `series: null`. Detail reads SQLite directly, so newly scanned series and next/previous links appear immediately while `ArchiveItem.series` waits for the snapshot refresh.
 
+For an archive in a parallel edition group, `editions` holds the full `EditionGroupDetail` object (see [Edition groups](#edition-groups)), read directly from SQLite; standalone archives have `editions: null`.
+
 ## Series
 
 `GET /api/series/{id}`
@@ -313,6 +319,69 @@ For an archive in a series, `series` contains `id`, `name`, `previous` and `next
 ```
 
 `items` contains every archive in the series ordered by sequence number, then archive ID. `unit` is `"volume"`, `"chapter"`, or `null`. Returns `404` if the series does not exist or has only one member.
+
+## Edition groups
+
+Edition groups link `>= 2` parallel editions of the same work (such as different translations, uncensored vs censored releases, or anthology + single) — distinct from sequential [series](#series). Each archive belongs to at most one edition group, with one designated `primary_id` (representative cover/title on folded shelf cards) and optional per-member short `label` strings. Write endpoints (`POST`, `PATCH`, `DELETE`) enforce the same-origin CSRF check (`403` on cross-site browser requests) and refresh the in-memory edition snapshot immediately on commit so `/api/search` and `/api/recent` reflect changes without waiting for a full index rebuild.
+
+`EditionGroupDetail`:
+
+```json
+{
+  "group_id": 1,
+  "primary_id": 42,
+  "created_at": 1761800000000,
+  "updated_at": 1761800100000,
+  "members": [
+    {
+      "id": 42,
+      "title": "Work Title [Chinese]",
+      "label": "中文 · 完整版",
+      "sort_order": 0,
+      "is_primary": true,
+      "page_count": 32,
+      "file_size": 45678901,
+      "cover_url": "/api/archives/42/thumbnail?v=<image-version>",
+      "image_revision": 0,
+      "missing": false,
+      "deletable": true,
+      "progress": { "page": 12, "client_time": 1761800005000, "finished": false },
+      "languages": ["chinese"],
+      "categories": [2],
+      "source_url": "https://e-hentai.org/g/8001/aaaaaaaaaa/"
+    }
+  ]
+}
+```
+
+Members are ordered by `(sort_order ASC, id ASC)`. Labels are trimmed and sanitized (max 100 characters, rejecting control characters, credentials, cookies, and absolute paths).
+
+`GET /api/editions/{group_id}` returns `200 OK` with `EditionGroupDetail`, or `404` if not found.
+
+`POST /api/editions` creates an edition group or merges existing group(s) touched by `archive_ids` into one group without dropping existing members or labels:
+
+```json
+{
+  "archive_ids": [42, 43],
+  "primary_id": 42,
+  "labels": { "42": "中文 · 完整版", "43": "日文原版" },
+  "expected_revisions": [
+    { "id": 42, "image_revision": 0 },
+    { "id": 43, "image_revision": 0 }
+  ]
+}
+```
+
+- `archive_ids` must contain at least 2 distinct existing archive IDs (capped at 100 members per group; `400` if `< 2`, invalid labels, unknown fields, or `primary_id` not in the merged set; `404` if any archive does not exist).
+- `primary_id` is optional: defaults to `archive_ids[0]` for a brand-new group, or preserves the target group's existing primary when merging.
+- `expected_revisions` is optional: when provided, verified atomically inside the write transaction against the live sorted `(id, image_revision)` set of `archive_ids`; any mismatch fails closed with `409 Conflict` returning `{"error", "live_members", "data_version"}`.
+- Returns `200 OK` with `{"group": EditionGroupDetail, "data_version": 42}`.
+
+`PATCH /api/editions/{group_id}` updates any non-empty subset of `primary_id`, `add_archive_ids`, `remove_archive_ids`, and `labels` (`400` on empty patch, overlapping add/remove IDs, non-member removal, invalid labels/primary, or unknown fields; `404` if group or added archive does not exist). Adding an archive already in another group detaches it cleanly from that group (promoting or auto-dissolving it if `< 2` remain). Removing the current primary promotes the first remaining member (`sort_order ASC, id ASC`); if removals leave `< 2` members, the group automatically dissolves (`"dissolved": true, "group": null`). Returns `200 OK` with `{"dissolved": false, "group": EditionGroupDetail | null, "data_version": 43}`.
+
+`DELETE /api/editions/{group_id}` dissolves the edition group and its memberships while leaving all archives intact. Returns `200 OK` with `{"deleted": true | false, "data_version": 44}` idempotently.
+
+Deleting an archive (`DELETE /api/archives/{id}`, `POST /api/admin/missing/delete`) or merging exact copies (`POST /api/admin/duplicates/merge`) automatically reconciles edition groups inside the same SQLite transaction: exact-copy merges rebind or merge memberships onto the kept archive, primary removal promotes the first remaining member, and any group dropping below 2 members dissolves automatically.
 
 ## Similar archives
 
@@ -488,9 +557,9 @@ Manually sets or clears `finished` with `{"finished": true}` or `{"finished": fa
 
 Picks one random archive matching the search parameters and returns `{"id": 42}`, or `404` if none match. Query syntax and validation match `GET /api/search`.
 
-`GET /api/recent?limit=&group=`
+`GET /api/recent?limit=&group=&group_editions=`
 
-Returns recently read archives ordered by `progress.client_time` descending, breaking ties by archive ID descending. `limit` defaults to `20`, range `1` to `100`. With `group=series`, archives are collapsed per series across the full set before truncating to `limit` (never truncated first), leaving standalone archives as-is; if a series's most recently read member is finished and parked on its last page and a next member exists, that item includes `"resume": { "id", "title", "page_count", "progress", "cover_url" }` pointing to the next member. Omit `group` or pass empty to list every archive separately; other values return `400`. LRR imports use `lastreadtime` as `client_time`. Reads the in-memory snapshot and updates with progress commits.
+Returns recently read archives ordered by `progress.client_time` descending, breaking ties by archive ID descending. `limit` defaults to `20`, range `1` to `100`. With `group=series`, archives are collapsed per series across the full set before truncating to `limit` (never truncated first), leaving standalone archives as-is; if a series's most recently read member is finished and parked on its last page and a next member exists, that item includes `"resume": { "id", "title", "page_count", "progress", "cover_url" }` pointing to the next member. Omit `group` or pass empty to list every archive separately; other values return `400`. `group_editions` defaults to `true`, deduplicating parallel edition groups across the full set before truncating to `limit` (keeping the most recently read edition per group, with its `editions` badge attached); pass `group_editions=false` to list each edition separately. LRR imports use `lastreadtime` as `client_time`. Reads the in-memory snapshot and updates with progress commits.
 
 ```json
 { "reading_revision": 1797000000000, "items": [ArchiveItem] }
@@ -506,7 +575,7 @@ Returns recently read archives ordered by `progress.client_time` descending, bre
 { "reading_revision": 1797000000001, "patch": { "id": 42, "progress": { "page": 7, "client_time": 1797000000210, "finished": false } } }
 ```
 
-- A single-archive `patch` is returned only when one commit updated one archive without changing recent-read order (including series-grouped recent reads), any series resume target, or any category/new counts. If reading-status filter membership changed, `patch` also includes `filters_changed: true`. Apply the patch and continue waiting with the new revision.
+- A single-archive `patch` is returned only when one commit updated one archive without changing recent-read order (including series-grouped and edition-grouped recent reads), any series or edition resume target/progress, or any category/new counts. If reading-status filter membership changed, `patch` also includes `filters_changed: true`. Apply the patch and continue waiting with the new revision.
 - `patch: null` tells the client to reload its lists (for skipped revisions, snapshot rebuilds, or reordered recent lists). Clients should also reload when their active query contains `read:` or a filter that `filters_changed` may affect, then adopt the reloaded response's `reading_revision`.
 - Pure category edits (without `finished` in `POST /api/batch`) refresh snapshot categories without advancing `reading_revision` or waking long-poll waiters.
 
@@ -610,7 +679,7 @@ Returns per-provider queue and worker state plus optional local tag translation 
 
 ## Console
 
-The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, categories, saved tags, archive edit/delete, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/sources/batch`, `POST /api/archives/version-preview`) are not wrapped by this check.
+The `/admin` page uses the endpoints below. Like other routes, they require no token unless `require_token` is on; missing-record deletion and tag renaming are under [Editing and deleting](#editing-and-deleting). To stop other websites from triggering writes through a browser, the server enforces a same-origin check on all non-safe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) across protected routers (console, auth, categories, saved tags, archive edit/delete, edition groups, source review, batch, and metadata): requests return `403` if `Sec-Fetch-Site` is present and neither `same-origin` nor `none`, or if `Origin` is present and does not match `Host` (case-insensitive, ignoring default `:80`/`:443` ports). Requests carrying neither header (such as `curl`) pass through. `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and the read-only lookup/preview endpoints (`POST /api/archives/check-duplicate`, `POST /api/archives/lookup`, `POST /api/archives/sources/batch`, `POST /api/archives/version-preview`) are not wrapped by this check.
 
 `GET /api/admin/status`
 
@@ -1159,7 +1228,7 @@ Body: `{"source_id": 137167, "target_id": 137210, "source_image_revision": 0, "t
 
 `GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=&include_reviewed=&classification=`
 
-Read-only local comparison grouped strictly by existing SQLite indexes (`content_hash`, `page_fingerprint`, and `archive_source_index`), avoiding library-wide all-pairs scans. `limit` defaults to `20` (range `1` to `100`); `verify_pages=true` computes bounded on-disk page SHA-256 overlap for up to 20 returned groups. Optional `classification` (`identical_file`, `repacked_same_pages`, `different_translation`, `suspected_revision`, or `uncertain_same_source`; `400` on invalid value) filters by SQLite/index classification without disk I/O before pagination (`total`, `offset`, `limit`, `next_offset`, `more`). `include_reviewed` defaults to `false`, hiding matching groups that have an active (non-stale) review and reporting their count in `reviewed_hidden`; passing `include_reviewed=true` includes them (`reviewed_hidden: 0`). Each group reports `classification`, `signal`, `key`, `members` (including `image_revision`), `page_evidence`, `uncertainty_reasons`, and `review` (`null` or `{"decision", "note", "updated_at", "stale"}`), with `read_only: true` and `auto_action: "none"`. Archives that share only title, file size, or cover are never flagged as duplicates, and no merges or deletions are performed.
+Read-only local comparison grouped strictly by existing SQLite indexes (`content_hash`, `page_fingerprint`, and `archive_source_index`), avoiding library-wide all-pairs scans. `limit` defaults to `20` (range `1` to `100`); `verify_pages=true` computes bounded on-disk page SHA-256 overlap for up to 20 returned groups. Optional `classification` (`identical_file`, `repacked_same_pages`, `different_translation`, `suspected_revision`, or `uncertain_same_source`; `400` on invalid value) filters by SQLite/index classification without disk I/O before pagination (`total`, `offset`, `limit`, `next_offset`, `more`). `include_reviewed` defaults to `false`, hiding matching groups that either have an active (non-stale) review or whose live members all belong to the same [edition group](#edition-groups), and reporting their count in `reviewed_hidden`; passing `include_reviewed=true` includes them (`reviewed_hidden: 0`). Each group reports `classification`, `signal`, `key`, `members` (including `image_revision`), `page_evidence`, `uncertainty_reasons`, `review` (`null` or `{"decision", "note", "updated_at", "stale"}`), and `edition_group_id` (`null` or the shared edition group ID when all live members are grouped together), with `read_only: true` and `auto_action: "none"`. Archives that share only title, file size, or cover are never flagged as duplicates, and no merges or deletions are performed.
 
 `POST /api/admin/near-versions/review`
 

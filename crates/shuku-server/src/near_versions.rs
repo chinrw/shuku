@@ -62,6 +62,7 @@ struct NearVersionGroup {
     page_evidence: PageEvidenceSummary,
     uncertainty_reasons: Vec<String>,
     review: Option<NearVersionReviewStatus>,
+    edition_group_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -469,6 +470,7 @@ fn classify_bucket(app: &App, bucket: NearVersionBucket, verify_pages: bool) -> 
         page_evidence,
         uncertainty_reasons,
         review: bucket.review,
+        edition_group_id: bucket.edition_group_id,
     }
 }
 

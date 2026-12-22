@@ -2,8 +2,8 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const CURRENT_VERSION: i64 = 21;
-const MIGRATIONS: [&str; 20] = [
+const CURRENT_VERSION: i64 = 22;
+const MIGRATIONS: [&str; 21] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
     concat!(
@@ -24,9 +24,13 @@ const MIGRATIONS: [&str; 20] = [
     include_str!("../../src/migrations/015_page_fingerprint.sql"),
     include_str!("../../src/migrations/016_rescan_required.sql"),
     include_str!("../../src/migrations/017_perf_indexes.sql"),
-    include_str!("../../src/migrations/018_library.sql"),
+    concat!(
+        include_str!("../../src/migrations/018_library.sql"),
+        "ALTER TABLE metadata_queue ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;"
+    ),
     include_str!("../../src/migrations/019_source_lookup.sql"),
     include_str!("../../src/migrations/020_archive_sources.sql"),
+    include_str!("../../src/migrations/021_near_version_reviews.sql"),
 ];
 
 fn apply_up_to(conn: &Connection, version: usize) {
@@ -103,6 +107,8 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
         "category",
         "category_archive",
         "device_token",
+        "edition_group_member",
+        "edition_groups",
         "lrr_pending",
         "metadata_candidate",
         "metadata_queue",
@@ -397,6 +403,14 @@ fn migrations_pack_pages_keep_categories_and_upgrade_queue() {
         (
             "SELECT id, kind FROM archive_source_evidence WHERE source_id IN (1, 2)",
             "archive_source_evidence_by_source",
+        ),
+        (
+            "SELECT archive_id, label, sort_order FROM edition_group_member WHERE group_id = 1 ORDER BY sort_order, archive_id",
+            "idx_edition_group_member_group",
+        ),
+        (
+            "SELECT id FROM edition_groups WHERE primary_archive_id = 1",
+            "idx_edition_groups_primary",
         ),
     ];
     for (sql, index) in cases {
@@ -809,4 +823,325 @@ fn migration_020_to_021_creates_near_version_reviews_and_store_crud() {
             .unwrap()
     );
     assert!(store.near_version_reviews().unwrap().is_empty());
+}
+
+#[test]
+fn migration_021_to_022_edition_groups_crud_merge_and_lifecycle() {
+    use shuku_store::{CreateEditionGroupOutcome, NearVersionMemberRev};
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v21.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    apply_up_to(&conn, 21);
+    drop(conn);
+
+    let mut store = Store::open(&path).unwrap();
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
+    drop(conn);
+
+    let ids: Vec<i64> = store
+        .write(|w| {
+            let mut out = Vec::new();
+            for name in ["a.cbz", "b.cbz", "c.cbz", "d.cbz", "e.cbz", "f.cbz"] {
+                out.push(w.save_archive(None, &metadata(name), &pages())?);
+            }
+            Ok::<_, Error>(out)
+        })
+        .unwrap();
+    let (a, b, c, d, e_id, f_id) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
+
+    // < 2 distinct archives fails with InvalidEditionGroup; missing archive fails with ArchiveNotFound.
+    assert!(matches!(
+        store.write(|w| w.create_or_merge_edition_group(&[a], None, &HashMap::new(), None)),
+        Err(Error::InvalidEditionGroup(_))
+    ));
+    assert!(matches!(
+        store.write(|w| w.create_or_merge_edition_group(&[a, a], None, &HashMap::new(), None)),
+        Err(Error::InvalidEditionGroup(_))
+    ));
+    assert!(matches!(
+        store.write(|w| w.create_or_merge_edition_group(
+            &[a, 999_999],
+            None,
+            &HashMap::new(),
+            None
+        )),
+        Err(Error::ArchiveNotFound(999_999))
+    ));
+
+    // Stale expected_revisions returns Conflict with live_members without creating any rows.
+    let conflict = store
+        .write(|w| {
+            w.create_or_merge_edition_group(
+                &[a, b],
+                Some(b),
+                &HashMap::new(),
+                Some(&[
+                    NearVersionMemberRev {
+                        id: a,
+                        image_revision: 0,
+                    },
+                    NearVersionMemberRev {
+                        id: b,
+                        image_revision: 5,
+                    },
+                ]),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        conflict,
+        CreateEditionGroupOutcome::Conflict {
+            live_members: vec![
+                NearVersionMemberRev {
+                    id: a,
+                    image_revision: 0,
+                },
+                NearVersionMemberRev {
+                    id: b,
+                    image_revision: 0,
+                },
+            ]
+        }
+    );
+    assert!(store.visible_edition_groups().unwrap().is_empty());
+
+    // Create group 1 = {a, b} with primary = b and labels.
+    let labels1 = HashMap::from([(a, "日文原版".into()), (b, "中文 · 完整版".into())]);
+    let CreateEditionGroupOutcome::Saved(g1) = store
+        .write(|w| {
+            w.create_or_merge_edition_group(
+                &[a, b],
+                Some(b),
+                &labels1,
+                Some(&[
+                    NearVersionMemberRev {
+                        id: b,
+                        image_revision: 0,
+                    },
+                    NearVersionMemberRev {
+                        id: a,
+                        image_revision: 0,
+                    },
+                ]),
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    assert_eq!(g1.primary_id, b);
+    assert_eq!(
+        g1.members
+            .iter()
+            .map(|m| (m.archive.id, m.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(a, "日文原版"), (b, "中文 · 完整版")]
+    );
+
+    // Raw SQL DELETE on primary archive violates ON DELETE RESTRICT, proving FK protection exists.
+    let raw = open_connection(&path).unwrap();
+    assert!(
+        raw.execute("DELETE FROM archive WHERE id = ?1", [b])
+            .is_err()
+    );
+    drop(raw);
+
+    // Create group 2 = {c, d}, then merge {b, c} into one group absorbing all 4 without losing labels.
+    let CreateEditionGroupOutcome::Saved(g2) = store
+        .write(|w| {
+            w.create_or_merge_edition_group(
+                &[c, d],
+                Some(c),
+                &HashMap::from([(c, "英文版".into()), (d, "合集版".into())]),
+                None,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    let CreateEditionGroupOutcome::Saved(merged) = store
+        .write(|w| w.create_or_merge_edition_group(&[b, c], None, &HashMap::new(), None))
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    assert_eq!(merged.group_id, g1.group_id);
+    assert_eq!(merged.primary_id, b);
+    assert!(store.edition_group(g2.group_id).unwrap().is_none());
+    assert_eq!(
+        merged
+            .members
+            .iter()
+            .map(|m| (m.archive.id, m.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (a, "日文原版"),
+            (b, "中文 · 完整版"),
+            (c, "英文版"),
+            (d, "合集版")
+        ]
+    );
+
+    // Missing primary falls back to first visible member in `visible_edition_groups`.
+    store.write(|w| w.set_missing(b, true)).unwrap();
+    let vis = store.visible_edition_groups().unwrap();
+    assert_eq!(vis.len(), 1);
+    assert_eq!(vis[0].primary_id, a);
+    assert_eq!(vis[0].members, vec![a, c, d]);
+    store.write(|w| w.set_missing(b, false)).unwrap();
+
+    // Deleting primary archive `b` via Writer::delete_archive promotes `a` and succeeds cleanly.
+    store.write(|w| w.delete_archive(b)).unwrap();
+    let after_del_primary = store.edition_group(g1.group_id).unwrap().unwrap();
+    assert_eq!(after_del_primary.primary_id, a);
+    assert_eq!(
+        after_del_primary
+            .members
+            .iter()
+            .map(|m| m.archive.id)
+            .collect::<Vec<_>>(),
+        vec![a, c, d]
+    );
+
+    // Update: remove `c`, leaving `{a, d}`; then remove `d` -> auto-dissolves group!
+    let upd1 = store
+        .write(|w| w.update_edition_group(g1.group_id, Some(d), &[], &[c], &HashMap::new()))
+        .unwrap();
+    assert!(!upd1.dissolved);
+    assert_eq!(upd1.group.as_ref().unwrap().primary_id, d);
+    let upd2 = store
+        .write(|w| w.update_edition_group(g1.group_id, None, &[], &[d], &HashMap::new()))
+        .unwrap();
+    assert!(upd2.dissolved);
+    assert!(upd2.group.is_none());
+    assert!(store.edition_group(g1.group_id).unwrap().is_none());
+
+    // Exact copy merge lifecycle tests:
+    // Give `a`, `c`, `d`, `e_id`, `f_id` matching content_hash pairs for merge_copy.
+    store
+        .write(|w| {
+            for (id, hash) in [
+                (a, "h_ac"),
+                (c, "h_ac"),
+                (d, "h_de"),
+                (e_id, "h_de"),
+                (f_id, "h_f"),
+            ] {
+                let mut arch = w.archive(id)?.unwrap();
+                arch.metadata.content_hash = Some(hash.into());
+                w.save_archive(Some(id), &arch.metadata, &pages())?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+
+    // Case 1: `other` (`c`) is primary of `{c, f_id}`, `keep` (`a`) is ungrouped -> rebinds onto `a`!
+    let CreateEditionGroupOutcome::Saved(gc) = store
+        .write(|w| {
+            w.create_or_merge_edition_group(
+                &[c, f_id],
+                Some(c),
+                &HashMap::from([(c, "精修".into())]),
+                None,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    assert!(
+        store
+            .write(|w| w.merge_copy(a, c, "h_ac", Some(1), Some(2), false))
+            .unwrap()
+    );
+    let rebound = store.edition_group(gc.group_id).unwrap().unwrap();
+    assert_eq!(rebound.primary_id, a);
+    assert_eq!(
+        rebound
+            .members
+            .iter()
+            .map(|m| (m.archive.id, m.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(a, "精修"), (f_id, "")]
+    );
+
+    // Case 2: `keep` (`d`) and `other` (`e_id`) are the only 2 members of a group -> auto-dissolves on merge!
+    let CreateEditionGroupOutcome::Saved(gde) = store
+        .write(|w| w.create_or_merge_edition_group(&[d, e_id], Some(e_id), &HashMap::new(), None))
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    assert!(
+        store
+            .write(|w| w.merge_copy(d, e_id, "h_de", Some(1), Some(2), false))
+            .unwrap()
+    );
+    assert!(store.edition_group(gde.group_id).unwrap().is_none());
+
+    // Case 3: `keep` and `other` in TWO DIFFERENT edition groups -> merges other's peers into keep's group!
+    let (m1, m2, p1, p2) = store
+        .write(|w| {
+            let mut mm1 = metadata("m1.cbz");
+            mm1.content_hash = Some("h_m12".into());
+            let mut mm2 = metadata("m2.cbz");
+            mm2.content_hash = Some("h_m12".into());
+            let m1 = w.save_archive(None, &mm1, &pages())?;
+            let m2 = w.save_archive(None, &mm2, &pages())?;
+            let p1 = w.save_archive(None, &metadata("p1.cbz"), &pages())?;
+            let p2 = w.save_archive(None, &metadata("p2.cbz"), &pages())?;
+            Ok::<_, Error>((m1, m2, p1, p2))
+        })
+        .unwrap();
+    let CreateEditionGroupOutcome::Saved(gm1) = store
+        .write(|w| {
+            w.create_or_merge_edition_group(
+                &[m1, p1],
+                Some(m1),
+                &HashMap::from([(p1, "版1".into())]),
+                None,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    let CreateEditionGroupOutcome::Saved(gm2) = store
+        .write(|w| {
+            w.create_or_merge_edition_group(
+                &[m2, p2],
+                Some(m2),
+                &HashMap::from([(p2, "版2".into())]),
+                None,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    assert!(
+        store
+            .write(|w| w.merge_copy(m1, m2, "h_m12", Some(1), Some(2), false))
+            .unwrap()
+    );
+    assert!(store.edition_group(gm2.group_id).unwrap().is_none());
+    let merged_cross = store.edition_group(gm1.group_id).unwrap().unwrap();
+    assert_eq!(merged_cross.primary_id, m1);
+    assert_eq!(
+        merged_cross
+            .members
+            .iter()
+            .map(|m| (m.archive.id, m.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(m1, ""), (p1, "版1"), (p2, "版2")]
+    );
+
+    // Case 4: Deleting last remaining peer (`f_id`) of 2-member group `{a, f_id}` auto-dissolves it.
+    store.write(|w| w.delete_archive(f_id)).unwrap();
+    assert!(store.edition_group(gc.group_id).unwrap().is_none());
+    assert!(store.archive(a).unwrap().is_some());
 }

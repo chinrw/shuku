@@ -11,6 +11,7 @@ mod db;
 mod decode;
 mod download;
 mod edit;
+mod editions;
 mod files;
 mod hash;
 mod hosts;

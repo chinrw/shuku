@@ -80,13 +80,15 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `series` 是这本书所属的系列、它的序号、这个系列一共几本，以及系列单位 `unit`（`"volume"` 表示按卷、`"chapter"` 表示按话、`null` 表示裸数字、无编号或卷话混杂），不属于系列时为 `null`。`volume` 是系列里排序用的序号：卷号或话数，`第10.2話` 这样的带小数；番外等附加篇是 10000 加它自己的序号（`番外` 是 10000，`番外2` 是 10002）；第一级目录为一部作品时名字里认不出序号的书是 20000。只有一本的系列不算系列，这时也是 `null`。系列由扫描按路径认出，规则见 [server.md](server.md#系列和卷)。
 
+归档属于可见的平行[版本组](#版本组)（至少 2 本未缺失成员）时，`ArchiveItem` 附带 `"editions"` 徽章对象（`{ "group_id": 1, "count": 3, "primary_id": 42, "resume": { "id": 45, "title": "...", "page_count": 180, "progress": Progress | null, "cover_url": "..." } }`），独立书籍省略该字段。`editions.resume` 指向组内 `progress.client_time` 最大（`> 0`，同时间按 `id` 倒序破平局）的可见成员；全组无正向阅读记录时回退到 `primary_id`。
+
 列表项带上全部标签、加入时间和投影出的主来源 `source_url`，网页端在列表和标签弹窗里直接显示，不用逐本请求详情。默认的 `GET /api/search`（以及 `/api/recent`、`/api/series/{id}`、`/api/archives/{id}/similar`）保持精简，绝不附带 `source_records` 或证据明细；需要多来源与证据时请调用 `GET /api/archives/{id}`、`GET /api/archives/{id}/sources`、`GET /api/archives/{id}/sources/audit`、`POST /api/archives/sources/batch`、`GET /api/admin/sources/review` 或 `POST /api/archives/lookup`。LRR 把加入时间和来源存成 `date_added`、`source` 标签，Shuku 存在归档表的列里，显示时由网页端还原成这两行。`tags` 的格式与归档详情相同。
 
 `cover_url` 和页面 URL 都由服务端生成，客户端原样使用，不自己拼接。URL 里的 `v` 是不透明的图片版本，不能从快速指纹推算。重扫换版后，旧 URL 回源返回 404，此时重新读取页面清单。
 
 ## 搜索
 
-`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&include_files=`
+`GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&group_editions=&include_files=`
 
 - `q`：LRR 风格的搜索语句，语法见[搜索语句语法](#搜索语句语法)。为空时返回全部。
 - `category`：分类 ID（见下面的分类接口），只返回这个分类里的归档，和 `q` 同时生效。静态分类按成员筛选；动态分类按它的搜索语句筛选，语句 Shuku 还不能解析时这个分类为空。分类不存在时返回 400。
@@ -98,6 +100,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 - `offset`：在 `after` 之后再跳过这么多条，书库页按页码翻页用，默认 0。
 - `limit`：默认 50，范围 1 到 200。
 - `group`：`series` 时同一系列在结果里只留序号最小的一名成员，`total` 也按留下的算，书库页据此给每个系列只显示一张卡。搜到系列里的部分成员时留下的是其中序号最小的那一本。此时每个系列项还会按整个系列的全部可见成员计算续读目标（全未读取第一本；否则取 `(progress.client_time, id)` 最大的一本，仅当该本已读完且停在末页且存在下一本时推进到下一本）；若续读目标与该列表项的 `id` 不同，则附带 `"resume": { "id", "title", "page_count", "progress", "cover_url" }`（否则省略，与 `GET /api/recent?group=series` 一致）。省略或为空时每名成员单独列出。其他值返回 400。
+- `group_editions`：默认 `true`。把命中的同一平行[版本组](#版本组)成员折叠为 1 张代表卡（`total` 按折叠后的结果计数）：若组内主版本 `primary_id` 在命中集合内则优先保留主版本，否则保留当前 `sort`/`order` 排序最靠前的命中成员（确保按标签或分类筛选时仍准确展示命中的版本）。传入 `group_editions=false` 可展开列出每个版本。同时启用 `group=series` 与 `group_editions=true` 时，先按版本组折叠，再按系列折叠。
 - `include_files`：默认 `false`。例如，`GET /api/search?filter=missing_source&sort=date&include_files=true` 会给每个列表项增加三个字段：`path`（主文件相对内容目录的路径）、`file_size`（字节数）和 `copy_count`（登记的附本数，不含主文件）。散图归档的路径是目录名，大小为目录内图片的总字节数。服务端只查本页，在同一个 SQLite 快照中读取这三个字段，不检查磁盘文件。如果记录已被删除、标为缺失、等待重扫，或文件版本与搜索快照不符，该项会省略全部三个字段，列表项本身、`total` 和游标不变。
 
 要按入库时间从新到旧列出缺来源的书，调用 `GET /api/search?filter=missing_source&sort=date&limit=50`。把上一页的 `next_after` 作为下一页的 `after`，直到 `next_after` 为 null。只查近期时，遇到第一条 `date_added` 早于起始时间（Unix 秒）的记录就可以停止。`total` 仍是所有匹配的本数，不限于这段时间。修改来源后，筛选结果在下次快照刷新时更新。
@@ -290,7 +293,8 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
   ],
   "categories": [2],
   "cover_url": "/api/archives/42/thumbnail?v=<图片版本>",
-  "series": { "id": 3, "name": "作品名", "previous": 41, "next": 43, "unit": "volume" }
+  "series": { "id": 3, "name": "作品名", "previous": 41, "next": 43, "unit": "volume" },
+  "editions": null
 }
 ```
 
@@ -304,6 +308,8 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 属于系列的书的 `series` 为 `{"id": 3, "name": "作品名", "previous": 41, "next": 43, "unit": "volume"}`，`previous` 和 `next` 是按序号排的前一本和后一本，没有时为 `null`；`unit` 直接读取当前内存快照的系列单位缓存（刚入库尚未刷新快照时为 `null`）；不属于系列时 `series` 为 `null`。详情直接读数据库，扫描刚认出的系列和前后跳转在这里立即可见，列表项里的 `series` 要等快照刷新。
 
+属于平行版本组的书在 `editions` 中返回完整的 `EditionGroupDetail`（见[版本组](#版本组)），直接从 SQLite 读取；独立归档为 `editions: null`。
+
 ## 系列
 
 `GET /api/series/{id}`
@@ -313,6 +319,69 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 ```
 
 `items` 是该系列的全部归档，按序号排列，同序号按归档 ID；`unit` 为 `"volume"`、`"chapter"` 或 `null`。系列不存在或只有一本时返回 404。
+
+## 版本组
+
+版本组把同一作品的 `>= 2` 个平行版本（如不同语言汉化、无修与有修、单行本与合集单篇）关联在一起，与顺序连载的[系列](#系列)互相独立。每本归档至多属于一个版本组，每组指定 1 个 `primary_id` 作为书库折叠卡片的封面/标题代表，并为各成员保存可选短标签 `label`。所有写接口（`POST`、`PATCH`、`DELETE`）均受同源 CSRF 检查保护（跨站浏览器请求返回 403），并在提交后立即刷新内存版本组快照，使 `/api/search` 与 `/api/recent` 无需等待全库重建即可生效。
+
+`EditionGroupDetail`：
+
+```json
+{
+  "group_id": 1,
+  "primary_id": 42,
+  "created_at": 1761800000000,
+  "updated_at": 1761800100000,
+  "members": [
+    {
+      "id": 42,
+      "title": "作品名 [中文]",
+      "label": "中文 · 完整版",
+      "sort_order": 0,
+      "is_primary": true,
+      "page_count": 32,
+      "file_size": 45678901,
+      "cover_url": "/api/archives/42/thumbnail?v=<图片版本>",
+      "image_revision": 0,
+      "missing": false,
+      "deletable": true,
+      "progress": { "page": 12, "client_time": 1761800005000, "finished": false },
+      "languages": ["chinese"],
+      "categories": [2],
+      "source_url": "https://e-hentai.org/g/8001/aaaaaaaaaa/"
+    }
+  ]
+}
+```
+
+成员按 `(sort_order ASC, id ASC)` 排序。`label` 去除首尾空白并经过脱敏校验（最多 100 字符，拒绝控制字符、凭据、Cookie 与绝对路径）。
+
+`GET /api/editions/{group_id}` 返回 `200 OK` 及 `EditionGroupDetail`，不存在时返回 404。
+
+`POST /api/editions` 新建版本组；若传入的任一归档已属于其他版本组，则在同一事务内无损合并为单个版本组（保留已有成员与标签）：
+
+```json
+{
+  "archive_ids": [42, 43],
+  "primary_id": 42,
+  "labels": { "42": "中文 · 完整版", "43": "日文原版" },
+  "expected_revisions": [
+    { "id": 42, "image_revision": 0 },
+    { "id": 43, "image_revision": 0 }
+  ]
+}
+```
+
+- `archive_ids` 至少包含 2 个不同的已有归档 ID（单组上限 100 本；不足 2 本、标签非法、未知字段或 `primary_id` 不在合并后成员内返回 400；归档不存在返回 404）。
+- `primary_id` 可省略：新建组默认取 `archive_ids[0]`，合并到已有组时默认沿用目标组原主版本。
+- `expected_revisions` 可选：传入时在写事务内与 `archive_ids` 的实时排序 `(id, image_revision)` 精确核对，不一致时闭环拒绝并返回 `409 Conflict`（附带 `{"error", "live_members", "data_version"}`）。
+- 成功返回 `200 OK` 及 `{"group": EditionGroupDetail, "data_version": 42}`。
+
+`PATCH /api/editions/{group_id}` 更新 `primary_id`、`add_archive_ids`、`remove_archive_ids` 与 `labels` 中的非空子集（空更新、增删重叠、移除非成员、非法标签或主版本、未知字段返回 400；版本组或待加入归档不存在返回 404）。若待加入归档已属于其他版本组，会先将其从原组干净移出（原组不足 2 本时自动解散）。移除当前主版本会自动把首位剩余成员（`sort_order ASC, id ASC`）晋升为主版本；剩余不足 2 本时自动解散版本组（返回 `"dissolved": true, "group": null`）。成功返回 `200 OK` 及 `{"dissolved": false, "group": EditionGroupDetail | null, "data_version": 43}`。
+
+`DELETE /api/editions/{group_id}` 解散版本组及成员关系，所有归档文件与记录保持不动，幂等返回 `200 OK` 及 `{"deleted": true | false, "data_version": 44}`。
+
+删除归档（`DELETE /api/archives/{id}`、`POST /api/admin/missing/delete`）或合并完全相同副本（`POST /api/admin/duplicates/merge`）时，服务端在同一 SQLite 事务内自动维护版本组：副本合并会把归属重新绑定或合并到保留归档，删除主版本会自动晋升首位剩余成员，剩余不足 2 本的版本组会自动解散，不会因外键约束导致删除或合并失败。
 
 ## 相似作品
 
@@ -488,9 +557,9 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 在和搜索相同的条件下随机挑一本，返回 `{"id": 42}`；没有符合条件的书时返回 404。参数的语法和错误处理与搜索相同。
 
-`GET /api/recent?limit=&group=`
+`GET /api/recent?limit=&group=&group_editions=`
 
-最近读过的归档，按 `progress.client_time` 从新到旧，同一时刻按归档 ID 倒序。网页端书库首页的“最近阅读”一栏用它。`limit` 默认 20，范围 1 到 100。`group` 为 `series` 时按系列归并（先全量按系列取最新阅读项再截断，绝不先截断再去重），单本保留不变；若该系列最近读过的一本已读完且停在末页、且系列内存在下一本，该项附带 `"resume": { "id", "title", "page_count", "progress", "cover_url" }` 指向下一本续读目标。`group` 省略或为空时每本单独列出；其他值返回 400。从 LRR 导入的进度用 LRR 的 `lastreadtime` 作为翻页时间，所以导入后就有内容。和搜索一样读内存快照，随进度提交更新。
+最近读过的归档，按 `progress.client_time` 从新到旧，同一时刻按归档 ID 倒序。网页端书库首页的“最近阅读”一栏用它。`limit` 默认 20，范围 1 到 100。`group` 为 `series` 时按系列归并（先全量按系列取最新阅读项再截断，绝不先截断再去重），单本保留不变；若该系列最近读过的一本已读完且停在末页、且系列内存在下一本，该项附带 `"resume": { "id", "title", "page_count", "progress", "cover_url" }` 指向下一本续读目标。`group` 省略或为空时每本单独列出；其他值返回 400。`group_editions` 默认 `true`，同样先在全量进度上按版本组去重再截断到 `limit`（保留组内最近读过的版本并附带 `editions` 徽章）；传 `group_editions=false` 则逐本列出。从 LRR 导入的进度用 LRR 的 `lastreadtime` 作为翻页时间，所以导入后就有内容。和搜索一样读内存快照，随进度提交更新。
 
 ```json
 { "reading_revision": 1797000000000, "items": [ArchiveItem] }
@@ -506,7 +575,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 { "reading_revision": 1797000000001, "patch": { "id": 42, "progress": { "page": 7, "client_time": 1797000000210, "finished": false } } }
 ```
 
-- 只有一次提交、只改了一本书、最近阅读（含按系列合并榜单）的顺序、系列续读目标和各项计数都没变，才返回单本补丁。若阅读状态筛选的归属有变化，补丁还带 `filters_changed: true`。应用补丁后用新版本继续等。
+- 只有一次提交、只改了一本书、最近阅读（含按系列与按版本组合并榜单）的顺序、系列及版本组续读目标和各项计数都没变，才返回单本补丁。若阅读状态筛选的归属有变化，补丁还带 `filters_changed: true`。应用补丁后用新版本继续等。
 - `patch: null` 表示重取列表，包括漏过多个版本、重建快照和榜单换序。搜索语句含 `read:`，或筛选可能受 `filters_changed` 影响时，也应重取列表。重取后使用列表自身的版本，以免漏掉加载期间的变化。
 - 纯分类修改（不包含 `POST /api/batch` 的 `finished` 变更）直接刷新快照里的分类，不推进 `reading_revision`，也不唤醒长轮询。
 
@@ -610,7 +679,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ## 控制台
 
-网页端的 `/admin` 页用下面这些接口。它们和其他接口一样默认不要令牌；删除失踪记录和标签改名见[编辑和删除](#编辑和删除)。为了不让别的网页借浏览器触发操作，服务端对所有受保护路由（控制台、认证、分类、收藏标签、归档编辑删除、来源审核、批量修改和元数据接口）上的非安全 HTTP 方法（`POST`、`PUT`、`PATCH`、`DELETE`）执行同源检查：`Sec-Fetch-Site` 不是 `same-origin` 或 `none`，或者 `Origin` 与 `Host` 不一致（忽略大小写及默认 80/443 端口）时返回 403；两个头都没有的请求（如 curl）照常处理。`PUT /api/archives/{id}/progress`、`PUT /api/archives/{id}/finished` 和只读查询/预览接口（`POST /api/archives/check-duplicate`、`POST /api/archives/lookup`、`POST /api/archives/sources/batch`、`POST /api/archives/version-preview`）不经过这项检查。
+网页端的 `/admin` 页用下面这些接口。它们和其他接口一样默认不要令牌；删除失踪记录和标签改名见[编辑和删除](#编辑和删除)。为了不让别的网页借浏览器触发操作，服务端对所有受保护路由（控制台、认证、分类、收藏标签、归档编辑删除、版本组、来源审核、批量修改和元数据接口）上的非安全 HTTP 方法（`POST`、`PUT`、`PATCH`、`DELETE`）执行同源检查：`Sec-Fetch-Site` 不是 `same-origin` 或 `none`，或者 `Origin` 与 `Host` 不一致（忽略大小写及默认 80/443 端口）时返回 403；两个头都没有的请求（如 curl）照常处理。`PUT /api/archives/{id}/progress`、`PUT /api/archives/{id}/finished` 和只读查询/预览接口（`POST /api/archives/check-duplicate`、`POST /api/archives/lookup`、`POST /api/archives/sources/batch`、`POST /api/archives/version-preview`）不经过这项检查。
 
 `GET /api/admin/status`
 
@@ -1159,7 +1228,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 `GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=&include_reviewed=&classification=`
 
-严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对返回的最多 20 组计算磁盘逐页 SHA-256 重合证据。可选参数 `classification`（`identical_file`、`repacked_same_pages`、`different_translation`、`suspected_revision` 或 `uncertain_same_source`，非法值返回 400）在不触碰磁盘的情况下按 SQLite/索引分类筛选后再计算分页（`total`、`offset`、`limit`、`next_offset`、`more`）。`include_reviewed` 默认 `false`，会隐藏已有生效（未过期）审核结论的匹配分组，并在 `reviewed_hidden` 返回隐藏数量；传入 `include_reviewed=true` 时一并返回（此时 `reviewed_hidden` 为 `0`）。每组返回 `classification`、`signal`、`key`、`members`（含 `image_revision`）、`page_evidence`、`uncertainty_reasons` 与 `review`（`null` 或 `{"decision", "note", "updated_at", "stale"}`），并保持 `read_only: true` 与 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
+严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对返回的最多 20 组计算磁盘逐页 SHA-256 重合证据。可选参数 `classification`（`identical_file`、`repacked_same_pages`、`different_translation`、`suspected_revision` 或 `uncertain_same_source`，非法值返回 400）在不触碰磁盘的情况下按 SQLite/索引分类筛选后再计算分页（`total`、`offset`、`limit`、`next_offset`、`more`）。`include_reviewed` 默认 `false`，会隐藏已有生效（未过期）审核结论、或全部实时成员已归入同一[版本组](#版本组)的匹配分组，并在 `reviewed_hidden` 返回隐藏数量；传入 `include_reviewed=true` 时一并返回（此时 `reviewed_hidden` 为 `0`）。每组返回 `classification`、`signal`、`key`、`members`（含 `image_revision`）、`page_evidence`、`uncertainty_reasons`、`review`（`null` 或 `{"decision", "note", "updated_at", "stale"}`）与 `edition_group_id`（全部实时成员属于同一版本组时返回其 ID，否则为 `null`），并保持 `read_only: true` 与 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
 
 `POST /api/admin/near-versions/review`
 
