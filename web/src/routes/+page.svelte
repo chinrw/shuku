@@ -28,6 +28,7 @@
 	import { PAGE_SIZES, pageCount, type PageSize } from '#lib/pages.ts';
 	import Pager from '#lib/Pager.svelte';
 	import RecentRow from '#lib/RecentRow.svelte';
+	import { editionBadgeOf, editionReadTarget, type EditionMutationEvent } from '#lib/editions.ts';
 	import { formatSeriesCount } from '#lib/series.ts';
 	import SaveSearch from '#lib/SaveSearch.svelte';
 	import { settings } from '#lib/settings.svelte.ts';
@@ -60,8 +61,8 @@
 			if (/read:/i.test(q) || (filters_changed && filters.some((f) => f !== 'untagged'))) return false;
 			if (
 				findBook(id) ||
-				items.some((item) => item.resume?.id === id) ||
-				data.recent.some((item) => item.resume?.id === id) ||
+				items.some((item) => item.resume?.id === id || item.editions?.resume?.id === id) ||
+				data.recent.some((item) => item.resume?.id === id || item.editions?.resume?.id === id) ||
 				drawer?.id === id
 			) {
 				rememberProgress(id, progress);
@@ -153,12 +154,12 @@
 		clearLibraryCache();
 	});
 
-	// 系列合并着时先等展开后的列表回来再进入批量模式，否则卡片和总数都还是合并的。
+	// 系列或版本合并着时先等展开后的列表回来再进入批量模式，否则卡片和总数都还是合并的。
 	let startingBatch = $state(false);
 	async function startBatch() {
 		if (startingBatch) return;
 		closeTags();
-		if (data.group) {
+		if (data.group || data.groupEditions) {
 			startingBatch = true;
 			prefs.ungroupForBatch = true;
 			try {
@@ -166,7 +167,7 @@
 			} finally {
 				startingBatch = false;
 			}
-			if (data.group) {
+			if (data.group || data.groupEditions) {
 				prefs.ungroupForBatch = false;
 				return;
 			}
@@ -423,6 +424,7 @@
 
 	// 合并显示时，系列只占一张卡：点封面按系列续读规则直接开看，点标题进系列目录页。
 	const seriesOf = (item: ArchiveItem) => (data.group ? item.series : null);
+	const editionsOf = (item: ArchiveItem) => editionBadgeOf(item, data.groupEditions);
 
 	function toggleSeries() {
 		prefs.groupSeries = !prefs.groupSeries;
@@ -430,6 +432,23 @@
 		clearLibraryCache();
 		refreshAll();
 	}
+
+	function toggleEditions() {
+		prefs.groupEditions = !prefs.groupEditions;
+		prefs.save();
+		clearLibraryCache();
+		refreshAll();
+	}
+
+	let hasSeriesToggle = $derived(
+		!selecting && (items.some((item) => item.series) || data.recent.some((item) => item.series))
+	);
+	let hasEditionsToggle = $derived(
+		!selecting &&
+			(items.some((item) => item.editions) ||
+				data.recent.some((item) => item.editions) ||
+				!prefs.groupEditions)
+	);
 
 	// 每页本数变了以后原来的页码对不上，回到第一页。已经在第一页时地址不变，要强制重新加载。
 	function changePageSize(size: PageSize) {
@@ -568,6 +587,25 @@
 		if (route.state.drawer !== undefined) history.back();
 	}
 
+	async function handleDrawerEditionMutated(event: EditionMutationEvent) {
+		clearLibraryCache();
+		await refreshAll();
+		if (event.kind === 'deleted' && drawer && drawer.id === event.deletedId) {
+			if (event.nextId !== null) {
+				const replacement = findBook(event.nextId);
+				if (replacement) {
+					drawer = replacement;
+					if (route.state.drawer !== undefined) {
+						drawerInHistory = replacement.id;
+						replaceState('', { drawer: replacement.id });
+					}
+				}
+			} else {
+				closeDrawer();
+			}
+		}
+	}
+
 	// 抽屉和窄屏底部标签面板跟着历史记录走：后退弹掉那条记录时关上，前进回来时在当前列表里找回那本再打开。
 	let drawerInHistory: number | undefined = undefined;
 	let tagsInHistory: number | undefined = undefined;
@@ -657,16 +695,24 @@
 
 {#if data.queryError}
 	<p class="status error">{data.queryError}</p>
-{:else if data.result && (hiddenFilter || data.result.degraded || (!selecting && (items.some((item) => item.series) || data.recent.some((item) => item.series))))}
+{:else if data.result && (hiddenFilter || data.result.degraded || hasSeriesToggle || hasEditionsToggle)}
 	<p class="status">
 		{#if hiddenFilter && data.filter}
 			<a class="link" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}">筛选：{hiddenFilter} ×</a>
 		{/if}
 		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多 ·</span>{/if}
 		<!-- 批量操作时始终展开全部归档，不能切回合并。 -->
-		{#if !selecting && (items.some((item) => item.series) || data.recent.some((item) => item.series))}
+		{#if hasSeriesToggle}
 			<button class="btn-reset link" onclick={toggleSeries}
 				>{data.group ? '系列已合并，展开全部' : '按系列合并'}</button
+			>
+		{/if}
+		{#if hasSeriesToggle && hasEditionsToggle}
+			<span aria-hidden="true">·</span>
+		{/if}
+		{#if hasEditionsToggle}
+			<button class="btn-reset link" onclick={toggleEditions}
+				>{data.groupEditions ? '版本已合并，展开全部' : '按版本合并'}</button
 			>
 		{/if}
 	</p>
@@ -778,7 +824,12 @@
 {/if}
 
 {#if data.recent.length > 0}
-	<RecentRow items={data.recent} grouped={data.recentGroup === 'series'} ondetail={openDrawer} />
+	<RecentRow
+		items={data.recent}
+		grouped={data.recentGroup === 'series'}
+		editionsGrouped={data.recentGroupEditions}
+		ondetail={openDrawer}
+	/>
 {/if}
 
 {#if batchMessage}
@@ -849,8 +900,13 @@
 	<main class="grid" onclickcapture={pickCard}>
 		{#each items as item, index (item.id)}
 			{@const series = seriesOf(item)}
-			{@const readTarget = series && item.resume ? item.resume : item}
-			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
+			{@const editions = series ? null : editionsOf(item)}
+			{@const readTarget = editionReadTarget(item, series, editions)}
+			{@const progress = effectiveProgress(readTarget.id, readTarget.progress, readTarget.page_count)}
+			{@const itemProgress =
+				readTarget.id === item.id
+					? progress
+					: effectiveProgress(item.id, item.progress, item.page_count)}
 			{@const resumeProgress = series && item.resume
 				? effectiveProgress(item.resume.id, item.resume.progress, item.resume.page_count)
 				: null}
@@ -863,18 +919,20 @@
 				<a
 					class="cover cover-box outlined"
 					class:stack={series}
-					class:is-active={drawer?.id === item.id}
+					class:is-active={drawer?.id === item.id ||
+						(editions !== null && drawer?.editions?.group_id === editions.group_id)}
 					aria-label="阅读 {series ? series.name : item.title}"
 					data-sveltekit-preload-data="off"
 					href="/a/{readTarget.id}/read">
 					<img src={item.cover_url} alt="" loading="lazy" />
-					{#if item.is_new && !progress && !resumeProgress}<span class="badge new">新</span>{/if}
+					{#if item.is_new && !itemProgress && !progress && !resumeProgress}<span class="badge new">新</span>{/if}
 					{#if !series && progress?.finished}<FinishedBadge />{/if}
+					{#if !series && editions}<span class="badge editions">{editions.count} 版</span>{/if}
 					<span class="badge pages">{series ? formatSeriesCount(series.volumes, series.unit) : `${item.page_count}P`}</span>
-					{#if !series && progress && item.page_count > 0}
+					{#if !series && progress && readTarget.page_count > 0}
 						<div
 							class="cover-progress"
-							style:width="{((progress.page + 1) / item.page_count) * 100}%"
+							style:width="{((progress.page + 1) / readTarget.page_count) * 100}%"
 						></div>
 					{/if}
 				</a>
@@ -905,9 +963,10 @@
 		</div>
 		{#each items as item (item.id)}
 			{@const series = seriesOf(item)}
-			{@const readTarget = series && item.resume ? item.resume : item}
+			{@const editions = series ? null : editionsOf(item)}
+			{@const readTarget = editionReadTarget(item, series, editions)}
 			{@const readHref = `/a/${readTarget.id}/read`}
-			{@const progress = effectiveProgress(item.id, item.progress, item.page_count)}
+			{@const progress = effectiveProgress(readTarget.id, readTarget.progress, readTarget.page_count)}
 			{@const read = progress ? progress.page + 1 : 0}
 			{@const author = byline(item.tags)}
 			<article class="row" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
@@ -915,11 +974,14 @@
 					<img src={item.cover_url} alt="" loading="lazy" />
 				</a>
 				<div class="main">
-					{#if series}
-						<a class="title trunc" href="/s/{series.id}">{series.name}</a>
-					{:else}
-						<button class="btn-reset title trunc" onclick={() => openDrawer(item)}>{item.title}</button>
-					{/if}
+					<div class="title-row">
+						{#if series}
+							<a class="title trunc" href="/s/{series.id}">{series.name}</a>
+						{:else}
+							<button class="btn-reset title trunc" onclick={() => openDrawer(item)}>{item.title}</button>
+						{/if}
+						{#if editions}<span class="edition-pill">{editions.count} 版</span>{/if}
+					</div>
 					{#if author}<span class="byline trunc">{author}</span>{/if}
 				</div>
 				<div class="chips">
@@ -933,11 +995,11 @@
 					{#if !series}
 						<span class="track"
 							><span
-								style:width="{item.page_count ? (read / item.page_count) * 100 : 0}%"
+								style:width="{readTarget.page_count ? (read / readTarget.page_count) * 100 : 0}%"
 							></span></span
 						>
 						{#if progress?.finished}<span class="done"><Icon name="check" size={12} />读完</span>{/if}
-						{#if read}{read} / {item.page_count}{:else}<span class:fresh={item.is_new}
+						{#if read}{read} / {readTarget.page_count}{:else}<span class:fresh={item.is_new}
 								>{item.is_new ? '新' : '没读过'}</span
 							>{/if}
 					{/if}
@@ -959,7 +1021,13 @@
 </div>
 
 {#if drawer}
-	<BookDrawer item={drawer} fetchedAt={data.fetchedAt} bind:categories={() => categoryList, setCategories} onclose={closeDrawer} />
+	<BookDrawer
+		item={drawer}
+		fetchedAt={data.fetchedAt}
+		bind:categories={() => categoryList, setCategories}
+		onclose={closeDrawer}
+		oneditionmutated={handleDrawerEditionMutated}
+	/>
 {/if}
 
 {#if tagView}
@@ -1375,6 +1443,10 @@
 	}
 
 	.status {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.5rem;
 		margin: 0.6rem 1rem 0;
 		font-size: 0.85rem;
 		color: var(--muted);
@@ -1484,6 +1556,14 @@
 		color: var(--on-accent);
 	}
 
+	.badge.editions {
+		top: 0.3rem;
+		right: 0.3rem;
+		background: var(--accent);
+		color: var(--on-accent);
+		font-weight: 600;
+	}
+
 	.badge.pages {
 		right: 0.3rem;
 		bottom: 0.45rem;
@@ -1562,11 +1642,31 @@
 		min-width: 0;
 	}
 
+	.main .title-row {
+		display: flex;
+		align-items: center;
+		gap: 0.35rem;
+		min-width: 0;
+	}
+
 	.main .title {
+		min-width: 0;
 		font-weight: 600;
 		line-height: 1.35;
 		text-align: left;
 		text-decoration: none;
+	}
+
+	.edition-pill {
+		flex: none;
+		padding: 0.05rem 0.35rem;
+		border-radius: 4px;
+		background: var(--accent);
+		color: var(--on-accent);
+		font-size: 0.7rem;
+		font-weight: 600;
+		line-height: 1.35;
+		white-space: nowrap;
 	}
 
 	.byline {

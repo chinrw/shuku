@@ -48,6 +48,7 @@ const DEFAULTS = {
 	wheelTurn: true,
 	view: 'grid' as LibraryView,
 	groupSeries: true,
+	groupEditions: true,
 	sort: 'date' as Sort,
 	order: null as Order | null,
 	hideFinished: false,
@@ -103,6 +104,7 @@ export function parseSettings(raw: string | null): StoredSettings {
 	if (typeof saved.wheelTurn === 'boolean') result.wheelTurn = saved.wheelTurn;
 	if (saved.view === 'grid' || saved.view === 'list') result.view = saved.view;
 	if (typeof saved.groupSeries === 'boolean') result.groupSeries = saved.groupSeries;
+	if (typeof saved.groupEditions === 'boolean') result.groupEditions = saved.groupEditions;
 	if (typeof saved.hideFinished === 'boolean') result.hideFinished = saved.hideFinished;
 	if (isPageSize(saved.pageSize)) result.pageSize = saved.pageSize;
 	const sort = typeof saved.sort === 'string' ? parseSort(saved.sort) : null;
@@ -156,6 +158,8 @@ class Settings {
 	view = $state<LibraryView>(DEFAULTS.view);
 	/** 书库页同一系列的各卷合成一张卡。 */
 	groupSeries = $state(DEFAULTS.groupSeries);
+	/** Fold parallel editions of the same work into one library card. */
+	groupEditions = $state(DEFAULTS.groupEditions);
 	/** 书库的排序，地址里没写排序时用它。默认按加入时间、最新的在前。 */
 	sort = $state<Sort>(DEFAULTS.sort);
 	/** `null` 是这种排序的默认方向。 */

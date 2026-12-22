@@ -69,5 +69,13 @@ describe('reader direction and split settings', () => {
 		expect(wrongTypes.turnDirection).toBe('follow');
 		expect(wrongTypes.bookDirection).toEqual({});
 		expect(wrongTypes.bookSplitWide).toEqual({});
+		expect(wrongTypes.groupEditions).toBe(true);
+	});
+
+	it('defaults groupEditions to true and validates persisted values', () => {
+		expect(parseSettings(null).groupEditions).toBe(true);
+		expect(parseSettings(JSON.stringify({ groupEditions: false })).groupEditions).toBe(false);
+		expect(parseSettings(JSON.stringify({ groupEditions: true })).groupEditions).toBe(true);
+		expect(parseSettings(JSON.stringify({ groupEditions: 'false' })).groupEditions).toBe(true);
 	});
 });

@@ -10,6 +10,8 @@ import { settings } from './settings.svelte';
 
 afterEach(() => {
 	settings().groupSeries = true;
+	settings().groupEditions = true;
+	settings().ungroupForBatch = false;
 	clearLibraryCache();
 	forgetMembers();
 	vi.unstubAllGlobals();
@@ -79,6 +81,57 @@ it('follows groupSeries for both /api/search and /api/recent requests', async ()
 	await expect(visit()).resolves.toMatchObject({ group: null, recentGroup: null });
 	expect(seen).toContain('/api/recent');
 	expect(seen).not.toContain('/api/recent?group=series');
+});
+
+it('follows groupEditions and ungroupForBatch for /api/search and /api/recent', async () => {
+	const seen: string[] = [];
+	const fetch = async (path: string) => {
+		seen.push(path);
+		if (path === '/api/categories') return Response.json({ categories: [], new_count: 0 });
+		if (path === '/api/saved-tags') return Response.json({ tags: [] });
+		if (path === '/api/info') return Response.json({ name: '书库' });
+		if (path.startsWith('/api/recent')) return Response.json({ items: [] });
+		return Response.json({ items: [], total: 0 });
+	};
+	const visit = () =>
+		load({ fetch, url: new URL('http://shuku.local/') } as Parameters<typeof load>[0]);
+
+	settings().groupSeries = true;
+	settings().groupEditions = true;
+	settings().ungroupForBatch = false;
+	await expect(visit()).resolves.toMatchObject({
+		group: 'series',
+		recentGroup: 'series',
+		groupEditions: true,
+		recentGroupEditions: true
+	});
+	expect(seen.find((p) => p.startsWith('/api/search'))).not.toContain('group_editions=false');
+	expect(seen).toContain('/api/recent?group=series');
+
+	seen.length = 0;
+	settings().ungroupForBatch = true;
+	clearLibraryCache();
+	await expect(visit()).resolves.toMatchObject({
+		group: null,
+		recentGroup: 'series',
+		groupEditions: false,
+		recentGroupEditions: true
+	});
+	expect(seen.find((p) => p.startsWith('/api/search'))).toContain('group_editions=false');
+	expect(seen).toContain('/api/recent?group=series');
+
+	seen.length = 0;
+	settings().groupEditions = false;
+	settings().ungroupForBatch = false;
+	clearLibraryCache();
+	await expect(visit()).resolves.toMatchObject({
+		group: 'series',
+		recentGroup: 'series',
+		groupEditions: false,
+		recentGroupEditions: false
+	});
+	expect(seen.find((p) => p.startsWith('/api/search'))).toContain('group_editions=false');
+	expect(seen).toContain('/api/recent?group=series&group_editions=false');
 });
 
 it('property: simultaneous loads cannot restore an older shell or saved tags', async () => {

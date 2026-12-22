@@ -61,6 +61,8 @@ export const load: PageLoad = async ({ fetch, url }) => {
 	const group: 'series' | null = prefs.groupSeries && !prefs.ungroupForBatch ? 'series' : null;
 	// 批量操作只展开下方书库列表，最近阅读仍遵循用户的系列分组开关。
 	const recentGroup: 'series' | null = prefs.groupSeries ? 'series' : null;
+	const groupEditions = prefs.groupEditions && !prefs.ungroupForBatch;
+	const recentGroupEditions = prefs.groupEditions;
 	// 停留在书库内翻页/筛选/搜索且前次全部壳层请求与主搜索均成功时才复用/写入缓存；跨路由进入或降级结果不缓存。
 	const fromPathname = typeof location === 'undefined' ? '/' : location.pathname;
 	const cached = getLibraryShell(fromPathname);
@@ -105,7 +107,7 @@ export const load: PageLoad = async ({ fetch, url }) => {
 	const reading =
 		q || tags.length > 0 || category !== null || filter !== null || page > 1
 			? null
-			: recent(fetch, undefined, recentGroup).catch((error) => {
+			: recent(fetch, undefined, recentGroup, recentGroupEditions).catch((error) => {
 					console.warn('加载最近阅读失败', error);
 					return null;
 				});
@@ -121,6 +123,8 @@ export const load: PageLoad = async ({ fetch, url }) => {
 		pageSize,
 		group,
 		recentGroup,
+		groupEditions,
+		recentGroupEditions,
 		fetchedAt
 	};
 	try {
@@ -134,6 +138,7 @@ export const load: PageLoad = async ({ fetch, url }) => {
 				filters,
 				tags,
 				group,
+				group_editions: groupEditions,
 				offset: (page - 1) * pageSize,
 				limit: pageSize
 			}),

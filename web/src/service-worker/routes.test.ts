@@ -36,8 +36,10 @@ describe('route', () => {
 	it('keeps the reading and library JSON for offline use', () => {
 		for (const path of [
 			'/api/search?q=&sort=date',
+			'/api/search?q=&sort=date&group_editions=false',
 			'/api/recent',
 			'/api/recent?group=series',
+			'/api/recent?group=series&group_editions=false',
 			'/api/categories',
 			'/api/saved-tags',
 			'/api/series/2',
@@ -48,9 +50,11 @@ describe('route', () => {
 			expect(route(get(path), origin), path).toBe('api');
 	});
 
-	it('leaves admin, auth, server info, downloads and writes alone', () => {
+	it('leaves admin, editions, auth, server info, downloads and writes alone', () => {
 		for (const path of [
 			'/api/admin/status',
+			'/api/editions',
+			'/api/editions/7',
 			'/api/auth',
 			'/api/info',
 			'/api/reading/changes?since=42',
@@ -59,6 +63,10 @@ describe('route', () => {
 			'/api/archives/7/metadata'
 		])
 			expect(route(get(path), origin), path).toBeNull();
+		for (const method of ['GET', 'POST', 'PATCH', 'DELETE']) {
+			expect(route({ method, mode: 'cors', url: `${origin}/api/editions` }, origin)).toBeNull();
+			expect(route({ method, mode: 'cors', url: `${origin}/api/editions/7` }, origin)).toBeNull();
+		}
 		for (const path of ['/api/archives/7/file', '/api/admin/status'])
 			expect(route(get(path, 'navigate'), origin)).toBeNull();
 		expect(route({ method: 'PATCH', mode: 'cors', url: `${origin}/api/archives/7` }, origin)).toBeNull();
@@ -88,7 +96,8 @@ describe('route', () => {
 		const modes = ['cors', 'no-cors', 'navigate', 'same-origin'];
 		const origins = [origin, 'https://evil.example', 'http://shuku.example.ts.net'];
 		const paths = [
-			'/api', '/api/admin/status', '/api/admin/tokens', '/api/auth', '/api/auth/session',
+			'/api', '/api/admin/status', '/api/admin/tokens', '/api/editions', '/api/editions/7',
+			'/api/auth', '/api/auth/session',
 			'/api/info', '/api/batch', '/api/tags', '/api/search', '/api/recent', '/api/categories',
 			'/api/saved-tags', '/api/series/42', '/api/archives/7', '/api/archives/7/pages',
 			'/api/archives/7/similar', '/api/archives/7/file', '/api/archives/7/metadata',
@@ -118,6 +127,8 @@ describe('route', () => {
 				}
 				if (
 					path.startsWith('/api/admin') ||
+					path === '/api/editions' ||
+					path.startsWith('/api/editions/') ||
 					path === '/api/info' ||
 					path === '/api/auth' ||
 					path === '/api/batch' ||
