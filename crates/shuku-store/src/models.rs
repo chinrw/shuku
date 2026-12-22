@@ -116,6 +116,17 @@ pub struct Library {
     pub categories: Vec<Category>,
     /// 至少有两卷的系列，按 ID 升序。
     pub series: Vec<Series>,
+    /// Visible edition groups (`>= 2` non-missing members), ordered by ID ascending.
+    pub edition_groups: Vec<EditionGroup>,
+}
+
+/// Parallel edition group of the same work in the in-memory library snapshot (`>= 2` visible members).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditionGroup {
+    pub id: i64,
+    pub primary_id: i64,
+    /// Visible (`missing = 0`) member archive IDs ordered by `(sort_order ASC, archive_id ASC)`.
+    pub members: Vec<i64>,
 }
 
 /// 一部按卷出版的作品。只有一卷的系列不当作系列显示：扫描按文件名归组，
@@ -164,9 +175,20 @@ impl Library {
         ranks
     }
 
+    fn edition_memberships(&self) -> HashMap<i64, (i64, bool)> {
+        let mut map = HashMap::new();
+        for group in &self.edition_groups {
+            for &id in &group.members {
+                map.insert(id, (group.id, id == group.primary_id));
+            }
+        }
+        map
+    }
+
     /// 构建 [`shuku_index::Index`] 用的记录，标签用小写完整名。
     pub fn index_records(&self) -> impl Iterator<Item = ArchiveRecord> + '_ {
         let ranks = self.series_ranks();
+        let editions = self.edition_memberships();
         self.archives.iter().map(move |a| ArchiveRecord {
             id: a.id,
             title: a.title.clone(),
@@ -180,12 +202,14 @@ impl Library {
             is_new: a.is_new,
             has_source: a.has_source(),
             series: a.series.and_then(|(s, _)| Some((s, *ranks.get(&a.id)?))),
+            edition_group: editions.get(&a.id).copied(),
         })
     }
 
     /// 直接从词表与紧凑下标构建 [`shuku_index::Index`]，省去按本复制标签字符串。
     pub fn build_index(&self) -> std::result::Result<shuku_index::Index, shuku_index::BuildError> {
         let ranks = self.series_ranks();
+        let editions = self.edition_memberships();
         let tags: Vec<&str> = self.tags.iter().map(|e| e.full.as_str()).collect();
         let dense: Vec<_> = self
             .archives
@@ -199,6 +223,7 @@ impl Library {
                 is_new: a.is_new,
                 has_source: a.has_source(),
                 series: a.series.and_then(|(s, _)| Some((s, *ranks.get(&a.id)?))),
+                edition_group: editions.get(&a.id).copied(),
             })
             .collect();
         shuku_index::Index::build_from_dense(&tags, &dense)

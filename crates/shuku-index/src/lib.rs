@@ -39,6 +39,8 @@ pub struct ArchiveRecord {
     pub is_new: bool,
     pub has_source: bool,
     pub series: Option<(i64, u32)>,
+    /// Optional `(edition_group_id, is_primary)` membership for parallel edition folding.
+    pub edition_group: Option<(i64, bool)>,
 }
 
 /// 已按词表编码的归档视图，供 [`Index::build_from_dense`] 零拷贝构建索引。
@@ -52,6 +54,8 @@ pub struct DenseArchive<'a> {
     pub is_new: bool,
     pub has_source: bool,
     pub series: Option<(i64, u32)>,
+    /// Optional `(edition_group_id, is_primary)` membership for parallel edition folding.
+    pub edition_group: Option<(i64, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,7 @@ pub struct Query {
     /// 为 `0` 时仅统计 `total`，返回空 `ids` 且 `next_after` 为 `None`。
     pub limit: usize,
     pub collapse_series: bool,
+    pub collapse_editions: bool,
 }
 
 impl Default for Query {
@@ -122,6 +127,7 @@ impl Default for Query {
             offset: 0,
             limit: DEFAULT_LIMIT,
             collapse_series: false,
+            collapse_editions: false,
         }
     }
 }
@@ -178,6 +184,16 @@ impl SortOrder {
     }
 }
 
+struct MetaRow {
+    id: ArchiveId,
+    date_added: i64,
+    page_count: u32,
+    is_new: bool,
+    has_source: bool,
+    series: Option<(i64, u32)>,
+    edition_group: Option<(i64, bool)>,
+}
+
 struct DocMeta {
     ids: Vec<ArchiveId>,
     doc_of: FastHashMap<ArchiveId, u32>,
@@ -187,18 +203,20 @@ struct DocMeta {
     missing_source_docs: Vec<u32>,
     series_docs: Vec<u32>,
     doc_series: FastHashMap<u32, (i64, u32)>,
+    edition_docs: Vec<u32>,
+    doc_edition: FastHashMap<u32, (i64, bool)>,
 }
 
-pub struct Index {
-    ids: Vec<ArchiveId>,
-    doc_of: FastHashMap<ArchiveId, u32>,
+pub(crate) struct IndexCore {
+    pub(crate) ids: Vec<ArchiveId>,
+    pub(crate) doc_of: FastHashMap<ArchiveId, u32>,
     tags: TagIndex,
-    tag_docs: Vec<RoaringBitmap>,
+    pub(crate) tag_docs: Vec<RoaringBitmap>,
     tags_by_size: Vec<u32>,
     doc_tag_start: Vec<usize>,
     doc_tags: Vec<u32>,
     title_index: TitleIndex,
-    by_title: SortOrder,
+    pub(crate) by_title: SortOrder,
     by_date: SortOrder,
     by_pages: SortOrder,
     by_namespace: Mutex<HashMap<String, Arc<SortOrder>>>,
@@ -207,13 +225,46 @@ pub struct Index {
     new_docs: RoaringBitmap,
     missing_source_docs: RoaringBitmap,
     untagged_docs: RoaringBitmap,
-    series_docs: RoaringBitmap,
+    pub(crate) series_docs: RoaringBitmap,
     collapsed_all: OnceLock<RoaringBitmap>,
-    doc_series: FastHashMap<u32, (i64, u32)>,
+    pub(crate) doc_series: FastHashMap<u32, (i64, u32)>,
     #[cfg(test)]
     series_visits: AtomicUsize,
     #[cfg(test)]
     tag_bitmaps: AtomicUsize,
+}
+
+struct EditionIndex {
+    docs: RoaringBitmap,
+    doc_edition: FastHashMap<u32, (i64, bool)>,
+    all_have_primary: bool,
+    collapsed_editions_all: OnceLock<RoaringBitmap>,
+    collapsed_both_all: OnceLock<RoaringBitmap>,
+}
+
+impl EditionIndex {
+    fn from_parts(edition_docs: Vec<u32>, doc_edition: FastHashMap<u32, (i64, bool)>) -> Self {
+        let mut docs = RoaringBitmap::from_sorted_iter(edition_docs).unwrap();
+        docs.optimize();
+        let mut group_has_primary: FastHashMap<i64, bool> = FastHashMap::default();
+        for &(gid, is_primary) in doc_edition.values() {
+            let entry = group_has_primary.entry(gid).or_insert(false);
+            *entry |= is_primary;
+        }
+        let all_have_primary = group_has_primary.values().all(|&has| has);
+        Self {
+            docs,
+            doc_edition,
+            all_have_primary,
+            collapsed_editions_all: OnceLock::new(),
+            collapsed_both_all: OnceLock::new(),
+        }
+    }
+}
+
+pub struct Index {
+    pub(crate) core: Arc<IndexCore>,
+    editions: Arc<EditionIndex>,
 }
 
 impl Index {
@@ -221,14 +272,15 @@ impl Index {
         let records: Vec<ArchiveRecord> = records.into_iter().collect();
         let meta = collect_meta(records.len(), |i| {
             let r = &records[i];
-            (
-                r.id,
-                r.date_added,
-                r.page_count,
-                r.is_new,
-                r.has_source,
-                r.series,
-            )
+            MetaRow {
+                id: r.id,
+                date_added: r.date_added,
+                page_count: r.page_count,
+                is_new: r.is_new,
+                has_source: r.has_source,
+                series: r.series,
+                edition_group: r.edition_group,
+            }
         })?;
         let n = records.len();
         let threads = if n < 4_096 { 1 } else { worker_count(n) };
@@ -316,14 +368,15 @@ impl Index {
     ) -> Result<Self, BuildError> {
         let meta = collect_meta(archives.len(), |i| {
             let a = &archives[i];
-            (
-                a.id,
-                a.date_added,
-                a.page_count,
-                a.is_new,
-                a.has_source,
-                a.series,
-            )
+            MetaRow {
+                id: a.id,
+                date_added: a.date_added,
+                page_count: a.page_count,
+                is_new: a.is_new,
+                has_source: a.has_source,
+                series: a.series,
+                edition_group: a.edition_group,
+            }
         })?;
         let mut used = vec![0u32; tag_names.len()];
         for archive in archives {
@@ -433,22 +486,86 @@ impl Index {
         ))
     }
 
+    /// Share the immutable core index while replacing only the lightweight edition-group folding table.
+    pub fn with_editions(&self, members: impl IntoIterator<Item = (ArchiveId, i64, bool)>) -> Self {
+        let mut edition_docs = Vec::new();
+        let mut doc_edition = FastHashMap::default();
+        for (archive_id, group_id, is_primary) in members {
+            if let Some(&doc) = self.core.doc_of.get(&archive_id) {
+                edition_docs.push(doc);
+                doc_edition.insert(doc, (group_id, is_primary));
+            }
+        }
+        edition_docs.sort_unstable();
+        edition_docs.dedup();
+        Self {
+            core: self.core.clone(),
+            editions: Arc::new(EditionIndex::from_parts(edition_docs, doc_edition)),
+        }
+    }
+
     pub fn search(&self, query: &Query) -> Result<SearchResult, SearchError> {
         let cursor_doc = match query.after {
             None => None,
-            Some(id) => Some(*self.doc_of.get(&id).ok_or(SearchError::UnknownCursor(id))?),
+            Some(id) => Some(
+                *self
+                    .core
+                    .doc_of
+                    .get(&id)
+                    .ok_or(SearchError::UnknownCursor(id))?,
+            ),
         };
         let mut matches = self.evaluate(query);
-        if query.collapse_series && !self.series_docs.is_empty() && !matches.is_empty() {
-            // 全库每页的代表卷相同；筛选后可能只命中后续卷，必须在命中集内重新选。
-            if matches.len() == self.ids.len() as u64 {
-                matches = Cow::Borrowed(self.collapsed_all.get_or_init(|| {
-                    let mut all = self.all_docs.clone();
-                    self.collapse_series(&mut all);
-                    all
-                }));
+        let do_editions = query.collapse_editions && !self.editions.docs.is_empty();
+        let do_series = query.collapse_series && !self.core.series_docs.is_empty();
+        let mut cached_ns_order: Option<Arc<SortOrder>> = None;
+
+        if !matches.is_empty() && (do_editions || do_series) {
+            if matches.len() == self.core.ids.len() as u64
+                && (!do_editions || self.editions.all_have_primary)
+            {
+                // Full-library representative sets are identical across pages (every group's
+                // primary is present in `all_docs`), so reuse cached bitmaps.
+                matches = match (do_editions, do_series) {
+                    (true, true) => {
+                        Cow::Borrowed(self.editions.collapsed_both_all.get_or_init(|| {
+                            let mut all = self.core.all_docs.clone();
+                            self.collapse_editions(&mut all, &self.core.by_title, false);
+                            self.collapse_series(&mut all);
+                            all
+                        }))
+                    }
+                    (true, false) => {
+                        Cow::Borrowed(self.editions.collapsed_editions_all.get_or_init(|| {
+                            let mut all = self.core.all_docs.clone();
+                            self.collapse_editions(&mut all, &self.core.by_title, false);
+                            all
+                        }))
+                    }
+                    (false, true) => Cow::Borrowed(self.core.collapsed_all.get_or_init(|| {
+                        let mut all = self.core.all_docs.clone();
+                        self.collapse_series(&mut all);
+                        all
+                    })),
+                    (false, false) => matches,
+                };
             } else {
-                self.collapse_series(matches.to_mut());
+                if do_editions {
+                    let order = match &query.sort {
+                        Sort::Title => &self.core.by_title,
+                        Sort::DateAddedNewest => &self.core.by_date,
+                        Sort::Pages => &self.core.by_pages,
+                        Sort::Namespace(ns) if query.limit > 0 => {
+                            cached_ns_order = self.namespace_order(ns);
+                            cached_ns_order.as_deref().unwrap_or(&self.core.by_title)
+                        }
+                        Sort::Namespace(_) => &self.core.by_title,
+                    };
+                    self.collapse_editions(matches.to_mut(), order, query.reverse);
+                }
+                if do_series {
+                    self.collapse_series(matches.to_mut());
+                }
             }
         }
         let total = matches.len();
@@ -459,14 +576,15 @@ impl Index {
                 next_after: None,
             });
         }
-        let ns_order;
         let order = match &query.sort {
-            Sort::Title => &self.by_title,
-            Sort::DateAddedNewest => &self.by_date,
-            Sort::Pages => &self.by_pages,
+            Sort::Title => &self.core.by_title,
+            Sort::DateAddedNewest => &self.core.by_date,
+            Sort::Pages => &self.core.by_pages,
             Sort::Namespace(ns) => {
-                ns_order = self.namespace_order(ns);
-                ns_order.as_deref().unwrap_or(&self.by_title)
+                if cached_ns_order.is_none() {
+                    cached_ns_order = self.namespace_order(ns);
+                }
+                cached_ns_order.as_deref().unwrap_or(&self.core.by_title)
             }
         };
         let start = cursor_doc.map_or(0, |doc| order.rank(doc, query.reverse) + 1);
@@ -480,12 +598,15 @@ impl Index {
         );
         let next_after = if page.len() > query.limit {
             page.truncate(query.limit);
-            page.last().map(|&doc| self.ids[doc as usize])
+            page.last().map(|&doc| self.core.ids[doc as usize])
         } else {
             None
         };
         Ok(SearchResult {
-            ids: page.into_iter().map(|doc| self.ids[doc as usize]).collect(),
+            ids: page
+                .into_iter()
+                .map(|doc| self.core.ids[doc as usize])
+                .collect(),
             total,
             next_after,
         })
@@ -499,8 +620,8 @@ impl Index {
         if matches.is_empty() {
             return Vec::new();
         }
-        let limit = limit.min(self.tags.len());
-        let top = if matches.len() * FACET_DIVISOR < self.ids.len() as u64 {
+        let limit = limit.min(self.core.tags.len());
+        let top = if matches.len() * FACET_DIVISOR < self.core.ids.len() as u64 {
             self.top_tags_per_doc(matches.as_ref(), limit)
         } else {
             self.top_tags_by_size(matches.as_ref(), limit)
@@ -508,7 +629,7 @@ impl Index {
         top.into_sorted()
             .into_iter()
             .map(|(count, tag)| TagCount {
-                tag: self.tags.name(tag as usize).to_owned(),
+                tag: self.core.tags.name(tag as usize).to_owned(),
                 count,
             })
             .collect()
@@ -519,12 +640,13 @@ impl Index {
         if prefix.is_empty() || limit == 0 {
             return Vec::new();
         }
-        self.tags
-            .suggest(prefix.as_ref(), limit, &self.tags_by_size)
+        self.core
+            .tags
+            .suggest(prefix.as_ref(), limit, &self.core.tags_by_size)
             .into_iter()
             .map(|tag| TagCount {
-                tag: self.tags.name(tag).to_owned(),
-                count: self.tag_docs[tag].len(),
+                tag: self.core.tags.name(tag).to_owned(),
+                count: self.core.tag_docs[tag].len(),
             })
             .collect()
     }
@@ -535,21 +657,42 @@ impl Index {
         if count == 0 {
             return None;
         }
-        Some(self.ids[matches.select((seed % count) as u32)? as usize])
+        Some(self.core.ids[matches.select((seed % count) as u32)? as usize])
+    }
+
+    fn collapse_editions(&self, matches: &mut RoaringBitmap, order: &SortOrder, reverse: bool) {
+        let members = &*matches & &self.editions.docs;
+        if members.is_empty() {
+            return;
+        }
+        // Prefer the group's primary archive whenever it is in `matches`; otherwise pick the
+        // best-ranked matched member under the active sort order.
+        let mut best_by_group: FastHashMap<i64, (bool, usize, u32)> = FastHashMap::default();
+        for doc in &members {
+            let (group_id, is_primary) = self.editions.doc_edition[&doc];
+            let cand = (!is_primary, order.rank(doc, reverse), doc);
+            best_by_group
+                .entry(group_id)
+                .and_modify(|best| *best = (*best).min(cand))
+                .or_insert(cand);
+        }
+        *matches -= &members;
+        matches.extend(best_by_group.into_values().map(|(_, _, doc)| doc));
     }
 
     fn collapse_series(&self, matches: &mut RoaringBitmap) {
-        let members = &*matches & &self.series_docs;
+        let members = &*matches & &self.core.series_docs;
         #[cfg(test)]
-        self.series_visits
+        self.core
+            .series_visits
             .fetch_add(members.len() as usize, Ordering::Relaxed);
         if members.is_empty() {
             return;
         }
         let mut first: FastHashMap<i64, (u32, u32, u32)> = FastHashMap::default();
         for doc in &members {
-            let (series, volume) = self.doc_series[&doc];
-            let cand = (volume, self.by_title.rank[doc as usize], doc);
+            let (series, volume) = self.core.doc_series[&doc];
+            let cand = (volume, self.core.by_title.rank[doc as usize], doc);
             first
                 .entry(series)
                 .and_modify(|best| *best = (*best).min(cand))
@@ -559,13 +702,13 @@ impl Index {
         matches.extend(first.into_values().map(|(_, _, doc)| doc));
     }
 
-    fn tags_of(&self, doc: u32) -> &[u32] {
+    pub(crate) fn tags_of(&self, doc: u32) -> &[u32] {
         let i = doc as usize;
-        &self.doc_tags[self.doc_tag_start[i]..self.doc_tag_start[i + 1]]
+        &self.core.doc_tags[self.core.doc_tag_start[i]..self.core.doc_tag_start[i + 1]]
     }
 
     fn top_tags_per_doc(&self, matches: &RoaringBitmap, limit: usize) -> TopTags {
-        let mut counts = vec![0u32; self.tags.len()];
+        let mut counts = vec![0u32; self.core.tags.len()];
         let mut seen = Vec::new();
         for doc in matches {
             for &tag in self.tags_of(doc) {
@@ -584,8 +727,8 @@ impl Index {
 
     fn top_tags_by_size(&self, matches: &RoaringBitmap, limit: usize) -> TopTags {
         let mut top = TopTags::new(limit);
-        for &tag in &self.tags_by_size {
-            let docs = &self.tag_docs[tag as usize];
+        for &tag in &self.core.tags_by_size {
+            let docs = &self.core.tag_docs[tag as usize];
             if top.weakest().is_some_and(|weakest| docs.len() < weakest) {
                 break;
             }
@@ -599,7 +742,7 @@ impl Index {
 
     fn evaluate(&self, query: &Query) -> Cow<'_, RoaringBitmap> {
         let mut result: Cow<'_, RoaringBitmap> = match query.include.as_slice() {
-            [] => Cow::Borrowed(&self.all_docs),
+            [] => Cow::Borrowed(&self.core.all_docs),
             [single] => self.term_docs(single, None),
             many => {
                 let mut fast = Vec::with_capacity(many.len());
@@ -640,7 +783,7 @@ impl Index {
                     }
                     acc = Some(next);
                 }
-                acc.unwrap_or(Cow::Borrowed(&self.all_docs))
+                acc.unwrap_or(Cow::Borrowed(&self.core.all_docs))
             }
         };
 
@@ -652,7 +795,7 @@ impl Index {
                 Term::Pages(cmp) if result.len() <= 65_536 => {
                     let kept = result
                         .iter()
-                        .filter(|&d| !cmp.matches(self.page_counts[d as usize]));
+                        .filter(|&d| !cmp.matches(self.core.page_counts[d as usize]));
                     result = Cow::Owned(RoaringBitmap::from_sorted_iter(kept).unwrap());
                 }
                 _ => {
@@ -676,7 +819,7 @@ impl Index {
         {
             let kept = mask
                 .iter()
-                .filter(|&d| cmp.matches(self.page_counts[d as usize]));
+                .filter(|&d| cmp.matches(self.core.page_counts[d as usize]));
             return Cow::Owned(RoaringBitmap::from_sorted_iter(kept).unwrap());
         }
         let rhs = self.term_docs(term, Some(mask));
@@ -719,52 +862,60 @@ impl Index {
         mask: Option<&RoaringBitmap>,
     ) -> Cow<'a, RoaringBitmap> {
         match term {
-            Term::Tag(name) => match self.tags.exact(normalize_tag_cow(name).as_ref()) {
-                Some(i) => Cow::Borrowed(&self.tag_docs[i]),
+            Term::Tag(name) => match self.core.tags.exact(normalize_tag_cow(name).as_ref()) {
+                Some(i) => Cow::Borrowed(&self.core.tag_docs[i]),
                 None => Cow::Owned(RoaringBitmap::new()),
             },
             Term::TagPrefix(prefix) => {
-                let (lo, hi) = self.tags.prefix_range(normalize_tag_cow(prefix).as_ref());
+                let (lo, hi) = self
+                    .core
+                    .tags
+                    .prefix_range(normalize_tag_cow(prefix).as_ref());
                 if let Some(docs) =
                     self.masked_tag_docs(mask, (hi - lo) as u64, |t| (lo..hi).contains(&t))
                 {
                     return Cow::Owned(docs);
                 }
-                let bitmaps: Vec<_> = (lo..hi).map(|i| &self.tag_docs[i]).collect();
+                let bitmaps: Vec<_> = (lo..hi).map(|i| &self.core.tag_docs[i]).collect();
                 #[cfg(test)]
-                self.tag_bitmaps.fetch_add(bitmaps.len(), Ordering::Relaxed);
+                self.core
+                    .tag_bitmaps
+                    .fetch_add(bitmaps.len(), Ordering::Relaxed);
                 union_bitmaps(&bitmaps, mask)
             }
             Term::TagContains(needle) => {
                 let needle = normalize_tag_cow(needle);
                 if needle.is_empty() {
-                    let mut all_tagged = &self.all_docs - &self.untagged_docs;
+                    let mut all_tagged = &self.core.all_docs - &self.core.untagged_docs;
                     if let Some(m) = mask {
                         all_tagged &= m;
                     }
                     return Cow::Owned(all_tagged);
                 }
-                let Some((candidates, exact)) = self.tags.candidate_ranks(&needle) else {
+                let Some((candidates, exact)) = self.core.tags.candidate_ranks(&needle) else {
                     return Cow::Owned(RoaringBitmap::new());
                 };
                 let finder = memchr::memmem::Finder::new(needle.as_bytes());
-                let contains = |t| finder.find(self.tags.name_bytes(t)).is_some();
+                let contains = |t| finder.find(self.core.tags.name_bytes(t)).is_some();
                 if let Some(docs) = self.masked_tag_docs(mask, candidates.len(), contains) {
                     return Cow::Owned(docs);
                 }
                 let bitmaps: Vec<_> = candidates
                     .iter()
-                    .map(|r| self.tags_by_size[r as usize] as usize)
+                    .map(|r| self.core.tags_by_size[r as usize] as usize)
                     .filter(|&t| exact || contains(t))
-                    .map(|i| &self.tag_docs[i])
+                    .map(|i| &self.core.tag_docs[i])
                     .collect();
                 #[cfg(test)]
-                self.tag_bitmaps.fetch_add(bitmaps.len(), Ordering::Relaxed);
+                self.core
+                    .tag_bitmaps
+                    .fetch_add(bitmaps.len(), Ordering::Relaxed);
                 union_bitmaps(&bitmaps, mask)
             }
             Term::TitleContains(needle) => {
-                self.title_index
-                    .search(&scan_text(needle), &self.all_docs, mask)
+                self.core
+                    .title_index
+                    .search(&scan_text(needle), &self.core.all_docs, mask)
             }
             Term::Any(terms) => match terms.as_slice() {
                 [] => Cow::Owned(RoaringBitmap::new()),
@@ -790,28 +941,29 @@ impl Index {
             Term::Archives(ids) => {
                 let mut docs: Vec<u32> = ids
                     .iter()
-                    .filter_map(|id| self.doc_of.get(id).copied())
+                    .filter_map(|id| self.core.doc_of.get(id).copied())
                     .collect();
                 docs.sort_unstable();
                 docs.dedup();
                 Cow::Owned(RoaringBitmap::from_sorted_iter(docs).unwrap())
             }
             Term::Pages(cmp) => self.pages_docs(*cmp),
-            Term::New => Cow::Borrowed(&self.new_docs),
-            Term::Untagged => Cow::Borrowed(&self.untagged_docs),
-            Term::MissingSource => Cow::Borrowed(&self.missing_source_docs),
+            Term::New => Cow::Borrowed(&self.core.new_docs),
+            Term::Untagged => Cow::Borrowed(&self.core.untagged_docs),
+            Term::MissingSource => Cow::Borrowed(&self.core.missing_source_docs),
         }
     }
 
     fn pages_docs(&self, cmp: Comparison) -> Cow<'_, RoaringBitmap> {
-        let n = self.ids.len();
+        let n = self.core.ids.len();
         if n == 0 {
             return Cow::Owned(RoaringBitmap::new());
         }
         let bound = |target: u32| {
-            self.by_pages
+            self.core
+                .by_pages
                 .order
-                .partition_point(|&doc| self.page_counts[doc as usize] < target)
+                .partition_point(|&doc| self.core.page_counts[doc as usize] < target)
         };
         let (lo, hi) = match cmp {
             Comparison::Less(b) => (0, bound(b)),
@@ -825,33 +977,34 @@ impl Index {
             return Cow::Owned(RoaringBitmap::new());
         }
         if matched == n {
-            return Cow::Borrowed(&self.all_docs);
+            return Cow::Borrowed(&self.core.all_docs);
         }
         if matched <= n / 8 {
-            let mut docs = self.by_pages.order[lo..hi].to_vec();
+            let mut docs = self.core.by_pages.order[lo..hi].to_vec();
             docs.sort_unstable();
             return Cow::Owned(RoaringBitmap::from_sorted_iter(docs).unwrap());
         }
         if n - matched <= n / 8 {
             let mut excl = Vec::with_capacity(n - matched);
-            excl.extend_from_slice(&self.by_pages.order[..lo]);
-            excl.extend_from_slice(&self.by_pages.order[hi..]);
+            excl.extend_from_slice(&self.core.by_pages.order[..lo]);
+            excl.extend_from_slice(&self.core.by_pages.order[hi..]);
             excl.sort_unstable();
-            let mut docs = self.all_docs.clone();
+            let mut docs = self.core.all_docs.clone();
             docs -= RoaringBitmap::from_sorted_iter(excl).unwrap();
             return Cow::Owned(docs);
         }
-        let docs = (0..n as u32).filter(|&d| cmp.matches(self.page_counts[d as usize]));
+        let docs = (0..n as u32).filter(|&d| cmp.matches(self.core.page_counts[d as usize]));
         Cow::Owned(RoaringBitmap::from_sorted_iter(docs).unwrap())
     }
 
     fn namespace_order(&self, namespace: &str) -> Option<Arc<SortOrder>> {
         let prefix = format!("{}:", normalize_tag_cow(namespace));
-        let (lo, hi) = self.tags.prefix_range(&prefix);
+        let (lo, hi) = self.core.tags.prefix_range(&prefix);
         if lo == hi {
             return None;
         }
         if let Some(order) = self
+            .core
             .by_namespace
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -869,7 +1022,7 @@ impl Index {
         for tag in lo..hi {
             let start = key_bytes.len();
             key_start.push(start);
-            natural::push_natural_key(&mut key_bytes, &self.tags.name(tag)[prefix.len()..]);
+            natural::push_natural_key(&mut key_bytes, &self.core.tags.name(tag)[prefix.len()..]);
             prefixes.push(prefix_u64(&key_bytes[start..]));
         }
         key_start.push(key_bytes.len());
@@ -891,20 +1044,22 @@ impl Index {
         }
         drop(key_bytes);
 
-        let n = self.ids.len();
+        let n = self.core.ids.len();
         let threads = worker_count(n);
         let (lo_u32, hi_u32) = (lo as u32, hi as u32);
         let parts = par_chunks(n, threads, |start, end| {
             let mut out = Vec::with_capacity(end - start);
             for doc in start..end {
                 let mut best = u32::MAX;
-                for &tag in &self.doc_tags[self.doc_tag_start[doc]..self.doc_tag_start[doc + 1]] {
+                for &tag in &self.core.doc_tags
+                    [self.core.doc_tag_start[doc]..self.core.doc_tag_start[doc + 1]]
+                {
                     if tag >= lo_u32 && tag < hi_u32 {
                         best = best.min(value_rank[(tag - lo_u32) as usize]);
                     }
                 }
                 out.push((
-                    (u64::from(best) << 32) | u64::from(self.by_title.rank[doc]),
+                    (u64::from(best) << 32) | u64::from(self.core.by_title.rank[doc]),
                     doc as u32,
                 ));
             }
@@ -916,7 +1071,8 @@ impl Index {
             entries.into_iter().map(|(_, d)| d).collect(),
         ));
         Some(
-            self.by_namespace
+            self.core
+                .by_namespace
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .entry(prefix)
@@ -934,7 +1090,7 @@ impl Index {
         skip: usize,
         take: usize,
     ) -> Vec<u32> {
-        let total = self.ids.len();
+        let total = self.core.ids.len();
         if matches.len() == total as u64 {
             let begin = start.saturating_add(skip);
             if begin >= total {
@@ -997,10 +1153,7 @@ impl Index {
 
 type TagShardBuckets<'a> = Vec<Vec<(Cow<'a, str>, u32)>>;
 
-fn collect_meta(
-    n: usize,
-    mut get: impl FnMut(usize) -> (ArchiveId, i64, u32, bool, bool, Option<(i64, u32)>),
-) -> Result<DocMeta, BuildError> {
+fn collect_meta(n: usize, mut get: impl FnMut(usize) -> MetaRow) -> Result<DocMeta, BuildError> {
     check_capacity(n, BuildError::TooManyArchives)?;
     let mut ids = Vec::with_capacity(n);
     let mut doc_of = FastHashMap::with_capacity_and_hasher(n, FastBuildHasher);
@@ -1009,24 +1162,29 @@ fn collect_meta(
     let mut missing_source_docs = Vec::new();
     let (mut new_docs, mut series_docs, mut doc_series) =
         (Vec::new(), Vec::new(), FastHashMap::default());
+    let (mut edition_docs, mut doc_edition) = (Vec::new(), FastHashMap::default());
     for i in 0..n {
         let doc = i as u32;
-        let (id, date, pages, is_new, has_source, series) = get(i);
-        if doc_of.insert(id, doc).is_some() {
-            return Err(BuildError::DuplicateId(id));
+        let row = get(i);
+        if doc_of.insert(row.id, doc).is_some() {
+            return Err(BuildError::DuplicateId(row.id));
         }
-        ids.push(id);
-        dates.push(date);
-        page_counts.push(pages);
-        if is_new {
+        ids.push(row.id);
+        dates.push(row.date_added);
+        page_counts.push(row.page_count);
+        if row.is_new {
             new_docs.push(doc);
         }
-        if !has_source {
+        if !row.has_source {
             missing_source_docs.push(doc);
         }
-        if let Some(s) = series {
+        if let Some(s) = row.series {
             series_docs.push(doc);
             doc_series.insert(doc, s);
+        }
+        if let Some(e) = row.edition_group {
+            edition_docs.push(doc);
+            doc_edition.insert(doc, e);
         }
     }
     Ok(DocMeta {
@@ -1038,6 +1196,8 @@ fn collect_meta(
         missing_source_docs,
         series_docs,
         doc_series,
+        edition_docs,
+        doc_edition,
     })
 }
 
@@ -1130,30 +1290,36 @@ fn finish_index(
     series_docs.optimize();
 
     Index {
-        ids: meta.ids,
-        doc_of: meta.doc_of,
-        tags,
-        tag_docs,
-        tags_by_size,
-        doc_tag_start,
-        doc_tags,
-        title_index,
-        by_title,
-        by_date,
-        by_pages,
-        by_namespace: Mutex::new(HashMap::new()),
-        page_counts: meta.page_counts,
-        all_docs,
-        new_docs,
-        missing_source_docs,
-        untagged_docs,
-        series_docs,
-        collapsed_all: OnceLock::new(),
-        doc_series: meta.doc_series,
-        #[cfg(test)]
-        series_visits: AtomicUsize::new(0),
-        #[cfg(test)]
-        tag_bitmaps: AtomicUsize::new(0),
+        core: Arc::new(IndexCore {
+            ids: meta.ids,
+            doc_of: meta.doc_of,
+            tags,
+            tag_docs,
+            tags_by_size,
+            doc_tag_start,
+            doc_tags,
+            title_index,
+            by_title,
+            by_date,
+            by_pages,
+            by_namespace: Mutex::new(HashMap::new()),
+            page_counts: meta.page_counts,
+            all_docs,
+            new_docs,
+            missing_source_docs,
+            untagged_docs,
+            series_docs,
+            collapsed_all: OnceLock::new(),
+            doc_series: meta.doc_series,
+            #[cfg(test)]
+            series_visits: AtomicUsize::new(0),
+            #[cfg(test)]
+            tag_bitmaps: AtomicUsize::new(0),
+        }),
+        editions: Arc::new(EditionIndex::from_parts(
+            meta.edition_docs,
+            meta.doc_edition,
+        )),
     }
 }
 
@@ -1376,11 +1542,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(index.search(&q).unwrap().ids, [1, 3]);
-        index.series_visits.store(0, Ordering::Relaxed);
+        index.core.series_visits.store(0, Ordering::Relaxed);
         q.offset = 2;
         assert_eq!(index.search(&q).unwrap().ids, [5, 7]);
         assert_eq!(
-            index.series_visits.load(Ordering::Relaxed),
+            index.core.series_visits.load(Ordering::Relaxed),
             0,
             "全库翻页不应重新折叠系列"
         );
@@ -1392,7 +1558,7 @@ mod tests {
         ] {
             q.include = vec![term, Term::Archives(vec![1, 2, 4, 5])];
             assert_eq!(index.search(&q).unwrap().ids, [2, 4]);
-            let combined = index.tag_bitmaps.swap(0, Ordering::Relaxed);
+            let combined = index.core.tag_bitmaps.swap(0, Ordering::Relaxed);
             assert!(
                 combined <= 4,
                 "4 本书的分类不应合并 {combined} 个标签倒排表"
@@ -1427,6 +1593,7 @@ mod tests {
             is_new: false,
             has_source: false,
             series: None,
+            edition_group: None,
         }])
         .unwrap();
         for needle in ["ΧΑΟΣ", "χαος", "ΟΣ"] {

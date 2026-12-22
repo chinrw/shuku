@@ -381,6 +381,7 @@ fn prop_shrinking_library_search_collapse_facets_suggest_similar_and_dense() {
                     series: rng
                         .bool(1, 2)
                         .then(|| (rng.range(1, 5) as i64, rng.range(0, 3) as u32)),
+                    edition_group: None,
                 })
                 .collect::<Vec<_>>()
         },

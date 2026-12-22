@@ -70,8 +70,25 @@ fn index_matches_a_brute_force_scan() {
             series: rng
                 .random_bool(0.3)
                 .then(|| (rng.random_range(0..20), rng.random_range(0..5))),
+            edition_group: None,
         })
         .collect();
+    // Assign some records to parallel edition groups (each with >= 2 members and 1 primary).
+    let mut group_id = 1i64;
+    let mut idx = 0usize;
+    while idx + 2 < records.len() && group_id <= 18 {
+        let size = if rng.random_bool(0.35) && idx + 3 <= records.len() {
+            3
+        } else {
+            2
+        };
+        let primary_offset = rng.random_range(0..size);
+        for off in 0..size {
+            records[idx + off].edition_group = Some((group_id, off == primary_offset));
+        }
+        group_id += 1;
+        idx += size + rng.random_range(2..=5);
+    }
     let naive = Naive::new(&records);
     records.shuffle(&mut rng);
     let index = Index::build(records.clone()).unwrap();
@@ -312,6 +329,7 @@ fn random_query(rng: &mut StdRng, tags: &[String], naive: &Naive) -> Query {
             rng.random_range(1..=60)
         },
         collapse_series: rng.random_bool(0.5),
+        collapse_editions: rng.random_bool(0.5),
     }
 }
 
@@ -401,6 +419,7 @@ pub struct NaiveRecord {
     pub is_new: bool,
     pub has_source: bool,
     pub series: Option<(i64, u32)>,
+    pub edition_group: Option<(i64, bool)>,
 }
 
 pub struct Naive {
@@ -425,6 +444,7 @@ impl Naive {
                 is_new: r.is_new,
                 has_source: r.has_source,
                 series: r.series,
+                edition_group: r.edition_group,
             })
             .collect();
         let dates: HashMap<_, _> = records.iter().map(|r| (r.id, r.date_added)).collect();
@@ -525,9 +545,24 @@ impl Naive {
 
     pub fn search(&self, query: &Query) -> Vec<ArchiveId> {
         let mut matched: BTreeSet<_> = self.matching(query).map(|r| r.id).collect();
+        let (ordered_ids, order_rank) = self.order(&query.sort, query.reverse);
+        if query.collapse_editions {
+            let mut best: HashMap<i64, (bool, usize, ArchiveId)> = HashMap::new();
+            let current = matched.clone();
+            for r in self.records.iter().filter(|r| current.contains(&r.id)) {
+                if let Some((gid, is_primary)) = r.edition_group {
+                    matched.remove(&r.id);
+                    let cand = (!is_primary, order_rank[&r.id], r.id);
+                    let entry = best.entry(gid).or_insert(cand);
+                    *entry = (*entry).min(cand);
+                }
+            }
+            matched.extend(best.into_values().map(|(_, _, id)| id));
+        }
         if query.collapse_series {
             let mut first: HashMap<i64, (u32, usize, ArchiveId)> = HashMap::new();
-            for r in self.matching(query) {
+            let current = matched.clone();
+            for r in self.records.iter().filter(|r| current.contains(&r.id)) {
                 if let Some((s, v)) = r.series {
                     matched.remove(&r.id);
                     let cand = (v, self.title_rank[&r.id], r.id);
@@ -537,8 +572,7 @@ impl Naive {
             }
             matched.extend(first.into_values().map(|(_, _, id)| id));
         }
-        self.order(&query.sort, query.reverse)
-            .0
+        ordered_ids
             .into_iter()
             .filter(|id| matched.contains(id))
             .collect()

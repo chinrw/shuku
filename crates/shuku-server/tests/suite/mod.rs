@@ -13,6 +13,7 @@ macro_rules! chk {
 pub mod admin_ops;
 pub mod auth;
 pub mod copies_preflight;
+pub mod editions;
 pub mod images;
 pub mod library_ops;
 pub mod maintenance;

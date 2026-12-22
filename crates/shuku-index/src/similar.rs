@@ -14,19 +14,19 @@ const SCORE_EPS: f64 = 1e-9;
 impl Index {
     /// 和归档 `id` 最相似的至多 `limit` 本，最相似的在前。
     pub fn similar(&self, id: ArchiveId, limit: usize) -> Vec<ArchiveId> {
-        let Some(&doc) = self.doc_of.get(&id) else {
+        let Some(&doc) = self.core.doc_of.get(&id) else {
             return Vec::new();
         };
         if limit == 0 {
             return Vec::new();
         }
-        let total = self.ids.len() as u64;
+        let total = self.core.ids.len() as u64;
         // 保持与 `self.tags_of(doc)` 相同的标签顺序，保证浮点求和位级等价。
         let active: Vec<(usize, f64)> = self
             .tags_of(doc)
             .iter()
             .filter_map(|&tag| {
-                let len = self.tag_docs[tag as usize].len();
+                let len = self.core.tag_docs[tag as usize].len();
                 let common = len * COMMON_DIVISOR > total && len > COMMON_MIN;
                 (!common && len != total).then(|| (tag as usize, (total as f64 / len as f64).ln()))
             })
@@ -35,23 +35,24 @@ impl Index {
             return Vec::new();
         }
 
-        let has_series = !self.series_docs.is_empty();
+        let has_series = !self.core.series_docs.is_empty();
         let own_series = has_series
-            .then(|| self.doc_series.get(&doc).map(|&(s, _)| s))
+            .then(|| self.core.doc_series.get(&doc).map(|&(s, _)| s))
             .flatten();
 
         // 仅有一个有效标签：所有候选同分，无系列时大位图直接沿标题序取前 limit 本。
         if active.len() == 1 {
-            let docs = &self.tag_docs[active[0].0];
+            let docs = &self.core.tag_docs[active[0].0];
             if !has_series && docs.len() * DENSE_DIVISOR >= total {
                 return self
+                    .core
                     .by_title
                     .order
                     .iter()
                     .copied()
                     .filter(|&other| other != doc && docs.contains(other))
                     .take(limit)
-                    .map(|other| self.ids[other as usize])
+                    .map(|other| self.core.ids[other as usize])
                     .collect();
             }
             let mut acc = SimilarAcc::new(self, doc, own_series, has_series, limit);
@@ -66,11 +67,11 @@ impl Index {
         by_weight.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
         let last = by_weight.len() - 1;
-        let mut seen1 = self.tag_docs[by_weight[0].0].clone();
+        let mut seen1 = self.core.tag_docs[by_weight[0].0].clone();
         let (mut seen2, mut seen3) = (RoaringBitmap::new(), RoaringBitmap::new());
         let track3 = by_weight.len() >= 3;
         for (i, &(tag, _)) in by_weight.iter().enumerate().skip(1) {
-            let bm = &self.tag_docs[tag];
+            let bm = &self.core.tag_docs[tag];
             if track3 && !seen2.is_empty() {
                 seen3 |= &seen2 & bm;
             }
@@ -106,10 +107,10 @@ impl Index {
             if acc.has_limit_above(weight + SCORE_EPS) {
                 break;
             }
-            let bm = &self.tag_docs[tag];
+            let bm = &self.core.tag_docs[tag];
             if !has_series && bm.len() > 2_048 && bm.len() * DENSE_DIVISOR >= total {
                 let mut taken = 0usize;
-                for &other in &self.by_title.order {
+                for &other in &self.core.by_title.order {
                     if other != doc && bm.contains(other) && !seen2.contains(other) {
                         acc.offer(other, weight);
                         taken += 1;
@@ -130,7 +131,7 @@ impl Index {
     }
 
     fn title_rank(&self, doc: u32) -> u32 {
-        self.by_title.rank[doc as usize]
+        self.core.by_title.rank[doc as usize]
     }
 }
 
@@ -148,7 +149,7 @@ fn score_subset(
             }
             let mut s = 0.0;
             for &(tag, w) in active {
-                if index.tag_docs[tag].contains(other) {
+                if index.core.tag_docs[tag].contains(other) {
                     s += w;
                 }
             }
@@ -160,7 +161,7 @@ fn score_subset(
     let mut scores = vec![0.0f64; docs.len()];
     for &(tag, w) in active {
         let mut idx = 0usize;
-        for other in &index.tag_docs[tag] & subset {
+        for other in &index.core.tag_docs[tag] & subset {
             while docs[idx] < other {
                 idx += 1;
             }
@@ -236,7 +237,7 @@ impl<'a> SimilarAcc<'a> {
             self.track_score(0, u64::from(other), None, score);
             return;
         }
-        match self.index.doc_series.get(&other) {
+        match self.index.core.doc_series.get(&other) {
             None => {
                 self.candidates.push((score, other));
                 self.track_score(0, u64::from(other), None, score);
@@ -286,7 +287,7 @@ impl<'a> SimilarAcc<'a> {
         self.candidates.sort_unstable_by(order);
         self.candidates
             .into_iter()
-            .map(|(_, o)| self.index.ids[o as usize])
+            .map(|(_, o)| self.index.core.ids[o as usize])
             .collect()
     }
 }

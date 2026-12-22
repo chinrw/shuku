@@ -393,12 +393,14 @@ impl Reader {
             drop(stmt);
             let progress = read_all_progress(tx)?;
             let categories = read_categories(tx)?;
+            let edition_groups = crate::editions::read_visible_edition_groups(tx)?;
             Ok(Library {
                 tags,
                 archives,
                 progress,
                 categories,
                 series,
+                edition_groups,
             })
         })
     }

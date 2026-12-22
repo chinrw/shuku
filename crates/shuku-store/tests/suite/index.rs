@@ -27,7 +27,8 @@ fn exports_index_records_with_and_without_tags() {
                 page_count: 2,
                 is_new: true,
                 has_source: false,
-                series: None
+                series: None,
+                edition_group: None,
             },
             ArchiveRecord {
                 id: second,
@@ -37,7 +38,8 @@ fn exports_index_records_with_and_without_tags() {
                 page_count: 0,
                 is_new: true,
                 has_source: true,
-                series: None
+                series: None,
+                edition_group: None,
             },
         ]
     );
