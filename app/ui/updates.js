@@ -54,41 +54,76 @@ export async function setupUpdates(stayOnList) {
 	// 与自动打开上次服务器并行。即使列表马上导航走，原生检查也已经启动。
 	const details = invoke('client_info');
 	const startup = invoke('check_client_update', { channel: preference });
-	// 手动检查才显示连接失败；这里立即接住拒绝，不让导航时产生未处理异常。
-	const initial = startup.catch(() => null);
+	// Catch startup rejection immediately so silent background checks never produce unhandled rejections,
+	// while keeping the original error intact if the user promotes it to a manual check.
+	let startupSettled = false;
+	const initial = startup.then(
+		(value) => {
+			startupSettled = true;
+			return { ok: true, value };
+		},
+		(error) => {
+			startupSettled = true;
+			return { ok: false, error };
+		}
+	);
 	const info = await details;
-	channel.value = preference ?? info.channel;
+	const initialChannel = preference ?? info.channel;
+	channel.value = initialChannel;
 	document.getElementById('installed-version').textContent = info.version;
 	section.hidden = false;
 	let request = 0;
 	let offered = null;
+	let silentStartup = null;
 
 	function message(text) {
 		status.textContent = text;
 		status.hidden = !text;
 	}
 
-	async function check(manual, pending) {
+	function check(manual, pending) {
 		const token = ++request;
+		const state = { manual };
+		silentStartup = null;
 		offered = null;
 		install.hidden = true;
-		checkButton.disabled = true;
-		message(manual ? '正在检查…' : '');
-		try {
-			const result = await (pending ?? invoke('check_client_update', { channel: channel.value }));
-			if (token !== request || !result) return;
-			if (result.status === 'available') {
-				offered = result.version;
-				message('可更新到 ' + offered.split('+')[0]);
-				install.hidden = false;
-			} else if (manual) {
-				message(result.status === 'unavailable' ? '此渠道尚无适用的客户端更新包。' : '没有可用的新版本。');
-			}
-		} catch (error) {
-			if (token === request && manual) message('检查失败：' + (error instanceof Error ? error.message : String(error)));
-		} finally {
-			if (token === request) checkButton.disabled = false;
+		if (state.manual) {
+			checkButton.disabled = true;
+			message('正在检查…');
+		} else {
+			message('');
 		}
+		const run = (async () => {
+			try {
+				let result;
+				if (pending) {
+					const settled = await pending;
+					if (!settled.ok) throw settled.error;
+					result = settled.value;
+				} else {
+					result = await invoke('check_client_update', { channel: channel.value });
+				}
+				if (token !== request || !result) return;
+				if (result.status === 'available') {
+					offered = result.version;
+					message('可更新到 ' + offered.split('+')[0]);
+					install.hidden = false;
+				} else if (state.manual) {
+					message(result.status === 'unavailable' ? '此渠道尚无适用的客户端更新包。' : '没有可用的新版本。');
+				}
+			} catch (error) {
+				if (token === request && state.manual) {
+					message('检查失败：' + (error instanceof Error ? error.message : String(error)));
+				}
+			} finally {
+				if (silentStartup?.token === token) silentStartup = null;
+				if (token === request && state.manual) checkButton.disabled = false;
+			}
+		})();
+		if (!manual && pending && !startupSettled) {
+			silentStartup = { token, channel: initialChannel, state, done: run };
+		}
+		return run;
 	}
 
 	section.addEventListener('pointerdown', stayOnList);
@@ -101,11 +136,28 @@ export async function setupUpdates(stayOnList) {
 		localStorage.setItem(CHANNEL_KEY, channel.value);
 		if (!info.managed) void check(true);
 	});
-	checkButton.addEventListener('click', () => check(true));
+	checkButton.addEventListener('click', () => {
+		if (info.managed || checkButton.disabled) return;
+		if (
+			silentStartup &&
+			!startupSettled &&
+			request === silentStartup.token &&
+			channel.value === silentStartup.channel
+		) {
+			const promoted = silentStartup;
+			silentStartup = null;
+			promoted.state.manual = true;
+			checkButton.disabled = true;
+			message('正在检查…');
+			return promoted.done;
+		}
+		return check(true);
+	});
 	install.addEventListener('click', async () => {
 		if (!offered || install.disabled) return;
 		const version = offered;
 		request++;
+		silentStartup = null;
 		channel.disabled = checkButton.disabled = install.disabled = true;
 		let active = true;
 		let completed = false;

@@ -90,6 +90,11 @@ button {
 	font-size: 13px;
 }
 
+.link:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+
 .back {
 	display: inline-flex;
 	align-items: center;
@@ -310,6 +315,7 @@ input {
 .update-controls { display: flex; align-items: flex-end; gap: 12px; }
 .update-controls label { flex: 1; }
 #channel { min-height: 42px; padding: 0 8px; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+#channel:disabled { opacity: 0.6; cursor: default; }
 #install-update { width: 100%; }
 
 #offline {
