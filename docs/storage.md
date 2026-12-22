@@ -39,14 +39,19 @@ Migration `020` adds multi-source provenance, roles, confirmation status, and op
 - Partial covering indexes keeping review queues and audit previews off clean single-source archives: `archive_source_by_archive (archive_id)`, `archive_source_reviewed_by_status (status, archive_id) WHERE status != 'unverified'`, `archive_source_needs_review (archive_id) WHERE status = 'unverified' AND is_primary = 0`, `archive_source_confirmed_rev (archive_id) WHERE status = 'confirmed' AND linked_image_revision IS NOT NULL`, and `archive_placeholder_source (id)` for legacy placeholder `source_url` rows.
 - The Rust migration step (`backfill_archive_sources`) populates `archive_source` and `archive_source_evidence` from existing non-placeholder `archive.source_url` values (`role = 'current_version'`, `status = 'unverified'`, `is_primary = 1`) and legacy `source:`/`gid:` tags (`role = 'unverified_lead'`, `status = 'unverified'`, `is_primary = 0`) without auto-confirming any row or treating legacy placeholders as URLs, then rebuilds `archive_source_index` strictly from active (`status != 'rejected'`) `archive_source` rows. Default `Reader::library()` and the resident `ArcSwap` snapshot do not load `archive_source` or `archive_source_evidence`, keeping default shelf search memory and latency unchanged.
 
+Migration `021` adds `near_version_reviews(signal, group_key, decision, members_json, note, created_at, updated_at)` (`PRIMARY KEY (signal, group_key)`, `CHECK (decision IN ('keep_both', 'distinct_edition', 'ignored'))`) to persist revision-bound near-version review decisions without affecting `Reader::library()` or the resident snapshot:
+
+- `members_json` stores the canonical sorted JSON array of `{"id", "image_revision"}` pairs verified atomically against the live indexed bucket inside `Writer::save_near_version_review`; any subsequent `image_revision` bump or bucket membership change marks the review `stale: true` automatically.
+- `Reader::near_version_page` preserves fast covering-index pagination when `classification` is unset by checking live `(id, image_revision)` members only for `(signal, group_key)` entries present in `near_version_reviews` (zero extra member queries on unreviewed buckets). When `classification` is specified, it prunes non-matching signal groups upfront (`content_hash` is always `identical_file`, `page_fingerprint` is always `repacked_same_pages`), streams `archive_source_index` in primary-key order, loads only the lightweight fields needed for DB-level classification (skipping tags/titles for `identical_file` and `repacked_same_pages`, and loading only `language:`/`语言:` tags via `tag.full` range scan when needed), and hydrates full `Archive` records only for the selected page.
+
 Run `nix develop -c cargo run --release -p shuku-store --example maintenance_bench` to reproduce the 138,000-book synthetic lookup, migration-020 query-plan, review-queue, migration-preview, library-load, and duplicates-pagination benchmark. Measured on a 138,000-book synthetic library (`110,559` distinct IDs, `700` duplicate groups, `282` multi-source conflicts, `120` legacy placeholders, `50` reviewed records; seed `7.67 s`):
 
 - **Default library load (`library_138k`)**: `69.41 ms` (`138,000` archives, `22,377` tags), confirming default snapshot loading stays lean with zero joins on `archive_source` or `archive_source_evidence`.
 - **Batch lookup (`lookup_sources`)**: 1-GID lookup `323 µs` (`2` matches), raw SQL 500-GID index scan `2.03 ms` (`632` rows), full 500-GID batch `5.64 ms` (`632` archives), and mixed 300-item batch `2.75 ms` (`351` archives).
 - **Review queue (`source_review_page`, `limit=50`)**: `needs_review` `38.08 ms` (`22,327` unverified leads), `placeholders` `27.66 ms` (`120` placeholders), `conflicts` `37.14 ms`.
 - **Migration/audit preview (`source_migration_preview`, `sample_limit=50`)**: `159.67 ms` (`110,467` primary, `322` multi-source, `120` placeholders, `22,327` unverified leads, `50` confirmed, `10` rejected, `402` conflicts, `50` samples).
-- **Duplicates & near-versions**: 700 duplicate groups across 4 cursor pages `48.54 ms`; `near_versions_single` `382 µs`, `near_versions_page20` `42.18 ms` (`39,024` total buckets).
-- **Migration-020 `EXPLAIN QUERY PLAN`** (all 13 benchmarked query plans indexed, zero full-table scans):
+- **Duplicates & near-versions**: 700 duplicate groups across 4 cursor pages `44.83 ms`; `near_versions_single` `368 µs`, `near_versions_page20` `43.31 ms` (`39,024` total buckets), `near_versions_unreviewed50` `43.61 ms` (`38,974` visible, `50` hidden), `filter[repacked_same_pages]` `53.71 ms` (`10` matches), and `filter[different_translation]` `51.29 ms`.
+- **Migration-020 & 021 `EXPLAIN QUERY PLAN`** (all 16 benchmarked query plans indexed, zero unindexed scans):
   - `m020_source_by_archive`: `SEARCH archive_source USING INDEX archive_source_by_archive (archive_id=?)`
   - `m020_source_needs_review`: `SEARCH archive_source USING COVERING INDEX archive_source_needs_review (archive_id>?)`
   - `m020_source_reviewed_status`: `SEARCH archive_source USING COVERING INDEX archive_source_reviewed_by_status (status=? AND archive_id>?)`
@@ -54,6 +59,9 @@ Run `nix develop -c cargo run --release -p shuku-store --example maintenance_ben
   - `m020_source_confirmed_rev`: `SEARCH s USING INDEX archive_source_confirmed_rev (archive_id>?) | SEARCH a USING INTEGER PRIMARY KEY (rowid=?)`
   - `m020_source_placeholders`: `SEARCH archive USING COVERING INDEX archive_placeholder_source (id>?)`
   - `m020_evidence_by_source`: `SEARCH archive_source_evidence USING INDEX archive_source_evidence_by_source (source_id=?)`
+  - `m021_near_source_stream`: `SCAN archive_source_index` (primary-key order, zero temp sort)
+  - `m021_near_lang_tags`: `MULTI-INDEX OR` over `SEARCH tag USING INDEX sqlite_autoindex_tag_1 (full>? AND full<?)`
+  - `m021_near_review_pk`: `SEARCH near_version_reviews USING INDEX sqlite_autoindex_near_version_reviews_1 (signal=? AND group_key=?)`
 
 ## Search semantics
 

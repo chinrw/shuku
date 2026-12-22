@@ -842,3 +842,506 @@ async fn p2_18comic_embedded_metadata_preview_validates_conflicts_and_never_writ
     assert_eq!(after.metadata.title, "User Custom Title");
     assert_eq!(after.tags.len(), 1);
 }
+
+#[tokio::test]
+async fn p2_near_version_reviews_classification_filtering_staleness_and_delete() {
+    let f = Fixture::new();
+    let p0 = Fixture::png_bytes(10, 20);
+    let p1 = Fixture::png_bytes(11, 20);
+    let p2 = Fixture::png_bytes(12, 20);
+    let p3 = Fixture::png_bytes(13, 20);
+    let p4 = Fixture::png_bytes(14, 20);
+    let p5 = Fixture::png_bytes(15, 20);
+    let p6 = Fixture::png_bytes(16, 20);
+
+    // 1. identical_file (content_hash)
+    f.zip(
+        "dup_a.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p0), ("2.png", &p1)],
+    );
+    f.cp("dup_a.cbz", "dup_b.cbz");
+
+    // 2. Two repacked_same_pages buckets (page_fingerprint) for pagination checks
+    f.zip(
+        "repack_1.cbz",
+        CompressionMethod::Deflated,
+        &[
+            ("1.png", &p0),
+            ("2.png", &p1),
+            ("ComicInfo.xml", b"<ComicInfo/>"),
+        ],
+    );
+    f.zip(
+        "repack_2a.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p2), ("2.png", &p3)],
+    );
+    f.zip(
+        "repack_2b.cbz",
+        CompressionMethod::Deflated,
+        &[("1.png", &p2), ("2.png", &p3)],
+    );
+
+    // 3. different_translation (source:eh_gid = 8001)
+    f.zip(
+        "tr_jp.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p0), ("2.png", &p4)],
+    );
+    f.zip(
+        "tr_cn.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p5), ("2.png", &p6)],
+    );
+
+    // 4. suspected_revision (source:eh_gid = 8002, close page counts 2 vs 3)
+    f.zip(
+        "rev_a.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p0), ("2.png", &p5)],
+    );
+    f.zip(
+        "rev_b.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p0), ("2.png", &p5), ("3.png", &p6)],
+    );
+
+    // 5. uncertain_same_source (source:eh_gid = 8003, diverging page counts 1 vs 12)
+    f.zip("unc_a.cbz", CompressionMethod::Stored, &[("1.png", &p4)]);
+    let many_entries: Vec<(String, &[u8])> = (0..12)
+        .map(|i| (format!("{i:02}.png"), p6.as_slice()))
+        .collect();
+    let many_refs: Vec<(&str, &[u8])> =
+        many_entries.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+    f.zip("unc_b.cbz", CompressionMethod::Stored, &many_refs);
+
+    let e = f.boot_scan().await;
+    e.sql_batch("UPDATE archive SET auto_copy = 0");
+    e.hash().await;
+
+    let (tr_jp, tr_cn, rev_a, rev_b, unc_a, unc_b) = (
+        e.id("tr_jp.cbz"),
+        e.id("tr_cn.cbz"),
+        e.id("rev_a.cbz"),
+        e.id("rev_b.cbz"),
+        e.id("unc_a.cbz"),
+        e.id("unc_b.cbz"),
+    );
+
+    e.store()
+        .write(|w| {
+            w.set_source_url(tr_jp, Some("https://e-hentai.org/g/8001/aaaaaaaaaa/"))?;
+            w.set_source_url(tr_cn, Some("https://exhentai.org/g/8001/bbbbbbbbbb/"))?;
+            w.add_tags(
+                tr_jp,
+                &[shuku_store::Tag {
+                    namespace: "language".into(),
+                    value: "japanese".into(),
+                }],
+            )?;
+            w.add_tags(
+                tr_cn,
+                &[shuku_store::Tag {
+                    namespace: "language".into(),
+                    value: "chinese".into(),
+                }],
+            )?;
+            w.set_source_url(rev_a, Some("https://e-hentai.org/g/8002/aaaaaaaaaa/"))?;
+            w.set_source_url(rev_b, Some("https://exhentai.org/g/8002/bbbbbbbbbb/"))?;
+            w.set_source_url(unc_a, Some("https://e-hentai.org/g/8003/aaaaaaaaaa/"))?;
+            w.set_source_url(unc_b, Some("https://exhentai.org/g/8003/bbbbbbbbbb/"))?;
+            Ok::<_, shuku_store::Error>(())
+        })
+        .unwrap();
+
+    // 1. Invalid classification returns 400; empty classification behaves as unset.
+    e.gs(
+        "/api/admin/near-versions?classification=bogus",
+        S::BAD_REQUEST,
+    )
+    .await;
+    let baseline = e
+        .j("/api/admin/near-versions?classification=&limit=50")
+        .await;
+    assert_eq!(baseline["read_only"], true);
+    assert_eq!(baseline["auto_action"], "none");
+    assert_eq!(baseline["reviewed_hidden"], 0);
+    let baseline_total = baseline["total"].as_u64().unwrap();
+    assert!(baseline_total >= 6);
+    // Every member exposes image_revision and unreviewed groups carry review: null.
+    for g in arr(&baseline, "groups") {
+        assert!(g["review"].is_null());
+        for m in arr(g, "members") {
+            assert!(m["image_revision"].is_i64());
+        }
+    }
+
+    // 2. classification= filtering returns exact matching subsets and consistent pagination.
+    for cls in [
+        "identical_file",
+        "repacked_same_pages",
+        "different_translation",
+        "suspected_revision",
+        "uncertain_same_source",
+    ] {
+        let filtered = e
+            .j(&format!(
+                "/api/admin/near-versions?classification={cls}&limit=50"
+            ))
+            .await;
+        let groups = arr(&filtered, "groups");
+        assert!(!groups.is_empty(), "expected non-empty groups for {cls}");
+        assert_eq!(filtered["total"].as_u64().unwrap() as usize, groups.len());
+        assert_eq!(filtered["more"], false);
+        assert!(filtered["next_offset"].is_null());
+        for g in groups {
+            assert_eq!(g["classification"], cls);
+        }
+    }
+
+    // Pagination check on repacked_same_pages (2 groups, limit=1).
+    let rp_p1 = e
+        .j("/api/admin/near-versions?classification=repacked_same_pages&limit=1&offset=0")
+        .await;
+    assert_eq!(rp_p1["total"], 2);
+    assert_eq!(rp_p1["reviewed_hidden"], 0);
+    assert_eq!(rp_p1["offset"], 0);
+    assert_eq!(rp_p1["limit"], 1);
+    assert_eq!(rp_p1["next_offset"], 1);
+    assert_eq!(rp_p1["more"], true);
+    assert_eq!(arr(&rp_p1, "groups").len(), 1);
+
+    let rp_p2 = e
+        .j("/api/admin/near-versions?classification=repacked_same_pages&limit=1&offset=1")
+        .await;
+    assert_eq!(rp_p2["total"], 2);
+    assert_eq!(rp_p2["offset"], 1);
+    assert!(rp_p2["next_offset"].is_null());
+    assert_eq!(rp_p2["more"], false);
+    assert_eq!(arr(&rp_p2, "groups").len(), 1);
+    assert_ne!(rp_p1["groups"][0]["key"], rp_p2["groups"][0]["key"]);
+
+    // 3. Validation errors (400), missing bucket (404), and cross-site CSRF guard (403).
+    e.bad_bodies(
+        "POST",
+        "/api/admin/near-versions/review",
+        &[
+            json!({"signal": "bad_signal", "key": "x", "decision": "keep_both", "expected_members": []}),
+            json!({"signal": "source:eh_gid", "key": "", "decision": "keep_both", "expected_members": []}),
+            json!({"signal": "source:eh_gid", "key": "8001", "decision": "delete_all", "expected_members": []}),
+            json!({
+                "signal": "source:eh_gid",
+                "key": "8001",
+                "decision": "keep_both",
+                "expected_members": [{"id": tr_jp, "image_revision": 0}, {"id": tr_jp, "image_revision": 0}]
+            }),
+            json!({
+                "signal": "source:eh_gid",
+                "key": "8001",
+                "decision": "keep_both",
+                "expected_members": [{"id": tr_jp, "image_revision": 0}, {"id": tr_cn, "image_revision": 0}],
+                "note": "leaked cookie: ipb_pass_hash=abc"
+            }),
+        ],
+    )
+    .await;
+    e.ms(
+        "POST",
+        "/api/admin/near-versions/review",
+        json!({
+            "signal": "source:eh_gid",
+            "key": "999999",
+            "decision": "ignored",
+            "expected_members": [{"id": tr_jp, "image_revision": 0}]
+        }),
+        S::NOT_FOUND,
+    )
+    .await;
+    e.cross(
+        "POST",
+        "/api/admin/near-versions/review",
+        Some(json!({
+            "signal": "source:eh_gid",
+            "key": "8001",
+            "decision": "distinct_edition",
+            "expected_members": []
+        })),
+    )
+    .await;
+    e.cross(
+        "DELETE",
+        "/api/admin/near-versions/review",
+        Some(json!({"signal": "source:eh_gid", "key": "8001"})),
+    )
+    .await;
+
+    // 4. 409 Conflict fail-closed when omitting a member or passing stale image_revision.
+    let mut tr_ids = [tr_jp, tr_cn];
+    tr_ids.sort_unstable();
+    let tr_live_expected = json!([
+        {"id": tr_ids[0], "image_revision": 0},
+        {"id": tr_ids[1], "image_revision": 0}
+    ]);
+
+    let omitted = e
+        .ms(
+            "POST",
+            "/api/admin/near-versions/review",
+            json!({
+                "signal": "source:eh_gid",
+                "key": "8001",
+                "decision": "distinct_edition",
+                "expected_members": [{"id": tr_jp, "image_revision": 0}]
+            }),
+            S::CONFLICT,
+        )
+        .await
+        .parse_json();
+    assert!(omitted["error"].is_string());
+    assert_eq!(omitted["live_members"], tr_live_expected);
+
+    let stale_rev = e
+        .ms(
+            "POST",
+            "/api/admin/near-versions/review",
+            json!({
+                "signal": "source:eh_gid",
+                "key": "8001",
+                "decision": "distinct_edition",
+                "expected_members": [
+                    {"id": tr_jp, "image_revision": 0},
+                    {"id": tr_cn, "image_revision": 99}
+                ]
+            }),
+            S::CONFLICT,
+        )
+        .await
+        .parse_json();
+    assert_eq!(stale_rev["live_members"], tr_live_expected);
+
+    // 5. Save all three decisions (`distinct_edition`, `keep_both`, `ignored`) and verify hiding.
+    // Pass reverse member order to confirm server canonicalizes order.
+    let saved_tr = e
+        .post(
+            "/api/admin/near-versions/review",
+            json!({
+                "signal": "source:eh_gid",
+                "key": "8001",
+                "decision": "distinct_edition",
+                "expected_members": [
+                    {"id": tr_ids[1], "image_revision": 0},
+                    {"id": tr_ids[0], "image_revision": 0}
+                ],
+                "note": "JP raw vs CN scanlation"
+            }),
+        )
+        .await;
+    assert_eq!(saved_tr["signal"], "source:eh_gid");
+    assert_eq!(saved_tr["key"], "8001");
+    assert_eq!(saved_tr["decision"], "distinct_edition");
+    assert_eq!(saved_tr["note"], "JP raw vs CN scanlation");
+    assert!(saved_tr["updated_at"].is_i64());
+    assert!(saved_tr["data_version"].is_i64());
+    assert_eq!(saved_tr["members"], tr_live_expected);
+
+    let saved_rev = e
+        .post(
+            "/api/admin/near-versions/review",
+            json!({
+                "signal": "source:eh_gid",
+                "key": "8002",
+                "decision": "keep_both",
+                "expected_members": [
+                    {"id": rev_a, "image_revision": 0},
+                    {"id": rev_b, "image_revision": 0}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(saved_rev["decision"], "keep_both");
+    assert_eq!(saved_rev["note"], "");
+
+    let rp1_key = rp_p1["groups"][0]["key"].as_str().unwrap().to_owned();
+    let rp1_members: Vec<_> = arr(&rp_p1["groups"][0], "members")
+        .iter()
+        .map(|m| json!({"id": m["id"], "image_revision": m["image_revision"]}))
+        .collect();
+    let saved_rp = e
+        .post(
+            "/api/admin/near-versions/review",
+            json!({
+                "signal": "page_fingerprint",
+                "key": rp1_key,
+                "decision": "ignored",
+                "expected_members": rp1_members,
+                "note": "known repack"
+            }),
+        )
+        .await;
+    assert_eq!(saved_rp["decision"], "ignored");
+
+    // Default include_reviewed=false hides all 3 reviewed groups.
+    let hidden_all = e.j("/api/admin/near-versions?limit=50").await;
+    assert_eq!(hidden_all["reviewed_hidden"], 3);
+    assert_eq!(hidden_all["total"], baseline_total - 3);
+    assert!(
+        !arr(&hidden_all, "groups")
+            .iter()
+            .any(|g| g["key"] == "8001" || g["key"] == "8002" || g["key"] == rp1_key)
+    );
+
+    // classification=repacked_same_pages hides the 1 reviewed repack and shows only the other 1.
+    let rp_unrev = e
+        .j("/api/admin/near-versions?classification=repacked_same_pages&limit=50")
+        .await;
+    assert_eq!(rp_unrev["total"], 1);
+    assert_eq!(rp_unrev["reviewed_hidden"], 1);
+    assert_eq!(arr(&rp_unrev, "groups").len(), 1);
+    assert_ne!(rp_unrev["groups"][0]["key"], rp1_key);
+
+    // include_reviewed=true brings them back with stale=false and reviewed_hidden=0.
+    let tr_inc = e
+        .j("/api/admin/near-versions?classification=different_translation&include_reviewed=true")
+        .await;
+    assert_eq!(tr_inc["total"], 1);
+    assert_eq!(tr_inc["reviewed_hidden"], 0);
+    assert_eq!(
+        tr_inc["groups"][0]["review"]["decision"],
+        "distinct_edition"
+    );
+    assert_eq!(
+        tr_inc["groups"][0]["review"]["note"],
+        "JP raw vs CN scanlation"
+    );
+    assert_eq!(tr_inc["groups"][0]["review"]["stale"], false);
+
+    // 6. archive_id= single-archive query interacts cleanly with include_reviewed & classification.
+    let single_hidden = e
+        .j(&format!("/api/admin/near-versions?archive_id={tr_jp}"))
+        .await;
+    assert_eq!(single_hidden["total"], 0);
+    assert_eq!(single_hidden["reviewed_hidden"], 1);
+    assert!(arr(&single_hidden, "groups").is_empty());
+
+    let single_shown = e
+        .j(&format!(
+            "/api/admin/near-versions?archive_id={tr_jp}&include_reviewed=true"
+        ))
+        .await;
+    assert_eq!(single_shown["total"], 1);
+    assert_eq!(single_shown["reviewed_hidden"], 0);
+    assert_eq!(single_shown["groups"][0]["key"], "8001");
+    assert_eq!(single_shown["groups"][0]["review"]["stale"], false);
+
+    let single_mismatch_cls = e
+        .j(&format!(
+            "/api/admin/near-versions?archive_id={tr_jp}&classification=repacked_same_pages"
+        ))
+        .await;
+    assert_eq!(single_mismatch_cls["total"], 0);
+    assert_eq!(single_mismatch_cls["reviewed_hidden"], 0);
+
+    // 7. Automatic staleness Case A: bumping a member's image_revision via file replacement
+    //    causes the reviewed group to re-appear under include_reviewed=false with stale: true!
+    let p_new = Fixture::png_bytes(19, 25);
+    e.zip(
+        "tr_cn.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p5), ("2.png", &p_new)],
+    );
+    e.set_mtime("tr_cn.cbz", 1_800_000_000);
+    e.scan().await;
+    assert!(e.store().archive(tr_cn).unwrap().unwrap().image_revision > 0);
+
+    let after_rev_bump = e
+        .j("/api/admin/near-versions?classification=different_translation")
+        .await;
+    assert_eq!(after_rev_bump["total"], 1);
+    assert_eq!(after_rev_bump["reviewed_hidden"], 0);
+    assert_eq!(after_rev_bump["groups"][0]["key"], "8001");
+    assert_eq!(after_rev_bump["groups"][0]["review"]["stale"], true);
+    assert_eq!(
+        after_rev_bump["groups"][0]["review"]["decision"],
+        "distinct_edition"
+    );
+    // Single-archive query also surfaces the stale group without include_reviewed=true.
+    let single_stale = e
+        .j(&format!("/api/admin/near-versions?archive_id={tr_jp}"))
+        .await;
+    assert_eq!(single_stale["total"], 1);
+    assert_eq!(single_stale["reviewed_hidden"], 0);
+    assert_eq!(single_stale["groups"][0]["review"]["stale"], true);
+
+    // 8. Automatic staleness Case B: adding a new archive to a reviewed bucket (eh_gid 8002)
+    //    causes it to re-appear under include_reviewed=false with stale: true!
+    e.zip(
+        "rev_c.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &p0), ("2.png", &p4), ("3.png", &p5)],
+    );
+    e.scan().await;
+    let rev_c = e.id("rev_c.cbz");
+    e.store()
+        .write(|w| w.set_source_url(rev_c, Some("https://e-hentai.org/g/8002/cccccccccc/")))
+        .unwrap();
+
+    let after_member_add = e
+        .j("/api/admin/near-versions?classification=suspected_revision")
+        .await;
+    let rev_group = arr(&after_member_add, "groups")
+        .iter()
+        .find(|g| g["key"] == "8002")
+        .expect("8002 must re-appear after adding a 3rd member");
+    assert_eq!(rev_group["review"]["stale"], true);
+    assert_eq!(arr(rev_group, "members").len(), 3);
+
+    // 9. DELETE /api/admin/near-versions/review clears reviews via JSON body and query params.
+    let del_json = e
+        .ok(
+            "DELETE",
+            "/api/admin/near-versions/review",
+            json!({"signal": "page_fingerprint", "key": rp1_key}),
+        )
+        .await;
+    assert_eq!(del_json["deleted"], true);
+    assert!(del_json["data_version"].is_i64());
+
+    // Idempotent second DELETE returns deleted: false.
+    let del_again = e
+        .ok(
+            "DELETE",
+            "/api/admin/near-versions/review",
+            json!({"signal": "page_fingerprint", "key": rp1_key}),
+        )
+        .await;
+    assert_eq!(del_again["deleted"], false);
+
+    // Repacked group is now unreviewed (total=2, reviewed_hidden=0, review=null).
+    let rp_after_del = e
+        .j("/api/admin/near-versions?classification=repacked_same_pages&limit=50")
+        .await;
+    assert_eq!(rp_after_del["total"], 2);
+    assert_eq!(rp_after_del["reviewed_hidden"], 0);
+    for g in arr(&rp_after_del, "groups") {
+        assert!(g["review"].is_null());
+    }
+
+    // Query-parameter DELETE works cleanly when body is empty.
+    let del_query = e
+        .ds(
+            "/api/admin/near-versions/review?signal=source:eh_gid&key=8001",
+            S::OK,
+        )
+        .await
+        .parse_json();
+    assert_eq!(del_query["deleted"], true);
+    let tr_cleared = e
+        .j("/api/admin/near-versions?classification=different_translation")
+        .await;
+    assert!(tr_cleared["groups"][0]["review"].is_null());
+
+    // Missing params on DELETE return 400.
+    e.ds("/api/admin/near-versions/review", S::BAD_REQUEST)
+        .await;
+}

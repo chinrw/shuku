@@ -4,8 +4,9 @@
 //! bounded near-version grouping.
 
 use shuku_store::{
-    ArchiveMetadata, DuplicatesCursor, SourceReviewAction, SourceReviewFilter, SourceRole,
-    SourceStatus, Store, Tag, open_connection,
+    ArchiveMetadata, DuplicatesCursor, NearVersionClassification, NearVersionMemberRev,
+    NearVersionReviewDecision, SourceReviewAction, SourceReviewFilter, SourceRole, SourceStatus,
+    Store, Tag, open_connection,
 };
 use std::{collections::BTreeSet, time::Instant};
 
@@ -225,6 +226,18 @@ fn main() {
             "m020_evidence_by_source",
             "SELECT id, kind FROM archive_source_evidence WHERE source_id IN (1, 2)",
         ),
+        (
+            "m021_near_source_stream",
+            "SELECT kind, key, archive_id FROM archive_source_index ORDER BY kind, key, archive_id",
+        ),
+        (
+            "m021_near_lang_tags",
+            "SELECT id, namespace, value FROM tag WHERE (full >= 'language:' AND full < 'language;') OR (full >= '语言:' AND full < '语言;')",
+        ),
+        (
+            "m021_near_review_pk",
+            "SELECT signal, group_key, decision, members_json, note, created_at, updated_at FROM near_version_reviews WHERE signal = 'source:eh_gid' AND group_key = '100001'",
+        ),
     ] {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let plans: Vec<String> = stmt
@@ -360,7 +373,7 @@ fn main() {
         seen.len()
     );
 
-    // 6. Bounded near-version buckets on 138k books (single book + paginated page).
+    // 6. Bounded near-version buckets on 138k books (single book, paginated page, reviews, and classification filters).
     let t_nv1 = Instant::now();
     let (_, nv1_total, nv1_buckets) = store.near_version_buckets(Some(1), 0, 20, 24).unwrap();
     let nv1_us = t_nv1.elapsed().as_micros();
@@ -368,9 +381,79 @@ fn main() {
     let t_nvp = Instant::now();
     let (_, nvp_total, nvp_buckets) = store.near_version_buckets(None, 0, 20, 24).unwrap();
     let nvp_ms = t_nvp.elapsed().as_secs_f64() * 1000.0;
+
+    // Persist 50 revision-bound near-version reviews across the first 50 buckets.
+    let first50 = store
+        .near_version_page(None, None, true, 0, 50, 24)
+        .unwrap();
+    store
+        .write(|w| {
+            for b in &first50.buckets {
+                let revs: Vec<NearVersionMemberRev> = b
+                    .members
+                    .iter()
+                    .map(|(a, _)| NearVersionMemberRev {
+                        id: a.id,
+                        image_revision: a.image_revision,
+                    })
+                    .collect();
+                w.save_near_version_review(
+                    &b.signal,
+                    &b.key,
+                    NearVersionReviewDecision::KeepBoth,
+                    &revs,
+                    "bench",
+                    24,
+                )?;
+            }
+            Ok::<_, shuku_store::Error>(())
+        })
+        .unwrap();
+
+    let t_nv_unrev = Instant::now();
+    let p_unrev = store
+        .near_version_page(None, None, false, 0, 20, 24)
+        .unwrap();
+    let nv_unrev_ms = t_nv_unrev.elapsed().as_secs_f64() * 1000.0;
+
+    let t_nv_rp = Instant::now();
+    let p_rp = store
+        .near_version_page(
+            None,
+            Some(NearVersionClassification::RepackedSamePages),
+            false,
+            0,
+            20,
+            24,
+        )
+        .unwrap();
+    let nv_rp_ms = t_nv_rp.elapsed().as_secs_f64() * 1000.0;
+
+    let t_nv_tr = Instant::now();
+    let p_tr = store
+        .near_version_page(
+            None,
+            Some(NearVersionClassification::DifferentTranslation),
+            false,
+            0,
+            20,
+            24,
+        )
+        .unwrap();
+    let nv_tr_ms = t_nv_tr.elapsed().as_secs_f64() * 1000.0;
+
     println!(
         "near_versions_single: {nv1_us} us (total={nv1_total}, buckets={}) | near_versions_page20: {nvp_ms:.2} ms (total={nvp_total}, buckets={})",
         nv1_buckets.len(),
         nvp_buckets.len()
+    );
+    println!(
+        "near_versions_unreviewed50: {nv_unrev_ms:.2} ms (total={}, hidden={}) | filter[repacked_same_pages]: {nv_rp_ms:.2} ms (total={}, hidden={}) | filter[different_translation]: {nv_tr_ms:.2} ms (total={}, hidden={})",
+        p_unrev.total,
+        p_unrev.reviewed_hidden,
+        p_rp.total,
+        p_rp.reviewed_hidden,
+        p_tr.total,
+        p_tr.reviewed_hidden
     );
 }

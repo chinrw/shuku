@@ -3,6 +3,7 @@
 mod copies;
 mod metadata;
 mod models;
+mod near_versions;
 mod page_fingerprint;
 mod pool;
 mod reader;
@@ -17,8 +18,14 @@ pub use models::{
     LibraryTag, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate,
     MissingArchive, Page, PreviewTargetState, Progress, ScanEntry, Series, Tag,
 };
+pub use near_versions::{
+    NearVersionBucket, NearVersionClassification, NearVersionMemberRev, NearVersionPage,
+    NearVersionReview, NearVersionReviewDecision, NearVersionReviewStatus,
+    SaveNearVersionReviewOutcome, canonical_near_version_members_json, extract_languages,
+    has_translated_tag, is_valid_near_version_signal,
+};
 pub use pool::{PooledReader, ReaderPool};
-pub use reader::{NearVersionBucket, Reader};
+pub use reader::Reader;
 pub use source::{
     ArchiveSourceRecord, CompactSourceRecord, LookupArchive, NormalizedUrl, PLACEHOLDER_NO_EH,
     ParsedSourceInput, PathMatchKind, SOURCE_CONFLICT_REASONS, SourceEvidence, SourceEvidenceItem,
@@ -86,6 +93,10 @@ const MIGRATIONS: &[Migration] = &[
     (
         include_str!("migrations/020_archive_sources.sql"),
         Some(source::backfill_archive_sources),
+    ),
+    (
+        include_str!("migrations/021_near_version_reviews.sql"),
+        None,
     ),
 ];
 

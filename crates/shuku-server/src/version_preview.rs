@@ -1071,61 +1071,7 @@ fn build_conflicts(
 }
 
 pub(crate) fn extract_languages(archive: &Archive) -> Vec<String> {
-    let mut langs = BTreeSet::new();
-    for tag in &archive.tags {
-        if matches!(
-            tag.namespace.to_ascii_lowercase().as_str(),
-            "language" | "语言"
-        ) {
-            let v = tag.value.trim().to_ascii_lowercase();
-            if !matches!(
-                v.as_str(),
-                "" | "translated" | "rewrite" | "已翻译" | "改写"
-            ) {
-                langs.insert(canonical_lang(&v));
-            }
-        }
-    }
-    if langs.is_empty() {
-        let lower = archive.metadata.title.to_lowercase();
-        for (needle, lang) in [
-            ("chinese", "chinese"),
-            ("中文", "chinese"),
-            ("中国", "chinese"),
-            ("中國", "chinese"),
-            ("汉化", "chinese"),
-            ("漢化", "chinese"),
-            ("english", "english"),
-            ("japanese", "japanese"),
-            ("日本語", "japanese"),
-            ("korean", "korean"),
-        ] {
-            if lower.contains(needle) {
-                langs.insert(lang.to_owned());
-            }
-        }
-    }
-    langs.into_iter().collect()
-}
-
-fn canonical_lang(raw: &str) -> String {
-    if raw.contains("chinese")
-        || raw.contains("中文")
-        || raw.contains("中国")
-        || raw.contains("中國")
-        || raw.contains("汉")
-        || raw.contains("漢")
-    {
-        "chinese".into()
-    } else if raw.contains("english") || raw.contains("英") {
-        "english".into()
-    } else if raw.contains("japanese") || raw.contains("日") {
-        "japanese".into()
-    } else if raw.contains("korean") || raw.contains("韩") || raw.contains("韓") {
-        "korean".into()
-    } else {
-        raw.to_owned()
-    }
+    shuku_store::extract_languages(&archive.tags, &archive.metadata.title)
 }
 
 fn format_tag(t: &Tag) -> String {

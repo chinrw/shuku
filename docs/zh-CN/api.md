@@ -1155,11 +1155,19 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 请求体：`{"source_id": 137167, "target_id": 137210, "source_image_revision": 0, "target_image_revision": 0}`（版本号可选；两侧相同返回 400，不存在返回 404，任一侧已合并重定向返回 409）。只读比对两侧有序逐页 SHA-256（LCS 对齐识别插页、删页与页序重排）、横向跨页数变化、语言/翻译线索、阅读进度与读完状态、分类、合辑（Tankoubon）及位置冲突、系列、标签、来源、附本和书签（`bookmarks.supported: false`）。页数相等不代表页序一致；当两侧都有阅读进度时，`progress_plan.status` 返回 `"conflict_both_have_progress"` 且 `proposed_target_page: null`、`requires_manual_decision: true`，绝不默认取最大页码或覆盖任一侧；不同版本返回 `exact_copy_merge_eligible: false`，仅输出可审核计划，由调用方决定后续操作。
 
-### 本地近似版本只读报告
+### 本地近似版本只读报告与审核持久化
 
-`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=`
+`GET /api/admin/near-versions?archive_id=&offset=&limit=&verify_pages=&include_reviewed=&classification=`
 
-严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对最多 20 组计算磁盘逐页 SHA-256 重合证据。区分 `identical_file`、`repacked_same_pages`、`suspected_revision`、`different_translation` 与 `uncertain_same_source`，每组附带 `page_evidence`、`uncertainty_reasons` 和 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
+严格沿用既有索引（`content_hash`、`page_fingerprint`、`archive_source_index`）做有界本地候选分组，避免全库两两比对。`limit` 默认 20（1 到 100），`verify_pages=true` 时对返回的最多 20 组计算磁盘逐页 SHA-256 重合证据。可选参数 `classification`（`identical_file`、`repacked_same_pages`、`different_translation`、`suspected_revision` 或 `uncertain_same_source`，非法值返回 400）在不触碰磁盘的情况下按 SQLite/索引分类筛选后再计算分页（`total`、`offset`、`limit`、`next_offset`、`more`）。`include_reviewed` 默认 `false`，会隐藏已有生效（未过期）审核结论的匹配分组，并在 `reviewed_hidden` 返回隐藏数量；传入 `include_reviewed=true` 时一并返回（此时 `reviewed_hidden` 为 `0`）。每组返回 `classification`、`signal`、`key`、`members`（含 `image_revision`）、`page_evidence`、`uncertainty_reasons` 与 `review`（`null` 或 `{"decision", "note", "updated_at", "stale"}`），并保持 `read_only: true` 与 `auto_action: "none"`。仅凭标题、体积或封面不视为重复，不触发合并或删除，也不联网。
+
+`POST /api/admin/near-versions/review`
+
+为当前存在的近似版本分组保存绑定修订版本的审核结论（要求同源写请求）。请求体：`{"signal": "source:eh_gid", "key": "8001", "decision": "keep_both", "expected_members": [{"id": 1, "image_revision": 0}, {"id": 2, "image_revision": 0}], "note": "..."}`。`decision` 必须是 `"keep_both"`、`"distinct_edition"` 或 `"ignored"`；`note` 可选（最多 500 字符，拒绝控制字符、凭据与绝对路径）。服务端在单个写事务内按索引重查实时分组（`content_hash`、`page_fingerprint` 或 `source:<kind>`）：分组不存在或成员不足 2 本时返回 404；若实时排序后的 `(id, image_revision)` 集合与 `expected_members` 不完全一致，则闭环拒绝并返回 `409 Conflict`（附带 `live_members` 与 `data_version` 供调用方刷新重试）。成功返回 `200 OK`，包含 `signal`、`key`、`decision`、`note`、`updated_at`、规范排序的 `members` 与 `data_version`。后续若任一成员替换文件导致 `image_revision` 递增，或分组成员增减，已存审核会自动变为 `stale: true` 且不再在 `include_reviewed=false` 下隐藏该组。
+
+`DELETE /api/admin/near-versions/review`
+
+按 `(signal, key)` 清除已保存的近似版本审核记录（要求同源写请求）。接受 JSON 请求体 `{"signal": "...", "key": "..."}`（请求体为空时也支持查询参数 `?signal=&key=`），幂等返回 `200 OK` 及 `{"signal", "key", "deleted": true|false, "data_version"}`，即使实时分组已不存在也可清理。
 
 ## 静态文件
 

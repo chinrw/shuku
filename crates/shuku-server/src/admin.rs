@@ -258,6 +258,10 @@ impl App {
                 "/api/admin/near-versions",
                 get(crate::near_versions::report),
             )
+            .route(
+                "/api/admin/near-versions/review",
+                post(crate::near_versions::save_review).delete(crate::near_versions::delete_review),
+            )
             .route("/api/admin/namespaces", get(namespaces))
             .route("/api/admin/logs", get(logs))
             .route(
