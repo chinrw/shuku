@@ -2,8 +2,8 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const CURRENT_VERSION: i64 = 20;
-const MIGRATIONS: [&str; 19] = [
+const CURRENT_VERSION: i64 = 21;
+const MIGRATIONS: [&str; 20] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
     concat!(
@@ -26,6 +26,7 @@ const MIGRATIONS: [&str; 19] = [
     include_str!("../../src/migrations/017_perf_indexes.sql"),
     include_str!("../../src/migrations/018_library.sql"),
     include_str!("../../src/migrations/019_source_lookup.sql"),
+    include_str!("../../src/migrations/020_archive_sources.sql"),
 ];
 
 fn apply_up_to(conn: &Connection, version: usize) {
@@ -106,6 +107,7 @@ fn opens_configured_database_and_preserves_data_when_reopened() {
         "metadata_candidate",
         "metadata_queue",
         "metadata_queue_seq",
+        "near_version_reviews",
         "page_list",
         "progress",
         "series",
@@ -635,4 +637,176 @@ fn migration_019_to_020_backfills_sources_safely_and_idempotently() {
         scalar::<i64>(&conn2, "SELECT count(*) FROM archive_source_evidence"),
         ev_count_before
     );
+}
+
+#[test]
+fn migration_020_to_021_creates_near_version_reviews_and_store_crud() {
+    use shuku_store::{
+        NearVersionMemberRev, NearVersionReviewDecision, SaveNearVersionReviewOutcome,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v20.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    apply_up_to(&conn, 20);
+    drop(conn);
+
+    let mut store = Store::open(&path).unwrap();
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
+
+    // SQLite CHECK constraint rejects unknown decision values.
+    assert!(
+        conn.execute(
+            "INSERT INTO near_version_reviews
+                (signal, group_key, decision, members_json, note, created_at, updated_at)
+             VALUES ('content_hash', 'h1', 'invalid_decision', '[]', '', 1, 1)",
+            [],
+        )
+        .is_err()
+    );
+    drop(conn);
+
+    // Seed two archives sharing content_hash and verify atomic save/conflict/upsert/delete.
+    let (id1, id2) = store
+        .write(|w| {
+            let mut m1 = metadata("a.cbz");
+            m1.content_hash = Some("samehash".into());
+            let mut m2 = metadata("b.cbz");
+            m2.content_hash = Some("samehash".into());
+            let id1 = w.save_archive(None, &m1, &pages())?;
+            let id2 = w.save_archive(None, &m2, &pages())?;
+            Ok::<_, Error>((id1, id2))
+        })
+        .unwrap();
+
+    // Missing bucket returns BucketNotFound.
+    let missing = store
+        .write(|w| {
+            w.save_near_version_review(
+                "content_hash",
+                "does_not_exist",
+                NearVersionReviewDecision::Ignored,
+                &[],
+                "",
+                24,
+            )
+        })
+        .unwrap();
+    assert_eq!(missing, SaveNearVersionReviewOutcome::BucketNotFound);
+
+    // Stale expected_members returns Conflict with live members.
+    let conflict = store
+        .write(|w| {
+            w.save_near_version_review(
+                "content_hash",
+                "samehash",
+                NearVersionReviewDecision::KeepBoth,
+                &[NearVersionMemberRev {
+                    id: id1,
+                    image_revision: 0,
+                }],
+                "incomplete",
+                24,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        conflict,
+        SaveNearVersionReviewOutcome::Conflict {
+            live_members: vec![
+                NearVersionMemberRev {
+                    id: id1,
+                    image_revision: 0
+                },
+                NearVersionMemberRev {
+                    id: id2,
+                    image_revision: 0
+                },
+            ]
+        }
+    );
+    assert!(
+        store
+            .near_version_review("content_hash", "samehash")
+            .unwrap()
+            .is_none()
+    );
+
+    // Exact match (even unsorted input) saves canonical sorted JSON.
+    let saved = store
+        .write(|w| {
+            w.save_near_version_review(
+                "content_hash",
+                "samehash",
+                NearVersionReviewDecision::KeepBoth,
+                &[
+                    NearVersionMemberRev {
+                        id: id2,
+                        image_revision: 0,
+                    },
+                    NearVersionMemberRev {
+                        id: id1,
+                        image_revision: 0,
+                    },
+                ],
+                "verified copies",
+                24,
+            )
+        })
+        .unwrap();
+    let SaveNearVersionReviewOutcome::Saved(first_review) = saved else {
+        panic!("expected Saved, got {saved:?}");
+    };
+    assert_eq!(
+        first_review.members_json,
+        format!(r#"[{{"id":{id1},"image_revision":0}},{{"id":{id2},"image_revision":0}}]"#)
+    );
+    assert_eq!(store.near_version_reviews().unwrap().len(), 1);
+
+    // Upsert preserves created_at while updating decision and note.
+    let updated = store
+        .write(|w| {
+            w.save_near_version_review(
+                "content_hash",
+                "samehash",
+                NearVersionReviewDecision::DistinctEdition,
+                &[
+                    NearVersionMemberRev {
+                        id: id1,
+                        image_revision: 0,
+                    },
+                    NearVersionMemberRev {
+                        id: id2,
+                        image_revision: 0,
+                    },
+                ],
+                "updated note",
+                24,
+            )
+        })
+        .unwrap();
+    let SaveNearVersionReviewOutcome::Saved(second_review) = updated else {
+        panic!("expected Saved, got {updated:?}");
+    };
+    assert_eq!(second_review.created_at, first_review.created_at);
+    assert!(second_review.updated_at >= first_review.updated_at);
+    assert_eq!(
+        second_review.decision,
+        NearVersionReviewDecision::DistinctEdition
+    );
+    assert_eq!(second_review.note, "updated note");
+
+    // Delete returns true once, then false idempotently.
+    assert!(
+        store
+            .write(|w| w.delete_near_version_review("content_hash", "samehash"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .write(|w| w.delete_near_version_review("content_hash", "samehash"))
+            .unwrap()
+    );
+    assert!(store.near_version_reviews().unwrap().is_empty());
 }
