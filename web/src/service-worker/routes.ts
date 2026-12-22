@@ -19,8 +19,10 @@ export const OFFLINE_CACHES = ['pages-v1', 'thumbnails-v1', 'api-v1'] as const;
 /** SW 断网回退缓存响应的内部标记头，供页面区分离线旧数据与服务端新鲜响应。 */
 export const OFFLINE_HEADER = 'x-shuku-offline';
 
-// 只缓存书库页、系列页和阅读器读取的接口。控制台、登录状态、服务器信息、下载和
-// 写接口都不缓存，离线时照常报错，免得显示过期的状态或吞掉写入。
+// Only cache read endpoints used by the library, series page, and reader.
+// Console routes, /api/editions*, /api/archives/:id/sources*, auth, server info,
+// downloads, and write endpoints stay network-only so stale state is never served
+// and writes are never swallowed offline.
 const API = [
 	/^\/api\/search$/,
 	/^\/api\/recent$/,

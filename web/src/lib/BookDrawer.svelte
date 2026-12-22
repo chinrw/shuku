@@ -1,9 +1,20 @@
 <script lang="ts">
 	import { offlineBookHref } from '#lib/nativeApp.ts';
 	import { untrack } from 'svelte';
-	import { archive as loadArchive, downloadUrl, type ArchiveDetail, type ArchiveItem, type Category } from '#lib/api.ts';
+	import {
+		ApiError,
+		archive as loadArchive,
+		downloadUrl,
+		type ArchiveDetail,
+		type ArchiveItem,
+		type Category,
+		type EditionGroupDetail,
+		type EditionMember
+	} from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
+	import EditionSwitcher from '#lib/EditionSwitcher.svelte';
+	import type { EditionMutationEvent } from '#lib/editions.ts';
 	import FinishedButton from '#lib/FinishedButton.svelte';
 	import { effectiveProgress } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
@@ -19,35 +30,63 @@
 		item,
 		fetchedAt,
 		categories = $bindable(),
-		onclose
-	}: { item: ArchiveItem; fetchedAt: number; categories: Category[]; onclose: () => void } = $props();
+		onclose,
+		oneditionmutated
+	}: {
+		item: ArchiveItem;
+		fetchedAt: number;
+		categories: Category[];
+		onclose: () => void;
+		oneditionmutated?: (event: EditionMutationEvent) => void | Promise<void>;
+	} = $props();
 
 	// 关掉抽屉时父页面先把 item 置空再销毁这个组件，分类勾选的回调晚到时还会读归档 ID，
 	// 所以下面都用最后显示的那一本。
 	let lastItem = untrack(() => item);
+	let lastItemId = untrack(() => item.id);
+	let preview = $state.raw<EditionMember | null>(null);
+	let lastEditions = $state.raw<EditionGroupDetail | null>(null);
 	$effect.pre(() => {
-		if (item) lastItem = item;
+		if (item) {
+			lastItem = item;
+			if (item.id !== lastItemId) {
+				lastItemId = item.id;
+				preview = null;
+				if (!lastEditions?.members.some((member) => member.id === item.id)) {
+					lastEditions = null;
+				}
+			}
+		}
 	});
 	let book = $derived(item ?? lastItem);
-	let bookId = $derived(book.id);
+	let activeId = $derived(preview?.id ?? book.id);
 
 	// 文件是否缺失、当前分类和简介从详情接口读取。
 	let detail = $state.raw<ArchiveDetail | null>(null);
 	let detailError = $state('');
+	let detailEpoch = $state(0);
 	// 换书或关掉抽屉后，晚到的回复丢掉；关掉后 item 已经不可用，回调里不能再读它。
 	$effect(() => {
-		const id = bookId;
+		const id = activeId;
 		// 另一台设备开始阅读后，这本书可能已从“未读”列表消失，仍打开的抽屉也要重新取详情。
 		void fetchedAt;
+		void detailEpoch;
 		let current = true;
 		if (untrack(() => detail?.id) !== id) detail = null;
 		detailError = '';
 		loadArchive(fetch, id).then(
-			(book) => {
-				if (current) detail = book;
+			(loaded) => {
+				if (!current) return;
+				detail = loaded;
+				lastEditions = loaded.editions ?? null;
 			},
 			(error) => {
-				if (current) detailError = error instanceof Error ? error.message : String(error);
+				if (!current) return;
+				if (error instanceof ApiError && error.status === 404 && untrack(() => preview !== null)) {
+					onclose();
+					return;
+				}
+				detailError = error instanceof Error ? error.message : String(error);
 			}
 		);
 		return () => {
@@ -55,10 +94,55 @@
 		};
 	});
 
-	let missing = $derived(detail?.id === book.id && detail.missing);
-	// 列表项的进度来自快照，可能比服务端旧，所以继续阅读的链接不带页码，由阅读器取最新进度。
-	let latest = $derived(detail?.id === book.id ? detail : book);
-	let progress = $derived(effectiveProgress(book.id, latest.progress, latest.page_count));
+	let activeDetail = $derived(detail?.id === activeId ? detail : null);
+	let missing = $derived(activeDetail ? activeDetail.missing : Boolean(preview?.missing));
+	let displayTitle = $derived(activeDetail?.title ?? preview?.title ?? book.title);
+	let displayCover = $derived(activeDetail?.cover_url ?? preview?.cover_url ?? book.cover_url);
+	let displayPageCount = $derived(activeDetail?.page_count ?? preview?.page_count ?? book.page_count);
+	let displayProgressRaw = $derived(
+		activeDetail ? activeDetail.progress : preview ? preview.progress : book.progress
+	);
+	let displayTags = $derived(activeDetail?.tags ?? (activeId === book.id ? book.tags : []));
+	let progress = $derived(effectiveProgress(activeId, displayProgressRaw, displayPageCount));
+	let editionsGroup = $derived.by(() => {
+		if (activeDetail) return activeDetail.editions ?? null;
+		if (lastEditions?.members.some((member) => member.id === activeId)) return lastEditions;
+		return null;
+	});
+
+	function selectEdition(member: EditionMember) {
+		if (member.id === activeId) return;
+		preview = member.id === book.id ? null : member;
+	}
+
+	async function handleEditionMutated(event: EditionMutationEvent) {
+		if (event.kind === 'deleted') {
+			if (event.deletedCurrent) {
+				if (event.nextId !== null) {
+					const survivor =
+						editionsGroup?.members.find((member) => member.id === event.nextId) ?? null;
+					preview = survivor && survivor.id === book.id ? null : survivor;
+					if (event.dissolved) lastEditions = null;
+					detail = null;
+					detailEpoch += 1;
+					await oneditionmutated?.(event);
+				} else {
+					lastEditions = null;
+					await oneditionmutated?.(event);
+					onclose();
+				}
+				return;
+			}
+			if (event.dissolved) lastEditions = null;
+			detailEpoch += 1;
+			await oneditionmutated?.(event);
+			return;
+		}
+		if (event.dissolved) lastEditions = null;
+		else if (event.group) lastEditions = event.group;
+		detailEpoch += 1;
+		await oneditionmutated?.(event);
+	}
 
 	// 窄屏用浏览器的模态焦点管理；宽屏直接展开，不抢焦点，也不挡书库。
 	function present(dialog: HTMLDialogElement) {
@@ -98,7 +182,7 @@
 <dialog
 	class="drawer"
 	use:present
-	aria-label="{book.title} 的详情"
+	aria-label="{displayTitle} 的详情"
 	onclick={backdropClick}
 	oncancel={(event) => { event.preventDefault(); onclose(); }}
 	in:slide={{ from: 'right' }}
@@ -111,57 +195,74 @@
 		{#if missing}
 			<div class="cover"><img class="cover-img" src="/missing-cover.webp" alt="文件缺失" /></div>
 		{:else}
-			<a class="cover" href="/a/{book.id}/read" aria-label="阅读 {book.title}">
-				<img class="cover-img" src={book.cover_url} alt="" />
+			<a class="cover" href="/a/{activeId}/read" aria-label="阅读 {displayTitle}">
+				<img class="cover-img" src={displayCover} alt="" />
 			</a>
 		{/if}
 		<div class="info">
-			<h2 class="wrap-any">{book.title}</h2>
-			<p class="meta">{latest.page_count} 页</p>
+			<h2 class="wrap-any">{displayTitle}</h2>
+			<p class="meta">{displayPageCount} 页</p>
 			{#if missing}
-				<a href="/a/{book.id}">查看缺失记录</a>
+				<a href="/a/{activeId}">查看缺失记录</a>
 			{:else}
-				<a class="btn primary" href="/a/{book.id}/read">{progress ? '继续阅读' : '开始阅读'}</a>
+				<a class="btn primary" href="/a/{activeId}/read">{progress ? '继续阅读' : '开始阅读'}</a>
 				<div class="reading-links">
-					{#if progress}<a href="/a/{book.id}/read?page=0">从头</a>{/if}
-					<a href="/a/{book.id}/read?panel=detail">详情</a>
+					{#if progress}<a href="/a/{activeId}/read?page=0">从头</a>{/if}
+					<a href="/a/{activeId}/read?panel=detail">详情</a>
 				</div>
 			{/if}
 		</div>
 	</div>
 	<div class="reading-state">
 		<span class="meta">{progress ? `读到第 ${progress.page + 1} 页` : '还没开始阅读'}</span>
-		{#key book.id}<FinishedButton class="btn-reset" archive={book.id} {progress} />{/key}
+		{#key activeId}<FinishedButton class="btn-reset" archive={activeId} {progress} />{/key}
 	</div>
-	{#if detail?.id === book.id}
+	{#if editionsGroup && editionsGroup.members.length >= 2}
+		<div class="section">
+			<EditionSwitcher
+				editions={editionsGroup}
+				currentId={activeId}
+				mode="drawer"
+				onselect={(member) => selectEdition(member)}
+				onmutated={handleEditionMutated}
+			/>
+		</div>
+	{/if}
+	{#if activeDetail}
 		<section class="section" aria-label="分类">
 			<div class="section-head">
 				<h3>分类</h3>
-				<BookmarkButton archive={book.id} members={detail.categories} bind:categories />
+				<BookmarkButton archive={activeId} members={activeDetail.categories} bind:categories />
 			</div>
-			<CategoryPicker archive={book.id} bind:categories members={detail.categories} />
+			<CategoryPicker archive={activeId} bind:categories members={activeDetail.categories} />
 		</section>
 	{:else if detailError}
 		<p class="error tight">分类和简介没有加载出来：{detailError}</p>
 	{/if}
 	<section class="section" aria-label="标签">
 		<h3>标签</h3>
-		<TagTable rows={tagRows(book)} saveable />
+		{#if activeDetail}
+			<TagTable rows={tagRows(activeDetail)} saveable />
+		{:else if activeId === book.id}
+			<TagTable rows={tagRows(book)} saveable />
+		{:else}
+			<p class="meta">正在加载标签…</p>
+		{/if}
 	</section>
-	{#if detail?.id === book.id && detail.summary}<p class="summary wrap-any tight">{detail.summary}</p>{/if}
+	{#if activeDetail && activeDetail.summary}<p class="summary wrap-any tight">{activeDetail.summary}</p>{/if}
 	<div class="secondary-actions">
 		{#if !missing}
-			<a href={downloadUrl(book.id)} download>下载</a>
-			{@const offline = offlineBookHref(book.id, book.title)}
+			<a href={downloadUrl(activeId)} download>下载</a>
+			{@const offline = offlineBookHref(activeId, displayTitle)}
 			{#if offline}<a href={offline}>保存到离线书架</a>{/if}
 		{/if}
-		<a href="/a/{book.id}?edit">编辑资料</a>
+		<a href="/a/{activeId}?edit">编辑资料</a>
 	</div>
-	{#key book.id}
-		{#each artistQueries(book.tags) as query (query.term)}
-			<RelatedRow label={query.label} term={query.term} archive={book.id} />
+	{#key activeId}
+		{#each artistQueries(displayTags) as query (query.term)}
+			<RelatedRow label={query.label} term={query.term} archive={activeId} />
 		{/each}
-		<RelatedRow label="相似作品" archive={book.id} />
+		<RelatedRow label="相似作品" archive={activeId} />
 	{/key}
 </dialog>
 

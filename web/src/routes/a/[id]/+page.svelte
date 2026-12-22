@@ -8,6 +8,9 @@
 	import ArchiveSources from '#lib/ArchiveSources.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import DeleteBook from '#lib/DeleteBook.svelte';
+	import EditionSwitcher from '#lib/EditionSwitcher.svelte';
+	import type { EditionMutationEvent } from '#lib/editions.ts';
+	import { clearLibraryCache } from '#lib/libraryCache.ts';
 	import { membersOf } from '#lib/membership.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import MetadataFetcher from '#lib/MetadataFetcher.svelte';
@@ -72,9 +75,27 @@
 	// 只删副本时留在详情页；整本删除后再回书库。
 	async function deleted(target: number) {
 		if (!mounted || book.id !== target) return;
+		clearLibraryCache();
 		if (book.files && book.files.length > 1) await refreshAll();
 		else await goto('/', { replace: true, refreshAll: true });
 	}
+
+	async function handleEditionMutated(event: EditionMutationEvent) {
+		const target = book.id;
+		clearLibraryCache();
+		if (!mounted || book.id !== target) return;
+		if (event.kind === 'deleted' && event.deletedCurrent) {
+			if (event.nextId !== null) {
+				await goto(`/a/${event.nextId}`, { replace: true, refreshAll: true });
+			} else {
+				await goto('/', { replace: true, refreshAll: true });
+			}
+			return;
+		}
+		await refreshAll();
+	}
+
+	let hasEditions = $derived(Boolean(book.editions && book.editions.members.length >= 2));
 
 	afterNavigate(({ from, to }) => {
 		// 换了书就结束这次编辑；不清掉的话，回到原书时编辑框会带着旧的保存回调重新出现。
@@ -98,7 +119,7 @@
 	<a class="icon-button" href="/" onclick={(event) => navigateBack(event, '/')} aria-label="返回"><Icon name="back" /></a>
 </nav>
 
-<main>
+<main class:has-editions={hasEditions}>
 	{#if book.missing}
 		<div class="cover"><img src="/missing-cover.webp" alt="文件缺失" width="512" height="768" /></div>
 	{:else}
@@ -159,6 +180,17 @@
 			<button class="btn danger" disabled={deleting} onclick={remove}>删除这条记录</button>
 			{#if deleteError}<p class="error" role="alert">没有删除：{deleteError}</p>{/if}
 		</section>
+	{/if}
+
+	{#if book.editions && book.editions.members.length >= 2}
+		<div class="editions">
+			<EditionSwitcher
+				editions={book.editions}
+				currentId={book.id}
+				mode="detail"
+				onmutated={handleEditionMutated}
+			/>
+		</div>
 	{/if}
 
 	<div class="categories">
@@ -230,6 +262,19 @@
 		padding: 0.75rem 1rem 2rem;
 	}
 
+	main.has-editions {
+		grid-template-areas:
+			'cover head'
+			'missing missing'
+			'editions editions'
+			'categories categories'
+			'tags tags'
+			'summary summary'
+			'sources sources'
+			'pages pages'
+			'related related';
+	}
+
 	@media (min-width: 720px) {
 		main {
 			grid-template-columns: 280px minmax(0, 1fr);
@@ -244,6 +289,20 @@
 				'pages pages'
 				'related related';
 			column-gap: 1.75rem;
+		}
+
+		main.has-editions {
+			grid-template-rows: auto auto auto auto auto 1fr auto auto auto;
+			grid-template-areas:
+				'cover head'
+				'cover missing'
+				'cover editions'
+				'cover categories'
+				'cover tags'
+				'cover summary'
+				'sources sources'
+				'pages pages'
+				'related related';
 		}
 	}
 
@@ -312,6 +371,11 @@
 	.missing .path {
 		font-family: ui-monospace, monospace;
 		overflow-wrap: anywhere;
+	}
+
+	.editions {
+		grid-area: editions;
+		min-width: 0;
 	}
 
 	.categories {

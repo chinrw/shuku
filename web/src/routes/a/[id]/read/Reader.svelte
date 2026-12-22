@@ -9,6 +9,7 @@
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
 	import CategoryPicker from '#lib/CategoryPicker.svelte';
 	import ChapterPicker from '#lib/ChapterPicker.svelte';
+	import EditionSwitcher from '#lib/EditionSwitcher.svelte';
 	import FinishedButton from '#lib/FinishedButton.svelte';
 	import { effectiveProgress, markFinished, rememberProgress } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
@@ -503,6 +504,18 @@
 
 	function switchVolume(event: Event, targetId: number) {
 		if (event instanceof MouseEvent && !plainClick(event)) return;
+		event.preventDefault();
+		if (targetId === book.id) {
+			closePanel();
+			return;
+		}
+		closePanel(() => {
+			void goto(`/a/${targetId}/read`, { replace: true });
+		});
+	}
+
+	function switchEdition(event: MouseEvent, targetId: number) {
+		if (!plainClick(event)) return;
 		event.preventDefault();
 		if (targetId === book.id) {
 			closePanel();
@@ -2145,6 +2158,14 @@
 						{/if}
 						<a class="btn sm" href="/a/{book.id}?edit">编辑</a>
 					</div>
+					{#if book.editions && book.editions.members.length >= 2}
+						<EditionSwitcher
+							editions={book.editions}
+							currentId={book.id}
+							mode="reader"
+							onselect={(member, event) => switchEdition(event, member.id)}
+						/>
+					{/if}
 					<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
 					<TagTable rows={bookTagRows} saveable />
 					{#if book.summary}<p class="summary">{book.summary}</p>{/if}

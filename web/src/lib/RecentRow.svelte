@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { ArchiveItem } from './api';
+	import { editionBadgeOf, editionReadTarget } from './editions';
 	import FinishedBadge from './FinishedBadge.svelte';
 	import { effectiveProgress } from './finished.svelte';
 	import Icon from './Icon.svelte';
@@ -12,8 +13,14 @@
 	let {
 		items,
 		grouped = false,
+		editionsGrouped = false,
 		ondetail
-	}: { items: ArchiveItem[]; grouped?: boolean; ondetail: (item: ArchiveItem) => void } = $props();
+	}: {
+		items: ArchiveItem[];
+		grouped?: boolean;
+		editionsGrouped?: boolean;
+		ondetail: (item: ArchiveItem) => void;
+	} = $props();
 	const now = Date.now();
 
 	// 和 LRR 一样是横向轮播：触屏直接滑，电脑上两侧有按钮，每次翻过大半屏。
@@ -48,14 +55,16 @@
 		<Icon name="chevron-left" />
 	</button>
 	<div class="strip-row strip" bind:this={strip} onscroll={measure}>
-		{#each items as item (grouped && item.series ? `s:${item.series.id}` : item.id)}
+		{#each items as item (grouped && item.series ? `s:${item.series.id}` : editionsGrouped && item.editions ? `e:${item.editions.group_id}` : item.id)}
 			{@const series = grouped ? item.series : null}
+			{@const editions = series ? null : editionBadgeOf(item, editionsGrouped)}
 			{@const latestProgress = effectiveProgress(item.id, item.progress, item.page_count)}
-			{@const target = series && item.resume ? item.resume : item}
+			{@const target = editionReadTarget(item, series, editions)}
 			{@const advancing = series !== null && item.resume !== undefined && item.resume.id !== item.id}
-			{@const targetProgress = advancing
-				? effectiveProgress(target.id, target.progress, target.page_count)
-				: latestProgress}
+			{@const targetProgress =
+				target.id === item.id
+					? latestProgress
+					: effectiveProgress(target.id, target.progress, target.page_count)}
 			{@const readTime =
 				latestProgress && targetProgress
 					? Math.max(latestProgress.client_time, targetProgress.client_time)
@@ -70,7 +79,7 @@
 							target.page_count > 0 &&
 							targetProgress.page + 1 >= target.page_count
 					)
-				: Boolean(latestProgress?.finished)}
+				: Boolean(targetProgress?.finished)}
 			<div class="book">
 				<a
 					class="cover-box"
@@ -80,6 +89,7 @@
 				>
 					<img src={target.cover_url} alt="" loading="lazy" />
 					{#if showFinished}<FinishedBadge />{/if}
+					{#if editions}<span class="badge editions">{editions.count} 版</span>{/if}
 					{#if target.page_count > 0 && (!series || targetProgress)}
 						<span class="cover-progress" style:width="{((page + 1) / target.page_count) * 100}%"></span>
 					{/if}
@@ -103,8 +113,8 @@
 				{:else}
 					<button class="btn-reset title clamp-2" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
 					<span class="meta">
-						{page + 1}/{item.page_count}
-						{#if latestProgress}· {ago(latestProgress.client_time, now)}{/if}
+						{page + 1}/{target.page_count}
+						{#if readTime !== undefined}· {ago(readTime, now)}{/if}
 					</span>
 				{/if}
 			</div>
@@ -194,5 +204,18 @@
 
 	.title:hover {
 		color: var(--link);
+	}
+
+	.badge.editions {
+		position: absolute;
+		top: 0.3rem;
+		right: 0.3rem;
+		padding: 0.05rem 0.35rem;
+		border-radius: 4px;
+		background: var(--accent);
+		color: var(--on-accent);
+		font-size: 0.7rem;
+		font-weight: 600;
+		line-height: 1.4;
 	}
 </style>

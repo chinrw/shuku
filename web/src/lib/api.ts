@@ -24,6 +24,86 @@ export interface ResumeTarget {
 	cover_url: string;
 }
 
+/** Resume target for a folded edition group (most recently read visible member, or primary). */
+export interface EditionResumeTarget {
+	id: number;
+	title: string;
+	page_count: number;
+	progress: Progress | null;
+	cover_url: string;
+}
+
+/** Edition-group summary attached to ArchiveItem when the archive belongs to a visible group (>= 2 members). */
+export interface EditionGroupBadge {
+	group_id: number;
+	count: number;
+	primary_id: number;
+	resume: EditionResumeTarget | null;
+}
+
+/** Member entry in EditionGroupDetail, ordered by (sort_order ASC, id ASC). */
+export interface EditionMember {
+	id: number;
+	title: string;
+	label: string;
+	sort_order: number;
+	is_primary: boolean;
+	page_count: number;
+	file_size: number;
+	cover_url: string;
+	image_revision: number;
+	missing: boolean;
+	deletable: boolean;
+	progress: Progress | null;
+	languages: string[];
+	categories: number[];
+	source_url: string | null;
+}
+
+/** Full parallel edition group payload returned by GET /api/editions/{id} and GET /api/archives/{id}. */
+export interface EditionGroupDetail {
+	group_id: number;
+	primary_id: number;
+	created_at: number;
+	updated_at: number;
+	members: EditionMember[];
+}
+
+export interface EditionRevisionExpectation {
+	id: number;
+	image_revision: number;
+}
+
+export interface CreateEditionGroupRequest {
+	archive_ids: number[];
+	primary_id?: number;
+	labels?: Record<number, string>;
+	expected_revisions?: EditionRevisionExpectation[];
+}
+
+export interface CreateEditionGroupResult {
+	group: EditionGroupDetail;
+	data_version: number;
+}
+
+export interface UpdateEditionGroupRequest {
+	primary_id?: number;
+	add_archive_ids?: number[];
+	remove_archive_ids?: number[];
+	labels?: Record<number, string>;
+}
+
+export interface UpdateEditionGroupResult {
+	dissolved: boolean;
+	group: EditionGroupDetail | null;
+	data_version: number;
+}
+
+export interface DissolveEditionGroupResult {
+	deleted: boolean;
+	data_version: number;
+}
+
 export interface ArchiveItem {
 	id: number;
 	title: string;
@@ -41,6 +121,8 @@ export interface ArchiveItem {
 	series: SeriesRef | null;
 	/** 按系列合并的搜索与最近阅读中，续读目标归档与代表项不同时给出。 */
 	resume?: ResumeTarget;
+	/** Parallel edition-group summary badge; omitted for standalone books. */
+	editions?: EditionGroupBadge;
 }
 
 export interface SeriesRef {
@@ -262,7 +344,7 @@ export interface SourceMigrationPreview {
 	conflict_samples: SourceMigrationSample[];
 }
 
-export interface ArchiveDetail extends Omit<ArchiveItem, 'series'> {
+export interface ArchiveDetail extends Omit<ArchiveItem, 'series' | 'editions'> {
 	/** 所属系列和前后两本的 ID，阅读器读完一本时接着打开下一本。 */
 	series: {
 		id: number;
@@ -271,6 +353,8 @@ export interface ArchiveDetail extends Omit<ArchiveItem, 'series'> {
 		next: number | null;
 		unit?: SeriesUnit | null;
 	} | null;
+	/** Parallel edition group detail when this archive belongs to one, or null when standalone. */
+	editions?: EditionGroupDetail | null;
 	summary: string;
 	file_size: number;
 	/** 相对内容目录的路径。 */
@@ -376,6 +460,8 @@ export async function search(
 		limit?: number;
 		/** 同一系列只返回一卷，书库页每个系列一张卡。 */
 		group?: 'series' | null;
+		/** Fold parallel editions of the same work into one card (server defaults to true; sends false when ungrouped). */
+		group_editions?: boolean;
 	}
 ): Promise<SearchResult> {
 	const query = new URLSearchParams({ q: params.q, sort: params.sort });
@@ -387,6 +473,7 @@ export async function search(
 	if (params.offset) query.set('offset', String(params.offset));
 	if (params.limit !== undefined) query.set('limit', String(params.limit));
 	if (params.group != null) query.set('group', params.group);
+	if (params.group_editions === false) query.set('group_editions', 'false');
 	const response = await send(fetch, `/api/search?${query}`);
 	const result: SearchResult = await response.json();
 	if (response.headers.has(OFFLINE_HEADER)) result.offline = true;
@@ -556,11 +643,17 @@ export async function setFinished(id: number, finished: boolean): Promise<Progre
 const limitQuery = (limit?: number) =>
 	limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`;
 
-/** 最近读过的归档，按翻页时间从新到旧；`group: 'series'` 时按系列合并为作品入口。 */
-export function recent(fetch: Fetch, limit?: number, group?: 'series' | null) {
+/** 最近读过的归档，按翻页时间从新到旧；`group: 'series'` 时按系列合并为作品入口，`groupEditions: false` 时展开版本组。 */
+export function recent(
+	fetch: Fetch,
+	limit?: number,
+	group?: 'series' | null,
+	groupEditions?: boolean
+) {
 	const query = new URLSearchParams();
 	if (limit !== undefined) query.set('limit', String(limit));
 	if (group != null) query.set('group', group);
+	if (groupEditions === false) query.set('group_editions', 'false');
 	const suffix = query.size ? `?${query}` : '';
 	return request<{ items: ArchiveItem[]; reading_revision?: number }>(fetch, `/api/recent${suffix}`);
 }
@@ -674,4 +767,34 @@ export async function deleteArchive(id: number, { file = false, path }: { file?:
 	if (file) query.set('file', 'true');
 	if (path !== undefined) query.set('path', path);
 	await send(fetch, `/api/archives/${id}${query.size ? `?${query}` : ''}`, { method: 'DELETE' });
+}
+
+/** Fetch a parallel edition group by ID. */
+export function editionGroup(fetch: Fetch, groupId: number): Promise<EditionGroupDetail> {
+	return request(fetch, `/api/editions/${groupId}`);
+}
+
+/** Create an edition group or merge existing groups touched by archive_ids. */
+export function createEditionGroup(
+	fetch: Fetch,
+	body: CreateEditionGroupRequest
+): Promise<CreateEditionGroupResult> {
+	return request(fetch, '/api/editions', jsonInit('POST', body));
+}
+
+/** Update an edition group's primary member, membership, or labels. */
+export function updateEditionGroup(
+	fetch: Fetch,
+	groupId: number,
+	body: UpdateEditionGroupRequest
+): Promise<UpdateEditionGroupResult> {
+	return request(fetch, `/api/editions/${groupId}`, jsonInit('PATCH', body));
+}
+
+/** Dissolve an edition group without deleting any archive records or files. */
+export function dissolveEditionGroup(
+	fetch: Fetch,
+	groupId: number
+): Promise<DissolveEditionGroupResult> {
+	return request(fetch, `/api/editions/${groupId}`, { method: 'DELETE' });
 }
