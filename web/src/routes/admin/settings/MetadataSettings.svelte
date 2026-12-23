@@ -4,19 +4,32 @@
 	// cookie 和令牌只写不读，输入框留空表示不改。
 	import { onMount } from 'svelte';
 	import {
+		applyTagTranslation,
 		metadataSettings,
 		metadataStatus,
 		saveMetadataSettings,
+		updateTranslationDb,
 		type CookieName,
 		type MetadataSettings,
-		type MetadataStatus
+		type MetadataStatus,
+		type TranslationApplyResult
 	} from '#lib/admin.ts';
 	import { ApiError } from '#lib/api.ts';
+	import { count } from '#lib/format.ts';
+	import {
+		DEFAULT_TRANSLATION_URL,
+		formatTranslationApplySummary,
+		formatTranslationStatusLine,
+		formatTranslationUpdateMessage,
+		translationSettingsChanged,
+		type TranslationConfig
+	} from '#lib/translation.ts';
 	import CardHead from './CardHead.svelte';
 	import Check from './Check.svelte';
 	import Setting from './Setting.svelte';
 
 	let form = $state<MetadataSettings | null>(null);
+	let savedTranslation = $state<TranslationConfig | null>(null);
 	let status = $state<MetadataStatus | null>(null);
 	let cookies = $state<Record<CookieName, string>>({
 		ipb_member_id: '',
@@ -26,6 +39,11 @@
 	});
 	let token = $state('');
 	let saving = $state(false);
+	let updatingTranslation = $state(false);
+	let applyingTranslation = $state(false);
+	let translationPreview = $state<TranslationApplyResult | null>(null);
+	let translationMessage = $state('');
+	let translationError = $state('');
 	let message = $state('');
 	let error = $state('');
 
@@ -59,10 +77,80 @@
 
 	onMount(() => {
 		metadataSettings()
-			.then((settings) => (form = settings))
+			.then((settings) => {
+				form = settings;
+				savedTranslation = { ...settings.translation };
+			})
 			.catch((cause) => (error = `读取设置失败：${describe(cause)}`));
 		refreshStatus();
 	});
+
+	/** Ensure any unsaved translation form edits are persisted before running update/apply. */
+	async function ensureTranslationSaved(): Promise<boolean> {
+		if (!form) return false;
+		if (!translationSettingsChanged(form.translation, savedTranslation)) return true;
+		const updated = await saveMetadataSettings({ translation: form.translation });
+		form.translation = updated.translation;
+		savedTranslation = { ...updated.translation };
+		return true;
+	}
+
+	async function runTranslationUpdate() {
+		if (!form || saving || updatingTranslation || applyingTranslation) return;
+		updatingTranslation = true;
+		translationMessage = '';
+		translationError = '';
+		translationPreview = null;
+		try {
+			await ensureTranslationSaved();
+			const result = await updateTranslationDb();
+			translationMessage = formatTranslationUpdateMessage(result);
+			await refreshStatus();
+		} catch (cause) {
+			translationError = `更新翻译库失败：${describe(cause)}`;
+			await refreshStatus();
+		} finally {
+			updatingTranslation = false;
+		}
+	}
+
+	async function previewTagTranslation() {
+		if (!form || saving || updatingTranslation || applyingTranslation) return;
+		applyingTranslation = true;
+		translationMessage = '';
+		translationError = '';
+		translationPreview = null;
+		try {
+			await ensureTranslationSaved();
+			const result = await applyTagTranslation(true);
+			if (result.tags_matched === 0) {
+				translationMessage = formatTranslationApplySummary(result);
+			} else {
+				translationPreview = result;
+			}
+		} catch (cause) {
+			translationError = `预览存量标签翻译失败：${describe(cause)}`;
+		} finally {
+			applyingTranslation = false;
+		}
+	}
+
+	async function confirmApplyTagTranslation() {
+		if (!form || saving || updatingTranslation || applyingTranslation) return;
+		applyingTranslation = true;
+		translationMessage = '';
+		translationError = '';
+		try {
+			const result = await applyTagTranslation(false);
+			translationPreview = null;
+			translationMessage = formatTranslationApplySummary(result);
+			await refreshStatus();
+		} catch (cause) {
+			translationError = `翻译存量标签失败：${describe(cause)}`;
+		} finally {
+			applyingTranslation = false;
+		}
+	}
 
 	/** `clear` 是要清除的 cookie，或者 `'token'` 清除 Bangumi 的令牌。 */
 	async function save(clear?: CookieName | 'token') {
@@ -87,6 +175,7 @@
 				bangumi: newToken === undefined ? bangumi : { ...bangumi, token: newToken },
 				anilist: form.anilist
 			});
+			savedTranslation = { ...form.translation };
 			cookies = { ipb_member_id: '', ipb_pass_hash: '', star: '', igneous: '' };
 			token = '';
 			message = '已保存';
@@ -153,9 +242,8 @@
 			<summary>
 				<span class="name">E-Hentai</span>
 				<span class="adm-sub"
-					>自动 {onOff(form.ehentai.auto)} · 先放候选 {onOff(form.ehentai.review)} · 译中文 {onOff(
-						form.translation.enabled
-					)} · 每次间隔 {form.ehentai.request_interval_secs} 秒 · {form.ehentai.quota_max_books > 0
+					>自动 {onOff(form.ehentai.auto)} · 先放候选 {onOff(form.ehentai.review)} · 每次间隔 {form.ehentai
+						.request_interval_secs} 秒 · {form.ehentai.quota_max_books > 0
 						? `${form.ehentai.quota_max_books} 本/${form.ehentai.quota_window_minutes} 分钟`
 						: '不限本数'}</span
 				>
@@ -170,21 +258,6 @@
 				label="查到的先放进候选，确认后才写入"
 				help={REVIEW_HELP}
 			/>
-			<Check
-				bind:checked={form.translation.enabled}
-				label="标签用 EhTagTranslation 译成中文"
-				help="从 EhTagTranslation 的 Releases 下载 db.text.json，放进数据目录（{status?.translation
-					.path ?? '数据目录/db.text.json'}）。"
-			/>
-			{#if status?.translation.enabled}
-				<p class="adm-note">
-					{#if status.translation.error}
-						<span class="bad">{status.translation.error}</span>
-					{:else}
-						已载入 {status.translation.entries} 条翻译（{status.translation.path}）
-					{/if}
-				</p>
-			{/if}
 			<h4>账号</h4>
 			<div class="cookies">
 				{#each cookieFields as [name, label] (name)}
@@ -255,6 +328,107 @@
 					<input id="eh-language" class="adm-input" bind:value={form.ehentai.language} spellcheck="false" />
 				</Setting>
 			</details>
+		</details>
+
+		<details class="adm-source">
+			<summary>
+				<span class="name">标签中文翻译</span>
+				<span class="adm-sub"
+					>{onOff(form.translation.enabled)} · 自动更新 {onOff(form.translation.auto_update)}{#if status
+						?.translation.entries != null} · {count(status.translation.entries)} 条{/if}</span
+				>
+			</summary>
+			<Check
+				bind:checked={form.translation.enabled}
+				label="标签用 EhTagTranslation 译成中文"
+				help="开启后，扫描或手动应用文件名、ComicInfo.xml 和 E-Hentai 元数据时会自动翻译 E-Hentai 标签，也可一键批量翻译库内已有存量标签。"
+			/>
+			<Setting
+				label="翻译库地址"
+				id="translation-url"
+				help="仅允许公网 HTTPS 地址，默认指向 EhTagTranslation 官方最新 Release 的 db.text.json；留空则仅使用数据目录内的本地文件。"
+			>
+				<input
+					id="translation-url"
+					class="adm-input adm-mono"
+					bind:value={form.translation.url}
+					placeholder={DEFAULT_TRANSLATION_URL}
+					spellcheck="false"
+				/>
+			</Setting>
+			<Check
+				bind:checked={form.translation.auto_update}
+				label="后台每 24 小时自动检查更新"
+				help="开启翻译且填写了远程地址时，服务端在 db.text.json 缺失或超过 24 小时后自动拉取、校验并原子替换。"
+			/>
+			{#if status?.translation}
+				{@const statusLine = formatTranslationStatusLine(status.translation)}
+				{#if statusLine}
+					<p class="adm-note">{statusLine}</p>
+				{/if}
+				{#if status.translation.enabled && status.translation.error}
+					<p class="bad">{status.translation.error}</p>
+				{/if}
+				{#if status.translation.last_update_error}
+					<p class="bad">最近远程更新失败：{status.translation.last_update_error}</p>
+				{/if}
+			{/if}
+			<div class="adm-actions">
+				<button
+					type="button"
+					class="adm-button"
+					disabled={saving || updatingTranslation || applyingTranslation || !form.translation.url.trim()}
+					onclick={runTranslationUpdate}
+					>{updatingTranslation ? '更新翻译库中…' : '立即更新翻译库'}</button
+				>
+				<button
+					type="button"
+					class="adm-button"
+					disabled={saving || updatingTranslation || applyingTranslation || !form.translation.enabled}
+					onclick={previewTagTranslation}
+					>{applyingTranslation && !translationPreview ? '扫描存量标签中…' : '翻译存量标签'}</button
+				>
+			</div>
+			{#if translationMessage}<p class="adm-note" role="status">{translationMessage}</p>{/if}
+			{#if translationError}<p class="bad" role="alert">{translationError}</p>{/if}
+			{#if translationPreview}
+				<div class="translation-preview">
+					<p class="adm-note">{formatTranslationApplySummary(translationPreview)}</p>
+					{#if translationPreview.sample.length > 0}
+						<div class="preview-scroll">
+							<table class="adm-table">
+								<thead>
+									<tr><th>原标签</th><th>目标标签</th><th class="num">本数</th></tr>
+								</thead>
+								<tbody>
+									{#each translationPreview.sample as item (item.from)}
+										<tr>
+											<td class="adm-mono">{item.from}</td>
+											<td class="adm-mono">{item.to}</td>
+											<td class="num">{count(item.count)}</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+					<div class="adm-actions">
+						<button
+							type="button"
+							class="adm-button primary"
+							disabled={applyingTranslation}
+							onclick={confirmApplyTagTranslation}
+							>{applyingTranslation ? '翻译写入中…' : '确认翻译存量标签'}</button
+						>
+						<button
+							type="button"
+							class="adm-button"
+							disabled={applyingTranslation}
+							onclick={() => (translationPreview = null)}>取消</button
+						>
+					</div>
+				</div>
+			{/if}
 		</details>
 
 		<details class="adm-source">
@@ -390,5 +564,22 @@
 		margin: 0;
 		color: var(--danger);
 		font-size: 0.8rem;
+	}
+
+	.translation-preview {
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		padding: 0.75rem;
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		background: var(--sunken);
+	}
+
+	.preview-scroll {
+		max-height: 16rem;
+		overflow: auto;
+		border-radius: 6px;
+		background: var(--surface);
 	}
 </style>

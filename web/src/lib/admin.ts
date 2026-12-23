@@ -210,7 +210,7 @@ export interface MetadataSettings {
 		quota_max_books: number;
 		cookies_set: Record<CookieName, boolean>;
 	};
-	translation: { enabled: boolean };
+	translation: { enabled: boolean; url: string; auto_update: boolean };
 	bangumi: {
 		auto: boolean;
 		review: boolean;
@@ -267,9 +267,43 @@ export interface ProviderStatus {
 	quota?: ProviderQuota;
 }
 
+export interface TranslationStatus {
+	enabled: boolean;
+	url: string;
+	auto_update: boolean;
+	path: string;
+	entries: number | null;
+	/** Unix 毫秒；本地 db.text.json 的修改时间。 */
+	updated_at: number | null;
+	error: string | null;
+	last_update_error: string | null;
+}
+
+export interface TranslationUpdateResult {
+	updated: boolean;
+	entries: number;
+	size_bytes: number;
+	updated_at: number | null;
+	source_url: string;
+}
+
+export interface TranslationApplySample {
+	from: string;
+	to: string;
+	count: number;
+}
+
+export interface TranslationApplyResult {
+	dry_run: boolean;
+	tags_matched: number;
+	archives_affected: number;
+	tags_merged: number;
+	sample: TranslationApplySample[];
+}
+
 export interface MetadataStatus {
 	providers: Record<OnlineProvider, ProviderStatus>;
-	translation: { enabled: boolean; path: string; entries: number | null; error: string | null };
+	translation: TranslationStatus;
 	cookies: boolean;
 }
 
@@ -277,6 +311,10 @@ export const metadataSettings = () => call<MetadataSettings>('/api/admin/setting
 export const saveMetadataSettings = (patch: MetadataPatch) =>
 	put<MetadataSettings>('/api/admin/settings/metadata', patch);
 export const metadataStatus = () => call<MetadataStatus>('/api/admin/metadata');
+export const updateTranslationDb = () =>
+	post<TranslationUpdateResult>('/api/admin/metadata/translation/update');
+export const applyTagTranslation = (dry_run = false) =>
+	post<TranslationApplyResult>('/api/admin/metadata/translation/apply', { dry_run });
 export const resumeMetadataQueue = async (provider: OnlineProvider) => {
 	await send(fetch, `/api/admin/metadata/resume?provider=${provider}`, { method: 'POST' });
 };

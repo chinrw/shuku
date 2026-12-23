@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 
@@ -6,9 +6,9 @@ use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
 use crate::reader::read_archive;
 use crate::{
-    Archive, ArchiveMetadata, Error, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Page,
-    Progress, Reader, Result, ScanEntry, Tag, exec, open_connection, query_one, query_opt,
-    query_vec,
+    Archive, ArchiveMetadata, BatchTagChangeSample, BatchTagRewriteReport, Error, LrrArchive,
+    LrrCategory, LrrPending, LrrTankoubon, Page, Progress, Reader, Result, ScanEntry, Tag, exec,
+    open_connection, query_one, query_opt, query_vec,
 };
 
 /// 读写连接，打开时完成迁移。读方法通过 [`Deref`] 来自 [`Reader`]。
@@ -445,6 +445,23 @@ impl Writer<'_> {
             crate::source::sync_after_tag_change(self.connection, archive_id, None)?;
         }
         Ok(uses)
+    }
+
+    /// 在当前事务内批量改写/合并所有发生变化的标签，返回统计与样例；幂等且无唯一键冲突。
+    pub fn rewrite_tags(
+        &mut self,
+        transform: impl Fn(&Tag) -> Tag,
+        sample_limit: usize,
+    ) -> Result<BatchTagRewriteReport> {
+        let (report, source_archives) =
+            batch_rewrite_tags_on_conn(self.connection, &transform, false, sample_limit)?;
+        if report.tags_matched > 0 {
+            self.tag_cache.clear();
+            for archive_id in source_archives {
+                crate::source::sync_after_tag_change(self.connection, archive_id, None)?;
+            }
+        }
+        Ok(report)
     }
 
     pub fn delete_archive(&mut self, id: i64) -> Result<()> {
@@ -932,6 +949,165 @@ pub(crate) fn pack_page_lists(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn batch_rewrite_tags_on_conn(
+    conn: &Connection,
+    transform: &impl Fn(&Tag) -> Tag,
+    dry_run: bool,
+    sample_limit: usize,
+) -> Result<(BatchTagRewriteReport, Vec<i64>)> {
+    struct PlannedRewrite {
+        id: i64,
+        from: Tag,
+        from_full: String,
+        to: Tag,
+        to_full: String,
+        archive_count: u64,
+    }
+
+    let rows: Vec<(i64, String, String, String)> = query_vec(
+        conn,
+        "SELECT id, namespace, value, full FROM tag ORDER BY id",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+
+    let mut full_to_id: HashMap<String, i64> = HashMap::with_capacity(rows.len());
+    let mut rewrites = Vec::new();
+    for (id, namespace, value, from_full) in rows {
+        full_to_id.insert(from_full.clone(), id);
+        let from = Tag { namespace, value };
+        let to = transform(&from);
+        if to != from {
+            let to_full = to.full_name();
+            rewrites.push(PlannedRewrite {
+                id,
+                from,
+                from_full,
+                to,
+                to_full,
+                archive_count: 0,
+            });
+        }
+    }
+
+    if rewrites.is_empty() {
+        return Ok((
+            BatchTagRewriteReport {
+                dry_run,
+                tags_matched: 0,
+                archives_affected: 0,
+                tags_merged: 0,
+                sample: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+
+    let mut affected_archives: HashSet<i64> = HashSet::new();
+    let mut source_archives: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT archive_id FROM archive_tag WHERE tag_id = ?1")?;
+        for r in &mut rewrites {
+            let sync_source = crate::source::is_source_tag_namespace(&r.from.namespace)
+                || crate::source::is_source_tag_namespace(&r.to.namespace);
+            let mut count = 0u64;
+            let mut iter = stmt.query([r.id])?;
+            while let Some(row) = iter.next()? {
+                let archive_id: i64 = row.get(0)?;
+                affected_archives.insert(archive_id);
+                if sync_source {
+                    source_archives.insert(archive_id);
+                }
+                count += 1;
+            }
+            r.archive_count = count;
+        }
+    }
+
+    let mut tags_merged = 0u64;
+    if dry_run {
+        for r in &rewrites {
+            if r.to_full == r.from_full {
+                continue;
+            }
+            let existing_target = full_to_id
+                .get(&r.to_full)
+                .copied()
+                .filter(|&other| other != r.id);
+            full_to_id.remove(&r.from_full);
+            if existing_target.is_some() {
+                tags_merged += 1;
+            } else {
+                full_to_id.insert(r.to_full.clone(), r.id);
+            }
+        }
+    } else {
+        let mut update_tag = conn
+            .prepare_cached("UPDATE tag SET namespace = ?2, value = ?3, full = ?4 WHERE id = ?1")?;
+        let mut move_archive_tags = conn.prepare_cached(
+            "INSERT INTO archive_tag (tag_id, archive_id)
+             SELECT ?2, archive_id FROM archive_tag WHERE tag_id = ?1
+             ON CONFLICT DO NOTHING",
+        )?;
+        let mut move_tankoubon_tags = conn.prepare_cached(
+            "INSERT INTO tankoubon_tag (tankoubon_id, tag_id)
+             SELECT tankoubon_id, ?2 FROM tankoubon_tag WHERE tag_id = ?1
+             ON CONFLICT DO NOTHING",
+        )?;
+        let mut delete_tag = conn.prepare_cached("DELETE FROM tag WHERE id = ?1")?;
+
+        for r in &rewrites {
+            if r.to_full == r.from_full {
+                update_tag.execute(params![r.id, r.to.namespace, r.to.value, r.to_full])?;
+                continue;
+            }
+            let existing_target = full_to_id
+                .get(&r.to_full)
+                .copied()
+                .filter(|&other| other != r.id);
+            full_to_id.remove(&r.from_full);
+            match existing_target {
+                Some(target_id) => {
+                    tags_merged += 1;
+                    move_archive_tags.execute([r.id, target_id])?;
+                    move_tankoubon_tags.execute([r.id, target_id])?;
+                    delete_tag.execute([r.id])?;
+                }
+                None => {
+                    update_tag.execute(params![r.id, r.to.namespace, r.to.value, r.to_full])?;
+                    full_to_id.insert(r.to_full.clone(), r.id);
+                }
+            }
+        }
+    }
+
+    let mut sample: Vec<BatchTagChangeSample> = rewrites
+        .iter()
+        .map(|r| BatchTagChangeSample {
+            from: r.from.display_name(),
+            to: r.to.display_name(),
+            count: r.archive_count,
+        })
+        .collect();
+    sample.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.from.cmp(&b.from)));
+    sample.truncate(sample_limit);
+
+    let mut source_archives: Vec<i64> = source_archives.into_iter().collect();
+    source_archives.sort_unstable();
+
+    Ok((
+        BatchTagRewriteReport {
+            dry_run,
+            tags_matched: rewrites.len() as u64,
+            archives_affected: affected_archives.len() as u64,
+            tags_merged,
+            sample,
+        },
+        source_archives,
+    ))
+}
+
 fn prune_tags(conn: &Connection, cache: &mut HashMap<String, i64>, ids: &[i64]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -1179,5 +1355,113 @@ mod tests {
             (prog4.page, prog4.client_time, prog4.finished),
             (3, 5_000_000, false)
         );
+    }
+
+    #[test]
+    fn batch_rewrite_tags_handles_merges_case_updates_and_is_idempotent() {
+        let mut store = Store::open(":memory:").unwrap();
+        let mk_tag = |ns: &str, v: &str| Tag {
+            namespace: ns.into(),
+            value: v.into(),
+        };
+        let a1 = store.save_archive(None, &meta("a1.cbz"), &[]).unwrap();
+        let a2 = store.save_archive(None, &meta("a2.cbz"), &[]).unwrap();
+        let a3 = store.save_archive(None, &meta("a3.cbz"), &[]).unwrap();
+
+        // a1 has BOTH English `female:big breasts` and already-Chinese `女性:巨乳` (collision!),
+        // plus already-Chinese namespace with English value `其他:ai generated`.
+        store
+            .replace_tags(
+                a1,
+                &[
+                    mk_tag("female", "big breasts"),
+                    mk_tag("女性", "巨乳"),
+                    mk_tag("其他", "ai generated"),
+                    mk_tag("重新分类", "cosplay"),
+                    mk_tag("source", "https://example.org/1"),
+                ],
+            )
+            .unwrap();
+        // a2 has `female:big breasts` + `reclass:cosplay` (merges with a1's `重新分类:cosplay` -> `Cosplay`!)
+        // + pure rename `male:glasses` -> `男性:眼镜`.
+        store
+            .replace_tags(
+                a2,
+                &[
+                    mk_tag("female", "big breasts"),
+                    mk_tag("reclass", "cosplay"),
+                    mk_tag("male", "glasses"),
+                ],
+            )
+            .unwrap();
+        // a3 only has untouched tags.
+        store
+            .replace_tags(a3, &[mk_tag("女性", "巨乳"), mk_tag("event", "C100")])
+            .unwrap();
+
+        let translate = |t: &Tag| match (t.namespace.as_str(), t.value.as_str()) {
+            ("female", "big breasts") => mk_tag("女性", "巨乳"),
+            ("其他", "ai generated") => mk_tag("其他", "AI生成"),
+            ("reclass", "cosplay") | ("重新分类", "cosplay") => mk_tag("重新分类", "Cosplay"),
+            ("male", "glasses") => mk_tag("男性", "眼镜"),
+            _ => t.clone(),
+        };
+
+        let dry = store.preview_rewrite_tags(translate, 30).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.tags_matched, 5);
+        assert_eq!(dry.archives_affected, 2);
+        assert_eq!(dry.tags_merged, 2); // female:big breasts -> 女性:巨乳, reclass:cosplay -> 重新分类:cosplay
+        assert_eq!(dry.sample[0].from, "female:big breasts");
+        assert_eq!(dry.sample[0].to, "女性:巨乳");
+        assert_eq!(dry.sample[0].count, 2);
+
+        // Dry run did not modify DB.
+        assert!(
+            store
+                .archive(a1)
+                .unwrap()
+                .unwrap()
+                .tags
+                .contains(&mk_tag("female", "big breasts"))
+        );
+
+        let live = store.write(|w| w.rewrite_tags(translate, 30)).unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.tags_matched, dry.tags_matched);
+        assert_eq!(live.archives_affected, dry.archives_affected);
+        assert_eq!(live.tags_merged, dry.tags_merged);
+        assert_eq!(live.sample, dry.sample);
+
+        assert_eq!(
+            store.archive(a1).unwrap().unwrap().tags,
+            vec![
+                mk_tag("source", "https://example.org/1"),
+                mk_tag("其他", "AI生成"),
+                mk_tag("女性", "巨乳"),
+                mk_tag("重新分类", "Cosplay"),
+            ]
+        );
+        assert_eq!(
+            store.archive(a2).unwrap().unwrap().tags,
+            vec![
+                mk_tag("女性", "巨乳"),
+                mk_tag("男性", "眼镜"),
+                mk_tag("重新分类", "Cosplay"),
+            ]
+        );
+        assert_eq!(
+            store.archive(a3).unwrap().unwrap().tags,
+            vec![mk_tag("event", "C100"), mk_tag("女性", "巨乳")]
+        );
+
+        // Strictly idempotent second run.
+        let second_dry = store.preview_rewrite_tags(translate, 30).unwrap();
+        assert_eq!(second_dry.tags_matched, 0);
+        assert_eq!(second_dry.archives_affected, 0);
+        assert_eq!(second_dry.tags_merged, 0);
+        assert!(second_dry.sample.is_empty());
+        let second_live = store.write(|w| w.rewrite_tags(translate, 30)).unwrap();
+        assert_eq!(second_live.tags_matched, 0);
     }
 }

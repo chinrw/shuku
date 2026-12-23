@@ -649,7 +649,11 @@ Reads or updates metadata settings. `PUT` takes a partial patch merged recursive
   "replace_title": true,
   "filename": { "auto": false, "trailing_tags": false, "keep_all_captures": false, "regex": "" },
   "comicinfo": { "auto": false },
-  "translation": { "enabled": false },
+  "translation": {
+    "enabled": false,
+    "url": "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+    "auto_update": true
+  },
   "bangumi": { "auto": false, "review": false, "prefer_chinese": true, "tag_limit": 10, "token_set": false },
   "anilist": { "auto": false, "review": false, "title": "native", "native_names": true,
                "min_tag_rank": 60, "spoilers": false }
@@ -670,12 +674,25 @@ Returns per-provider queue and worker state plus optional local tag translation 
     "anilist": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
                  "done": 0, "failed": 0, "last_error": null, "paused": null }
   },
-  "translation": { "enabled": false, "path": "/var/lib/shuku/tags.json", "entries": 0, "error": null },
+  "translation": {
+    "enabled": false,
+    "url": "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+    "auto_update": true,
+    "path": "/var/lib/shuku/db.text.json",
+    "entries": null,
+    "updated_at": null,
+    "error": null,
+    "last_update_error": null
+  },
   "cookies": false
 }
 ```
 
 `POST /api/admin/metadata/resume?provider=` resumes paused providers (all providers if `provider` is omitted) and returns `204`.
+
+`POST /api/admin/metadata/translation/update` downloads the configured `translation.url` (must be a public `https://` URL, validated on both the initial request and every redirect), parses and validates `db.text.json` before atomically replacing the local file, refreshes the in-memory translation cache, and returns `{"updated": true, "entries": 45272, "size_bytes": 4298183, "updated_at": 1761800000000, "source_url": "..."}`. Returns `400` if `translation.url` is empty/invalid or `502` on upstream/parse errors while leaving any existing working `db.text.json` untouched.
+
+`POST /api/admin/metadata/translation/apply` batch-translates existing tags in SQLite (both English namespaces and already-Chinese namespaces with untranslated English values, merging into existing target tags without duplicates). Accepts `{"dry_run": true}` to preview without writing (defaults to `false`) and returns `{"dry_run": false, "tags_matched": 120, "archives_affected": 450, "tags_merged": 80, "sample": [{"from": "female:big breasts", "to": "女性:巨乳", "count": 210}]}`. Strictly idempotent; refreshes the search snapshot immediately on live apply. Returns `400` when translation is disabled or `503` when `db.text.json` is unavailable.
 
 ## Console
 

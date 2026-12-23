@@ -730,6 +730,17 @@ impl Reader {
             })
         })
     }
+
+    /// Preview a batch tag rewrite inside a single read-only WAL snapshot without mutating the DB.
+    pub fn preview_rewrite_tags(
+        &self,
+        transform: impl Fn(&Tag) -> Tag,
+        sample_limit: usize,
+    ) -> Result<crate::BatchTagRewriteReport> {
+        ReadTx::run(&self.connection, |tx| {
+            Ok(crate::store::batch_rewrite_tags_on_conn(tx, &transform, true, sample_limit)?.0)
+        })
+    }
 }
 
 struct DupHeader {

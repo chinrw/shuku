@@ -242,6 +242,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     tracing::info!(listen = %listener.local_addr()?, "HTTP 服务已启动");
     app.spawn_scheduler();
+    app.spawn_translation_updater();
     let background = app.clone();
     tokio::spawn(async move {
         let scanned = background.scan().await;

@@ -456,6 +456,33 @@ impl Tag {
         self.write_full_name(&mut buf);
         buf
     }
+
+    /// 保留大小写的显示名：`namespace:value` 或无命名空间时的 `value`。
+    pub fn display_name(&self) -> String {
+        if self.namespace.is_empty() {
+            self.value.clone()
+        } else {
+            format!("{}:{}", self.namespace, self.value)
+        }
+    }
+}
+
+/// 批量标签改写报告里的单个变更样例。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchTagChangeSample {
+    pub from: String,
+    pub to: String,
+    pub count: u64,
+}
+
+/// 批量标签改写（干跑预览或原子应用）的结果汇总。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchTagRewriteReport {
+    pub dry_run: bool,
+    pub tags_matched: u64,
+    pub archives_affected: u64,
+    pub tags_merged: u64,
+    pub sample: Vec<BatchTagChangeSample>,
 }
 
 #[cfg(test)]

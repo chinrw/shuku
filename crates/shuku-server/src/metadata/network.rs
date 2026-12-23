@@ -10,13 +10,14 @@ use shuku_metadata::{
     Metadata, anilist, bangumi,
     ehentai::{self, UpstreamSignal},
     series::series_query,
-    translate::Translations,
+    translate::{FetchOutcome, Translations},
 };
 use std::{
     collections::HashMap,
     future::Future,
-    io::Read,
+    io::{Read, Write},
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -27,6 +28,49 @@ use tokio::{sync::Notify, time::Instant};
 
 const TRANSLATION_FILE: &str = "db.text.json";
 const TRANSLATION_LIMIT: u64 = 64 * 1024 * 1024;
+const TRANSLATION_FETCH_STATE_KEY: &str = "translation_fetch_state";
+const TRANSLATION_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSLATION_AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const TRANSLATION_AUTO_UPDATE_RETRY: Duration = Duration::from_secs(3600);
+const TRANSLATION_MIN_SLEEP: Duration = Duration::from_secs(60);
+
+/// Custom remote translation fetcher hook (used by integration tests to mock HTTP responses
+/// while keeping production URL validation and atomic persistence paths active).
+pub type TranslationFetcher = Arc<
+    dyn Fn(
+            String,
+            Option<String>,
+            Option<String>,
+        ) -> Pin<Box<dyn Future<Output = shuku_metadata::Result<FetchOutcome>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct PersistedTranslationFetchState {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    size_bytes: Option<u64>,
+    mtime_ms: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct TranslationUpdateState {
+    persisted: PersistedTranslationFetchState,
+    last_checked_at: Option<i64>,
+    last_update_error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct TranslationUpdateReport {
+    pub(super) updated: bool,
+    pub(super) entries: usize,
+    pub(super) size_bytes: u64,
+    pub(super) updated_at: Option<i64>,
+    pub(super) source_url: String,
+}
 const QUOTA_HISTORY_KEY: &str = "ehentai_quota_history";
 const MAX_QUOTA_HISTORY_MS: i64 = (EH_MAX_QUOTA_WINDOW_MINUTES as i64) * 60_000;
 const MAX_QUOTA_HISTORY_LEN: usize = EH_MAX_QUOTA_MAX_BOOKS as usize;
@@ -556,6 +600,10 @@ impl Drop for CooldownGuard<'_> {
 
 pub(crate) struct MetadataNetwork {
     translations: Mutex<Option<CachedTranslations>>,
+    translation_update_lock: tokio::sync::Mutex<()>,
+    translation_state: Mutex<TranslationUpdateState>,
+    translation_fetcher: Mutex<Option<TranslationFetcher>>,
+    pub(super) translation_wake: Notify,
     next: HashMap<Provider, tokio::sync::Mutex<Option<Instant>>>,
     pub(super) eh_pacer: Arc<EhRequestPacer>,
     pub(super) eh_quota: Arc<EhQuota>,
@@ -593,8 +641,25 @@ pub(crate) struct QueueStatus {
 
 impl MetadataNetwork {
     pub(super) fn load(reader: &shuku_store::Reader) -> Self {
+        let persisted =
+            match reader.setting::<PersistedTranslationFetchState>(TRANSLATION_FETCH_STATE_KEY) {
+                Ok(Some(state)) => state,
+                Ok(None) => PersistedTranslationFetchState::default(),
+                Err(error) => {
+                    tracing::warn!(%error, "读取翻译库更新状态失败，将重新拉取");
+                    PersistedTranslationFetchState::default()
+                }
+            };
         Self {
             translations: Mutex::new(None),
+            translation_update_lock: tokio::sync::Mutex::new(()),
+            translation_state: Mutex::new(TranslationUpdateState {
+                persisted,
+                last_checked_at: None,
+                last_update_error: None,
+            }),
+            translation_fetcher: Mutex::new(None),
+            translation_wake: Notify::new(),
             next: Provider::NETWORK
                 .into_iter()
                 .map(|p| (p, tokio::sync::Mutex::new(None)))
@@ -979,6 +1044,294 @@ impl App {
 
     pub(super) fn translation_path(&self) -> PathBuf {
         self.0.config.data_dir.join(TRANSLATION_FILE)
+    }
+
+    pub(super) fn translation_file_info(&self) -> Option<(u64, i64)> {
+        let meta = std::fs::metadata(self.translation_path()).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
+        Some((meta.len(), crate::unix_ms(modified)))
+    }
+
+    pub(super) fn translation_updated_at(&self) -> Option<i64> {
+        self.translation_file_info().map(|(_, mtime_ms)| mtime_ms)
+    }
+
+    pub(super) fn translation_last_update_error(&self) -> Option<String> {
+        lock(&self.network().translation_state)
+            .last_update_error
+            .clone()
+    }
+
+    pub(crate) fn wake_translation_updater(&self) {
+        self.network().translation_wake.notify_waiters();
+    }
+
+    pub(super) fn on_translation_url_changed(&self) {
+        let mut st = lock(&self.network().translation_state);
+        st.persisted = PersistedTranslationFetchState::default();
+        st.last_checked_at = None;
+        st.last_update_error = None;
+    }
+
+    #[doc(hidden)]
+    pub fn set_translation_fetcher(&self, fetcher: Option<TranslationFetcher>) {
+        *lock(&self.network().translation_fetcher) = fetcher;
+    }
+
+    fn record_translation_update_error(&self, message: String) {
+        let mut st = lock(&self.network().translation_state);
+        st.last_checked_at = Some(now_ms());
+        st.last_update_error = Some(message);
+    }
+
+    /// Download, validate, and atomically replace `data_dir/db.text.json` from the configured
+    /// HTTPS URL. Fails closed on network, HTTP, size, or JSON validation errors without touching
+    /// any existing valid `db.text.json`.
+    pub(super) async fn update_translations_from_remote(&self) -> Result<TranslationUpdateReport> {
+        let _update_guard = self.network().translation_update_lock.lock().await;
+        let url = self.metadata_settings().translation.url.trim().to_owned();
+        if url.is_empty() {
+            return Err(Error::bad_request("未配置远程翻译库地址"));
+        }
+        shuku_metadata::translate::validate_remote_url(&url).map_err(Error::bad_request)?;
+
+        let (etag, last_modified) = self
+            .blocking({
+                let url = url.clone();
+                move |app| {
+                    let disk_info = app.translation_file_info();
+                    let persisted = lock(&app.network().translation_state).persisted.clone();
+                    let reusable = disk_info.is_some_and(|(size, mtime)| {
+                        persisted.url == url
+                            && persisted.size_bytes == Some(size)
+                            && persisted.mtime_ms == Some(mtime)
+                    }) && app.translations().is_ok();
+                    Ok(if reusable {
+                        (persisted.etag, persisted.last_modified)
+                    } else {
+                        (None, None)
+                    })
+                }
+            })
+            .await?;
+
+        let custom_fetcher = lock(&self.network().translation_fetcher).clone();
+        let outcome = match custom_fetcher {
+            Some(fetcher) => fetcher(url.clone(), etag.clone(), last_modified.clone()).await,
+            None => {
+                shuku_metadata::translate::fetch_remote(
+                    &url,
+                    TRANSLATION_LIMIT as usize,
+                    TRANSLATION_FETCH_TIMEOUT,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                )
+                .await
+            }
+        };
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_translation_update_error(error.to_string());
+                return Err(error.into());
+            }
+        };
+
+        match outcome {
+            FetchOutcome::NotModified => {
+                let url_clone = url.clone();
+                let res = self
+                    .blocking(move |app| {
+                        let tr = app.translations()?;
+                        let (size_bytes, mtime_ms) = app
+                            .translation_file_info()
+                            .ok_or_else(|| Error::Config("本地翻译数据库不存在".into()))?;
+                        {
+                            let mut st = lock(&app.network().translation_state);
+                            st.last_checked_at = Some(now_ms());
+                            st.last_update_error = None;
+                        }
+                        tracing::info!(
+                            entries = tr.len(),
+                            size_bytes,
+                            url = %url_clone,
+                            "远程标签翻译数据库未变化（304）"
+                        );
+                        Ok(TranslationUpdateReport {
+                            updated: false,
+                            entries: tr.len(),
+                            size_bytes,
+                            updated_at: Some(mtime_ms),
+                            source_url: url_clone,
+                        })
+                    })
+                    .await;
+                if let Err(error) = &res {
+                    self.record_translation_update_error(error.to_string());
+                }
+                res
+            }
+            FetchOutcome::Downloaded(fetch) => {
+                let url_clone = url.clone();
+                let res = self
+                    .blocking(move |app| {
+                        let parsed =
+                            Translations::from_json(&fetch.bytes).map_err(|e| Error::Http {
+                                status: StatusCode::BAD_GATEWAY,
+                                message: format!("远程翻译库解析失败，未替换本地文件：{e}"),
+                            })?;
+                        if parsed.is_empty() {
+                            return Err(Error::Http {
+                                status: StatusCode::BAD_GATEWAY,
+                                message: "远程翻译库内容为空，未替换本地文件".into(),
+                            });
+                        }
+
+                        let target = app.translation_path();
+                        let same_bytes = std::fs::read(&target)
+                            .ok()
+                            .is_some_and(|cur| cur == fetch.bytes);
+                        let updated = if same_bytes {
+                            false
+                        } else {
+                            let mut tmp = tempfile::NamedTempFile::new_in(&app.0.config.data_dir)?;
+                            tmp.write_all(&fetch.bytes)?;
+                            tmp.flush()?;
+                            tmp.as_file().sync_all()?;
+                            tmp.persist(&target).map_err(|e| Error::Io(e.error))?;
+                            *lock(&app.network().translations) = None;
+                            true
+                        };
+
+                        let tr = app.translations()?;
+                        let (size_bytes, mtime_ms) = app
+                            .translation_file_info()
+                            .unwrap_or((fetch.bytes.len() as u64, now_ms()));
+                        let persisted = PersistedTranslationFetchState {
+                            url: url_clone.clone(),
+                            etag: fetch.etag,
+                            last_modified: fetch.last_modified,
+                            size_bytes: Some(size_bytes),
+                            mtime_ms: Some(mtime_ms),
+                        };
+                        if let Err(error) = app
+                            .write(|w| Ok(w.set_setting(TRANSLATION_FETCH_STATE_KEY, &persisted)?))
+                        {
+                            tracing::warn!(%error, "保存翻译库更新元数据失败");
+                        }
+                        {
+                            let mut st = lock(&app.network().translation_state);
+                            st.persisted = persisted;
+                            st.last_checked_at = Some(now_ms());
+                            st.last_update_error = None;
+                        }
+                        tracing::info!(
+                            updated,
+                            entries = tr.len(),
+                            size_bytes,
+                            url = %url_clone,
+                            "标签翻译数据库远程同步完成"
+                        );
+                        Ok(TranslationUpdateReport {
+                            updated,
+                            entries: tr.len(),
+                            size_bytes,
+                            updated_at: Some(mtime_ms),
+                            source_url: url_clone,
+                        })
+                    })
+                    .await;
+                if let Err(error) = &res {
+                    self.record_translation_update_error(error.to_string());
+                }
+                res
+            }
+        }
+    }
+
+    /// Spawn the background auto-updater for `db.text.json` (checks when missing or older than 24h
+    /// whenever `translation.enabled && translation.auto_update && !translation.url.is_empty()`).
+    pub fn spawn_translation_updater(&self) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            app.translation_updater_loop().await;
+        });
+    }
+
+    async fn translation_updater_loop(&self) {
+        let wake = &self.network().translation_wake;
+        loop {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.stopping.load(Ordering::Relaxed) {
+                return;
+            }
+            let setting = self.metadata_settings().translation.clone();
+            if !setting.enabled || !setting.auto_update || setting.url.trim().is_empty() {
+                notified.await;
+                continue;
+            }
+            let delay = self.next_translation_check_delay().await;
+            if delay > Duration::ZERO {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = notified => {}
+                }
+                continue;
+            }
+            match self.update_translations_from_remote().await {
+                Ok(report) => {
+                    tracing::info!(
+                        updated = report.updated,
+                        entries = report.entries,
+                        "后台标签翻译库检查完成"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "后台自动更新标签翻译库失败，稍后重试");
+                }
+            }
+        }
+    }
+
+    async fn next_translation_check_delay(&self) -> Duration {
+        let now = now_ms();
+        let (last_checked_at, has_error) = {
+            let st = lock(&self.network().translation_state);
+            (st.last_checked_at, st.last_update_error.is_some())
+        };
+        if let Some(checked) = last_checked_at {
+            let interval = if has_error {
+                TRANSLATION_AUTO_UPDATE_RETRY
+            } else {
+                TRANSLATION_AUTO_UPDATE_INTERVAL
+            };
+            let elapsed_ms = now.saturating_sub(checked).max(0) as u64;
+            let elapsed = Duration::from_millis(elapsed_ms);
+            if elapsed < interval {
+                return (interval - elapsed).max(TRANSLATION_MIN_SLEEP);
+            }
+        }
+        let disk = self
+            .blocking(|app| {
+                let valid = app.translations().is_ok();
+                Ok((valid, app.translation_file_info()))
+            })
+            .await
+            .ok();
+        if let Some((true, Some((_, mtime_ms)))) = disk {
+            let elapsed_ms = now.saturating_sub(mtime_ms).max(0) as u64;
+            let elapsed = Duration::from_millis(elapsed_ms);
+            if elapsed < TRANSLATION_AUTO_UPDATE_INTERVAL {
+                return (TRANSLATION_AUTO_UPDATE_INTERVAL - elapsed).max(TRANSLATION_MIN_SLEEP);
+            }
+        }
+        Duration::ZERO
     }
 }
 
