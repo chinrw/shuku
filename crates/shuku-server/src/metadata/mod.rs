@@ -28,6 +28,8 @@ use std::{
 };
 
 pub(crate) use network::MetadataNetwork;
+#[doc(hidden)]
+pub use network::TranslationFetcher;
 pub(crate) use routes::format_candidate_for_audit;
 
 const SETTING_KEY: &str = "metadata";
@@ -145,10 +147,34 @@ pub(crate) struct FlagSetting {
     pub(crate) auto: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) const DEFAULT_TRANSLATION_URL: &str = shuku_metadata::translate::DEFAULT_URL;
+
+fn default_translation_url() -> String {
+    DEFAULT_TRANSLATION_URL.to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct EnabledSetting {
+pub(crate) struct TranslationSetting {
     pub(crate) enabled: bool,
+    #[serde(default = "default_translation_url")]
+    pub(crate) url: String,
+    #[serde(default = "default_true")]
+    pub(crate) auto_update: bool,
+}
+
+impl Default for TranslationSetting {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: default_translation_url(),
+            auto_update: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +184,7 @@ pub(crate) struct Settings {
     pub(crate) filename: FilenameSettings,
     pub(crate) comicinfo: FlagSetting,
     pub(crate) ehentai: EhSettings,
-    pub(crate) translation: EnabledSetting,
+    pub(crate) translation: TranslationSetting,
     pub(crate) bangumi: BangumiSettings,
     pub(crate) anilist: OnlineSettings<AnilistOptions>,
 }
@@ -221,6 +247,7 @@ impl MetadataState {
 pub(crate) struct ScanPlugins {
     filename: Option<FilenameParser>,
     comicinfo: bool,
+    translations: Option<Arc<shuku_metadata::translate::Translations>>,
     queued: Vec<Provider>,
 }
 
@@ -273,13 +300,16 @@ impl ScanPlugins {
         replace_title: bool,
     ) -> Option<ArchiveEdit> {
         let parsed = self.filename.as_ref().and_then(|p| p.parse(name));
-        let metadata = match (parsed, comicinfo) {
+        let mut metadata = match (parsed, comicinfo) {
             (Some(mut parsed), Some(info)) => {
                 parsed.merge(info);
                 parsed
             }
             (parsed, info) => parsed.or(info)?,
         };
+        if let Some(tr) = &self.translations {
+            translate_tags(&mut metadata.tags, tr);
+        }
         let metadata = proposal(metadata, replace_title);
         if metadata.is_empty() {
             return None;
@@ -303,6 +333,17 @@ impl App {
 
     pub(crate) fn scan_plugins(&self) -> Result<ScanPlugins> {
         let s = self.metadata_settings();
+        let translations = if s.translation.enabled {
+            match self.translations() {
+                Ok(tr) => Some(tr),
+                Err(error) => {
+                    tracing::warn!(%error, "载入标签翻译数据库失败，本次扫描不自动翻译标签");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(ScanPlugins {
             filename: s
                 .filename
@@ -310,6 +351,7 @@ impl App {
                 .then(|| FilenameParser::new(&s.filename.options))
                 .transpose()?,
             comicinfo: s.comicinfo.auto,
+            translations,
             queued: Provider::NETWORK
                 .into_iter()
                 .filter(|p| s.auto(*p))
@@ -325,7 +367,7 @@ impl App {
             .config
             .content_dir
             .join(self.source_file(&archive)?.0);
-        let metadata = match provider {
+        let mut metadata = match provider {
             Provider::Filename => FilenameParser::new(&settings.filename.options)?
                 .parse(&book_name(&path))
                 .ok_or_else(|| nothing_found("文件名和正则匹配不上"))?,
@@ -334,6 +376,14 @@ impl App {
             }
             _ => return Err(Error::bad_request("在线来源要联网，走 run_network")),
         };
+        if settings.translation.enabled {
+            match self.translations() {
+                Ok(tr) => translate_tags(&mut metadata.tags, &tr),
+                Err(error) => {
+                    tracing::warn!(%error, "载入标签翻译数据库失败，本次本地元数据运行不自动翻译标签");
+                }
+            }
+        }
         Ok(proposal(metadata, settings.replace_title))
     }
 
@@ -373,7 +423,12 @@ impl App {
         check_keys(patch, &current, "")?;
         let mut merged = current;
         merge(&mut merged, patch);
-        let settings: Settings = serde_json::from_value(merged).map_err(Error::bad_request)?;
+        let mut settings: Settings = serde_json::from_value(merged).map_err(Error::bad_request)?;
+        settings.translation.url = settings.translation.url.trim().to_owned();
+        if !settings.translation.url.is_empty() {
+            shuku_metadata::translate::validate_remote_url(&settings.translation.url)
+                .map_err(Error::bad_request)?;
+        }
         FilenameParser::new(&settings.filename.options).map_err(Error::bad_request)?;
         for (name, value) in [
             (
@@ -433,13 +488,46 @@ impl App {
         }
         let eh_interval =
             std::time::Duration::from_secs(settings.ehentai.rate_limit.request_interval_secs);
+        let url_changed = cached.translation.url != settings.translation.url;
         let settings = Arc::new(settings);
         self.write(|w| Ok(w.set_setting(SETTING_KEY, &*settings)?))?;
         *cached = settings.clone();
         drop(cached);
         self.eh_interval_updated(eh_interval);
         self.resume_metadata_with_backoff(None, false);
+        if url_changed {
+            self.on_translation_url_changed();
+        }
+        self.wake_translation_updater();
         Ok(settings)
+    }
+}
+
+/// Translate one tag safely while preserving Shuku's tag-syntax invariants (no commas, colons in
+/// namespace, control chars, or oversized values). Falls back to namespace-only translation when a
+/// dictionary entry's localized value violates tag validation, keeping translation strictly idempotent.
+pub(crate) fn translate_tag_safe(
+    tr: &shuku_metadata::translate::Translations,
+    tag: &shuku_store::Tag,
+) -> shuku_store::Tag {
+    let translated = tr.translate(tag);
+    if crate::edit::valid_tags(std::slice::from_ref(&translated)).is_ok() {
+        return translated;
+    }
+    let ns_only = shuku_store::Tag {
+        namespace: translated.namespace,
+        value: tag.value.clone(),
+    };
+    if crate::edit::valid_tags(std::slice::from_ref(&ns_only)).is_ok() {
+        ns_only
+    } else {
+        tag.clone()
+    }
+}
+
+fn translate_tags(tags: &mut [shuku_store::Tag], tr: &shuku_metadata::translate::Translations) {
+    for tag in tags.iter_mut() {
+        *tag = translate_tag_safe(tr, tag);
     }
 }
 

@@ -18,10 +18,11 @@ pub use editions::{
 };
 pub use models::{
     Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
-    BrokenArchive, Category, CompressionMethod, DeviceToken, DuplicateFile, DuplicateGroup,
-    DuplicatesCursor, DuplicatesPage, EditionGroup, FileSummary, Library, LibraryArchive,
-    LibraryStats, LibraryTag, LrrArchive, LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate,
-    MissingArchive, Page, PreviewTargetState, Progress, ScanEntry, Series, Tag,
+    BatchTagChangeSample, BatchTagRewriteReport, BrokenArchive, Category, CompressionMethod,
+    DeviceToken, DuplicateFile, DuplicateGroup, DuplicatesCursor, DuplicatesPage, EditionGroup,
+    FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag, LrrArchive, LrrCategory,
+    LrrPending, LrrTankoubon, MetadataCandidate, MissingArchive, Page, PreviewTargetState,
+    Progress, ScanEntry, Series, Tag,
 };
 pub use near_versions::{
     NearVersionBucket, NearVersionClassification, NearVersionMemberRev, NearVersionPage,

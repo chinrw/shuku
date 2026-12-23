@@ -528,3 +528,470 @@ async fn ehentai_rate_limit_settings_quota_persistence_and_queue_wait() {
         "providers.ehentai.quota.limit" => 0,
         "providers.ehentai.quota.reset_at" => null);
 }
+
+const TRANSLATION_TEST_DB: &str = r#"{"head":{},"version":7,"data":[
+    {"namespace":"female","frontMatters":{"name":"女性"},"data":{"big breasts":{"name":"巨乳"},"glasses":{"name":"眼镜"}}},
+    {"namespace":"male","frontMatters":{"name":"男性"},"data":{"sole male":{"name":"唯一男性"}}},
+    {"namespace":"artist","frontMatters":{"name":"艺术家"},"data":{"info artist":{"name":"测试画师"}}},
+    {"namespace":"group","frontMatters":{"name":"团队"},"data":{"circle":{"name":"测试社团"}}},
+    {"namespace":"language","frontMatters":{"name":"语言"},"data":{"chinese":{"name":"汉语"},"translated":{"name":"翻译"}}},
+    {"namespace":"parody","frontMatters":{"name":"原作"},"data":{"original":{"name":"原创"},"wake up girls":{"name":"Wake Up, Girls!"}}},
+    {"namespace":"other","frontMatters":{"name":"其他"},"data":{"ai generated":{"name":"AI生成"},"full color":{"name":"全彩"}}},
+    {"namespace":"reclass","frontMatters":{"name":"重新分类"},"data":{"doujinshi":{"name":"同人志"},"artistcg":{"name":"画师CG"},"cosplay":{"name":"Cosplay"}}}
+]}"#;
+
+#[tokio::test]
+async fn scan_and_local_apply_auto_translate_tags_when_enabled() {
+    let xml = "<?xml version=\"1.0\"?>\n<ComicInfo><Title>Info Title</Title><Penciller>Info Artist</Penciller>\
+        <Genre>female:big breasts, other:ai generated, 其他:full color, 重新分类:artist cg, parody:wake up girls, romance</Genre>\
+        <LanguageISO>chinese</LanguageISO></ComicInfo>";
+
+    // 1. Disabled by default: tags remain untranslated.
+    let f_off = Fixture::new();
+    archive_with_comicinfo(&f_off, "(C99) [Circle (Artist)] Book [Chinese].cbz", xml);
+    let e_off = f_off.boot().await;
+    fs::write(
+        e_off.config.data_dir.join("db.text.json"),
+        TRANSLATION_TEST_DB,
+    )
+    .unwrap();
+    e_off
+        .set(
+            "metadata",
+            v!({"filename": {"auto": true}, "comicinfo": {"auto": true}}),
+        )
+        .await;
+    e_off.scan().await;
+    let tags_off = tag_names(
+        &e_off
+            .book(e_off.id("(C99) [Circle (Artist)] Book [Chinese].cbz"))
+            .await,
+    );
+    assert!(
+        tags_off.contains(&"female:big breasts".to_owned()),
+        "{tags_off:?}"
+    );
+    assert!(
+        tags_off.contains(&"language:Chinese".to_owned()),
+        "{tags_off:?}"
+    );
+    assert!(!tags_off.contains(&"女性:巨乳".to_owned()), "{tags_off:?}");
+
+    // 2. Enabled: scan auto-translates both ComicInfo & filename tags and deduplicates them.
+    let f_on = Fixture::new();
+    archive_with_comicinfo(&f_on, "(C99) [Circle (Artist)] Book [Chinese].cbz", xml);
+    let e_on = f_on.boot().await;
+    fs::write(
+        e_on.config.data_dir.join("db.text.json"),
+        TRANSLATION_TEST_DB,
+    )
+    .unwrap();
+    e_on.set(
+        "metadata",
+        v!({
+            "filename": {"auto": true},
+            "comicinfo": {"auto": true},
+            "translation": {"enabled": true}
+        }),
+    )
+    .await;
+    e_on.scan().await;
+    let id = e_on.id("(C99) [Circle (Artist)] Book [Chinese].cbz");
+    let tags_on = tag_names(&e_on.book(id).await);
+    for exp in [
+        ":romance",
+        "event:C99",
+        "女性:巨乳",
+        "其他:AI生成",
+        "其他:全彩",
+        "重新分类:画师CG",
+        "语言:汉语",
+        "艺术家:测试画师",
+        "艺术家:Artist",
+        "团队:测试社团",
+        // Comma-containing dict value falls back to namespace-only translation instead of dropping.
+        "原作:wake up girls",
+    ] {
+        assert!(
+            tags_on.contains(&exp.to_owned()),
+            "missing {exp} in {tags_on:?}"
+        );
+    }
+    assert!(
+        !tags_on.iter().any(|t| t.starts_with("female:")),
+        "{tags_on:?}"
+    );
+    assert!(
+        !tags_on.iter().any(|t| t.starts_with("language:")),
+        "{tags_on:?}"
+    );
+
+    // 3. Scan never fails hard when translation is enabled but db.text.json is missing.
+    let f_missing = Fixture::new();
+    archive_with_comicinfo(&f_missing, "missing_db.cbz", xml);
+    let e_missing = f_missing.boot().await;
+    e_missing
+        .set(
+            "metadata",
+            v!({"comicinfo": {"auto": true}, "translation": {"enabled": true}}),
+        )
+        .await;
+    assert_eq!(e_missing.scan().await.added, 1);
+    let missing_tags = tag_names(&e_missing.book(e_missing.id("missing_db.cbz")).await);
+    assert!(
+        missing_tags.contains(&"female:big breasts".to_owned()),
+        "{missing_tags:?}"
+    );
+
+    // 4. Manual preview & apply for local providers (`comicinfo`, `filename`) also auto-translate.
+    let f_man = Fixture::new();
+    archive_with_comicinfo(&f_man, "[Circle (Info Artist)] Manual [Chinese].cbz", xml);
+    let e_man = f_man.boot_scan().await;
+    fs::write(
+        e_man.config.data_dir.join("db.text.json"),
+        TRANSLATION_TEST_DB,
+    )
+    .unwrap();
+    e_man
+        .set("metadata", v!({"translation": {"enabled": true}}))
+        .await;
+    let mid = e_man.id("[Circle (Info Artist)] Manual [Chinese].cbz");
+    let uri = format!("/api/archives/{mid}/metadata");
+    let preview = e_man
+        .post(&uri, v!({"provider": "comicinfo", "apply": false}))
+        .await;
+    let prev_tags: Vec<String> = arr(&preview, "tags")
+        .iter()
+        .map(|t| {
+            format!(
+                "{}:{}",
+                t["namespace"].as_str().unwrap(),
+                t["value"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(prev_tags.contains(&"女性:巨乳".to_owned()), "{prev_tags:?}");
+    assert!(
+        prev_tags.contains(&"其他:AI生成".to_owned()),
+        "{prev_tags:?}"
+    );
+    assert!(
+        prev_tags.contains(&"重新分类:画师CG".to_owned()),
+        "{prev_tags:?}"
+    );
+
+    let applied = e_man
+        .post(&uri, v!({"provider": "filename", "apply": true}))
+        .await;
+    let app_tags: Vec<String> = arr(&applied, "tags")
+        .iter()
+        .map(|t| {
+            format!(
+                "{}:{}",
+                t["namespace"].as_str().unwrap(),
+                t["value"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(
+        app_tags.contains(&"团队:测试社团".to_owned()),
+        "{app_tags:?}"
+    );
+    assert!(
+        app_tags.contains(&"艺术家:测试画师".to_owned()),
+        "{app_tags:?}"
+    );
+    assert!(app_tags.contains(&"语言:汉语".to_owned()), "{app_tags:?}");
+}
+
+#[tokio::test]
+async fn remote_translation_url_validation_and_atomic_mock_updates() {
+    use shuku_metadata::translate::{FetchOutcome, RemoteFetch};
+    use std::sync::{Arc, Mutex};
+
+    let e = Env::new().await;
+    let mu = "/api/admin/settings/metadata";
+    let upd = "/api/admin/metadata/translation/update";
+
+    // Default settings include official URL and auto_update=true.
+    let default_url = shuku_metadata::translate::DEFAULT_URL;
+    let initial = e.j(mu).await;
+    chk!(initial;
+        "translation.enabled" => false,
+        "translation.auto_update" => true,
+        "translation.url" => default_url
+    );
+
+    // Reject non-HTTPS & SSRF URLs.
+    e.bad_bodies(
+        "PUT",
+        mu,
+        &[
+            v!({"translation": {"url": "http://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json"}}),
+            v!({"translation": {"url": "file:///etc/passwd"}}),
+            v!({"translation": {"url": "https://127.0.0.1/db.text.json"}}),
+            v!({"translation": {"url": "https://localhost/db.text.json"}}),
+            v!({"translation": {"url": "https://192.168.0.231/db.text.json"}}),
+            v!({"translation": {"url": "https://169.254.169.254/latest/meta-data/"}}),
+            v!({"translation": {"url": "https://100.64.0.1/db.text.json"}}),
+            v!({"translation": {"url": "https://[::1]/db.text.json"}}),
+            v!({"translation": {"url": "https://internal-host/db.text.json"}}),
+        ],
+    )
+    .await;
+
+    // Empty URL is allowed (manual/local-only mode) and causes POST /update to return 400.
+    chk!(e.set("metadata", v!({"translation": {"url": ""}})).await; "translation.url" => "");
+    e.call("POST", upd, S::BAD_REQUEST).await;
+
+    // Cross-site POST to /update is rejected with 403.
+    e.cross("POST", upd, None).await;
+
+    // Configure a valid HTTPS URL and seed an initial working db.text.json.
+    let v1 = r#"{"data":[{"namespace":"female","frontMatters":{"name":"女性"},"data":{"glasses":{"name":"眼镜"}}}]}"#;
+    let v2 = TRANSLATION_TEST_DB;
+    fs::write(e.config.data_dir.join("db.text.json"), v1).unwrap();
+    e.set(
+        "metadata",
+        v!({"translation": {"enabled": true, "url": "https://example.org/db.text.json", "auto_update": true}}),
+    )
+    .await;
+    chk!(e.j("/api/admin/metadata").await;
+        "translation.enabled" => true,
+        "translation.entries" => 1,
+        "translation.url" => "https://example.org/db.text.json",
+        "translation.auto_update" => true,
+        "translation.last_update_error" => null
+    );
+    assert!(e.j("/api/admin/metadata").await["translation"]["updated_at"].is_i64());
+
+    // Scripted mock fetcher:
+    // 1. Corrupt JSON -> 502, preserves v1 on disk, records last_update_error.
+    // 2. Empty `{"data":[]}` -> 502, preserves v1 on disk.
+    // 3. Valid v2 JSON -> 200, atomically replaces file, clears error, immediately updates cache.
+    // 4. 304 NotModified (verifies ETag was sent!) -> 200 with updated=false, preserves v2.
+    let seen_etags: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let replies: Arc<Mutex<Vec<shuku_metadata::Result<FetchOutcome>>>> =
+        Arc::new(Mutex::new(vec![
+            Ok(FetchOutcome::NotModified),
+            Ok(FetchOutcome::Downloaded(RemoteFetch {
+                bytes: v2.as_bytes().to_vec(),
+                etag: Some("\"etag-v2\"".into()),
+                last_modified: Some("Tue, 22 Dec 2026 14:16:23 GMT".into()),
+            })),
+            Ok(FetchOutcome::Downloaded(RemoteFetch {
+                bytes: br#"{"data":[]}"#.to_vec(),
+                etag: None,
+                last_modified: None,
+            })),
+            Ok(FetchOutcome::Downloaded(RemoteFetch {
+                bytes: b"not valid json".to_vec(),
+                etag: None,
+                last_modified: None,
+            })),
+        ]));
+    let seen_clone = seen_etags.clone();
+    e.app
+        .set_translation_fetcher(Some(Arc::new(move |_url, etag, _lm| {
+            seen_clone.lock().unwrap().push(etag);
+            let next = replies.lock().unwrap().pop().expect("unexpected fetch");
+            Box::pin(async move { next })
+        })));
+
+    // 1. Corrupt JSON fails closed and preserves v1.
+    e.call("POST", upd, S::BAD_GATEWAY).await;
+    assert_eq!(
+        fs::read_to_string(e.config.data_dir.join("db.text.json")).unwrap(),
+        v1
+    );
+    let st_err = e.j("/api/admin/metadata").await;
+    assert_eq!(st_err["translation"]["entries"], 1);
+    assert!(st_err["translation"]["last_update_error"].is_string());
+
+    // 2. Empty DB fails closed and preserves v1.
+    e.call("POST", upd, S::BAD_GATEWAY).await;
+    assert_eq!(
+        fs::read_to_string(e.config.data_dir.join("db.text.json")).unwrap(),
+        v1
+    );
+
+    // 3. Valid v2 replaces atomically and refreshes cache immediately.
+    let v2_len = v2.len();
+    let r_v2 = e.call("POST", upd, S::OK).await.parse_json();
+    chk!(r_v2;
+        "updated" => true,
+        "entries" => 14,
+        "size_bytes" => v2_len,
+        "source_url" => "https://example.org/db.text.json"
+    );
+    assert!(r_v2["updated_at"].is_i64());
+    assert_eq!(
+        fs::read_to_string(e.config.data_dir.join("db.text.json")).unwrap(),
+        v2
+    );
+    chk!(e.j("/api/admin/metadata").await;
+        "translation.entries" => 14,
+        "translation.last_update_error" => null
+    );
+
+    // 4. 304 NotModified sends saved ETag and reports updated=false.
+    let r_304 = e.call("POST", upd, S::OK).await.parse_json();
+    chk!(r_304;
+        "updated" => false,
+        "entries" => 14,
+        "size_bytes" => v2_len,
+        "source_url" => "https://example.org/db.text.json"
+    );
+    assert_eq!(
+        seen_etags
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("\"etag-v2\"")
+    );
+
+    // Backward-compatibility: legacy SQLite setting `{"translation": {"enabled": true}}` loads defaults.
+    e.store()
+        .write(|w| w.set_setting("metadata", &v!({"translation": {"enabled": true}})))
+        .unwrap();
+    let e = restarted(e).await;
+    chk!(e.j(mu).await;
+        "translation.enabled" => true,
+        "translation.auto_update" => true,
+        "translation.url" => default_url
+    );
+}
+
+#[tokio::test]
+async fn batch_apply_tag_translation_dry_run_merge_and_idempotency() {
+    let (e, ids) = Env::scanned(&["a.cbz", "b.cbz", "c.cbz"]).await;
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    let apply_uri = "/api/admin/metadata/translation/apply";
+
+    // Disabled -> 400.
+    e.ms("POST", apply_uri, v!({"dry_run": true}), S::BAD_REQUEST)
+        .await;
+    // Cross-site -> 403.
+    e.cross("POST", apply_uri, Some(v!({"dry_run": true})))
+        .await;
+
+    // Enabled without db.text.json -> 503.
+    e.set("metadata", v!({"translation": {"enabled": true}}))
+        .await;
+    e.ms(
+        "POST",
+        apply_uri,
+        v!({"dry_run": true}),
+        S::SERVICE_UNAVAILABLE,
+    )
+    .await;
+
+    fs::write(e.config.data_dir.join("db.text.json"), TRANSLATION_TEST_DB).unwrap();
+
+    // Seed mixed legacy tags including:
+    // - Archive `a`: BOTH `female:big breasts` and `女性:巨乳` (merge collision!),
+    //   Chinese namespace with English values `其他:ai generated` and `重新分类:artist cg`,
+    //   and non-EH tags that must stay untouched.
+    // - Archive `b`: `female:big breasts`, `male:sole male`, `parody:wake up girls` (comma fallback).
+    // - Archive `c`: already translated tags only.
+    e.set_tags(
+        a,
+        &[
+            ("female", "big breasts"),
+            ("女性", "巨乳"),
+            ("其他", "ai generated"),
+            ("重新分类", "artist cg"),
+            ("source", "https://exhentai.org/g/1/a/"),
+            ("18comic_id", "999"),
+            ("event", "C100"),
+            ("", "rawtag"),
+        ],
+    );
+    e.set_tags(
+        b,
+        &[
+            ("female", "big breasts"),
+            ("male", "sole male"),
+            ("parody", "wake up girls"),
+            ("重新分类", "cosplay"),
+        ],
+    );
+    e.set_tags(c, &[("女性", "巨乳"), ("来源", "jm")]);
+    e.refresh().await;
+
+    // Dry run reports exact counts & samples without modifying DB.
+    let dry = e.post(apply_uri, v!({"dry_run": true})).await;
+    chk!(dry;
+        "dry_run" => true,
+        "tags_matched" => 6,
+        "archives_affected" => 2,
+        "tags_merged" => 1
+    );
+    let sample = arr(&dry, "sample");
+    assert_eq!(sample[0]["from"], "female:big breasts");
+    assert_eq!(sample[0]["to"], "女性:巨乳");
+    assert_eq!(sample[0]["count"], 2);
+    assert!(
+        tag_names(&e.book(a).await).contains(&"female:big breasts".to_owned()),
+        "dry_run must not mutate tags"
+    );
+
+    // Live apply commits atomically and refreshes search index immediately.
+    let live = e.post(apply_uri, v!({"dry_run": false})).await;
+    chk!(live;
+        "dry_run" => false,
+        "tags_matched" => 6,
+        "archives_affected" => 2,
+        "tags_merged" => 1
+    );
+    assert_eq!(live["sample"], dry["sample"]);
+
+    assert_eq!(
+        tag_names(&e.book(a).await),
+        [
+            ":rawtag",
+            "18comic_id:999",
+            "event:C100",
+            "source:https://exhentai.org/g/1/a/",
+            "其他:AI生成",
+            "女性:巨乳",
+            "重新分类:画师CG",
+        ]
+    );
+    assert_eq!(
+        tag_names(&e.book(b).await),
+        [
+            "原作:wake up girls",
+            "女性:巨乳",
+            "男性:唯一男性",
+            "重新分类:Cosplay",
+        ]
+    );
+    assert_eq!(tag_names(&e.book(c).await), ["女性:巨乳", "来源:jm"]);
+
+    // Search index / tag suggestion API immediately reflects merged counts with zero `female:` tags.
+    assert_eq!(arr(&e.j("/api/tags?prefix=female:").await, "tags").len(), 0);
+    let zh_female = e.j("/api/tags?prefix=%E5%A5%B3%E6%80%A7:").await;
+    chk!(zh_female; "tags.0.tag" => "女性:巨乳", "tags.0.count" => 3);
+
+    // Strictly idempotent second run.
+    let second = e.post(apply_uri, v!({"dry_run": true})).await;
+    chk!(second;
+        "dry_run" => true,
+        "tags_matched" => 0,
+        "archives_affected" => 0,
+        "tags_merged" => 0,
+        "sample" => []
+    );
+    let second_live = e.call("POST", apply_uri, S::OK).await.parse_json();
+    chk!(second_live;
+        "dry_run" => false,
+        "tags_matched" => 0,
+        "archives_affected" => 0,
+        "tags_merged" => 0,
+        "sample" => []
+    );
+}

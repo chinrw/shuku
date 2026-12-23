@@ -649,7 +649,11 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
   "replace_title": true,
   "filename": { "auto": false, "trailing_tags": false, "keep_all_captures": false, "regex": "" },
   "comicinfo": { "auto": false },
-  "translation": { "enabled": false },
+  "translation": {
+    "enabled": false,
+    "url": "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+    "auto_update": true
+  },
   "bangumi": { "auto": false, "review": false, "prefer_chinese": true, "tag_limit": 10, "token_set": false },
   "anilist": { "auto": false, "review": false, "title": "native", "native_names": true,
                "min_tag_rank": 60, "spoilers": false }
@@ -670,12 +674,25 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
     "anilist": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
                  "done": 0, "failed": 0, "last_error": null, "paused": null }
   },
-  "translation": { "enabled": false, "path": "/var/lib/shuku/tags.json", "entries": 0, "error": null },
+  "translation": {
+    "enabled": false,
+    "url": "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+    "auto_update": true,
+    "path": "/var/lib/shuku/db.text.json",
+    "entries": null,
+    "updated_at": null,
+    "error": null,
+    "last_update_error": null
+  },
   "cookies": false
 }
 ```
 
 `POST /api/admin/metadata/resume?provider=` 让暂停的来源继续（不带 `provider` 时全部），返回 204。
+
+`POST /api/admin/metadata/translation/update` 从 `translation.url` 下载最新 `db.text.json`（仅允许公网 `https://` 地址并在每次重定向校验以防 SSRF），解析校验通过后原子替换本地文件并立即刷新内存缓存，返回 `{"updated": true, "entries": 45272, "size_bytes": 4298183, "updated_at": 1761800000000, "source_url": "..."}`。未配置地址返回 400，上游或解析失败返回 502 且不破坏现有 `db.text.json`。
+
+`POST /api/admin/metadata/translation/apply` 在单个 SQLite 事务内批量翻译存量标签（同时处理英文命名空间及已是中文命名空间但值为英文的标签，目标已存在时无冲突合并），接收 `{"dry_run": true}` 预览（默认 `false`），返回 `{"dry_run": false, "tags_matched": 120, "archives_affected": 450, "tags_merged": 80, "sample": [{"from": "female:big breasts", "to": "女性:巨乳", "count": 210}]}`。严格幂等，实际写入后立即重建搜索快照。未启用翻译返回 400，词典不可用返回 503。
 
 ## 控制台
 

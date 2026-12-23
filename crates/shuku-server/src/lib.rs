@@ -52,6 +52,8 @@ use tokio::sync::Notify;
 pub use auth::TokenStore;
 pub use hash::HashReport;
 pub use logs::{LogLayer, log_layer};
+#[doc(hidden)]
+pub use metadata::TranslationFetcher;
 pub use scan::ScanReport;
 pub use upscale::{
     DEFAULT_CPU_THREADS as DEFAULT_UPSCALE_CPU_THREADS,
@@ -301,6 +303,7 @@ impl App {
         self.0.stopping.store(true, Ordering::Relaxed);
         self.0.snapshots.stop();
         self.metadata_queued();
+        self.wake_translation_updater();
     }
 
     pub fn index(&self) -> Arc<Index> {

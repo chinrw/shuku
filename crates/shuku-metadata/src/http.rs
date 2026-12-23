@@ -8,7 +8,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 防止异常上游返回超大响应体耗尽内存。
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Bangumi 要求带能联系到作者的 User-Agent。
-const USER_AGENT: &str = concat!(
+pub(crate) const USER_AGENT: &str = concat!(
     "shuku/",
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/chinrw/shuku)"

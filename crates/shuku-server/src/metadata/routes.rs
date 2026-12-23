@@ -27,6 +27,14 @@ impl App {
             .route("/api/admin/metadata", get(status))
             .route("/api/admin/metadata/resume", post(resume))
             .route(
+                "/api/admin/metadata/translation/update",
+                post(update_translation),
+            )
+            .route(
+                "/api/admin/metadata/translation/apply",
+                post(apply_translation),
+            )
+            .route(
                 "/api/metadata/queue",
                 get(list_queue).post(add_to_queue).delete(clear_queue),
             )
@@ -276,11 +284,19 @@ async fn status(State(app): State<App>) -> Result<Json<Value>> {
         } else {
             (Value::Null, Value::Null)
         };
+        let updated_at = app.translation_updated_at();
+        let last_update_error = app.translation_last_update_error();
         Ok(Json(json!({
             "providers": providers,
             "translation": {
-                "enabled": settings.translation.enabled, "path": app.translation_path(),
-                "entries": entries, "error": error,
+                "enabled": settings.translation.enabled,
+                "url": settings.translation.url,
+                "auto_update": settings.translation.auto_update,
+                "path": app.translation_path(),
+                "entries": entries,
+                "updated_at": updated_at,
+                "error": error,
+                "last_update_error": last_update_error,
             },
             "cookies": settings.ehentai.cookies.is_set(),
         })))
@@ -303,6 +319,66 @@ async fn resume(
 ) -> Result<StatusCode> {
     app.resume_metadata(provider_param(p.provider.as_deref())?);
     Ok(StatusCode::NO_CONTENT)
+}
+
+const TRANSLATION_SAMPLE_LIMIT: usize = 30;
+
+async fn update_translation(State(app): State<App>) -> Result<Json<Value>> {
+    let report = app.update_translations_from_remote().await?;
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| Error::Write(e.to_string()))?,
+    ))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyTranslationBody {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn apply_translation(State(app): State<App>, body: axum::body::Bytes) -> Result<Json<Value>> {
+    let opts: ApplyTranslationBody = if body.iter().all(u8::is_ascii_whitespace) {
+        ApplyTranslationBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(Error::bad_request)?
+    };
+    let report = app
+        .blocking(move |app| {
+            if !app.metadata_settings().translation.enabled {
+                return Err(Error::bad_request("尚未启用标签翻译，请先开启并保存设置"));
+            }
+            let tr = app.translations().map_err(|e| Error::Http {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: format!("翻译数据库不可用：{e}"),
+            })?;
+            let transform = |tag: &shuku_store::Tag| super::translate_tag_safe(&tr, tag);
+            let report = if opts.dry_run {
+                app.reader()?
+                    .preview_rewrite_tags(transform, TRANSLATION_SAMPLE_LIMIT)?
+            } else {
+                let report =
+                    app.write(|w| Ok(w.rewrite_tags(transform, TRANSLATION_SAMPLE_LIMIT)?))?;
+                if report.tags_matched > 0 {
+                    tracing::info!(
+                        tags_matched = report.tags_matched,
+                        archives_affected = report.archives_affected,
+                        tags_merged = report.tags_merged,
+                        "批量翻译存量标签完成"
+                    );
+                    if let Err(error) = app.refresh_blocking() {
+                        tracing::error!(%error, "批量翻译后重建快照失败，稍后重试");
+                        app.listing_changed();
+                    }
+                }
+                report
+            };
+            Ok(report)
+        })
+        .await?;
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| Error::Write(e.to_string()))?,
+    ))
 }
 
 #[derive(Deserialize)]
