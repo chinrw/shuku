@@ -61,10 +61,27 @@
 		min-height: 2.25rem;
 		padding: 0;
 		border: 1px solid var(--chip-border, #6d7179);
-		border-radius: 8px;
+		border-radius: var(--r-sm);
 		background: transparent;
 		color: inherit;
 		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.bookmark:hover:not(:disabled) {
+			border-color: var(--link);
+			color: var(--link);
+		}
+
+		.bookmark.bar:hover:not(:disabled) {
+			border-color: transparent;
+			background: var(--chip);
+			color: var(--link);
+		}
 	}
 
 	.bookmark.on {
@@ -81,8 +98,28 @@
 		border-color: transparent;
 	}
 
+	@media (hover: hover) {
+		.bookmark.on:hover:not(:disabled) {
+			border-color: var(--accent, #3b97ea);
+			color: var(--accent, #3b97ea);
+		}
+
+		.bookmark.bar.on:hover:not(:disabled) {
+			border-color: transparent;
+			background: var(--chip);
+			color: var(--accent, #3b97ea);
+		}
+	}
+
 	.bookmark:disabled {
-		opacity: 0.6;
+		border-color: var(--border);
+		background: var(--chip);
+		color: var(--faint);
 		cursor: progress;
+	}
+
+	.bookmark.bar:disabled {
+		border-color: transparent;
+		background: transparent;
 	}
 </style>

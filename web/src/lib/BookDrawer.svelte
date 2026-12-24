@@ -22,7 +22,7 @@
 	import { artistQueries } from '#lib/related.ts';
 	import RelatedRow from '#lib/RelatedRow.svelte';
 	import TagTable from '#lib/TagTable.svelte';
-	import { tagRows } from '#lib/tags.ts';
+	import { tagRows, titleLang } from '#lib/tags.ts';
 
 	// 书库里点标题，从右侧滑出这本书的详情。电脑上不加遮罩，
 	// 抽屉开着也能点别的书换一本；手机上抽屉占满屏幕宽，点遮罩关闭。
@@ -170,6 +170,30 @@
 		};
 	}
 
+	let summaryExpanded = $state(false);
+	let summaryClamped = $state(false);
+	let summaryEl = $state<HTMLElement>();
+	$effect(() => {
+		void activeId;
+		void activeDetail?.summary;
+		summaryExpanded = false;
+	});
+	$effect(() => {
+		const node = summaryEl;
+		void activeDetail?.summary;
+		if (!node) {
+			summaryClamped = false;
+			return;
+		}
+		const check = () => {
+			if (!summaryExpanded) summaryClamped = node.scrollHeight > node.clientHeight + 1;
+		};
+		check();
+		const observer = new ResizeObserver(check);
+		observer.observe(node);
+		return () => observer.disconnect();
+	});
+
 	function backdropClick(event: MouseEvent) {
 		const dialog = event.currentTarget as HTMLDialogElement;
 		if (event.target !== dialog) return;
@@ -189,6 +213,7 @@
 	out:slide={{ from: 'right' }}
 >
 	<div class="head">
+		<span class="head-title trunc" title={displayTitle} lang={titleLang(displayTitle)}>{displayTitle}</span>
 		<button class="icon-button" onclick={onclose} aria-label="关闭详情"><Icon name="close" /></button>
 	</div>
 	<div class="book" data-sveltekit-preload-data="off">
@@ -200,23 +225,50 @@
 			</a>
 		{/if}
 		<div class="info">
-			<h2 class="wrap-any">{displayTitle}</h2>
-			<p class="meta">{displayPageCount} 页</p>
+			<h2 class="wrap-any" lang={titleLang(displayTitle)}>{displayTitle}</h2>
+			<p class="meta tabular">{displayPageCount} 页</p>
 			{#if missing}
 				<a href="/a/{activeId}">查看缺失记录</a>
 			{:else}
 				<a class="btn primary" href="/a/{activeId}/read">{progress ? '继续阅读' : '开始阅读'}</a>
 				<div class="reading-links">
 					{#if progress}<a href="/a/{activeId}/read?page=0">从头</a>{/if}
-					<a href="/a/{activeId}/read?panel=detail">详情</a>
+					<a href="/a/{activeId}/read?panel=detail">页面总览</a>
+					<a href="/a/{activeId}">完整详情</a>
 				</div>
 			{/if}
 		</div>
 	</div>
 	<div class="reading-state">
-		<span class="meta">{progress ? `读到第 ${progress.page + 1} 页` : '还没开始阅读'}</span>
+		<div class="reading-progress">
+			<span class="meta tabular">{progress ? `读到第 ${progress.page + 1} 页` : '还没开始阅读'}</span>
+			{#if progress && displayPageCount > 0}
+				<span class="track" aria-hidden="true">
+					<span style:width="{Math.min(100, ((progress.page + 1) / displayPageCount) * 100)}%"></span>
+				</span>
+			{/if}
+		</div>
 		{#key activeId}<FinishedButton class="btn-reset" archive={activeId} {progress} />{/key}
 	</div>
+	{#if activeDetail?.summary}
+		<div class="summary-block">
+			<p
+				class="summary wrap-any tight"
+				class:clamped={!summaryExpanded}
+				bind:this={summaryEl}
+			>{activeDetail.summary}</p>
+			{#if summaryClamped || summaryExpanded}
+				<button
+					type="button"
+					class="btn-reset summary-toggle"
+					aria-expanded={summaryExpanded}
+					onclick={() => (summaryExpanded = !summaryExpanded)}
+				>
+					{summaryExpanded ? '收起简介' : '展开简介'}
+				</button>
+			{/if}
+		</div>
+	{/if}
 	{#if editionsGroup && editionsGroup.members.length >= 2}
 		<div class="section">
 			<EditionSwitcher
@@ -232,7 +284,7 @@
 		<section class="section" aria-label="分类">
 			<div class="section-head">
 				<h3>分类</h3>
-				<BookmarkButton archive={activeId} members={activeDetail.categories} bind:categories />
+				<BookmarkButton archive={activeId} members={activeDetail.categories} bind:categories bar />
 			</div>
 			<CategoryPicker archive={activeId} bind:categories members={activeDetail.categories} />
 		</section>
@@ -249,7 +301,6 @@
 			<p class="meta">正在加载标签…</p>
 		{/if}
 	</section>
-	{#if activeDetail && activeDetail.summary}<p class="summary wrap-any tight">{activeDetail.summary}</p>{/if}
 	<div class="secondary-actions">
 		{#if !missing}
 			<a href={downloadUrl(activeId)} download>下载</a>
@@ -282,6 +333,7 @@
 		max-height: none;
 		max-width: none;
 		border: 0;
+		border-left: 1px solid var(--chip-border);
 		color: inherit;
 		z-index: 20;
 		display: flex;
@@ -291,7 +343,7 @@
 		overflow-y: auto;
 		padding: 0 1.25rem 1.75rem;
 		background: var(--raised);
-		box-shadow: -16px 0 40px rgb(0 0 0 / 0.35);
+		box-shadow: var(--shadow-pop);
 	}
 
 	@media (min-width: 600px) {
@@ -306,10 +358,24 @@
 		z-index: 2;
 		flex: none;
 		display: flex;
-		justify-content: flex-end;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
 		margin: 0 -1.25rem;
-		padding: max(0.75rem, env(safe-area-inset-top)) 1.25rem 0.35rem;
+		padding: max(0.65rem, env(safe-area-inset-top)) 1.25rem 0.6rem;
 		background: var(--raised);
+		border-bottom: 1px solid var(--chip-border);
+	}
+
+	.head-title {
+		min-width: 0;
+		color: var(--muted);
+		font-size: var(--fs-sm);
+		font-weight: 600;
+	}
+
+	.head .icon-button {
+		border-color: var(--chip-border);
 	}
 
 	.book {
@@ -339,7 +405,7 @@
 	.meta {
 		margin: 0;
 		color: var(--muted);
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 		line-height: 1.6;
 	}
 
@@ -353,7 +419,7 @@
 	.primary {
 		justify-content: center;
 		padding: 0.55rem 0.9rem;
-		border-radius: 8px;
+		border-radius: var(--r-sm);
 		white-space: nowrap;
 		font-weight: 600;
 	}
@@ -365,7 +431,7 @@
 		min-height: 2rem;
 		padding: 0.2rem 0;
 		color: var(--muted);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		text-decoration: none;
 	}
 
@@ -376,9 +442,11 @@
 		}
 	}
 
-	.reading-links a:hover,
-	.secondary-actions a:hover {
-		color: var(--link);
+	@media (hover: hover) {
+		.reading-links a:hover,
+		.secondary-actions a:hover {
+			color: var(--link);
+		}
 	}
 
 	.reading-state,
@@ -390,14 +458,69 @@
 		gap: 0.5rem;
 	}
 
+	.reading-progress {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+		flex: 1;
+		min-width: 0;
+	}
+
+	.reading-progress .meta {
+		white-space: nowrap;
+	}
+
+	.track {
+		display: block;
+		flex: 1;
+		min-width: 3rem;
+		max-width: 8rem;
+		height: 4px;
+		border-radius: var(--r-pill);
+		background: var(--sunken);
+		overflow: hidden;
+	}
+
+	.track span {
+		display: block;
+		height: 100%;
+		border-radius: var(--r-pill);
+		background: var(--accent);
+	}
+
 	.reading-state :global(.finished-button) {
 		padding: 0.35rem 0;
 		color: var(--muted);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 
 	.reading-state :global(.finished-button.on) {
 		color: var(--accent);
+	}
+
+	.summary-block {
+		display: grid;
+		gap: 0.35rem;
+		justify-items: start;
+	}
+
+	.summary {
+		font-size: 0.9rem;
+		line-height: 1.65;
+		white-space: pre-wrap;
+	}
+
+	.summary.clamped {
+		display: -webkit-box;
+		-webkit-line-clamp: 5;
+		line-clamp: 5;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
+	}
+
+	.summary-toggle {
+		color: var(--link);
+		font-size: var(--fs-xs);
 	}
 
 	.section {
@@ -408,21 +531,25 @@
 	.section,
 	.secondary-actions {
 		padding-top: 1rem;
-		border-top: 1px solid var(--border);
+		border-top: 1px solid var(--chip-border);
+	}
+
+	.section :global(.picker .toggle),
+	.section :global(.picker .choices) {
+		border-color: var(--chip-border);
+	}
+
+	.section-head :global(.bookmark.bar:not(.on)) {
+		color: var(--muted);
 	}
 
 	h3 {
 		margin: 0;
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		font-weight: 600;
 	}
 
-	.summary {
-		line-height: 1.7;
-		white-space: pre-wrap;
-	}
-
 	.error {
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 </style>

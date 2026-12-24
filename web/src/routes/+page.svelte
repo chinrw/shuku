@@ -14,7 +14,7 @@
 	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState, snapshot } from '$app/navigation';
 	import { clearLibraryCache, updateCachedCategories } from '#lib/libraryCache.ts';
 	import { refreshCategories } from '#lib/categoryActions.ts';
-	import { page as route } from '$app/state';
+	import { navigating, page as route } from '$app/state';
 	import { serverListHref } from '#lib/nativeApp.ts';
 	import BatchBar from '#lib/BatchBar.svelte';
 	import BookDrawer from '#lib/BookDrawer.svelte';
@@ -44,7 +44,7 @@
 		lastWord,
 		stripTrailingSeparator
 	} from '#lib/query.ts';
-	import { byline, formatDate, namespaceClass, rowTags } from '#lib/tags.ts';
+	import { byline, formatDate, namespaceClass, rowTags, titleLang } from '#lib/tags.ts';
 
 	let { data } = $props();
 	const prefs = settings();
@@ -82,6 +82,17 @@
 	let submitted = $derived(data.q);
 	let query = $derived(submitted);
 	let pages = $derived(pageCount(data.result?.total ?? 0, data.pageSize));
+	let loadingLibrary = $derived(navigating.to?.url.pathname === '/');
+	// 查询报错时保持上一次有效总数稳定显示，不让标题栏跳动。
+	let lastTotal = $state<number | null>(null);
+	$effect.pre(() => {
+		if (data.result) lastTotal = data.result.total;
+	});
+	let displayTotal = $derived(data.result?.total ?? lastTotal);
+	let hasUrlFilters = $derived(
+		data.category !== null || data.filter !== null || data.tags.length > 0
+	);
+	let emptyPageOne = $derived(items.length === 0 && data.result !== null && data.page === 1);
 
 	const hrefWith = (patch: Partial<Parameters<typeof libraryHref>[0]>) =>
 		libraryHref({
@@ -466,7 +477,7 @@
 
 	// 标签弹窗：鼠标悬停时打开，移开后稍等再关，让鼠标能移进弹窗里点标签；
 	// 触屏或键盘点底部标签行打开（窄屏是加进历史记录的底部面板，宽屏是贴着标签行的浮层）。
-	const HOVER_DELAY = 150;
+	const HOVER_DELAY = 350;
 	let tagView = $state<{ item: ArchiveItem; anchor: DOMRect; sheet: boolean } | null>(null);
 	let hoverTimer: ReturnType<typeof setTimeout> | undefined;
 	let tagPointer = '';
@@ -632,7 +643,7 @@
 	});
 </script>
 
-<header class="frost">
+<header>
 	{#if serverList}
 		<a class="brand" href={serverList} title="切换服务器">{data.libraryName}</a>
 	{:else}
@@ -694,27 +705,15 @@
 <div class="page">
 
 {#if data.queryError}
-	<p class="status error">{data.queryError}</p>
-{:else if data.result && (hiddenFilter || data.result.degraded || hasSeriesToggle || hasEditionsToggle)}
+	<p class="status error" role="alert">{data.queryError}</p>
+{:else if data.result && (hiddenFilter || data.result.degraded)}
 	<p class="status">
 		{#if hiddenFilter && data.filter}
-			<a class="link" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}">筛选：{hiddenFilter} ×</a>
-		{/if}
-		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多 ·</span>{/if}
-		<!-- 批量操作时始终展开全部归档，不能切回合并。 -->
-		{#if hasSeriesToggle}
-			<button class="btn-reset link" onclick={toggleSeries}
-				>{data.group ? '系列已合并，展开全部' : '按系列合并'}</button
+			<a class="link dismiss" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}"
+				>筛选：{hiddenFilter} <Icon name="close" size={14} /></a
 			>
 		{/if}
-		{#if hasSeriesToggle && hasEditionsToggle}
-			<span aria-hidden="true">·</span>
-		{/if}
-		{#if hasEditionsToggle}
-			<button class="btn-reset link" onclick={toggleEditions}
-				>{data.groupEditions ? '版本已合并，展开全部' : '按版本合并'}</button
-			>
-		{/if}
+		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多</span>{/if}
 	</p>
 {/if}
 {#if randomError}
@@ -733,11 +732,11 @@
 			>
 				{#if category.bookmark}<Icon name="bookmark" size={13} filled />{/if}
 				<span>{category.name}</span>
-				<span class="count">{category.count}</span>
+				<span class="count tabular">{category.count}</span>
 			</a>
 			{#if editing}
 				<button class="remove" aria-label="删除分类 {category.name}" onclick={() => removeCategory(category)}
-					>×</button
+					><Icon name="close" size={14} /></button
 				>
 			{/if}
 		</span>
@@ -758,7 +757,7 @@
 					class="remove"
 					aria-label="取消收藏标签 {tag}"
 					disabled={pinnedTags.isPending(tag)}
-					onclick={() => pinnedTags.toggle(tag)}>×</button
+					onclick={() => pinnedTags.toggle(tag)}><Icon name="close" size={14} /></button
 				>
 			{/if}
 		</span>
@@ -769,15 +768,20 @@
 	<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
 		<span class="dot" aria-hidden="true"></span>
 		<span>新书</span>
-		{#if data.newCount !== null}<span class="count">{data.newCount}</span>{/if}
+		{#if data.newCount !== null}<span class="count tabular">{data.newCount}</span>{/if}
 	</a>
 	{@render facetOptions(mainShelves, mainTags)}
 	<span class="end">
-		<button aria-pressed={editing} onclick={() => (editing = !editing)} title="删除分类、管理收藏的标签">
-			<Icon name="edit" size={13} />编辑
+		<button
+			class="icon-facet"
+			aria-pressed={editing}
+			aria-label="编辑"
+			title="删除分类、管理收藏的标签"
+			onclick={() => (editing = !editing)}
+		>
+			<Icon name="edit" size={14} />
 		</button>
 		<button aria-pressed={prefs.hideFinished} onclick={toggleHideFinished}>隐藏读完的</button>
-		{#if data.result}<span class="total">共 {data.result.total} 本</span>{/if}
 	</span>
 	{#if moreShelves.length || moreTags.length}
 		<button
@@ -787,7 +791,7 @@
 			onclick={() => (facetsExpanded = !facetsExpanded)}
 		>
 			{facetsExpanded ? '收起筛选' : '全部筛选'}
-			<span class="count">{shelves.length + tagButtons.length}</span>
+			<span class="count tabular">{shelves.length + tagButtons.length}</span>
 			<Icon name="chevron-right" size={13} />
 		</button>
 		<div class="more-facets" id="more-facets" hidden={!facetsExpanded}>
@@ -838,13 +842,32 @@
 
 <div class="results-toolbar">
 	<div class="result-heading">
-		<h1>{data.q ? '搜索结果' : '书库'}</h1>
-		{#if data.q.trim() && data.result && query === data.q}
+		<h1>
+			{data.q ? '搜索结果' : '书库'}
+			{#if displayTotal !== null}<span class="total tabular">{displayTotal} 本</span>{/if}
+		</h1>
+		{#if data.q.trim() && data.result && data.result.total > 0 && query === data.q}
 			{#key data.q}<SaveSearch expression={data.q} oncreated={reloadShelves} />{/key}
+		{/if}
+		<!-- 批量操作时始终展开全部归档，不能切回合并。 -->
+		{#if data.result && (hasSeriesToggle || hasEditionsToggle)}
+			<div class="merge-toggles">
+				{#if hasSeriesToggle}
+					<button type="button" class="merge-btn" onclick={toggleSeries}
+						>{data.group ? '系列已合并，展开全部' : '按系列合并'}</button
+					>
+				{/if}
+				{#if hasEditionsToggle}
+					<button type="button" class="merge-btn" onclick={toggleEditions}
+						>{data.groupEditions ? '版本已合并，展开全部' : '按版本合并'}</button
+					>
+				{/if}
+			</div>
 		{/if}
 	</div>
 	<div class="controls">
 		<select
+			class="select-field"
 			value={data.sort}
 			onchange={(event) => navigate(data.q, event.currentTarget.value as Sort)}
 			aria-label="排序"
@@ -888,6 +911,7 @@
 			class="icon-button"
 			onclick={toggleView}
 			aria-label={prefs.view === 'grid' ? '列表视图' : '封面视图'}
+			title={prefs.view === 'grid' ? '列表视图' : '封面视图'}
 		>
 			<Icon name={prefs.view === 'grid' ? 'list' : 'grid'} size={18} />
 		</button>
@@ -896,8 +920,33 @@
 
 <div data-sveltekit-preload-data="off"><Pager page={data.page} {pages} href={pageHref} /></div>
 
-{#if prefs.view === 'grid'}
-	<main class="grid" onclickcapture={pickCard}>
+{#if emptyPageOne}
+	<main class="empty" aria-busy={loadingLibrary}>
+		<p class="empty-copy wrap-any">
+			{#if data.q.trim()}
+				没有找到符合「{data.q}」的书
+			{:else if hasUrlFilters || prefs.hideFinished}
+				当前筛选下没有书
+			{:else}
+				书库里还没有书
+			{/if}
+		</p>
+		{#if data.q.trim() || hasUrlFilters || prefs.hideFinished}
+			<div class="empty-actions" data-sveltekit-preload-data="off">
+				{#if data.q.trim()}
+					<a class="btn sm" href={hrefWith({ q: '', page: 1 })} onclick={() => (query = '')}>清除搜索</a>
+				{/if}
+				{#if hasUrlFilters}
+					<a class="btn sm" href={hrefWith({ category: null, filter: null, tags: [], page: 1 })}>取消筛选</a>
+				{/if}
+				{#if prefs.hideFinished}
+					<button type="button" class="btn sm" onclick={toggleHideFinished}>显示读完的</button>
+				{/if}
+			</div>
+		{/if}
+	</main>
+{:else if prefs.view === 'grid'}
+	<main class="grid" class:selecting aria-busy={loadingLibrary} onclickcapture={pickCard}>
 		{#each items as item, index (item.id)}
 			{@const series = seriesOf(item)}
 			{@const editions = series ? null : editionsOf(item)}
@@ -910,11 +959,12 @@
 			{@const resumeProgress = series && item.resume
 				? effectiveProgress(item.resume.id, item.resume.progress, item.resume.page_count)
 				: null}
-			<div class="card" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
+			{@const isPicked = selecting && (selectAll || selected.has(item.id))}
+			<div class="card" data-id={item.id} class:picked={isPicked}>
 				{#if series}
-					<a class="title clamp-2" href="/s/{series.id}" title={series.name}>{series.name}</a>
+					<a class="title clamp-2" href="/s/{series.id}" title={series.name} lang={titleLang(series.name)}>{series.name}</a>
 				{:else}
-					<button class="btn-reset title clamp-2" onclick={() => openDrawer(item)} title={item.title}>{item.title}</button>
+					<button class="btn-reset title clamp-2" onclick={() => openDrawer(item)} title={item.title} lang={titleLang(item.title)}>{item.title}</button>
 				{/if}
 				<a
 					class="cover cover-box outlined"
@@ -925,10 +975,16 @@
 					data-sveltekit-preload-data="off"
 					href="/a/{readTarget.id}/read">
 					<img src={item.cover_url} alt="" loading="lazy" />
-					{#if item.is_new && !itemProgress && !progress && !resumeProgress}<span class="badge new">新</span>{/if}
-					{#if !series && progress?.finished}<FinishedBadge />{/if}
-					{#if !series && editions}<span class="badge editions">{editions.count} 版</span>{/if}
-					<span class="badge pages">{series ? formatSeriesCount(series.volumes, series.unit) : `${item.page_count}P`}</span>
+					{#if item.is_new && !itemProgress && !progress && !resumeProgress}<span class="badge-cover badge new">新</span>{/if}
+					{#if !series && progress?.finished}<FinishedBadge compact />{/if}
+					{#if selecting}
+						<span class="pick-mark" aria-hidden="true">
+							{#if isPicked}<Icon name="check" size={13} />{/if}
+						</span>
+					{:else if !series && editions}
+						<span class="badge-cover badge editions">{editions.count} 版</span>
+					{/if}
+					<span class="badge-cover badge pages">{series ? formatSeriesCount(series.volumes, series.unit) : `${item.page_count}P`}</span>
 					{#if !series && progress && readTarget.page_count > 0}
 						<div
 							class="cover-progress"
@@ -954,7 +1010,7 @@
 		{/each}
 	</main>
 {:else}
-	<main class="list" onclickcapture={pickCard}>
+	<main class="list" class:selecting aria-busy={loadingLibrary} onclickcapture={pickCard}>
 		<!-- 电脑上是一张表：封面、标题和作者、几个标签、页数、加入时间、进度、书签。 -->
 		<div class="list-head" aria-hidden="true">
 			<span></span><span>标题</span><span>标签</span><span class="num">页数</span><span
@@ -969,18 +1025,19 @@
 			{@const progress = effectiveProgress(readTarget.id, readTarget.progress, readTarget.page_count)}
 			{@const read = progress ? progress.page + 1 : 0}
 			{@const author = byline(item.tags)}
-			<article class="row" data-id={item.id} class:picked={selecting && (selectAll || selected.has(item.id))}>
+			{@const isPicked = selecting && (selectAll || selected.has(item.id))}
+			<article class="row" data-id={item.id} class:picked={isPicked}>
 				<a class="thumb cover-box" data-sveltekit-preload-data="off" href={readHref} aria-label="阅读 {series?.name ?? item.title}">
 					<img src={item.cover_url} alt="" loading="lazy" />
 				</a>
 				<div class="main">
 					<div class="title-row">
 						{#if series}
-							<a class="title trunc" href="/s/{series.id}">{series.name}</a>
+							<a class="title trunc" href="/s/{series.id}" lang={titleLang(series.name)}>{series.name}</a>
 						{:else}
-							<button class="btn-reset title trunc" onclick={() => openDrawer(item)}>{item.title}</button>
+							<button class="btn-reset title trunc" onclick={() => openDrawer(item)} lang={titleLang(item.title)}>{item.title}</button>
 						{/if}
-						{#if editions}<span class="edition-pill">{editions.count} 版</span>{/if}
+						{#if editions}<span class="badge-inline accent edition-pill">{editions.count} 版</span>{/if}
 					</div>
 					{#if author}<span class="byline trunc">{author}</span>{/if}
 				</div>
@@ -993,15 +1050,19 @@
 				<span class="added tabular">{formatDate(item.date_added)}</span>
 				<span class="reading tabular">
 					{#if !series}
-						<span class="track"
-							><span
-								style:width="{readTarget.page_count ? (read / readTarget.page_count) * 100 : 0}%"
-							></span></span
-						>
-						{#if progress?.finished}<span class="done"><Icon name="check" size={12} />读完</span>{/if}
-						{#if read}{read} / {readTarget.page_count}{:else}<span class:fresh={item.is_new}
-								>{item.is_new ? '新' : '没读过'}</span
-							>{/if}
+						{#if read > 0}
+							<span class="track" aria-hidden="true"
+								><span
+									style:width="{readTarget.page_count ? Math.min(100, (read / readTarget.page_count) * 100) : 0}%"
+								></span></span
+							>
+							<span class="read-label">
+								{#if progress?.finished}<span class="done"><Icon name="check" size={12} />读完</span>{/if}
+								{#if !progress?.finished || read < readTarget.page_count}<span>{read} / {readTarget.page_count}</span>{/if}
+							</span>
+						{:else}
+							<span class="read-label solo" class:fresh={item.is_new}>{item.is_new ? '新' : '没读过'}</span>
+						{/if}
 					{/if}
 				</span>
 				<span class="mark">
@@ -1064,6 +1125,7 @@
 		<label>
 			每页数量
 			<select
+				class="select-field"
 				value={data.pageSize}
 				onchange={(event) => changePageSize(Number(event.currentTarget.value) as PageSize)}
 			>
@@ -1101,12 +1163,12 @@
 		top: 0;
 		z-index: 2;
 		display: flex;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		align-items: center;
 		gap: 0.5rem 0.75rem;
 		padding: 0.6rem 1rem;
 		padding-top: max(0.6rem, env(safe-area-inset-top));
-		background: color-mix(in srgb, var(--bg) 92%, transparent);
+		background: var(--bg);
 		border-bottom: 1px solid var(--border);
 	}
 
@@ -1124,14 +1186,18 @@
 	}
 
 	.brand {
+		flex: none;
+		font-family: var(--font-serif);
 		font-weight: 700;
-		font-size: 1.1rem;
+		font-size: var(--fs-lg);
+		letter-spacing: 0.02em;
 		text-decoration: none;
+		white-space: nowrap;
 	}
 
 	.search {
 		position: relative;
-		flex: 1;
+		flex: 1 1 0;
 		display: flex;
 		align-items: center;
 		gap: 0.4rem;
@@ -1140,7 +1206,7 @@
 		height: 2.25rem;
 		padding: 0 0.7rem;
 		border: 1px solid var(--border);
-		border-radius: 6px;
+		border-radius: var(--r-sm);
 		background: var(--surface);
 		color: var(--muted);
 	}
@@ -1164,7 +1230,54 @@
 	}
 
 	.admin-link {
+		flex: none;
 		margin-left: auto;
+	}
+
+	/* 360px 以上手机保持单行顶栏以释放首屏，359px 以下极窄屏折回两行避免挤压搜索框。 */
+	@media (max-width: 599px) {
+		header {
+			gap: 0.5rem;
+			padding: 0.5rem 0.75rem;
+			padding-top: max(0.5rem, env(safe-area-inset-top));
+		}
+
+		.brand {
+			flex: 0 1 auto;
+			max-width: 5.5em;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			font-size: 1rem;
+		}
+
+		.search {
+			max-width: none;
+			padding: 0 0.55rem;
+		}
+
+		.admin-link {
+			margin-left: 0;
+		}
+	}
+
+	@media (max-width: 359px) {
+		header {
+			flex-wrap: wrap;
+			gap: 0.45rem 0.5rem;
+		}
+
+		.brand {
+			max-width: calc(100% - 3rem);
+		}
+
+		.admin-link {
+			margin-left: auto;
+		}
+
+		.search {
+			order: 3;
+			flex: 1 0 100%;
+		}
 	}
 
 	.results-toolbar {
@@ -1172,20 +1285,75 @@
 		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
-		gap: 0.75rem;
-		margin: 1rem 1rem 0;
+		gap: 0.55rem 0.75rem;
+		margin: 0.85rem 1rem 0;
+	}
+
+	@media (min-width: 1024px) {
+		.results-toolbar {
+			margin: 1rem 1.25rem 0;
+		}
 	}
 
 	.results-toolbar h1 {
+		display: inline-flex;
+		align-items: baseline;
+		gap: 0.45rem;
 		margin: 0;
-		font-size: 1rem;
+		font-size: var(--fs-md);
 		font-weight: 600;
+	}
+
+	.results-toolbar h1 .total {
+		color: var(--muted);
+		font-size: var(--fs-xs);
+		font-weight: 400;
+		white-space: nowrap;
 	}
 
 	.result-heading {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.65rem;
+		gap: 0.4rem 0.65rem;
+		min-width: 0;
+	}
+
+	.merge-toggles {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.35rem;
+	}
+
+	.merge-btn {
+		padding: 0.2rem 0.45rem;
+		border: 1px solid transparent;
+		border-radius: var(--r-sm);
+		background: transparent;
+		color: var(--muted);
+		font-size: var(--fs-xs);
+		line-height: 1.35;
+		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.merge-btn:hover {
+			border-color: var(--border);
+			background: var(--surface);
+			color: var(--fg);
+		}
+	}
+
+	@media (pointer: coarse) {
+		.merge-btn {
+			min-height: 2rem;
+			padding: 0.25rem 0.5rem;
+		}
 	}
 
 	.controls {
@@ -1195,21 +1363,8 @@
 		gap: 0.5rem;
 	}
 
-	select {
-		height: 2.25rem;
-		padding: 0 0.5rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: var(--surface);
-	}
-
-	/* 手机上搜索框单独占一行，品牌和控制台入口在上面一行。 */
-	@media (max-width: 599px) {
-		.search {
-			order: 3;
-			flex-basis: 100%;
-			max-width: none;
-		}
+	.controls .select-field {
+		max-width: 100%;
 	}
 
 	.suggestions {
@@ -1251,8 +1406,8 @@
 
 	.count {
 		flex: none;
-		color: var(--faint);
-		font-size: 0.8rem;
+		color: var(--muted);
+		font-size: var(--fs-xs);
 	}
 
 	/* 放不下时换行。手机上原来是一排横向滑动，最右边的“编辑”和“隐藏读完的”要滑到头才看得见。 */
@@ -1272,33 +1427,59 @@
 		gap: 0.35rem;
 		padding: 0.15rem 0.55rem;
 		border: 1px solid var(--chip-border);
-		border-radius: 5px;
+		border-radius: var(--r-sm);
 		background: var(--chip);
 		color: inherit;
 		font: inherit;
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 		text-decoration: none;
 		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
 	}
 
-	.facets a:hover,
-	.facets button:hover {
-		color: var(--link);
+	.facets .icon-facet {
+		justify-content: center;
+		min-width: 2rem;
+		padding: 0.15rem 0.45rem;
 	}
 
-	.facets a[aria-current='true'],
-	.facets button[aria-pressed='true'] {
+	@media (hover: hover) {
+		.facets a:hover,
+		.facets button:hover {
+			color: var(--link);
+		}
+	}
+
+	.facets a[aria-current='true'] {
 		background: var(--fg);
 		border-color: var(--fg);
 		color: var(--bg);
 	}
 
-	.facets a[aria-current='true'] .count {
-		color: inherit;
-		opacity: 0.7;
+	.facets button[aria-pressed='true'] {
+		background: var(--accent);
+		border-color: var(--accent);
+		color: var(--on-accent);
+		font-weight: 600;
 	}
 
-	/* 编辑时分类和收藏的标签后面跟一个 ×。 */
+	@media (hover: hover) {
+		.facets button[aria-pressed='true']:hover {
+			background: color-mix(in srgb, var(--accent) 88%, var(--fg));
+			border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+			color: var(--on-accent);
+		}
+	}
+
+	.facets a[aria-current='true'] .count {
+		color: inherit;
+		opacity: 0.8;
+	}
+
+	/* 编辑时分类和收藏的标签后面跟一个关闭图标。 */
 	.facets .item {
 		display: inline-flex;
 		flex: 0 1 auto;
@@ -1328,7 +1509,6 @@
 		border-color: transparent;
 		background: transparent;
 		color: var(--muted);
-		font-size: 0.95rem;
 		line-height: 1;
 	}
 
@@ -1339,8 +1519,10 @@
 		}
 	}
 
-	.facets .remove:hover {
-		color: var(--danger);
+	@media (hover: hover) {
+		.facets .remove:hover {
+			color: var(--danger);
+		}
 	}
 
 	.add-tag {
@@ -1379,7 +1561,7 @@
 	.facets .dot {
 		width: 0.5rem;
 		height: 0.5rem;
-		border-radius: 50%;
+		border-radius: var(--r-pill);
 		background: var(--new);
 	}
 
@@ -1387,15 +1569,9 @@
 		display: inline-flex;
 		flex: none;
 		align-items: center;
-		gap: 0.6rem;
+		gap: 0.4rem;
 		margin-left: auto;
-		padding-left: 0.6rem;
-	}
-
-	.facets .total {
-		color: var(--muted);
-		font-size: 0.8rem;
-		white-space: nowrap;
+		padding-left: 0.4rem;
 	}
 
 	.more-facets:not([hidden]) {
@@ -1418,11 +1594,6 @@
 	@media (max-width: 599px) {
 		.facets .end {
 			display: contents;
-		}
-
-		.facets .total {
-			margin-left: auto;
-			align-self: center;
 		}
 
 		.facets a,
@@ -1448,12 +1619,68 @@
 		align-items: center;
 		gap: 0.25rem 0.5rem;
 		margin: 0.6rem 1rem 0;
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		color: var(--muted);
+	}
+
+	@media (min-width: 1024px) {
+		.status {
+			margin-inline: 1.25rem;
+		}
+	}
+
+	.status.error {
+		padding: 0.45rem 0.7rem;
+		border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+		border-radius: var(--r-sm);
+		background: color-mix(in srgb, var(--danger) 10%, transparent);
+		color: var(--danger);
 	}
 
 	.status .link {
 		color: var(--link);
+	}
+
+	.status .dismiss {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.2rem;
+		text-decoration: none;
+	}
+
+	.empty {
+		display: grid;
+		justify-items: center;
+		gap: 0.9rem;
+		margin: 2rem 1rem 3rem;
+		padding: 2.5rem 1.25rem;
+		border: 1px solid var(--border);
+		border-radius: var(--r-md);
+		background: var(--surface);
+		text-align: center;
+	}
+
+	@media (min-width: 1024px) {
+		.empty {
+			margin-inline: 1.25rem;
+		}
+	}
+
+	.empty-copy {
+		margin: 0;
+		color: var(--muted);
+		font-size: var(--fs-md);
+	}
+
+	.empty-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 0.5rem;
+	}
+
+	.empty-actions .btn {
+		background: var(--bg);
 	}
 
 	.grid {
@@ -1478,19 +1705,32 @@
 		gap: 0.4rem;
 		min-width: 0;
 		padding: 0.45rem 0.45rem 0.55rem;
-		border-radius: 9px;
+		border: 1px solid transparent;
+		border-radius: var(--r-md);
 		background: var(--surface);
 		text-decoration: none;
+		transition: border-color 120ms ease;
 	}
 
-	button.title:hover {
-		color: var(--link);
+	@media (hover: hover) {
+		.card:hover {
+			border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+		}
+
+		.card .cover:hover img {
+			filter: brightness(1.06);
+		}
+
+		button.title:hover,
+		a.title:hover {
+			color: var(--link);
+		}
 	}
 
 	.card .title {
 		text-decoration: none;
 		min-height: 2.5em;
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		font-weight: 600;
 		line-height: 1.25;
 		text-align: center;
@@ -1498,7 +1738,6 @@
 
 	.cover {
 		aspect-ratio: 5 / 7;
-		transition: outline-color 200ms ease;
 	}
 
 	.tags {
@@ -1526,58 +1765,79 @@
 		height: 100%;
 	}
 
-	/* 系列卡的封面后面错开两层，看起来是一叠书。 */
+	/* 系列卡的封面后面错开两层，看起来是一叠书，且保持与单本封面齐平不缩边。 */
 	.cover.stack {
 		overflow: visible;
-		margin: 6px 6px 0 0;
 		box-shadow:
-			3px -3px 0 0 var(--surface),
-			3px -3px 0 1px var(--border),
-			6px -6px 0 0 var(--surface),
-			6px -6px 0 1px var(--border);
+			2px -2px 0 0 var(--surface),
+			2px -2px 0 1px var(--chip-border),
+			4px -4px 0 0 var(--surface),
+			4px -4px 0 1px var(--chip-border);
 	}
 
 	.cover.stack img {
-		border-radius: 6px;
-	}
-
-	.badge {
-		position: absolute;
-		padding: 0.05rem 0.35rem;
-		border-radius: 4px;
-		font-size: 0.72rem;
-		line-height: 1.4;
+		border-radius: var(--r-sm);
 	}
 
 	.badge.new {
 		top: 0.3rem;
 		left: 0.3rem;
-		background: var(--new);
-		color: var(--on-accent);
 	}
 
 	.badge.editions {
 		top: 0.3rem;
 		right: 0.3rem;
-		background: var(--accent);
-		color: var(--on-accent);
-		font-weight: 600;
 	}
 
 	.badge.pages {
 		right: 0.3rem;
 		bottom: 0.45rem;
-		background: rgb(0 0 0 / 0.6);
-		color: #eee;
+	}
+
+	.pick-mark {
+		position: absolute;
+		top: 0.35rem;
+		right: 0.35rem;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 1.4rem;
+		height: 1.4rem;
+		border: 2px solid #ffffff;
+		border-radius: var(--r-pill);
+		background: rgb(0 0 0 / 0.45);
+		color: var(--on-accent);
+		box-shadow: 0 0 0 1px rgb(0 0 0 / 0.25);
+	}
+
+	.card.picked .pick-mark {
+		border-color: var(--accent);
+		background: var(--accent);
+	}
+
+	.selecting .card,
+	.selecting .row {
+		cursor: pointer;
+	}
+
+	.selecting .card:not(.picked) .cover img,
+	.selecting .row:not(.picked) .thumb img {
+		opacity: 0.72;
 	}
 
 	.list {
 		display: flex;
 		flex-direction: column;
 		margin: 0.75rem;
-		border: 1px solid var(--surface);
-		border-radius: 10px;
+		border: 1px solid var(--border);
+		border-radius: var(--r-md);
 		overflow: hidden;
+	}
+
+	@media (min-width: 1024px) {
+		.list {
+			margin: 1rem 1.25rem;
+		}
 	}
 
 	/* 手机上每行三块：封面、标题和标签、书签；页数、日期和进度挤在标签下面一行。 */
@@ -1592,35 +1852,11 @@
 		align-items: center;
 		min-width: 0;
 		padding: 0.5rem 0.6rem;
-		border-top: 1px solid var(--surface);
+		border-top: 1px solid var(--border);
 	}
 
 	.list-head {
 		display: none;
-	}
-
-	/* 电脑上是一张表，和设计画布的列表视图一致。 */
-	@media (min-width: 900px) {
-		.list-head,
-		.row {
-			display: grid;
-			grid-template-columns: 56px minmax(0, 3fr) minmax(0, 2fr) 4.5rem 6.5rem 8rem 2.5rem;
-			grid-template-areas: 'thumb main chips pages added reading mark';
-			gap: 0.75rem;
-			align-items: center;
-			padding: 0.5rem 0.75rem;
-		}
-
-		.list-head {
-			background: var(--sunken);
-			color: var(--muted);
-			font-size: 0.75rem;
-		}
-
-		.list-head .num,
-		.pages {
-			text-align: right;
-		}
 	}
 
 	.list > .row:first-of-type {
@@ -1631,7 +1867,35 @@
 		grid-area: thumb;
 		align-self: start;
 		width: 44px;
-		border-radius: 4px;
+		border-radius: var(--r-xs);
+	}
+
+	/* 电脑上是一张表，和设计画布的列表视图一致。 */
+	@media (min-width: 900px) {
+		.list-head,
+		.row {
+			display: grid;
+			grid-template-columns: 60px minmax(0, 3fr) minmax(0, 2fr) 4.5rem 6.5rem 9rem 2.5rem;
+			grid-template-areas: 'thumb main chips pages added reading mark';
+			gap: 0.75rem;
+			align-items: center;
+			padding: 0.5rem 0.75rem;
+		}
+
+		.list-head {
+			background: var(--sunken);
+			color: var(--muted);
+			font-size: var(--fs-xs);
+		}
+
+		.list-head .num,
+		.pages {
+			text-align: right;
+		}
+
+		.thumb {
+			width: 52px;
+		}
 	}
 
 	.main {
@@ -1659,19 +1923,11 @@
 
 	.edition-pill {
 		flex: none;
-		padding: 0.05rem 0.35rem;
-		border-radius: 4px;
-		background: var(--accent);
-		color: var(--on-accent);
-		font-size: 0.7rem;
-		font-weight: 600;
-		line-height: 1.35;
-		white-space: nowrap;
 	}
 
 	.byline {
 		color: var(--artist);
-		font-size: 0.75rem;
+		font-size: var(--fs-xs);
 	}
 
 	/* 只显示一行：放不下的标签换到被藏起来的第二行，不切掉半个；单个太长的标签用省略号。 */
@@ -1681,7 +1937,7 @@
 		flex-wrap: wrap;
 		gap: 0.25rem;
 		min-width: 0;
-		max-height: calc(1.2rem + 2px);
+		max-height: calc(1.3rem + 2px);
 		overflow: hidden;
 	}
 
@@ -1689,15 +1945,15 @@
 		flex: 0 1 auto;
 		min-width: 0;
 		padding: 0 0.35rem;
-		font-size: 0.7rem;
-		line-height: 1.2rem;
+		font-size: var(--fs-2xs);
+		line-height: 1.3rem;
 	}
 
 	.pages,
 	.added,
 	.reading {
 		color: var(--muted);
-		font-size: 0.75rem;
+		font-size: var(--fs-xs);
 		white-space: nowrap;
 	}
 
@@ -1711,14 +1967,26 @@
 
 	.reading {
 		grid-area: reading;
-		display: flex;
-		flex-direction: column;
-		gap: 0.2rem;
-		min-width: 4rem;
+		display: grid;
+		grid-template-columns: 1fr auto;
+		align-items: center;
+		gap: 0.45rem;
+		min-width: 5rem;
+	}
+
+	.read-label {
+		display: inline-flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 0.3rem;
+	}
+
+	.read-label.solo {
+		grid-column: 1 / -1;
 	}
 
 	.done {
-		display: flex;
+		display: inline-flex;
 		align-items: center;
 		gap: 0.15rem;
 		color: var(--fg);
@@ -1726,21 +1994,29 @@
 
 	.track {
 		display: block;
+		min-width: 2rem;
 		height: 4px;
-		border-radius: 2px;
+		border-radius: var(--r-pill);
 		background: var(--border);
+		overflow: hidden;
 	}
 
 	.track span {
 		display: block;
 		height: 100%;
-		border-radius: 2px;
+		border-radius: var(--r-pill);
 		background: var(--accent);
 	}
 
 	.mark {
 		grid-area: mark;
 		justify-self: end;
+	}
+
+	@media (hover: hover) {
+		.row:not(:hover):not(:focus-within) .mark :global(.bookmark:not(.on)) {
+			color: var(--faint);
+		}
 	}
 
 	.fresh {
@@ -1752,14 +2028,18 @@
 		outline-offset: -2px;
 	}
 
+	.row.picked {
+		background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+	}
+
 	.page-size {
 		margin: 0.75rem 1rem;
 		text-align: center;
 		color: var(--muted);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 
-	.page-size select {
+	.page-size .select-field {
 		height: 2rem;
 		margin-left: 0.4rem;
 	}
@@ -1769,6 +2049,6 @@
 		padding: 1rem;
 		text-align: center;
 		color: var(--muted);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 </style>

@@ -3,7 +3,7 @@
 	import Icon from './Icon.svelte';
 	import { fade, slide } from './motion';
 	import TagTable from './TagTable.svelte';
-	import { tagRows } from './tags';
+	import { tagRows, titleLang } from './tags';
 
 	// 宽屏是贴着标签行的浮层；窄屏上屏幕太窄，改成从底部滑出的标签面板。
 	let {
@@ -48,7 +48,9 @@
 	<div class="scrim-layer" onclick={onclose} in:fade out:fade></div>
 {/if}
 <div
-	class="popover popover-box"
+	class="popover"
+	class:popover-box={!sheet}
+	class:sheet-box={sheet}
 	class:sheet
 	style={sheet ? undefined : position}
 	in:slide={{ from: sheet ? 'bottom' : null }}
@@ -60,13 +62,22 @@
 	{onpointerleave}
 >
 	{#if sheet}
-		<div class="head">
+		<div class="sheet-head">
 			{#if series}
-				<a class="title wrap-any" href="/s/{series.id}">{series.name}</a>
+				<a class="title wrap-any" href="/s/{series.id}" lang={titleLang(series.name)}>
+					<span>{series.name}</span>
+					<Icon name="chevron-right" size={16} />
+				</a>
 			{:else if ondetail}
-				<button class="btn-reset title wrap-any" onclick={ondetail}>{item.title}</button>
+				<button class="btn-reset title wrap-any" onclick={ondetail} lang={titleLang(item.title)}>
+					<span>{item.title}</span>
+					<Icon name="chevron-right" size={16} />
+				</button>
 			{:else}
-				<a class="title wrap-any" href="/a/{item.id}">{item.title}</a>
+				<a class="title wrap-any" href="/a/{item.id}" lang={titleLang(item.title)}>
+					<span>{item.title}</span>
+					<Icon name="chevron-right" size={16} />
+				</a>
 			{/if}
 			<button class="close" onclick={onclose} aria-label="关闭标签">
 				<Icon name="close" size={18} />
@@ -77,62 +88,38 @@
 </div>
 
 <style>
-	.popover {
+	.popover:not(.sheet) {
 		position: fixed;
 		z-index: 20;
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		padding: 0.75rem;
-		border-radius: 10px;
-		box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
-	}
-
-	.popover.sheet {
-		left: 0;
-		right: 0;
-		bottom: 0;
-		max-height: 70%;
-		border-radius: 14px 14px 0 0;
-		padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom));
-	}
-
-	.head {
-		display: flex;
-		align-items: flex-start;
-		justify-content: space-between;
-		gap: 0.75rem;
-		margin-bottom: 0.75rem;
 	}
 
 	.title {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
 		min-width: 0;
+		font-size: var(--fs-md);
 		font-weight: 600;
 		line-height: 1.4;
 		text-align: left;
 		text-decoration: none;
 	}
 
-	.title:hover {
-		color: var(--link);
-	}
-
-	.close {
+	.title :global(svg) {
 		flex: none;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 2.5rem;
-		min-height: 2.5rem;
-		margin: -0.45rem -0.45rem 0 0;
-		padding: 0;
-		border: none;
-		border-radius: 6px;
-		background: transparent;
 		color: var(--muted);
-		cursor: pointer;
 	}
 
-	.close:hover {
-		color: var(--fg);
+	@media (hover: hover) {
+		.title:hover {
+			color: var(--link);
+		}
+
+		.title:hover :global(svg) {
+			color: var(--link);
+		}
 	}
 </style>

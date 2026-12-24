@@ -27,6 +27,9 @@
 	let creating = $state(false);
 	let error = $state('');
 	let choices = $derived(categories.filter((category) => !category.dynamic));
+	let selectedCategories = $derived(
+		choices.filter((category) => current.includes(category.id))
+	);
 
 	// 请求返回前换了书（详情页的相关推荐会复用这一页）时，成员照样按发起时的那本书记，
 	// 只是提示和刷新不再落到新书上。`categories` 绑定在父页面上，阅读器关掉菜单销毁这个
@@ -97,9 +100,21 @@
 </script>
 
 <div class="picker">
-	<button class="btn toggle" aria-expanded={open} onclick={() => (open = !open)}>
-		加入分类{#if current.length}（{current.length}）{/if}
-	</button>
+	<div class="trigger-row">
+		<button class="btn sm toggle" aria-expanded={open} onclick={() => (open = !open)}>
+			加入分类{#if open && current.length}（{current.length}）{:else if !open && current.length > 0 && selectedCategories.length === 0}（{current.length}）{/if}
+		</button>
+		{#if !open && selectedCategories.length > 0}
+			<span class="selected-chips" aria-label="已加入的分类">
+				{#each selectedCategories.slice(0, 3) as category (category.id)}
+					<span class="badge-inline trunc" title={category.name}>{category.name}</span>
+				{/each}
+				{#if selectedCategories.length > 3}
+					<span class="badge-inline">+{selectedCategories.length - 3}</span>
+				{/if}
+			</span>
+		{/if}
+	</div>
 	{#if open}
 		<div class="choices" role="group" aria-label="加入分类">
 			{#each choices as category (category.id)}
@@ -111,7 +126,7 @@
 						onchange={() => toggle(category)}
 					/>
 					<span class="name wrap-any">{category.name}</span>
-					<span class="muted-sm">{category.count}</span>
+					<span class="muted-sm tabular">{category.count}</span>
 				</label>
 			{:else}
 				<p class="empty muted-sm">还没有分类，在下面新建一个。</p>
@@ -131,12 +146,33 @@
 		gap: 0.5rem;
 	}
 
+	.trigger-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.4rem;
+		min-width: 0;
+	}
+
 	.toggle {
-		justify-self: start;
+		flex: none;
+		background: var(--surface);
 	}
 
 	.toggle[aria-expanded='true'] {
 		border-color: var(--accent);
+	}
+
+	.selected-chips {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.3rem;
+		min-width: 0;
+	}
+
+	.selected-chips .badge-inline {
+		max-width: 10rem;
 	}
 
 	.choices {
@@ -145,7 +181,7 @@
 		max-width: min(24rem, 100%);
 		padding: 0.5rem;
 		border: 1px solid var(--border);
-		border-radius: 8px;
+		border-radius: var(--r-md);
 		background: var(--surface);
 	}
 
@@ -155,12 +191,14 @@
 		gap: 0.6rem;
 		min-height: 2.25rem;
 		padding: 0 0.4rem;
-		border-radius: 5px;
+		border-radius: var(--r-xs);
 		cursor: pointer;
 	}
 
-	label:hover {
-		background: var(--raised);
+	@media (hover: hover) {
+		label:hover {
+			background: var(--raised);
+		}
 	}
 
 	.name {
@@ -170,7 +208,7 @@
 	.empty,
 	.note {
 		margin: 0.25rem 0.4rem;
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 
 	form {
@@ -181,12 +219,12 @@
 
 	form .input-box {
 		flex: 1;
-		border-radius: 5px;
+		border-radius: var(--r-sm);
 		background: var(--bg);
 	}
 
 	form .btn {
 		padding: 0.45rem 0.7rem;
-		border-radius: 5px;
+		border-radius: var(--r-sm);
 	}
 </style>
