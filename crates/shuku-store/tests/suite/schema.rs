@@ -1220,16 +1220,20 @@ fn migration_022_to_023_persists_page_animated_bitmap_and_preserves_legacy_pages
     store.save_archive(Some(1), &m, &loaded).unwrap();
     assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 0);
 
-    // Marking page 1 animated bumps image_revision and persists the animated bitmap.
+    // Marking page 1 animated on unchanged content persists the animated bitmap WITHOUT bumping image_revision.
     let mut updated = loaded.clone();
     updated[1].animated = true;
     store.save_archive(Some(1), &m, &updated).unwrap();
-    assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 1);
+    assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 0);
     let reloaded = store.pages(1).unwrap();
     assert!(!reloaded[0].animated && reloaded[1].animated);
 
-    // Re-saving identical animated pages keeps image_revision == 1.
+    // Re-saving identical animated pages keeps image_revision == 0, while a real content change still bumps it.
     store.save_archive(Some(1), &m, &updated).unwrap();
+    assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 0);
+    let mut changed = m.clone();
+    changed.content_hash = Some("c2".into());
+    store.save_archive(Some(1), &changed, &updated).unwrap();
     assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 1);
 
     // Multi-byte animated bitmap round-trip across >8 pages (indices 0, 7, 8, 11).
@@ -1268,4 +1272,104 @@ fn migration_022_to_023_persists_page_animated_bitmap_and_preserves_legacy_pages
         )
         .is_none()
     );
+
+    // Self-healing `mark_page_animated`: transitions NULL -> canonical bitmap without bumping image_revision,
+    // merges across byte boundaries, is idempotent, and silently ignores stale hashes/revisions/indices.
+    let mut m4 = metadata("heal.cbz");
+    m4.quick_hash = "qh4".into();
+    m4.content_hash = Some("ch4".into());
+    let static_10: Vec<Page> = (0..10)
+        .map(|i| Page {
+            entry_name: format!("{i:02}.gif"),
+            data_offset: (i as u64 + 1) * 64,
+            compressed_size: 50,
+            size: 50,
+            method: CompressionMethod::Stored,
+            width: 300,
+            height: 400,
+            animated: false,
+        })
+        .collect();
+    let id4 = store.save_archive(None, &m4, &static_10).unwrap();
+    assert!(
+        scalar::<Option<Vec<u8>>>(
+            &conn,
+            &format!("SELECT animated FROM page_list WHERE archive_id = {id4}")
+        )
+        .is_none()
+    );
+
+    // Stale preconditions silently no-op.
+    assert!(
+        !store
+            .mark_page_animated(id4, 1, "qh4", 0, Some("wrong-hash"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_page_animated(id4, 1, "wrong-qh", 0, Some("ch4"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_page_animated(id4, 1, "qh4", 1, Some("ch4"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_page_animated(id4, 10, "qh4", 0, Some("ch4"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_page_animated(999_999, 0, "qh4", 0, Some("ch4"))
+            .unwrap()
+    );
+    assert!(
+        scalar::<Option<Vec<u8>>>(
+            &conn,
+            &format!("SELECT animated FROM page_list WHERE archive_id = {id4}")
+        )
+        .is_none()
+    );
+
+    // Valid heal sets page 1 and page 9 without bumping image_revision.
+    assert!(
+        store
+            .mark_page_animated(id4, 1, "qh4", 0, Some("ch4"))
+            .unwrap()
+    );
+    let changes_after_first = store.total_changes();
+    assert!(
+        !store
+            .mark_page_animated(id4, 1, "qh4", 0, Some("ch4"))
+            .unwrap()
+    );
+    assert_eq!(store.total_changes(), changes_after_first);
+    assert!(
+        store
+            .mark_page_animated(id4, 9, "qh4", 0, Some("ch4"))
+            .unwrap()
+    );
+    assert_eq!(store.archive(id4).unwrap().unwrap().image_revision, 0);
+    assert_eq!(
+        scalar::<Option<Vec<u8>>>(
+            &conn,
+            &format!("SELECT animated FROM page_list WHERE archive_id = {id4}")
+        ),
+        Some(vec![0b0000_0010, 0b0000_0010])
+    );
+    let healed_pages = store.pages(id4).unwrap();
+    for (idx, pg) in healed_pages.iter().enumerate() {
+        assert_eq!(pg.animated, idx == 1 || idx == 9);
+    }
+
+    // Unhashed legacy archive (`content_hash = None`) also heals cleanly while revision matches.
+    let mut m5 = metadata("unhashed-heal.cbz");
+    m5.quick_hash = "qh5".into();
+    m5.content_hash = None;
+    let id5 = store.save_archive(None, &m5, &static_10[..2]).unwrap();
+    assert!(store.mark_page_animated(id5, 0, "qh5", 0, None).unwrap());
+    assert_eq!(store.archive(id5).unwrap().unwrap().image_revision, 0);
+    assert!(store.pages(id5).unwrap()[0].animated);
 }

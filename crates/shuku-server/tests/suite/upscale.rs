@@ -450,6 +450,7 @@ async fn upscale_rejects_silent_black_frame_and_wrong_dimensions_without_caching
     let url = format!("{}&upscale=1", e.page0_url(e.id("book.cbz")).await);
     let r = e.gs(&url, S::OK).await;
     assert_eq!(r.headers["x-shuku-upscaled"], "fallback");
+    assert_eq!(r.headers["server-timing"], "shuku-upscaled;desc=fallback");
     assert_eq!(r.headers["cache-control"], "no-store");
     assert!(r.headers.get("etag").is_none());
     assert_eq!(r.headers["content-type"], "image/png");
@@ -1474,6 +1475,179 @@ async fn upscale_scans_animated_webp_and_never_blocks_behind_busy_worker() {
     assert_eq!(fake.invocations().len(), 2);
     let r_p2_warm = e.gs(&u2, S::OK).await;
     assert_eq!(r_p2_warm.headers["x-shuku-upscaled"], "1");
+    assert_eq!(r_p2_warm.headers["server-timing"], "shuku-upscaled;desc=1");
     assert_eq!(r_p2_warm.bytes, r_p2.bytes);
     assert_eq!(fake.invocations().len(), 2);
+}
+
+fn animated_gif(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = GifEncoder::new(&mut out);
+    for shade in [20, 220] {
+        let img = RgbaImage::from_pixel(w, h, Rgba([shade, 40, 80, 255]));
+        enc.encode_frame(Frame::from_parts(
+            img,
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        ))
+        .unwrap();
+    }
+    drop(enc);
+    out
+}
+
+async fn wait_for_page_animated(e: &Env, id: i64, page_index: usize) -> serde_json::Value {
+    let started = Instant::now();
+    loop {
+        let pages = e.pages(id).await;
+        if arr(&pages, "pages")[page_index]["animated"] == true {
+            return pages;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for page {page_index} animated bitmap self-heal: {pages}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_animated_pages_self_heal_preserve_revision_and_handle_w_with_upscale() {
+    let mut f = Fixture::new();
+    let static_p0 = varied_png(64, 96, 15);
+    let gif_p1 = animated_gif(800, 600);
+    let webp_p2 = vp8x_webp(800, 600, 0x02);
+    let static_p3 = varied_png(64, 96, 42);
+    f.zip(
+        "legacy-anim.cbz",
+        CompressionMethod::Stored,
+        &[
+            ("01.png", &static_p0),
+            ("02.gif", &gif_p1),
+            ("03.webp", &webp_p2),
+            ("04.png", &static_p3),
+        ],
+    );
+
+    let good = f.root.path().join("good-2x.png");
+    fs::write(&good, varied_png(128, 192, 88)).unwrap();
+    let fake = standard_fake(f.root.path(), &good, "");
+    f.config.upscale = Some(UpscaleConfig::new(&fake.bin));
+
+    let e = f.boot_scan().await;
+    assert_eq!(e.hash().await.hashed, 1);
+    let id = e.id("legacy-anim.cbz");
+    assert_eq!(e.arch("legacy-anim.cbz").image_revision, 0);
+
+    let initial_pages = e.pages(id).await;
+    let initial_arr = arr(&initial_pages, "pages");
+    assert_eq!(initial_arr[0]["animated"], false);
+    assert_eq!(initial_arr[1]["animated"], true);
+    assert_eq!(initial_arr[2]["animated"], true);
+    assert_eq!(initial_arr[3]["animated"], false);
+
+    let u0 = format!("{}&upscale=1", initial_arr[0]["url"].as_str().unwrap());
+    let u1_w = format!(
+        "{}&w=720&upscale=1",
+        initial_arr[1]["url"].as_str().unwrap()
+    );
+    let u2 = format!("{}&upscale=1", initial_arr[2]["url"].as_str().unwrap());
+
+    // 1. Scanned animated GIF with BOTH ?w=720&upscale=1 returns original bytes + skipped headers.
+    let r_scanned_w = e.gs(&u1_w, S::OK).await;
+    assert_eq!(r_scanned_w.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(
+        r_scanned_w.headers["server-timing"],
+        "shuku-upscaled;desc=skipped"
+    );
+    assert_eq!(r_scanned_w.headers["content-type"], "image/gif");
+    assert_eq!(r_scanned_w.bytes, gif_p1);
+    assert!(fake.invocations().is_empty());
+
+    // Warm static page 0 upscale cache so we can also prove revision & cache survive healing & rescan.
+    let r_static = e.gs(&u0, S::OK).await;
+    assert_eq!(r_static.headers["x-shuku-upscaled"], "1");
+    assert_eq!(r_static.headers["server-timing"], "shuku-upscaled;desc=1");
+    let etag0 = r_static.headers["etag"].to_str().unwrap().to_owned();
+    let r_static_304 = e
+        .gh(&u0, &[("if-none-match", &etag0)])
+        .await
+        .is(S::NOT_MODIFIED);
+    assert_eq!(r_static_304.headers["x-shuku-upscaled"], "1");
+    assert_eq!(
+        r_static_304.headers["server-timing"],
+        "shuku-upscaled;desc=1"
+    );
+    assert_eq!(fake.invocations().len(), 1);
+
+    // 2. Simulate pre-migration-023 legacy book (`page_list.animated = NULL`):
+    //    `?w=720&upscale=1` on GIF returns original bytes + skipped headers, asynchronously heals
+    //    `page_list.animated` in SQLite without bumping `image_revision`, and deduplicates bursts.
+    e.sql_batch("UPDATE page_list SET animated = NULL;");
+    let legacy_before = e.pages(id).await;
+    assert_eq!(arr(&legacy_before, "pages")[1]["animated"], false);
+    assert_eq!(arr(&legacy_before, "pages")[2]["animated"], false);
+
+    let (r_gif_a, r_gif_b) = tokio::join!(e.gs(&u1_w, S::OK), e.gs(&u1_w, S::OK));
+    for r in [&r_gif_a, &r_gif_b] {
+        assert_eq!(r.headers["x-shuku-upscaled"], "skipped");
+        assert_eq!(r.headers["server-timing"], "shuku-upscaled;desc=skipped");
+        assert_eq!(r.headers["content-type"], "image/gif");
+        assert_eq!(r.bytes, gif_p1);
+    }
+
+    let healed_after_p1 = wait_for_page_animated(&e, id, 1).await;
+    assert_eq!(arr(&healed_after_p1, "pages")[0]["animated"], false);
+    assert_eq!(arr(&healed_after_p1, "pages")[1]["animated"], true);
+    assert_eq!(arr(&healed_after_p1, "pages")[2]["animated"], false);
+    assert_eq!(arr(&healed_after_p1, "pages")[3]["animated"], false);
+    assert_eq!(e.arch("legacy-anim.cbz").image_revision, 0);
+
+    // Request animated WebP page 2 as well -> heals bit 2 while preserving bit 1 & revision 0.
+    let r_webp = e.gs(&u2, S::OK).await;
+    assert_eq!(r_webp.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(
+        r_webp.headers["server-timing"],
+        "shuku-upscaled;desc=skipped"
+    );
+    assert_eq!(r_webp.headers["content-type"], "image/webp");
+    assert_eq!(r_webp.bytes, webp_p2);
+
+    let healed_after_p2 = wait_for_page_animated(&e, id, 2).await;
+    assert_eq!(arr(&healed_after_p2, "pages")[1]["animated"], true);
+    assert_eq!(arr(&healed_after_p2, "pages")[2]["animated"], true);
+    assert_eq!(e.arch("legacy-anim.cbz").image_revision, 0);
+    assert_eq!(fake.invocations().len(), 1);
+    assert!(
+        !e.config.data_dir.join("cache/images").exists()
+            || fs::read_dir(e.config.data_dir.join("cache/images"))
+                .unwrap()
+                .count()
+                == 0,
+        "animated ?w=720&upscale=1 must not write JPEG resize cache files"
+    );
+
+    // 3. Rescanning unchanged content with touched mtime transitions `animated` NULL -> non-NULL
+    //    WITHOUT bumping `image_revision` or invalidating static page upscale caches.
+    e.sql_batch("UPDATE page_list SET animated = NULL;");
+    assert_eq!(arr(&e.pages(id).await, "pages")[1]["animated"], false);
+    e.set_mtime("legacy-anim.cbz", 1_700_000_123);
+    let report = e.scan().await;
+    assert_eq!(report.updated, 1);
+    assert_eq!(e.arch("legacy-anim.cbz").image_revision, 0);
+
+    let rescanned_pages = e.pages(id).await;
+    let rescanned_arr = arr(&rescanned_pages, "pages");
+    assert_eq!(rescanned_arr[0]["animated"], false);
+    assert_eq!(rescanned_arr[1]["animated"], true);
+    assert_eq!(rescanned_arr[2]["animated"], true);
+    assert_eq!(rescanned_arr[3]["animated"], false);
+    assert_eq!(rescanned_arr[0]["url"], initial_arr[0]["url"]);
+
+    // Existing static page 0 upscale cache is still a warm hit (zero extra upscaler runs).
+    let r_still_warm = e.gs(&u0, S::OK).await;
+    assert_eq!(r_still_warm.headers["x-shuku-upscaled"], "1");
+    assert_eq!(r_still_warm.bytes, r_static.bytes);
+    assert_eq!(fake.invocations().len(), 1);
 }

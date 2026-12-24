@@ -1500,3 +1500,44 @@ fn detects_animated_webp_gif_and_apng_across_zip_and_folder_and_header_probes() 
         );
     }
 }
+
+#[test]
+fn detects_deflate_and_stored_apng_past_16kib_prefix_boundary() {
+    // 24 KiB tEXt chunk before acTL/IDAT exceeds `DeflateHeaderReader`'s 16 KiB prefix cap.
+    let huge_text = vec![b'z'; 24 * 1024];
+    let apng_past_16k = png_with_chunks(
+        64,
+        96,
+        &[(b"tEXt", &huge_text), (b"acTL", &[0, 0, 0, 3, 0, 0, 0, 0])],
+    );
+    let static_png_past_16k = png_with_chunks(64, 96, &[(b"tEXt", &huge_text)]);
+    assert!(is_animated(&apng_past_16k));
+    assert!(!is_animated(&static_png_past_16k));
+
+    for method in [Stored, Deflated] {
+        let (_d, p) = temp_zip(&[
+            ("01-apng-24k.png", method, &apng_past_16k),
+            ("02-static-24k.png", method, &static_png_past_16k),
+        ]);
+        let (ps, br) = list_pages_with_broken(&p).unwrap();
+        assert!(br.is_empty());
+        assert_eq!(
+            ps.iter()
+                .map(|pg| (pg.entry_name.as_str(), pg.width, pg.height, pg.animated))
+                .collect::<Vec<_>>(),
+            vec![
+                ("01-apng-24k.png", 64, 96, true),
+                ("02-static-24k.png", 64, 96, false),
+            ],
+            "method={method:?}"
+        );
+        for pg in &ps {
+            assert_eq!(
+                probe_page_animated(&p, pg).unwrap(),
+                pg.animated,
+                "probe_page_animated mismatch past 16 KiB for {} ({method:?})",
+                pg.entry_name
+            );
+        }
+    }
+}

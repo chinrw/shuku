@@ -587,6 +587,7 @@ impl Upscaler {
         &self,
         app: &App,
         base_key: &str,
+        heal_target: crate::images::AnimatedHealTarget,
         probe_animated: P,
         read_original: F,
     ) -> Result<UpscaleOutcome>
@@ -598,7 +599,7 @@ impl Upscaler {
         let mut probe_slot = Some(probe_animated);
         let mut read_slot = Some(read_original);
         loop {
-            if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
+            if let Some(bytes) = read_cached_async(app, cache_path.clone()).await? {
                 return Ok(UpscaleOutcome::Upscaled(Arc::new(bytes)));
             }
             let (guard, mut rx) = match self.enter_flight(base_key) {
@@ -609,7 +610,7 @@ impl Upscaler {
                 },
             };
             // Double-check disk cache once we own the singleflight slot.
-            if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
+            if let Some(bytes) = read_cached_async(app, cache_path.clone()).await? {
                 let shared = Arc::new(bytes);
                 guard.finish(FlightOutcome::Ready(shared.clone()));
                 return Ok(UpscaleOutcome::Upscaled(shared));
@@ -617,26 +618,18 @@ impl Upscaler {
             // Probe whether an un-rescanned source page is animated BEFORE acquiring any
             // GPU/CPU worker permit so animated pages never queue behind busy static jobs.
             if let Some(probe) = probe_slot.take() {
-                match tokio::task::spawn_blocking(probe).await {
-                    Ok(Ok(true)) => {
+                match app.blocking(move |_| probe()).await {
+                    Ok(true) => {
+                        app.enqueue_mark_page_animated(&heal_target);
                         guard.finish(FlightOutcome::Skipped);
                         return Ok(UpscaleOutcome::Skipped(None));
                     }
-                    Ok(Ok(false)) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            key = base_key,
-                            %error,
-                            "探测超分原图动画标记失败，回退原图"
-                        );
-                        guard.finish(FlightOutcome::Fallback);
-                        return Ok(UpscaleOutcome::Fallback(None));
-                    }
+                    Ok(false) => {}
                     Err(error) => {
                         tracing::warn!(
                             key = base_key,
                             %error,
-                            "探测超分原图动画标记任务中断，回退原图"
+                            "探测超分原图动画标记失败，回退原图"
                         );
                         guard.finish(FlightOutcome::Fallback);
                         return Ok(UpscaleOutcome::Fallback(None));
@@ -648,7 +641,7 @@ impl Upscaler {
             let slot = self.acquire_worker_slot(mode).await?;
 
             // Re-check disk cache after waiting for a worker permit.
-            if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
+            if let Some(bytes) = read_cached_async(app, cache_path.clone()).await? {
                 drop(slot);
                 let shared = Arc::new(bytes);
                 guard.finish(FlightOutcome::Ready(shared.clone()));
@@ -664,6 +657,7 @@ impl Upscaler {
             let persist_path = cache_path.clone();
             let key_owned = base_key.to_owned();
             let app_owned = app.clone();
+            let heal_owned = heal_target.clone();
             let ema_ms = match &slot {
                 WorkerSlot::Gpu(_) => self.gpu_ema_ms.clone(),
                 WorkerSlot::Cpu(_) => self.cpu_ema_ms.clone(),
@@ -679,6 +673,7 @@ impl Upscaler {
                     tmp_dir,
                     persist_path,
                     key_owned,
+                    heal_owned,
                     slot,
                     ema_ms,
                     guard,
@@ -732,6 +727,7 @@ async fn run_detached_job<F>(
     tmp_dir: PathBuf,
     cache_path: PathBuf,
     base_key: String,
+    heal_target: crate::images::AnimatedHealTarget,
     slot: WorkerSlot,
     ema_ms: Arc<AtomicU64>,
     guard: LeaderGuard,
@@ -741,16 +737,10 @@ async fn run_detached_job<F>(
 {
     let backend = slot.backend_name();
     let started = Instant::now();
-    let original = match tokio::task::spawn_blocking(read_original).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => {
-            tracing::warn!(key = base_key, backend, %error, "读取超分原图失败，回退原图");
-            drop(slot);
-            guard.finish(FlightOutcome::Fallback);
-            return;
-        }
+    let original = match app.blocking(move |_| read_original()).await {
+        Ok(bytes) => bytes,
         Err(error) => {
-            tracing::warn!(key = base_key, backend, %error, "读取超分原图任务中断，回退原图");
+            tracing::warn!(key = base_key, backend, %error, "读取超分原图失败，回退原图");
             drop(slot);
             guard.finish(FlightOutcome::Fallback);
             return;
@@ -758,24 +748,25 @@ async fn run_detached_job<F>(
     };
 
     if crate::images::animated(&original) {
+        app.enqueue_mark_page_animated(&heal_target);
         drop(slot);
         guard.finish(FlightOutcome::Skipped);
         return;
     }
 
     let max_edge = config.max_edge;
-    let prepared =
-        match tokio::task::spawn_blocking(move || prepare_input(&tmp_dir, &original, max_edge))
-            .await
-        {
-            Ok(p) => p,
-            Err(error) => {
-                tracing::warn!(key = base_key, backend, %error, "准备超分输入任务中断，回退原图");
-                drop(slot);
-                guard.finish(FlightOutcome::Fallback);
-                return;
-            }
-        };
+    let prepared = match app
+        .blocking(move |_| Ok(prepare_input(&tmp_dir, &original, max_edge)))
+        .await
+    {
+        Ok(p) => p,
+        Err(error) => {
+            tracing::warn!(key = base_key, backend, %error, "准备超分输入任务中断，回退原图");
+            drop(slot);
+            guard.finish(FlightOutcome::Fallback);
+            return;
+        }
+    };
 
     let PreparedInput {
         job_dir,
@@ -874,20 +865,16 @@ async fn run_detached_job<F>(
             record_ema_ms(&ema_ms, started.elapsed().as_millis() as u64);
             let persist_path = cache_path.clone();
             let to_write = bytes.clone();
-            let persisted = tokio::task::spawn_blocking(move || {
-                persist_atomic(&cache_dir, &persist_path, &to_write)
-            })
-            .await;
+            let persisted = app
+                .blocking(move |_| persist_atomic(&cache_dir, &persist_path, &to_write))
+                .await;
             match persisted {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     *lock(&app.0.cache_usage) = None;
                     schedule_upscale_eviction(&app);
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(key = base_key, backend, %error, "写入超分缓存失败，本次仍返回超分结果");
-                }
                 Err(error) => {
-                    tracing::warn!(key = base_key, backend, %error, "写入超分缓存任务中断，本次仍返回超分结果");
+                    tracing::warn!(key = base_key, backend, %error, "写入超分缓存失败，本次仍返回超分结果");
                 }
             }
             guard.finish(FlightOutcome::Ready(Arc::new(bytes)));
@@ -1465,8 +1452,8 @@ pub(crate) fn schedule_upscale_eviction(app: &App) {
     });
 }
 
-async fn read_cached_async(path: PathBuf) -> Result<Option<Vec<u8>>> {
-    tokio::task::spawn_blocking(move || match fs::read(&path) {
+async fn read_cached_async(app: &App, path: PathBuf) -> Result<Option<Vec<u8>>> {
+    app.blocking(move |_| match fs::read(&path) {
         Ok(bytes) => {
             touch_lru_if_stale(&path);
             Ok(Some(bytes))
@@ -1474,7 +1461,7 @@ async fn read_cached_async(path: PathBuf) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     })
-    .await?
+    .await
 }
 
 pub(crate) fn persist_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {

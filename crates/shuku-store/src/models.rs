@@ -503,6 +503,32 @@ mod tests {
         };
         assert_eq!(bare.full_name(), "χαος");
     }
+
+    #[test]
+    fn set_animated_bit_canonicalizes_and_is_idempotent() {
+        use super::{is_animated_bit, set_animated_bit};
+
+        let b0 = set_animated_bit(None, 0).unwrap();
+        assert_eq!(b0, vec![0b0000_0001]);
+        assert!(is_animated_bit(Some(&b0), 0));
+        assert!(!is_animated_bit(Some(&b0), 1));
+        assert_eq!(set_animated_bit(Some(b0.clone()), 0), None);
+
+        let b7 = set_animated_bit(Some(b0), 7).unwrap();
+        assert_eq!(b7, vec![0b1000_0001]);
+
+        let b11 = set_animated_bit(Some(b7), 11).unwrap();
+        assert_eq!(b11, vec![0b1000_0001, 0b0000_1000]);
+        assert!(is_animated_bit(Some(&b11), 0));
+        assert!(is_animated_bit(Some(&b11), 7));
+        assert!(is_animated_bit(Some(&b11), 11));
+        assert!(!is_animated_bit(Some(&b11), 8));
+        assert_eq!(set_animated_bit(Some(b11), 11), None);
+
+        // Non-canonical trailing zeros are trimmed when mutating an existing bitmap.
+        let trimmed = set_animated_bit(Some(vec![0b0000_0001, 0, 0]), 2).unwrap();
+        assert_eq!(trimmed, vec![0b0000_0101]);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -545,6 +571,10 @@ impl FromSql for CompressionMethod {
 
 /// 页面在清单中的下标就是从 0 开始的 page_no。宽和高为 0 表示读不出尺寸的坏页。
 /// `page_list.pages` 保存前 7 个字段的 postcard 编码，`animated` 单独存放在 `page_list.animated` 位图列。
+///
+/// NOTE: `#[serde(default)]` on `animated` only applies to self-describing formats (such as JSON),
+/// NOT to positional `postcard` wire encoding. Always persist `page_list.pages` through
+/// [`PageListWire`] and decode through [`StoredPage`] so the 7-field binary layout stays stable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     pub entry_name: String,
@@ -621,6 +651,25 @@ pub(crate) fn is_animated_bit(bitmap: Option<&[u8]>, index: usize) -> bool {
     bitmap
         .and_then(|bytes| bytes.get(index / 8))
         .is_some_and(|&byte| (byte >> (index % 8)) & 1 != 0)
+}
+
+/// Set bit `index` in a canonical LSB-first animated bitmap.
+/// Returns `None` if the bit is already set; otherwise returns the updated canonical bytes
+/// (with no trailing zero bytes).
+pub(crate) fn set_animated_bit(bitmap: Option<Vec<u8>>, index: usize) -> Option<Vec<u8>> {
+    if is_animated_bit(bitmap.as_deref(), index) {
+        return None;
+    }
+    let byte_idx = index / 8;
+    let mut bits = bitmap.unwrap_or_default();
+    if bits.len() <= byte_idx {
+        bits.resize(byte_idx + 1, 0);
+    }
+    bits[byte_idx] |= 1_u8 << (index % 8);
+    while bits.last() == Some(&0) {
+        bits.pop();
+    }
+    Some(bits)
 }
 
 /// 在线来源查到、等人或 agent 确认的结果，见 `metadata_candidate` 表。

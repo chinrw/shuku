@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
-use crate::models::{PageListWire, encode_animated_bitmap};
+use crate::models::{PageListWire, encode_animated_bitmap, set_animated_bit};
 use crate::reader::read_archive;
 use crate::{
     Archive, ArchiveMetadata, BatchTagChangeSample, BatchTagRewriteReport, Error, LrrArchive,
@@ -119,6 +119,25 @@ impl Store {
     pub fn set_finished(&mut self, id: i64, finished: bool) -> Result<()> {
         self.write(|w| w.set_finished(id, finished))
     }
+
+    pub fn mark_page_animated(
+        &mut self,
+        archive_id: i64,
+        page_index: usize,
+        expected_quick_hash: &str,
+        expected_image_revision: i64,
+        expected_content_hash: Option<&str>,
+    ) -> Result<bool> {
+        self.write(|w| {
+            w.mark_page_animated(
+                archive_id,
+                page_index,
+                expected_quick_hash,
+                expected_image_revision,
+                expected_content_hash,
+            )
+        })
+    }
 }
 
 impl Writer<'_> {
@@ -221,6 +240,67 @@ impl Writer<'_> {
         Ok(self.exec(sql, p)? > 0)
     }
 
+    /// Self-heal a single page's animated bit in `page_list.animated` without bumping
+    /// `image_revision`.
+    ///
+    /// Silently returns `Ok(false)` if the archive does not exist, `page_index` is out of bounds,
+    /// `quick_hash` / `image_revision` changed, `expected_content_hash` (when known) no longer
+    /// matches, or the bit is already set.
+    pub fn mark_page_animated(
+        &mut self,
+        archive_id: i64,
+        page_index: usize,
+        expected_quick_hash: &str,
+        expected_image_revision: i64,
+        expected_content_hash: Option<&str>,
+    ) -> Result<bool> {
+        struct AnimatedRow {
+            page_count: u32,
+            quick_hash: String,
+            image_revision: i64,
+            content_hash: Option<String>,
+            animated: Option<Vec<u8>>,
+        }
+        let row = self.opt(
+            "SELECT a.page_count, a.quick_hash, a.image_revision, a.content_hash, p.animated
+             FROM archive a
+             JOIN page_list p ON p.archive_id = a.id
+             WHERE a.id = ?1",
+            [archive_id],
+            |r| {
+                Ok(AnimatedRow {
+                    page_count: r.get(0)?,
+                    quick_hash: r.get(1)?,
+                    image_revision: r.get(2)?,
+                    content_hash: r.get(3)?,
+                    animated: r.get(4)?,
+                })
+            },
+        )?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if page_index >= row.page_count as usize
+            || row.quick_hash != expected_quick_hash
+            || row.image_revision != expected_image_revision
+        {
+            return Ok(false);
+        }
+        if let Some(expected) = expected_content_hash
+            && row.content_hash.as_deref() != Some(expected)
+        {
+            return Ok(false);
+        }
+        let Some(updated) = set_animated_bit(row.animated, page_index) else {
+            return Ok(false);
+        };
+        self.exec(
+            "UPDATE page_list SET animated = ?2 WHERE archive_id = ?1",
+            params![archive_id, updated],
+        )?;
+        Ok(true)
+    }
+
     pub fn find_by_path(&self, path: &str) -> Result<Option<i64>> {
         crate::reader::find_by_path(self.connection, path)
     }
@@ -262,20 +342,19 @@ impl Writer<'_> {
                 self.connection.last_insert_rowid()
             }
             Some(id) => {
-                // 原书移动且页序未变才复用缓存。快速指纹不同也要推进代次，避免 A → B → A′ 命中旧图。
+                // 原书移动或重扫且内容/页序未变时复用缓存（animated 位图属派生元数据，不触发代次推进）。
+                // 快速指纹不同也要推进代次，避免 A → B → A′ 命中旧图。
                 let sql = "UPDATE archive SET path=?1, title=?2, summary=?3, file_size=?4, mtime=?5,
                                quick_hash=?6, content_hash=?7, page_count=?8, date_added=?9,
                                source_url=?10, is_new=?11, lrr_id=?12, broken_pages=?13, rescan_required=0,
                                image_revision=CASE WHEN content_hash=?7 AND content_hash<>'' AND quick_hash=?6
                                    AND ?15=(SELECT pages FROM page_list WHERE archive_id=?14)
-                                   AND ?16 IS (SELECT animated FROM page_list WHERE archive_id=?14)
                                    THEN image_revision ELSE image_revision + 1 END
                            WHERE id=?14";
-                let all = values.iter().copied().chain([
-                    &id as &dyn rusqlite::ToSql,
-                    &self.page_buf,
-                    &animated,
-                ]);
+                let all = values
+                    .iter()
+                    .copied()
+                    .chain([&id as &dyn rusqlite::ToSql, &self.page_buf]);
                 if self.exec(sql, rusqlite::params_from_iter(all))? == 0 {
                     return Err(Error::ArchiveNotFound(id));
                 }

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use shuku_store::{Archive, Page};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
@@ -21,10 +21,20 @@ use std::{
 
 const WIDTHS: [u32; 4] = [720, 1080, 1440, 2160];
 pub(crate) const MAX_PIXELS: u64 = 64_000_000;
+const MAX_HEALED_ANIMATED_PAGES: usize = 4096;
 const HEADER_UPSCALED: HeaderName = HeaderName::from_static("x-shuku-upscaled");
+const HEADER_SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
+const TIMING_UPSCALED: &str = "shuku-upscaled;desc=1";
+const TIMING_SKIPPED: &str = "shuku-upscaled;desc=skipped";
+const TIMING_FALLBACK: &str = "shuku-upscaled;desc=fallback";
 const CC_PUBLIC_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const CC_PRIVATE_IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const CC_NO_STORE: &str = "no-store";
+
+fn set_upscaled_headers(headers: &mut HeaderMap, status: &'static str, timing: &'static str) {
+    headers.insert(HEADER_UPSCALED, HeaderValue::from_static(status));
+    headers.insert(HEADER_SERVER_TIMING, HeaderValue::from_static(timing));
+}
 
 /// 第 0 代沿用旧库已经分发的 URL 和缓存键。
 pub(crate) fn version(quick_hash: &str, revision: i64) -> Cow<'_, str> {
@@ -46,10 +56,81 @@ struct Flight {
 }
 
 #[derive(Default)]
+struct AnimatedHealDedup {
+    seen: HashSet<(i64, String, usize)>,
+    order: VecDeque<(i64, String, usize)>,
+}
+
+impl AnimatedHealDedup {
+    fn insert(&mut self, key: (i64, String, usize)) -> bool {
+        if self.seen.contains(&key) {
+            return false;
+        }
+        while self.seen.len() >= MAX_HEALED_ANIMATED_PAGES {
+            let Some(oldest) = self.order.pop_front() else {
+                self.seen.clear();
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.seen.insert(key);
+        true
+    }
+
+    fn remove(&mut self, key: &(i64, String, usize)) {
+        if self.seen.remove(key)
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+        {
+            self.order.remove(pos);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AnimatedHealTarget {
+    pub(crate) archive_id: i64,
+    pub(crate) version: String,
+    pub(crate) page_index: usize,
+    pub(crate) expected_quick_hash: String,
+    pub(crate) expected_image_revision: i64,
+    pub(crate) expected_content_hash: Option<String>,
+}
+
+impl App {
+    /// Best-effort deduplicated enqueue of a legacy animated-page bitmap self-heal write.
+    /// Never blocks or fails the HTTP image response.
+    pub(crate) fn enqueue_mark_page_animated(&self, target: &AnimatedHealTarget) {
+        let key = (target.archive_id, target.version.clone(), target.page_index);
+        if !lock(&self.0.image_cache.animated_heals).insert(key.clone()) {
+            return;
+        }
+        let req = crate::db::Request::MarkPageAnimated(crate::db::MarkPageAnimatedRequest {
+            archive_id: target.archive_id,
+            page_index: target.page_index,
+            expected_quick_hash: target.expected_quick_hash.clone(),
+            expected_image_revision: target.expected_image_revision,
+            expected_content_hash: target.expected_content_hash.clone(),
+        });
+        if let Err(error) = self.0.writes.try_send(req) {
+            lock(&self.0.image_cache.animated_heals).remove(&key);
+            tracing::warn!(
+                archive_id = target.archive_id,
+                page_index = target.page_index,
+                %error,
+                "入队动图页面自愈回写失败，本次仍正常返回原图"
+            );
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct ImageCache {
     pub(crate) folders: shuku_archive::FolderProbes,
     // 避免同一缩放键被并发重复解码。
     flights: Mutex<HashMap<String, Arc<Flight>>>,
+    // 避免旧书动图页连续翻页时重复向写队列投递同一条自愈任务。
+    animated_heals: Mutex<AnimatedHealDedup>,
 }
 
 struct FlightGuard<'a> {
@@ -268,6 +349,7 @@ async fn serve(
 
 struct PreparedUpscale {
     version: String,
+    heal_target: AnimatedHealTarget,
     page: Page,
     path: PathBuf,
     verified: VerifiedZip,
@@ -331,12 +413,21 @@ async fn serve_upscaled(
                     &headers_for_prep,
                     None,
                 )?;
-                resp.headers_mut()
-                    .insert(HEADER_UPSCALED, HeaderValue::from_static("skipped"));
+                set_upscaled_headers(resp.headers_mut(), "skipped", TIMING_SKIPPED);
                 return Ok(UpscalePrep::Skipped(resp));
             }
+            let version_owned = version.into_owned();
+            let heal_target = AnimatedHealTarget {
+                archive_id: archive.id,
+                version: version_owned.clone(),
+                page_index: n,
+                expected_quick_hash: archive.metadata.quick_hash,
+                expected_image_revision: archive.image_revision,
+                expected_content_hash: archive.metadata.content_hash,
+            };
             Ok(UpscalePrep::Ready(PreparedUpscale {
-                version: version.into_owned(),
+                version: version_owned,
+                heal_target,
                 page,
                 path,
                 verified,
@@ -360,12 +451,14 @@ async fn serve_upscaled(
     if let Some(target_w) = params.w {
         let resized_key = format!("{base_key}-w{target_w}");
         let resized_path = upscaler.cache_path(&resized_key);
-        if let Some(resp) = try_serve_cached_upscale(resized_path, &resized_key, &headers).await? {
+        if let Some(resp) =
+            try_serve_cached_upscale(&app, resized_path, &resized_key, &headers).await?
+        {
             return Ok(resp);
         }
     } else {
         let base_path = upscaler.cache_path(&base_key);
-        if let Some(resp) = try_serve_cached_upscale(base_path, &base_key, &headers).await? {
+        if let Some(resp) = try_serve_cached_upscale(&app, base_path, &base_key, &headers).await? {
             return Ok(resp);
         }
     }
@@ -381,6 +474,7 @@ async fn serve_upscaled(
         .get_or_upscale(
             &app,
             &base_key,
+            prep.heal_target,
             move || {
                 let mut v = lock(&probe_verified);
                 probe_source_animated(&probe_path, &probe_page, &mut v)
@@ -408,8 +502,7 @@ async fn serve_upscaled(
                     &headers,
                     cached_original,
                 )?;
-                resp.headers_mut()
-                    .insert(HEADER_UPSCALED, HeaderValue::from_static("skipped"));
+                set_upscaled_headers(resp.headers_mut(), "skipped", TIMING_SKIPPED);
                 Ok(resp)
             })
             .await
@@ -467,6 +560,7 @@ async fn serve_upscaled(
 }
 
 async fn try_serve_cached_upscale(
+    app: &App,
     path: PathBuf,
     key: &str,
     headers: &HeaderMap,
@@ -474,15 +568,16 @@ async fn try_serve_cached_upscale(
     let etag = format!("\"{key}\"");
     let matched = etag_matches(headers, &etag)?;
     if matched {
-        let exists = tokio::task::spawn_blocking(move || {
-            if path.is_file() {
-                crate::upscale::touch_lru_if_stale(&path);
-                true
-            } else {
-                false
-            }
-        })
-        .await?;
+        let exists = app
+            .blocking(move |_| {
+                Ok(if path.is_file() {
+                    crate::upscale::touch_lru_if_stale(&path);
+                    true
+                } else {
+                    false
+                })
+            })
+            .await?;
         if exists {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -494,22 +589,21 @@ async fn try_serve_cached_upscale(
                 header::ETAG,
                 HeaderValue::from_str(&etag).map_err(|e| Error::File(e.to_string()))?,
             );
-            response
-                .headers_mut()
-                .insert(HEADER_UPSCALED, HeaderValue::from_static("1"));
+            set_upscaled_headers(response.headers_mut(), "1", TIMING_UPSCALED);
             return Ok(Some(response));
         }
         return Ok(None);
     }
-    let bytes = tokio::task::spawn_blocking(move || match fs::read(&path) {
-        Ok(b) => {
-            crate::upscale::touch_lru_if_stale(&path);
-            Ok(Some(b))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::from(e)),
-    })
-    .await??;
+    let bytes = app
+        .blocking(move |_| match fs::read(&path) {
+            Ok(b) => {
+                crate::upscale::touch_lru_if_stale(&path);
+                Ok(Some(b))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::from(e)),
+        })
+        .await?;
     match bytes {
         Some(b) => Ok(Some(upscaled_response(key, Arc::new(b), headers)?)),
         None => Ok(None),
@@ -527,9 +621,7 @@ fn upscaled_response(key: &str, bytes: Arc<Vec<u8>>, headers: &HeaderMap) -> Res
         header::ETAG,
         HeaderValue::from_str(&etag).map_err(|e| Error::File(e.to_string()))?,
     );
-    response
-        .headers_mut()
-        .insert(HEADER_UPSCALED, HeaderValue::from_static("1"));
+    set_upscaled_headers(response.headers_mut(), "1", TIMING_UPSCALED);
     if etag_matches(headers, &etag)? {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return Ok(response);
@@ -718,7 +810,11 @@ fn probe_source_animated(path: &Path, page: &Page, verified: &mut VerifiedZip) -
     if crate::copies::file_stamp(&file.metadata()?)? != *stamp {
         return Err(changed_file());
     }
-    Ok(animated?)
+    let animated = animated?;
+    // `read_zip_page` seeks with `SeekFrom::Start(page.data_offset)`, so returning the
+    // verified handle avoids an extra `open` + `file_stamp` check on cold cache misses.
+    *open = Some(file);
+    Ok(animated)
 }
 
 fn read_source(path: &Path, page: &Page, verified: &mut VerifiedZip) -> Result<Vec<u8>> {
@@ -891,9 +987,7 @@ fn respond_normal_fallback(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(CC_NO_STORE));
-    response
-        .headers_mut()
-        .insert(HEADER_UPSCALED, HeaderValue::from_static("fallback"));
+    set_upscaled_headers(response.headers_mut(), "fallback", TIMING_FALLBACK);
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));

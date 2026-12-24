@@ -153,6 +153,15 @@ impl Wal {
 pub(crate) enum Request {
     Progress(ProgressRequest),
     ContentHash(HashRequest),
+    MarkPageAnimated(MarkPageAnimatedRequest),
+}
+
+pub(crate) struct MarkPageAnimatedRequest {
+    pub(crate) archive_id: i64,
+    pub(crate) page_index: usize,
+    pub(crate) expected_quick_hash: String,
+    pub(crate) expected_image_revision: i64,
+    pub(crate) expected_content_hash: Option<String>,
 }
 
 pub(crate) struct ProgressRequest {
@@ -231,11 +240,12 @@ fn commit(database: &Database, requests: Vec<Request>, snapshots: &Snapshots) {
     if requests.is_empty() {
         return;
     }
-    let (mut progress, mut hashes) = (Vec::new(), Vec::new());
+    let (mut progress, mut hashes, mut animated_marks) = (Vec::new(), Vec::new(), Vec::new());
     for request in requests {
         match request {
             Request::Progress(r) => progress.push(r),
             Request::ContentHash(r) => hashes.push(r),
+            Request::MarkPageAnimated(r) => animated_marks.push(r),
         }
     }
     let commit = |writer: &mut Writer<'_>, updates: &mut ProgressUpdates| -> Result<_> {
@@ -259,6 +269,24 @@ fn commit(database: &Database, requests: Vec<Request>, snapshots: &Snapshots) {
                 })
             })
             .collect::<shuku_store::Result<Vec<_>>>()?;
+        for r in &animated_marks {
+            if let Err(error) = writer.savepoint(|w| {
+                w.mark_page_animated(
+                    r.archive_id,
+                    r.page_index,
+                    &r.expected_quick_hash,
+                    r.expected_image_revision,
+                    r.expected_content_hash.as_deref(),
+                )
+            })? {
+                tracing::warn!(
+                    archive_id = r.archive_id,
+                    page_index = r.page_index,
+                    %error,
+                    "回写动图页面位图失败"
+                );
+            }
+        }
         for reply in p.iter().flatten().filter(|r| r.accepted) {
             if let Some(progress) = &reply.progress {
                 updates.rows.insert(reply.id, progress.clone());
