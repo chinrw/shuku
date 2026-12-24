@@ -157,6 +157,7 @@ pub(crate) fn to_archive_page(page: &Page) -> shuku_archive::Page {
         },
         width: page.width,
         height: page.height,
+        animated: page.animated,
     }
 }
 
@@ -172,6 +173,7 @@ pub(crate) fn from_archive_page(page: shuku_archive::Page) -> Page {
         },
         width: page.width,
         height: page.height,
+        animated: page.animated,
     }
 }
 

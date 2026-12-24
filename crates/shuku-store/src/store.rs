@@ -4,6 +4,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
+use crate::models::{PageListWire, encode_animated_bitmap};
 use crate::reader::read_archive;
 use crate::{
     Archive, ArchiveMetadata, BatchTagChangeSample, BatchTagRewriteReport, Error, LrrArchive,
@@ -235,7 +236,8 @@ impl Writer<'_> {
         let count = pages.len() as u64;
         let mut buf = std::mem::take(&mut self.page_buf);
         buf.clear();
-        self.page_buf = postcard::to_extend(pages, buf)?;
+        self.page_buf = postcard::to_extend(&PageListWire(pages), buf)?;
+        let animated = encode_animated_bitmap(pages);
         let values = params![
             m.path,
             m.title,
@@ -266,21 +268,23 @@ impl Writer<'_> {
                                source_url=?10, is_new=?11, lrr_id=?12, broken_pages=?13, rescan_required=0,
                                image_revision=CASE WHEN content_hash=?7 AND content_hash<>'' AND quick_hash=?6
                                    AND ?15=(SELECT pages FROM page_list WHERE archive_id=?14)
+                                   AND ?16 IS (SELECT animated FROM page_list WHERE archive_id=?14)
                                    THEN image_revision ELSE image_revision + 1 END
                            WHERE id=?14";
-                let all = values
-                    .iter()
-                    .copied()
-                    .chain([&id as &dyn rusqlite::ToSql, &self.page_buf]);
+                let all = values.iter().copied().chain([
+                    &id as &dyn rusqlite::ToSql,
+                    &self.page_buf,
+                    &animated,
+                ]);
                 if self.exec(sql, rusqlite::params_from_iter(all))? == 0 {
                     return Err(Error::ArchiveNotFound(id));
                 }
                 id
             }
         };
-        let sql = "INSERT INTO page_list (archive_id, pages) VALUES (?1, ?2)
-                   ON CONFLICT(archive_id) DO UPDATE SET pages = excluded.pages";
-        self.exec(sql, params![saved, &self.page_buf])?;
+        let sql = "INSERT INTO page_list (archive_id, pages, animated) VALUES (?1, ?2, ?3)
+                   ON CONFLICT(archive_id) DO UPDATE SET pages = excluded.pages, animated = excluded.animated";
+        self.exec(sql, params![saved, &self.page_buf, animated])?;
         if id.is_some() {
             // 更新后页数缩减或变空时同步修正进度，维持 INV-S6。
             if pages.is_empty() {
@@ -921,7 +925,7 @@ pub(crate) fn pack_page_lists(conn: &Connection) -> Result<()> {
         let id: i64 = r.get(0)?;
         if current.as_ref().map(|(c, _)| *c) != Some(id) {
             if let Some((id, pages)) = current.take() {
-                insert.execute(params![id, postcard::to_stdvec(&pages)?])?;
+                insert.execute(params![id, postcard::to_stdvec(&PageListWire(&pages))?])?;
             }
             current = Some((id, Vec::new()));
         }
@@ -934,16 +938,17 @@ pub(crate) fn pack_page_lists(conn: &Connection) -> Result<()> {
                 method: r.get(5)?,
                 width: r.get(6)?,
                 height: r.get(7)?,
+                animated: false,
             });
         }
     }
     if let Some((id, pages)) = current {
-        insert.execute(params![id, postcard::to_stdvec(&pages)?])?;
+        insert.execute(params![id, postcard::to_stdvec(&PageListWire(&pages))?])?;
     }
     conn.execute(
         "INSERT INTO page_list (archive_id, pages)
          SELECT id, ?1 FROM archive WHERE id NOT IN (SELECT archive_id FROM page_list)",
-        [postcard::to_stdvec::<[Page]>(&[])?],
+        [postcard::to_stdvec(&PageListWire(&[]))?],
     )?;
     conn.execute_batch("DROP TABLE page")?;
     Ok(())
@@ -1228,6 +1233,7 @@ mod tests {
                 method: crate::CompressionMethod::Stored,
                 width: 10,
                 height: 10,
+                animated: false,
             })
             .collect();
         let id = store.save_archive(None, &meta("book.cbz"), &pages).unwrap();

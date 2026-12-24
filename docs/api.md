@@ -473,6 +473,7 @@ Category and `finished` updates take effect immediately; tag changes refresh the
       "width": 1200,
       "height": 1700,
       "broken": false,
+      "animated": false,
       "size": 482133,
       "url": "/api/archives/42/pages/0?v=<image-version>",
       "thumbnail_url": "/api/archives/42/pages/0/thumbnail?v=<image-version>"
@@ -488,6 +489,8 @@ Category and `finished` updates take effect immediately; tag changes refresh the
 
 `broken` is `true` for pages whose dimensions could not be decoded (zero-filled images, 0-byte files, non-image files with image extensions). Their `width` and `height` fall back to `1000` x `1414`, and requesting their image usually returns `422`. Archives with broken pages are still indexed.
 
+`animated` is `true` for scanned animated pages (GIF, APNG with `acTL` before `IDAT`, or animated WebP with the `VP8X` animation flag) so clients can skip `?upscale=1` requests and upscaling indicators upfront. Legacy archives indexed before migration `023` report `false` until rescanned, while the server still probes headers and skips them without queueing behind active upscale workers.
+
 ## Images
 
 `GET /api/archives/{id}/pages/{n}?v=<image-version>[&w=<width>][&upscale=1]`
@@ -496,7 +499,7 @@ Returns page `n` (0-based). Without `w` or `upscale`, returns the original bytes
 
 Optional `upscale` accepts `1`/`true` or `0`/`false` (case-insensitive, default `false`; other values return `400`). When `upscale` is enabled:
 
-- If server upscaling is disabled (neither `--upscale-bin` nor `--upscale-cpu-bin` is set), the page is animated (GIF, APNG, animated WebP), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips the upscaler and serves the normal page with `X-Shuku-Upscaled: skipped`. Unreadable `0x0` broken pages still return `422`.
+- If server upscaling is disabled (neither `--upscale-bin` nor `--upscale-cpu-bin` is set), the page is animated (GIF, APNG, animated WebP — detected from `page_list.animated` or via a header probe before acquiring any worker permit on un-rescanned archives), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips the upscaler immediately without waiting on active upscale workers and serves the normal page with `X-Shuku-Upscaled: skipped`. Unreadable `0x0` broken pages still return `422`.
 - Otherwise, the server runs the local 2x upscaler via the active worker pool (`gpu`, `cpu`, or parallel GPU+CPU `hybrid` with singleflight deduplication; jobs that have acquired a worker permit finish in a detached task so page turns do not discard in-progress work), validates output dimensions and pixel variance, preserves embedded ICC profiles on color pages and locks auto-detected grayscale/B&W pages to `L8` grayscale JPEG (quality 92) cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`. Cache hits refresh file modification times (throttled to >60s) for LRU eviction when `upscale_cache_max_mb` is non-zero.
 - On transient upscaler failure (timeout, non-zero exit, Vulkan submit/context-lost error after `-t 256` retry, wrong dimensions, or silent constant/all-black frame), the server logs a warning, discards the bad output without caching, and falls back to the normal page with `Cache-Control: no-store`, no `ETag`, and `X-Shuku-Upscaled: fallback`.
 

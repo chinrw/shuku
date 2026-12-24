@@ -49,7 +49,7 @@ impl<R: Seek> Seek for FullBufReader<R> {
 }
 
 pub(crate) enum DeflateProbe {
-    Done(std::result::Result<(u32, u32), String>),
+    Done(std::result::Result<(u32, u32), String>, bool),
     NeedJpegRescan(String),
 }
 
@@ -91,17 +91,67 @@ impl<R> DeflateHeaderReader<R> {
 pub(crate) fn probe_deflate(r: impl Read, size: u64) -> crate::Result<DeflateProbe> {
     let mut dr = DeflateHeaderReader::new(BufReader::with_capacity(crate::HEADER_BUF_LEN, r), size);
     match crate::valid_size(imagesize::reader_size(&mut dr)) {
-        Ok(d) => Ok(DeflateProbe::Done(Ok(d))),
+        Ok(d) => {
+            let animated = probe_deflate_animated(&mut dr);
+            Ok(DeflateProbe::Done(Ok(d), animated))
+        }
         Err(e) => {
             if !dr.prefix.starts_with(&[0xFF, 0xD8]) {
-                return Ok(DeflateProbe::Done(Err(e)));
+                return Ok(DeflateProbe::Done(Err(e), false));
             }
             if dr.stream_pos > dr.prefix.len() as u64 {
                 return Ok(DeflateProbe::NeedJpegRescan(e));
             }
             dr.caching = false;
             dr.pos = 0;
-            Ok(DeflateProbe::Done(crate::jpeg::size(dr).ok_or(e)))
+            Ok(DeflateProbe::Done(crate::jpeg::size(dr).ok_or(e), false))
+        }
+    }
+}
+
+fn probe_deflate_animated<R: BufRead>(dr: &mut DeflateHeaderReader<R>) -> bool {
+    let full = dr.prefix.len() as u64 == dr.size;
+    let probe = match crate::probe_animated_prefix(&dr.prefix, full) {
+        crate::AnimProbe::Animated => return true,
+        crate::AnimProbe::Static => return false,
+        crate::AnimProbe::NeedMoreHeader => {
+            if dr.stream_pos > dr.prefix.len() as u64 {
+                return false;
+            }
+            let cap = crate::HEADER_BUF_LEN.min(dr.size as usize);
+            let mut head = [0_u8; crate::HEADER_BUF_LEN];
+            if dr.seek(SeekFrom::Start(0)).is_err() {
+                return false;
+            }
+            let Ok(n) = crate::read_up_to(dr, &mut head[..cap]) else {
+                return false;
+            };
+            crate::probe_animated_prefix(&head[..n], n as u64 == dr.size)
+        }
+        other => other,
+    };
+    match probe {
+        crate::AnimProbe::Animated => true,
+        crate::AnimProbe::Static | crate::AnimProbe::NeedMoreHeader => false,
+        crate::AnimProbe::NeedMorePng(off) => {
+            dr.caching = false;
+            crate::probe_png_chunks(dr, 0, dr.size, off).unwrap_or(false)
+        }
+    }
+}
+
+pub(crate) fn probe_deflate_stream_animated(r: impl Read, size: u64) -> crate::Result<bool> {
+    let mut dr = DeflateHeaderReader::new(BufReader::with_capacity(crate::HEADER_BUF_LEN, r), size);
+    let mut head = [0_u8; crate::HEADER_BUF_LEN];
+    let cap = crate::HEADER_BUF_LEN.min(size as usize);
+    let n = crate::read_up_to(&mut dr, &mut head[..cap])?;
+    let full = n as u64 == size;
+    match crate::probe_animated_prefix(&head[..n], full) {
+        crate::AnimProbe::Animated => Ok(true),
+        crate::AnimProbe::Static | crate::AnimProbe::NeedMoreHeader => Ok(false),
+        crate::AnimProbe::NeedMorePng(off) => {
+            dr.caching = false;
+            Ok(crate::probe_png_chunks(&mut dr, 0, size, off)?)
         }
     }
 }

@@ -96,6 +96,7 @@ fn add_archive(store: &mut Store, path: &str, pages: usize) -> i64 {
         method: CompressionMethod::Stored,
         width: 1,
         height: 1,
+        animated: false,
     };
     store.save_archive(None, &meta, &vec![page; pages]).unwrap()
 }

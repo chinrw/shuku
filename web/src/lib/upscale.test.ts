@@ -67,6 +67,13 @@ describe('shouldUpscalePage', () => {
 		expect(shouldUpscalePage(true, { enabled: true, scale: 2, max_edge: 0 }, 800, 1200)).toBe(false);
 	});
 
+	it('bypasses animated pages regardless of dimensions or capability', () => {
+		expect(shouldUpscalePage(true, enabledCap, 800, 1200, true)).toBe(false);
+		expect(shouldUpscalePage(true, enabledCap, 400, 600, true)).toBe(false);
+		expect(shouldUpscalePage(true, enabledCap, 800, 1200, false)).toBe(true);
+		expect(shouldUpscalePage(true, enabledCap, 800, 1200, undefined)).toBe(true);
+	});
+
 	it('property: matches exact threshold predicate across arbitrary dimensions', () => {
 		forAll(
 			'should-upscale-page',
@@ -79,13 +86,19 @@ describe('shouldUpscalePage', () => {
 					{ enabled: true, scale: 2, max_edge: rng.int(256, 4096) }
 				]),
 				width: rng.pick([0, -10, rng.int(1, 5000)]),
-				height: rng.pick([0, -10, rng.int(1, 5000)])
+				height: rng.pick([0, -10, rng.int(1, 5000)]),
+				animated: rng.pick([undefined, false, true])
 			}),
-			({ enabled, cap, width, height }) => {
+			({ enabled, cap, width, height, animated }) => {
 				const expected = Boolean(
-					enabled && cap?.enabled && width > 0 && height > 0 && Math.max(width, height) <= cap.max_edge
+					enabled &&
+						cap?.enabled &&
+						!animated &&
+						width > 0 &&
+						height > 0 &&
+						Math.max(width, height) <= cap.max_edge
 				);
-				expect(shouldUpscalePage(enabled, cap, width, height)).toBe(expected);
+				expect(shouldUpscalePage(enabled, cap, width, height, animated)).toBe(expected);
 			},
 			{ runs: 300 }
 		);
@@ -128,6 +141,11 @@ describe('pageUrl and readerPageUrl', () => {
 		// High-res page bypasses upscaling to avoid cache fragmentation.
 		expect(readerPageUrl(versioned, 2000, 3000, true, enabledCap)).toBe(versioned);
 		expect(readerPageUrl(versioned, 2000, 3000, true, enabledCap, 1440)).toBe(
+			'/api/archives/7/pages/3?v=abc123&w=1440'
+		);
+		// Animated pages bypass upscaling even when dimensions are well below max_edge.
+		expect(readerPageUrl(versioned, 800, 1200, true, enabledCap, undefined, true)).toBe(versioned);
+		expect(readerPageUrl(versioned, 800, 1200, true, enabledCap, 1440, true)).toBe(
 			'/api/archives/7/pages/3?v=abc123&w=1440'
 		);
 		// Disabled or missing server capability bypasses upscaling even when user preference is on.
@@ -318,7 +336,7 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 			[800, 1200],
 			[800, 1200],
 			[800, 1200]
-		]);
+		]).map((page, index) => (index === 4 ? { ...page, animated: true } : page));
 
 		// Unread chapter (startPage=0), budget=2 -> spread [0] (1) + spread [1, 2] (completes pair!), skipping high-res page 2.
 		expect(
@@ -342,7 +360,7 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 			{ index: 1, url: '/api/archives/20/pages/1?v=rev1&upscale=1', decode: false }
 		]);
 
-		// Previously read chapter resuming at page 4 (inside spread [3, 4]) with budget=1 -> completes whole spread [3, 4].
+		// Previously read chapter resuming at page 4 (inside spread [3, 4]) with budget=1 -> completes whole spread [3, 4], skipping animated page 4.
 		expect(
 			nextChapterUpscaleQueue({
 				archiveId: 20,
@@ -360,8 +378,7 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				devicePixelRatio: 1
 			})
 		).toEqual([
-			{ index: 3, url: '/api/archives/20/pages/3?v=rev1&upscale=1', decode: true },
-			{ index: 4, url: '/api/archives/20/pages/4?v=rev1&upscale=1', decode: true }
+			{ index: 3, url: '/api/archives/20/pages/3?v=rev1&upscale=1', decode: true }
 		]);
 	});
 

@@ -105,6 +105,7 @@ const MIGRATIONS: &[Migration] = &[
         None,
     ),
     (include_str!("migrations/022_edition_groups.sql"), None),
+    (include_str!("migrations/023_page_animated.sql"), None),
 ];
 
 fn upgrade_metadata_queue(connection: &Connection) -> Result<()> {

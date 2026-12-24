@@ -905,13 +905,14 @@ async fn pages(State(app): State<App>, ValidPath(id): ValidPath<i64>) -> Result<
             .enumerate()
             .map(|(n, p)| {
                 let broken = p.width == 0;
+                let animated = !broken && p.animated;
                 let (width, height) = if broken {
                     (1000, 1414)
                 } else {
                     (p.width, p.height)
                 };
                 json!({
-                    "width": width, "height": height, "broken": broken, "size": p.size,
+                    "width": width, "height": height, "broken": broken, "animated": animated, "size": p.size,
                     "url": format!("/api/archives/{id}/pages/{n}?v={version}"),
                     "thumbnail_url": format!("/api/archives/{id}/pages/{n}/thumbnail?v={version}"),
                 })

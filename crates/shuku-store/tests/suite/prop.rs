@@ -57,6 +57,7 @@ pub fn pages() -> Vec<Page> {
         method,
         width: w,
         height: h,
+        animated: false,
     };
     vec![
         mk("2.jpg", 42, 100, 100, CompressionMethod::Stored, 800, 1200),

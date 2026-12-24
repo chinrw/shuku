@@ -4,6 +4,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, Row, params};
 
+use crate::models::{StoredPage, is_animated_bit};
 use crate::{
     Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
     BrokenArchive, Category, DeviceToken, DuplicateFile, DuplicateGroup, DuplicatesCursor,
@@ -850,9 +851,28 @@ fn group_series(names: HashMap<i64, String>, archives: &[LibraryArchive]) -> Vec
 }
 
 pub(crate) fn read_pages(conn: &Connection, id: i64) -> Result<Vec<Page>> {
-    let sql = "SELECT pages FROM page_list WHERE archive_id = ?1";
-    match query_opt(conn, sql, [id], |r| r.get::<_, Vec<u8>>(0))? {
-        Some(bytes) => Ok(postcard::from_bytes(&bytes)?),
+    let sql = "SELECT pages, animated FROM page_list WHERE archive_id = ?1";
+    match query_opt(conn, sql, [id], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    })? {
+        Some((bytes, bitmap)) => {
+            let stored: Vec<StoredPage> = postcard::from_bytes(&bytes)?;
+            let bitmap_ref = bitmap.as_deref();
+            Ok(stored
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| Page {
+                    entry_name: p.entry_name,
+                    data_offset: p.data_offset,
+                    compressed_size: p.compressed_size,
+                    size: p.size,
+                    method: p.method,
+                    width: p.width,
+                    height: p.height,
+                    animated: is_animated_bit(bitmap_ref, i),
+                })
+                .collect())
+        }
         None => Ok(Vec::new()),
     }
 }

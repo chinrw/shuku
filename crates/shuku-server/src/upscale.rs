@@ -583,16 +583,19 @@ impl Upscaler {
     ///   stale prefetch buildup when flipping quickly).
     /// - Once a GPU or CPU permit is acquired, inference runs in a detached task to completion
     ///   and commits to disk cache so page turns never kill and waste an in-progress upscale.
-    pub(crate) async fn get_or_upscale<F>(
+    pub(crate) async fn get_or_upscale<P, F>(
         &self,
         app: &App,
         base_key: &str,
+        probe_animated: P,
         read_original: F,
     ) -> Result<UpscaleOutcome>
     where
+        P: FnOnce() -> Result<bool> + Send + 'static,
         F: FnOnce() -> Result<Vec<u8>> + Send + 'static,
     {
         let cache_path = self.cache_path(base_key);
+        let mut probe_slot = Some(probe_animated);
         let mut read_slot = Some(read_original);
         loop {
             if let Some(bytes) = read_cached_async(cache_path.clone()).await? {
@@ -610,6 +613,35 @@ impl Upscaler {
                 let shared = Arc::new(bytes);
                 guard.finish(FlightOutcome::Ready(shared.clone()));
                 return Ok(UpscaleOutcome::Upscaled(shared));
+            }
+            // Probe whether an un-rescanned source page is animated BEFORE acquiring any
+            // GPU/CPU worker permit so animated pages never queue behind busy static jobs.
+            if let Some(probe) = probe_slot.take() {
+                match tokio::task::spawn_blocking(probe).await {
+                    Ok(Ok(true)) => {
+                        guard.finish(FlightOutcome::Skipped);
+                        return Ok(UpscaleOutcome::Skipped(None));
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            key = base_key,
+                            %error,
+                            "探测超分原图动画标记失败，回退原图"
+                        );
+                        guard.finish(FlightOutcome::Fallback);
+                        return Ok(UpscaleOutcome::Fallback(None));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            key = base_key,
+                            %error,
+                            "探测超分原图动画标记任务中断，回退原图"
+                        );
+                        guard.finish(FlightOutcome::Fallback);
+                        return Ok(UpscaleOutcome::Fallback(None));
+                    }
+                }
             }
             // Wait for an available GPU/CPU worker permit; cancellable while queued.
             let mode = self.effective_mode(app.settings().server.upscale_mode);

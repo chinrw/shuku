@@ -483,6 +483,7 @@ async fn p2_duplicates_http_stable_pagination_and_invalidation() {
                 method: shuku_store::CompressionMethod::Stored,
                 width: 10,
                 height: 10,
+                animated: false,
             }];
             for g in 0..total_groups {
                 let hash = format!("dup{g:04}");
