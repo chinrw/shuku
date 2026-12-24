@@ -177,6 +177,13 @@ export const load: PageLoad = async ({ fetch, url }) => {
 		// 搜索语句写错时留在列表页显示原因，方便直接改；其他错误（含 401）清缓存并交给错误页。
 		if (error instanceof ApiError && error.status === 400) {
 			const shell = await shellPromise;
+			if (
+				pinnedMark !== null &&
+				loading.generation === currentLibraryShellGeneration() &&
+				shell.pinnedTags
+			) {
+				savedTagStore().set(shell.pinnedTags, pinnedMark);
+			}
 			return {
 				...base,
 				result: null,

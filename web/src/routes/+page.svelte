@@ -704,24 +704,6 @@
 
 <div class="page">
 
-{#if data.queryError}
-	<p class="status error" role="alert">{data.queryError}</p>
-{:else if data.result && (hiddenFilter || data.result.degraded)}
-	<p class="status">
-		{#if hiddenFilter && data.filter}
-			<a class="link dismiss" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}"
-				>筛选：{hiddenFilter} <Icon name="close" size={14} /></a
-			>
-		{/if}
-		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多</span>{/if}
-	</p>
-{/if}
-{#if randomError}
-	<p class="status error" role="alert">{randomError}</p>
-{/if}
-{#if editError || pinnedTags.error}
-	<p class="status error" role="alert">{editError ?? `收藏标签没有保存：${pinnedTags.error}`}</p>
-{/if}
 {#snippet facetOptions(categories: Category[], tags: string[])}
 	{#each categories as category (category.id)}
 		<span class="item">
@@ -765,12 +747,14 @@
 {/snippet}
 
 <nav class="facets" data-sveltekit-preload-data="off" aria-label="筛选和分类">
-	<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
-		<span class="dot" aria-hidden="true"></span>
-		<span>新书</span>
-		{#if data.newCount !== null}<span class="count tabular">{data.newCount}</span>{/if}
-	</a>
-	{@render facetOptions(mainShelves, mainTags)}
+	<div class="facet-flow">
+		<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
+			<span class="dot" aria-hidden="true"></span>
+			<span>新书</span>
+			{#if data.newCount !== null}<span class="count tabular">{data.newCount}</span>{/if}
+		</a>
+		{@render facetOptions(mainShelves, mainTags)}
+	</div>
 	<span class="end">
 		<button
 			class="icon-facet"
@@ -827,6 +811,25 @@
 	</form>
 {/if}
 
+{#if data.queryError}
+	<p class="status error" role="alert">{data.queryError}</p>
+{:else if data.result && (hiddenFilter || data.result.degraded)}
+	<p class="status">
+		{#if hiddenFilter && data.filter}
+			<a class="link dismiss" data-sveltekit-preload-data="off" href={filterHref(data.filter)} aria-label="取消筛选：{hiddenFilter}"
+				>筛选：{hiddenFilter} <Icon name="close" size={14} /></a
+			>
+		{/if}
+		{#if data.result.degraded}<span>部分通配符还不支持，结果可能偏多</span>{/if}
+	</p>
+{/if}
+{#if randomError}
+	<p class="status error" role="alert">{randomError}</p>
+{/if}
+{#if editError || pinnedTags.error}
+	<p class="status error" role="alert">{editError ?? `收藏标签没有保存：${pinnedTags.error}`}</p>
+{/if}
+
 {#if data.recent.length > 0}
 	<RecentRow
 		items={data.recent}
@@ -853,14 +856,26 @@
 		{#if data.result && (hasSeriesToggle || hasEditionsToggle)}
 			<div class="merge-toggles">
 				{#if hasSeriesToggle}
-					<button type="button" class="merge-btn" onclick={toggleSeries}
-						>{data.group ? '系列已合并，展开全部' : '按系列合并'}</button
+					<button
+						type="button"
+						class="merge-btn"
+						aria-label={data.group ? '系列已合并，展开全部' : '按系列合并'}
+						onclick={toggleSeries}
 					>
+						<span class="label-full">{data.group ? '系列已合并，展开全部' : '按系列合并'}</span>
+						<span class="label-short" aria-hidden="true">{data.group ? '展开系列' : '合并系列'}</span>
+					</button>
 				{/if}
 				{#if hasEditionsToggle}
-					<button type="button" class="merge-btn" onclick={toggleEditions}
-						>{data.groupEditions ? '版本已合并，展开全部' : '按版本合并'}</button
+					<button
+						type="button"
+						class="merge-btn"
+						aria-label={data.groupEditions ? '版本已合并，展开全部' : '按版本合并'}
+						onclick={toggleEditions}
 					>
+						<span class="label-full">{data.groupEditions ? '版本已合并，展开全部' : '按版本合并'}</span>
+						<span class="label-short" aria-hidden="true">{data.groupEditions ? '展开版本' : '合并版本'}</span>
+					</button>
 				{/if}
 			</div>
 		{/if}
@@ -920,7 +935,30 @@
 
 <div data-sveltekit-preload-data="off"><Pager page={data.page} {pages} href={pageHref} /></div>
 
-{#if emptyPageOne}
+{#if data.queryError}
+	<main class="empty" aria-busy={loadingLibrary}>
+		<p class="empty-copy wrap-any">
+			{#if data.q.trim()}
+				搜索条件「{data.q}」有误，无法显示结果
+			{:else}
+				当前筛选条件无效
+			{/if}
+		</p>
+		{#if data.q.trim() || hasUrlFilters || prefs.hideFinished}
+			<div class="empty-actions" data-sveltekit-preload-data="off">
+				{#if data.q.trim()}
+					<a class="btn sm" href={hrefWith({ q: '', page: 1 })} onclick={() => (query = '')}>清除搜索</a>
+				{/if}
+				{#if hasUrlFilters}
+					<a class="btn sm" href={hrefWith({ category: null, filter: null, tags: [], page: 1 })}>取消筛选</a>
+				{/if}
+				{#if prefs.hideFinished}
+					<button type="button" class="btn sm" onclick={toggleHideFinished}>显示读完的</button>
+				{/if}
+			</div>
+		{/if}
+	</main>
+{:else if emptyPageOne}
 	<main class="empty" aria-busy={loadingLibrary}>
 		<p class="empty-copy wrap-any">
 			{#if data.q.trim()}
@@ -976,7 +1014,7 @@
 					href="/a/{readTarget.id}/read">
 					<img src={item.cover_url} alt="" loading="lazy" />
 					{#if item.is_new && !itemProgress && !progress && !resumeProgress}<span class="badge-cover badge new">新</span>{/if}
-					{#if !series && progress?.finished}<FinishedBadge compact />{/if}
+					{#if !selecting && !series && progress?.finished}<FinishedBadge compact />{/if}
 					{#if selecting}
 						<span class="pick-mark" aria-hidden="true">
 							{#if isPicked}<Icon name="check" size={13} />{/if}
@@ -1341,6 +1379,20 @@
 			color 120ms ease;
 	}
 
+	.merge-btn .label-short {
+		display: none;
+	}
+
+	@media (max-width: 599px) {
+		.merge-btn .label-full {
+			display: none;
+		}
+
+		.merge-btn .label-short {
+			display: inline;
+		}
+	}
+
 	@media (hover: hover) {
 		.merge-btn:hover {
 			border-color: var(--border);
@@ -1591,7 +1643,30 @@
 		transform: rotate(-90deg);
 	}
 
+	@media (min-width: 600px) {
+		.facets {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) auto;
+			align-items: start;
+			column-gap: 0.75rem;
+		}
+
+		.facet-flow {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 0.4rem 0.35rem;
+			min-width: 0;
+		}
+
+		.facets .end {
+			margin-left: 0;
+			padding-left: 0;
+		}
+	}
+
 	@media (max-width: 599px) {
+		.facet-flow,
 		.facets .end {
 			display: contents;
 		}
@@ -1690,6 +1765,14 @@
 		padding: 0.75rem;
 	}
 
+	@media (max-width: 359px) {
+		.grid {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: 0.45rem;
+			padding: 0.5rem;
+		}
+	}
+
 	/* 内容宽度是窗口的 90%（见 .page），一排的本数随窗口变：1280 宽 5 本，1920 宽 7 本，2560 宽 10 本。 */
 	@media (min-width: 1024px) {
 		.grid {
@@ -1734,6 +1817,7 @@
 		font-weight: 600;
 		line-height: 1.25;
 		text-align: center;
+		overflow-wrap: anywhere;
 	}
 
 	.cover {
