@@ -1,6 +1,6 @@
 // 服务器列表页：添加、编辑、删除服务器，选中后跳到那个服务器的网页端。服务器和令牌只存在
 // 这台设备上（这个页面的 localStorage），服务器的页面是别的源，读不到。
-import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, upsert } from './servers.js';
+import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, serverBadgeTone, upsert } from './servers.js';
 
 import { setupUpdates } from './updates.js';
 
@@ -147,7 +147,8 @@ function serverItem(server) {
 	const button = document.createElement('button');
 	button.type = 'button';
 	button.className = server.id === current ? 'server current' : 'server';
-	const badge = span('badge', Array.from(server.name)[0] ?? '?');
+	const badge = span('badge', Array.from(server.name.trim())[0] ?? '?');
+	badge.dataset.tone = String(serverBadgeTone(server.name));
 	badge.setAttribute('aria-hidden', 'true');
 	const state = span('state', '正在连接…');
 	const text = span('text');
@@ -155,13 +156,17 @@ function serverItem(server) {
 	button.append(badge, text);
 	if (editing) button.append(span('trailing', '修改'));
 	else if (server.id === current) button.append(span('trailing', '当前'));
+	let probeVersion = 0;
 	// 打开前再确认一次在线：窗口跳到连不上的地址后只剩出错页，回不到这个列表。
 	button.addEventListener('click', () => {
 		if (editing) return showForm(server);
 		const generation = ++navGeneration;
+		const version = ++probeVersion;
 		pendingOpen = server;
 		button.disabled = true;
-		probe(server, state, true).then((online) => {
+		state.className = 'state';
+		state.textContent = '正在连接…';
+		probe(server, state, true, () => version === probeVersion).then((online) => {
 			button.disabled = false;
 			if (online && pendingOpen === server && generation === navGeneration) {
 				void open(server, { generation });
@@ -169,20 +174,25 @@ function serverItem(server) {
 		});
 	});
 	item.append(button);
-	void probe(server, state);
+	const initialVersion = ++probeVersion;
+	void probe(server, state, false, () => initialVersion === probeVersion);
 	return item;
 }
 
 /** 读服务器信息并显示在线状态，返回是否在线。 */
-async function probe(server, state, interactive = false) {
+async function probe(server, state, interactive = false, isCurrent = () => true) {
 	try {
 		const info = await serverInfo(server.url, interactive);
-		state.className = 'state online';
-		state.textContent = `在线 · ${info.archives.toLocaleString('zh-CN')} 本`;
+		if (isCurrent()) {
+			state.className = 'state online';
+			state.textContent = `在线 · ${info.archives.toLocaleString('zh-CN')} 本`;
+		}
 		return true;
 	} catch (error) {
-		state.className = 'state offline';
-		state.textContent = error.message;
+		if (isCurrent()) {
+			state.className = 'state offline';
+			state.textContent = error.message;
+		}
 		return false;
 	}
 }

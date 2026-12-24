@@ -10,11 +10,26 @@
 	<body>
 		<main id="list" hidden>
 			<header>
-				<h1>服务器</h1>
+				<div class="brand">
+					<svg class="brand-mark" width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+						<rect width="1024" height="1024" rx="224" class="mark-bg"></rect>
+						<g fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="56">
+							<path d="M512 312c-72-52-176-72-288-64v464c112-8 216 12 288 64 72-52 176-72 288-64V248c-112-8-216 12-288 64z" class="mark-pages"></path>
+							<path d="M512 312v464" class="mark-spine"></path>
+							<path d="M300 380c56 0 112 10 156 32M300 480c56 0 112 10 156 32M300 580c56 0 112 10 156 32" class="mark-lines"></path>
+						</g>
+					</svg>
+					<span class="wordmark">Shuku</span>
+					<span class="header-sep" aria-hidden="true">·</span>
+					<h1>服务器</h1>
+				</div>
 				<button type="button" class="link" id="toggle-edit">编辑</button>
 			</header>
 			<ul id="servers"></ul>
-			<button type="button" class="add" id="add">添加服务器</button>
+			<button type="button" class="add" id="add">
+				<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+				添加服务器
+			</button>
 			<p class="note">
 				每个服务器的阅读进度、分类、收藏和设置各自独立；切换后回到那个服务器上次看的页面。在服务器的书库页点左上角的书库名回到这里。
 			</p>
@@ -25,6 +40,14 @@
 				<button type="button" class="back" id="back" aria-label="返回服务器列表">
 					<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg>
 				</button>
+				<svg class="brand-mark form-mark" width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+					<rect width="1024" height="1024" rx="224" class="mark-bg"></rect>
+					<g fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="56">
+						<path d="M512 312c-72-52-176-72-288-64v464c112-8 216 12 288 64 72-52 176-72 288-64V248c-112-8-216 12-288 64z" class="mark-pages"></path>
+						<path d="M512 312v464" class="mark-spine"></path>
+						<path d="M300 380c56 0 112 10 156 32M300 480c56 0 112 10 156 32M300 580c56 0 112 10 156 32" class="mark-lines"></path>
+					</g>
+				</svg>
 				<h1 id="form-title">添加服务器</h1>
 			</header>
 			<form id="server-form" novalidate>
@@ -66,7 +89,7 @@
 				<label>更新渠道
 					<select id="channel"><option value="stable">Stable（稳定版）</option><option value="nightly">Nightly（开发版）</option></select>
 				</label>
-				<button type="button" class="link" id="check-update">检查更新</button>
+				<button type="button" class="secondary" id="check-update">检查更新</button>
 			</div>
 			<p id="update-status" role="status" hidden></p>
 			<button type="button" class="primary" id="install-update" hidden>下载并安装更新</button>

@@ -224,6 +224,24 @@ export function upsert(servers, server) {
 		: [...servers, server];
 }
 
+/** Number of distinct hue buckets defined for `.badge[data-tone]` in `style.css`. */
+export const BADGE_TONE_COUNT = 12;
+
+/**
+ * Deterministic badge color bucket (`0..BADGE_TONE_COUNT - 1`) derived from the server name
+ * so multiple servers are distinguishable without inline styles (blocked by strict CSP).
+ * @param {string} name
+ * @returns {number}
+ */
+export function serverBadgeTone(name) {
+	let hash = 0x811c9dc5;
+	for (const char of String(name ?? '').trim()) {
+		hash ^= char.codePointAt(0);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return (hash >>> 0) % BADGE_TONE_COUNT;
+}
+
 /**
  * 读 `/api/info`。服务器不在线或者不是 Shuku 时抛出错误，消息给人看。
  * @param {string} origin

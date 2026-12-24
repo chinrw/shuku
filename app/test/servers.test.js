@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, isReaderPath, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, upsert } from '../ui/servers.js';
+import { BADGE_TONE_COUNT, bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, isReaderPath, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, serverBadgeTone, upsert } from '../ui/servers.js';
 import { forall } from './prop.js';
 
 const server = (fields) => ({ id: 'a', name: '本子', url: 'http://nas:3002', token: null, lastUrl: null, ...fields });
@@ -101,6 +101,17 @@ test('upsert replaces by id or appends', () => {
 	assert.deepEqual(upsert(list, server({ name: '新' })), [server({ name: '新' })]);
 	assert.equal(upsert(list, server({ id: 'b' })).length, 2);
 	assert.equal(list[0].name, '本子');
+});
+
+test('serverBadgeTone returns a deterministic in-range tone bucket', () => {
+	for (const name of ['书库', '本子', '漫画', '同人', 'NAS', 'Home', '', '   ']) {
+		const tone = serverBadgeTone(name);
+		assert.equal(Number.isInteger(tone), true);
+		assert.ok(tone >= 0 && tone < BADGE_TONE_COUNT);
+		assert.equal(serverBadgeTone(name), tone);
+	}
+	assert.equal(serverBadgeTone(' 书库 '), serverBadgeTone('书库'));
+	assert.notEqual(serverBadgeTone('书库'), serverBadgeTone('本子'));
 });
 
 test('fetchInfo explains failures', async () => {
