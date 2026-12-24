@@ -12,12 +12,14 @@
 	let result = $state('');
 	let error = $state('');
 
-	const providers: [MetadataProvider, string][] = [
-		['filename', '文件名'],
-		['comicinfo', 'ComicInfo'],
+	const onlineProviders: [MetadataProvider, string][] = [
 		['ehentai', 'E-Hentai'],
 		['bangumi', 'Bangumi'],
 		['anilist', 'AniList']
+	];
+	const localProviders: [MetadataProvider, string][] = [
+		['filename', '文件名'],
+		['comicinfo', 'ComicInfo']
 	];
 	const online: MetadataProvider[] = ['ehentai', 'bangumi', 'anilist'];
 
@@ -49,18 +51,13 @@
 </script>
 
 <div class="fetcher">
-	<button class="btn sm" aria-expanded={open} onclick={() => (open = !open)}>获取元数据</button>
+	<button type="button" class="btn sm fetcher-toggle" aria-expanded={open} onclick={() => (open = !open)}
+		>获取元数据</button
+	>
 	{#if open}
 		<div class="panel surface-box">
-			<div class="buttons">
-				{#each providers as [provider, label] (provider)}
-					<button class="btn sm" disabled={running !== null} onclick={() => run(provider)}>
-						{running === provider ? `${label}…` : label}
-					</button>
-				{/each}
-			</div>
-			<label>
-				<span>E-Hentai 画廊、Bangumi 或 AniList 条目地址（可选，填了就不搜索，点对应的按钮）</span>
+			<label class="url-field">
+				<span>E-Hentai 画廊、Bangumi 或 AniList 条目地址（可选，填了就不搜索，点下方对应在线来源）</span>
 				<input
 					class="input-box"
 					type="url"
@@ -69,6 +66,28 @@
 					autocomplete="off"
 				/>
 			</label>
+			<div class="provider-groups">
+				<div class="provider-group">
+					<span class="group-label">在线来源</span>
+					<div class="buttons">
+						{#each onlineProviders as [provider, label] (provider)}
+							<button type="button" class="btn sm" disabled={running !== null} onclick={() => run(provider)}>
+								{running === provider ? `${label}…` : label}
+							</button>
+						{/each}
+					</div>
+				</div>
+				<div class="provider-group">
+					<span class="group-label">本地提取</span>
+					<div class="buttons">
+						{#each localProviders as [provider, label] (provider)}
+							<button type="button" class="btn sm" disabled={running !== null} onclick={() => run(provider)}>
+								{running === provider ? `${label}…` : label}
+							</button>
+						{/each}
+					</div>
+				</div>
+			</div>
 			{#if result}<p class="result tight" role="status">{result}</p>{/if}
 			{#if error}<p class="error tight" role="alert">{error}</p>{/if}
 		</div>
@@ -76,39 +95,61 @@
 </div>
 
 <style>
-	.btn.sm {
+	.fetcher-toggle {
 		background: var(--surface);
+	}
+
+	.fetcher-toggle[aria-expanded='true'] {
+		border-color: var(--accent);
 	}
 
 	.panel {
 		display: grid;
-		gap: 0.6rem;
-		margin-top: 0.6rem;
+		gap: 0.75rem;
+		margin-top: 0.5rem;
+		border: 1px solid var(--border);
+	}
+
+	.url-field {
+		display: grid;
+		gap: 0.3rem;
+		color: var(--muted);
+		font-size: var(--fs-xs);
+	}
+
+	.url-field input {
+		font-size: var(--fs-sm);
+	}
+
+	.provider-groups {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem 1.25rem;
+	}
+
+	.provider-group {
+		display: grid;
+		gap: 0.35rem;
+	}
+
+	.group-label {
+		color: var(--muted);
+		font-size: var(--fs-xs);
+		font-weight: 600;
 	}
 
 	.buttons {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.5rem;
+		gap: 0.45rem;
 	}
 
 	.buttons .btn {
 		background: var(--raised);
 	}
 
-	label {
-		display: grid;
-		gap: 0.3rem;
-		color: var(--muted);
-		font-size: 0.78rem;
-	}
-
-	input {
-		font-size: 0.85rem;
-	}
-
 	.result,
 	.error {
-		font-size: 0.82rem;
+		font-size: var(--fs-xs);
 	}
 </style>

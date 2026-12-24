@@ -30,6 +30,7 @@
 		firstSeriesEntryLabel,
 		nextSeriesEntryLabel,
 		previousSeriesEntryLabel,
+		seriesEntryLabel,
 		seriesUnitWord
 	} from '#lib/series.ts';
 	import {
@@ -51,7 +52,7 @@
 		type PageDimensions
 	} from '#lib/spreads.ts';
 	import TagTable from '#lib/TagTable.svelte';
-	import { tagRows } from '#lib/tags.ts';
+	import { tagRows, titleLang } from '#lib/tags.ts';
 	import ThemePicker from '#lib/ThemePicker.svelte';
 	import {
 		hasPendingUpscale,
@@ -88,6 +89,8 @@
 	const leaveReaderSession = readerPrefetch.enterSession();
 	onDestroy(leaveReaderSession);
 	const bookTagRows = tagRows(book);
+	const bookTagCount = bookTagRows.reduce((sum, row) => sum + row.values.length, 0);
+	let similarOpen = $state(false);
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
 
@@ -401,6 +404,7 @@
 			? `${visible[0] + 1}-${visible[1] + 1}`
 			: `${current + 1}${half === 'right' ? '·右' : half === 'left' ? '·左' : ''}`
 	);
+	let readingPct = $derived(pages.length > 0 ? Math.min(100, ((current + 1) / pages.length) * 100) : 0);
 
 	// iPhone 的 Safari 不支持网页元素全屏，这时只收起工具栏。
 	const canFullscreen = typeof document.documentElement.requestFullscreen === 'function';
@@ -1548,7 +1552,38 @@
 	}
 
 	let scrubPage = $state<number | null>(null);
+	let scrubThumbPage = $state<number | null>(null);
 	let dismissedScrollNext = $state(false);
+	$effect(() => {
+		const target = scrubPage;
+		if (target === null) {
+			scrubThumbPage = null;
+			return;
+		}
+		// Wait for a brief pause before fetching the preview thumbnail so scrubbing never bursts LAN HTTP requests.
+		const timer = setTimeout(() => {
+			scrubThumbPage = target;
+		}, 150);
+		return () => clearTimeout(timer);
+	});
+	let scrubPercent = $derived.by(() => {
+		if (scrubPage === null || pages.length <= 1) return 50;
+		const ratio = scrubPage / (pages.length - 1);
+		return (turnRtl ? 1 - ratio : ratio) * 100;
+	});
+	let prevVolumeTitle = $derived.by(() => {
+		if (previousVolume === null || !book.series) return null;
+		const entry = seriesToc?.items.find((item) => item.id === previousVolume);
+		return entry ? seriesEntryLabel(book.series.name, entry.title) : null;
+	});
+	let nextVolumeTitle = $derived.by(() => {
+		if (nextVolume === null || !book.series) return null;
+		const rawTitle =
+			nextChapter?.detail.id === nextVolume
+				? nextChapter.detail.title
+				: seriesToc?.items.find((item) => item.id === nextVolume)?.title;
+		return rawTitle ? seriesEntryLabel(book.series.name, rawTitle) : null;
+	});
 	$effect(() => {
 		void current;
 		void secondHalf;
@@ -1677,9 +1712,18 @@
 	{/if}
 {/snippet}
 
-{#snippet edgeJump(toEnd: boolean, cls: string, homeLabel: string, withPanel = false, withText = false)}
+{#snippet edgeJump(
+	toEnd: boolean,
+	cls: string,
+	homeLabel: string,
+	withPanel = false,
+	withText = false,
+	homeText?: string,
+	endText?: string
+)}
 	{@const isLast = toEnd !== turnRtl}
 	{@const label = isLast ? '最后一页' : homeLabel}
+	{@const visibleText = isLast ? (endText ?? '最后一页') : (homeText ?? homeLabel)}
 	{@const target = isLast ? pages.length - 1 : 0}
 	<button
 		class={cls}
@@ -1687,9 +1731,9 @@
 		aria-label={label}
 		title={withText ? undefined : label}
 	>
-		{#if !toEnd}<Icon name="chevrons-left" size={withPanel ? 18 : undefined} />{/if}
-		{#if withText}<span>{label}</span>{/if}
-		{#if toEnd}<Icon name="chevrons-right" size={withPanel ? 18 : undefined} />{/if}
+		{#if !toEnd}<Icon name="chevrons-left" size={withPanel ? 16 : undefined} />{/if}
+		{#if withText}<span>{visibleText}</span>{/if}
+		{#if toEnd}<Icon name="chevrons-right" size={withPanel ? 16 : undefined} />{/if}
 	</button>
 {/snippet}
 
@@ -1704,7 +1748,7 @@
 		<header class="top">
 			<a class="bar-button" href="/" onclick={(event) => navigateBack(event, '/')} aria-label="返回"><Icon name="back" /></a>
 			<div class="title">
-				<h1 class="trunc" title={book.title}>{book.title}</h1>
+				<h1 class="trunc" lang={titleLang(book.title)} title={book.title}>{book.title}</h1>
 				{#if pageInfo}<span class="page-info trunc">{pageInfo}</span>{/if}
 			</div>
 			{#if pages.length > 0}
@@ -1717,7 +1761,7 @@
 				>
 					<Icon name="chevron-left" />
 				</button>
-				<button class="counter" onclick={() => openPanel('detail')} aria-label="详情和页面">
+				<button class="counter tabular" onclick={() => openPanel('detail')} aria-label="详情和页面">
 					{pageLabel} / {pages.length}
 				</button>
 				<button
@@ -1767,6 +1811,7 @@
 				<button class="bar-button" onclick={enterFullscreen} aria-label="全屏" title="全屏">
 					<Icon name="maximize" />
 				</button>
+				<span class="top-progress" style:width="{readingPct}%" aria-hidden="true"></span>
 			{/if}
 		</header>
 	{/if}
@@ -1836,7 +1881,7 @@
 			</div>
 			{#if zoomed}
 				<button class="zoom-badge tabular" onclick={() => (zoom = NO_ZOOM)} aria-label="还原大小">
-					{Math.round(zoom.scale * 100)}%<Icon name="close" />
+					{Math.round(zoom.scale * 100)}%<Icon name="close" size={14} />
 				</button>
 			{/if}
 			{#if canSplitCurrent && (!immersive || overlay)}
@@ -1928,31 +1973,76 @@
 			<button class="bar-button" onclick={exitFullscreen} aria-label="退出全屏" title="退出全屏">
 				<Icon name="minimize" />
 			</button>
-			<input
-				type="range"
-				min="0"
-				max={Math.max(pages.length - 1, 0)}
-				value={scrubPage ?? current}
-				dir={turnRtl ? 'rtl' : 'ltr'}
-				oninput={(event) => (scrubPage = Number(event.currentTarget.value))}
-				onchange={(event) => {
-					const target = Number(event.currentTarget.value);
-					scrubPage = null;
-					jump(target);
-				}}
-				onpointerup={(event) => {
-					if (Number(event.currentTarget.value) === current) scrubPage = null;
-				}}
-				onpointercancel={(event) => {
-					scrubPage = null;
-					event.currentTarget.value = String(current);
-				}}
-				onblur={(event) => {
-					scrubPage = null;
-					event.currentTarget.value = String(current);
-				}}
-				aria-label="跳到页"
-			/>
+			{#if previousVolume !== null}
+				<a
+					class="bar-button bar-chapter"
+					data-sveltekit-preload-data="off"
+					href="/a/{previousVolume}/read"
+					onclick={(event) => switchVolume(event, previousVolume)}
+					aria-label={previousSeriesEntryLabel(book.series?.unit)}
+					title={previousSeriesEntryLabel(book.series?.unit)}
+				>
+					<Icon name="chevron-left" size={18} />
+				</a>
+			{/if}
+			<div class="scrubber-wrap">
+				{#if scrubPage !== null}
+					<div
+						class="scrub-preview"
+						style:left="clamp(46px, {scrubPercent}%, calc(100% - 46px))"
+						aria-hidden="true"
+					>
+						{#if scrubThumbPage !== null && pages[scrubThumbPage]}
+							{@const thumb = pages[scrubThumbPage]}
+							<img
+								class="scrub-thumb"
+								src={thumb.thumbnail_url}
+								width={thumb.width}
+								height={thumb.height}
+								alt=""
+							/>
+						{/if}
+						<span class="scrub-label tabular">第 {scrubPage + 1} 页</span>
+					</div>
+				{/if}
+				<input
+					type="range"
+					min="0"
+					max={Math.max(pages.length - 1, 0)}
+					value={scrubPage ?? current}
+					dir={turnRtl ? 'rtl' : 'ltr'}
+					oninput={(event) => (scrubPage = Number(event.currentTarget.value))}
+					onchange={(event) => {
+						const target = Number(event.currentTarget.value);
+						scrubPage = null;
+						jump(target);
+					}}
+					onpointerup={(event) => {
+						if (Number(event.currentTarget.value) === current) scrubPage = null;
+					}}
+					onpointercancel={(event) => {
+						scrubPage = null;
+						event.currentTarget.value = String(current);
+					}}
+					onblur={(event) => {
+						scrubPage = null;
+						event.currentTarget.value = String(current);
+					}}
+					aria-label="跳到页"
+				/>
+			</div>
+			{#if nextVolume !== null}
+				<a
+					class="bar-button bar-chapter"
+					data-sveltekit-preload-data="off"
+					href="/a/{nextVolume}/read"
+					onclick={(event) => switchVolume(event, nextVolume)}
+					aria-label={nextSeriesEntryLabel(book.series?.unit)}
+					title={nextSeriesEntryLabel(book.series?.unit)}
+				>
+					<Icon name="chevron-right" size={18} />
+				</a>
+			{/if}
 			<span class="counter tabular">{scrubPage !== null ? scrubPage + 1 : pageLabel} / {pages.length}</span>
 			<button class="bar-button" onclick={() => openPanel('detail')} aria-label="详情" title="详情">
 				<Icon name="overview" />
@@ -1977,8 +2067,8 @@
 			onclick={onPanelClick}
 		>
 			<div class="panel-head">
-				<h2 class="wrap-any">{panel === 'detail' ? book.title : '阅读设置'}</h2>
-				<button class="bar-button" onclick={() => closePanel()} aria-label="关闭">
+				<h2 class="wrap-any" lang={panel === 'detail' ? titleLang(book.title) : undefined}>{panel === 'detail' ? book.title : '阅读设置'}</h2>
+				<button class="bar-button panel-close" onclick={() => closePanel()} aria-label="关闭">
 					<Icon name="close" />
 				</button>
 			</div>
@@ -2119,44 +2209,52 @@
 				</div>
 				<div class="detail-top">
 					<div class="actions">
-						<BookmarkButton archive={book.id} {members} bind:categories={categoryList} />
+						<div class="action-group">
+							<BookmarkButton archive={book.id} {members} bind:categories={categoryList} />
+							<FinishedButton
+								class="btn sm"
+								archive={book.id}
+								progress={latestProgress}
+								save={(id, finished) => reporter.mark(() => markFinished(id, finished))}
+							/>
+						</div>
 						{#if pages.length > 0}
 							<!-- 和工具栏两端的按钮一样按阅读方向：从右往左读时左边是最后一页。 -->
-							{@render edgeJump(false, 'btn sm jump', '回到第一页', true)}
-							{@render edgeJump(true, 'btn sm jump', '回到第一页', true)}
+							<div class="action-group">
+								{@render edgeJump(false, 'btn sm jump', '回到第一页', true, true, '首页', '尾页')}
+								{@render edgeJump(true, 'btn sm jump', '回到第一页', true, true, '首页', '尾页')}
+							</div>
 						{/if}
-						<FinishedButton
-							class="btn sm"
-							archive={book.id}
-							progress={latestProgress}
-							save={(id, finished) => reporter.mark(() => markFinished(id, finished))}
-						/>
-						<a class="btn sm" href="/a/{book.id}">相关作品</a>
 						{#if book.series}
 							{@const seriesId = book.series.id}
-							<a class="btn sm" href="/s/{seriesId}" onclick={(event) => openSeriesToc(event, seriesId)}>查看目录</a>
+							<div class="action-group">
+								<a class="btn sm" href="/s/{seriesId}" onclick={(event) => openSeriesToc(event, seriesId)}>查看目录</a>
+								{#if !showChapters && previousVolume !== null}
+									<a
+										class="btn sm"
+										data-sveltekit-preload-data="off"
+										href="/a/{previousVolume}/read"
+										onclick={(event) => switchVolume(event, previousVolume)}>{previousSeriesEntryLabel(book.series?.unit)}</a
+									>
+								{/if}
+								{#if !showChapters && nextVolume !== null}
+									<a
+										class="btn sm"
+										data-sveltekit-preload-data="off"
+										href="/a/{nextVolume}/read"
+										onclick={(event) => switchVolume(event, nextVolume)}>{nextSeriesEntryLabel(book.series?.unit)}</a
+									>
+								{/if}
+							</div>
 						{/if}
-						{#if previousVolume !== null}
-							<a
-								class="btn sm"
-								data-sveltekit-preload-data="off"
-								href="/a/{previousVolume}/read"
-								onclick={(event) => switchVolume(event, previousVolume)}>{previousSeriesEntryLabel(book.series?.unit)}</a
-							>
-						{/if}
-						{#if nextVolume !== null}
-							<a
-								class="btn sm"
-								data-sveltekit-preload-data="off"
-								href="/a/{nextVolume}/read"
-								onclick={(event) => switchVolume(event, nextVolume)}>{nextSeriesEntryLabel(book.series?.unit)}</a
-							>
-						{/if}
-						<a class="btn sm" href={downloadUrl(book.id)} download>下载</a>
-						{#if offline}
-							<a class="btn sm" href={offline} onclick={(event) => openOffline(event, offline)}>保存到离线书架</a>
-						{/if}
-						<a class="btn sm" href="/a/{book.id}?edit">编辑</a>
+						<div class="action-group">
+							<a class="btn sm" href="/a/{book.id}">相关作品</a>
+							<a class="btn sm" href={downloadUrl(book.id)} download>下载</a>
+							{#if offline}
+								<a class="btn sm" href={offline} onclick={(event) => openOffline(event, offline)}>保存到离线书架</a>
+							{/if}
+							<a class="btn sm" href="/a/{book.id}?edit">编辑</a>
+						</div>
 					</div>
 					{#if book.editions && book.editions.members.length >= 2}
 						<EditionSwitcher
@@ -2166,9 +2264,24 @@
 							onselect={(member, event) => switchEdition(event, member.id)}
 						/>
 					{/if}
-					<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
-					<TagTable rows={bookTagRows} saveable />
-					{#if book.summary}<p class="summary">{book.summary}</p>{/if}
+					{#if phoneReader}
+						<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
+						<TagTable rows={bookTagRows} saveable />
+						{#if book.summary}<p class="summary">{book.summary}</p>{/if}
+					{:else}
+						<div class="meta-bar">
+							<details class="meta-disclosure">
+								<summary>
+									{book.summary ? '标签与简介' : '标签'}（<span class="tabular">{bookTagCount}</span>）
+								</summary>
+								<div class="meta-disclosure-body">
+									<TagTable rows={bookTagRows} saveable />
+									{#if book.summary}<p class="summary">{book.summary}</p>{/if}
+								</div>
+							</details>
+							<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
+						</div>
+					{/if}
 				</div>
 				{#if pages.length > 0}
 					<div class="page-jumps">
@@ -2269,9 +2382,14 @@
 					{/if}
 				</div>
 				{#if !phoneReader}
-					<div class="detail-bottom">
-						<RelatedRow label="相似作品" archive={book.id} compact />
-					</div>
+					<details class="detail-bottom" bind:open={similarOpen}>
+						<summary>相似作品</summary>
+						{#if similarOpen}
+							<div class="detail-bottom-body">
+								<RelatedRow label="相似作品" archive={book.id} compact hideHeading />
+							</div>
+						{/if}
+					</details>
 				{:else if detailTab === 'similar'}
 					<!-- 手机上“相似”那一页：同样的推荐排成网格，占满整页。 -->
 					<div class="detail-similar">
@@ -2287,8 +2405,13 @@
 	{/if}
 
 	{#if mode === 'paged' && previousVolume !== null && atStartVolume}
-		<p class="volume-prompt prev-volume" role="status">
-			<span class="prompt-text">{firstSeriesEntryLabel(book.series?.unit)}</span>
+		<div class="volume-prompt prev-volume" role="status">
+			<div class="prompt-copy">
+				<span class="prompt-text">{firstSeriesEntryLabel(book.series?.unit)}</span>
+				{#if prevVolumeTitle}
+					<span class="prompt-sub trunc" lang={titleLang(prevVolumeTitle)}>{prevVolumeTitle}</span>
+				{/if}
+			</div>
 			<a
 				class="btn primary"
 				data-sveltekit-preload-data="off"
@@ -2304,13 +2427,18 @@
 			>
 				<Icon name="close" />
 			</button>
-		</p>
+		</div>
 	{/if}
 
 	<!-- 滚动模式没有“再翻一页”，滚到最后一页就提示。 -->
 	{#if nextVolume !== null && (finishedVolume || (mode === 'scroll' && current === pages.length - 1 && !dismissedScrollNext))}
-		<p class="volume-prompt next-volume" role="status">
-			<span class="prompt-text">{finishedSeriesEntryLabel(book.series?.unit)}</span>
+		<div class="volume-prompt next-volume" role="status">
+			<div class="prompt-copy">
+				<span class="prompt-text">{finishedSeriesEntryLabel(book.series?.unit)}</span>
+				{#if nextVolumeTitle}
+					<span class="prompt-sub trunc" lang={titleLang(nextVolumeTitle)}>{nextVolumeTitle}</span>
+				{/if}
+			</div>
 			<a
 				class="btn primary"
 				data-sveltekit-preload-data="off"
@@ -2327,7 +2455,7 @@
 			>
 				<Icon name="close" />
 			</button>
-		</p>
+		</div>
 	{/if}
 </div>
 
@@ -2361,6 +2489,7 @@
 	}
 
 	.top {
+		position: relative;
 		display: flex;
 		flex: none;
 		align-items: center;
@@ -2369,6 +2498,15 @@
 		padding-top: max(0.3rem, env(safe-area-inset-top));
 		background: var(--sunken);
 		border-bottom: 1px solid var(--border);
+	}
+
+	.top-progress {
+		position: absolute;
+		left: 0;
+		bottom: -1px;
+		height: 2px;
+		background: var(--accent);
+		pointer-events: none;
 	}
 
 	.title {
@@ -2381,13 +2519,13 @@
 
 	.title h1 {
 		margin: 0;
-		font-size: 0.95rem;
+		font-size: var(--fs-md);
 		font-weight: 500;
 	}
 
 	.page-info {
 		color: var(--muted);
-		font-size: 0.72rem;
+		font-size: var(--fs-2xs);
 		font-variant-numeric: tabular-nums;
 	}
 
@@ -2404,10 +2542,19 @@
 		}
 	}
 
+	/* <=480px 视觉隐藏标题与分辨率信息（保留在 DOM 供读屏与测试读取），避免把手机顶栏挤碎。 */
 	@container reader (max-width: 480px) {
 		.top {
 			gap: 0;
 			padding-inline: 0.25rem;
+		}
+
+		.top .title {
+			display: none;
+		}
+
+		.top > :first-child {
+			margin-right: auto;
 		}
 
 		.top .bar-button,
@@ -2419,21 +2566,13 @@
 			padding-inline: 0.25rem;
 		}
 
-		.top .title {
-			margin: 0 0.2rem;
+		.bar .bar-chapter {
+			display: none;
 		}
 	}
 
-	/* 320px 宽的小屏要放下八个图标和页码：收起标题，把返回留在最左、其余靠右，按钮再略收窄。 */
+	/* 320px 宽的小屏要放下八个图标和页码：按钮再略收窄。 */
 	@container reader (max-width: 365px) {
-		.top .title {
-			display: none;
-		}
-
-		.top > :first-child {
-			margin-right: auto;
-		}
-
 		.top .bar-button,
 		.top :global(.bookmark.bar) {
 			width: 1.85rem;
@@ -2756,11 +2895,92 @@
 	}
 
 	.bar .counter {
-		color: rgb(255 255 255 / 0.88);
+		color: rgb(255 255 255 / 0.92);
+	}
+
+	.scrubber-wrap {
+		position: relative;
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		align-items: center;
+	}
+
+	.scrub-preview {
+		position: absolute;
+		bottom: calc(100% + 0.65rem);
+		transform: translateX(-50%);
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.3rem;
+		padding: 0.35rem;
+		border: 1px solid rgb(255 255 255 / 0.2);
+		border-radius: var(--r-md);
+		background: rgb(18 18 22 / 0.94);
+		color: #fff;
+		box-shadow: var(--shadow-pop);
+		pointer-events: none;
+		z-index: 4;
+	}
+
+	.scrub-thumb {
+		display: block;
+		width: 84px;
+		height: auto;
+		max-height: 124px;
+		object-fit: contain;
+		border-radius: var(--r-xs);
+		background: rgb(255 255 255 / 0.08);
+	}
+
+	.scrub-label {
+		font-size: var(--fs-2xs);
+		line-height: 1.2;
+		white-space: nowrap;
 	}
 
 	.bar input[type='range'] {
+		appearance: none;
+		-webkit-appearance: none;
+		width: 100%;
 		min-height: 2.25rem;
+		margin: 0;
+		background: transparent;
+		cursor: pointer;
+	}
+
+	.bar input[type='range']::-webkit-slider-runnable-track {
+		height: 6px;
+		border-radius: var(--r-pill);
+		background: rgb(255 255 255 / 0.24);
+	}
+
+	.bar input[type='range']::-webkit-slider-thumb {
+		-webkit-appearance: none;
+		appearance: none;
+		width: 18px;
+		height: 18px;
+		margin-top: -6px;
+		border: 2px solid #fff;
+		border-radius: 50%;
+		background: var(--accent);
+		box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+	}
+
+	.bar input[type='range']::-moz-range-track {
+		height: 6px;
+		border-radius: var(--r-pill);
+		background: rgb(255 255 255 / 0.24);
+	}
+
+	.bar input[type='range']::-moz-range-thumb {
+		width: 18px;
+		height: 18px;
+		border: 2px solid #fff;
+		border-radius: 50%;
+		background: var(--accent);
+		box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
 	}
 
 	.bar-button {
@@ -2771,9 +2991,10 @@
 		width: 2.25rem;
 		height: 2.25rem;
 		border: none;
-		border-radius: 6px;
+		border-radius: var(--r-sm);
 		background: transparent;
 		color: inherit;
+		text-decoration: none;
 		cursor: pointer;
 		transition:
 			background-color 120ms ease,
@@ -2784,10 +3005,11 @@
 		flex: none;
 		padding: 0.3rem 0.4rem;
 		border: none;
-		border-radius: 6px;
+		border-radius: var(--r-sm);
 		background: transparent;
-		font-size: 0.85rem;
-		color: var(--muted);
+		font-size: var(--fs-sm);
+		font-weight: 500;
+		color: var(--fg);
 	}
 
 	button.counter {
@@ -2831,20 +3053,33 @@
 		align-content: start;
 		gap: 1.4rem;
 		padding-bottom: 1.25rem;
-		font-size: 0.9rem;
-		color: var(--muted);
+		font-size: var(--fs-sm);
+		color: var(--fg);
 	}
 
 	.settings-group + .settings-group {
-		border-top: 1px solid var(--border);
+		border-top: 1px solid var(--chip-border);
 		padding-top: 1.25rem;
 	}
 
 	.settings-group h3 {
-		margin: 0 0 0.75rem;
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		margin: 0 0 0.85rem;
 		color: var(--fg);
-		font-size: 0.9rem;
+		font-size: var(--fs-md);
 		font-weight: 600;
+		letter-spacing: 0.02em;
+	}
+
+	.settings-group h3::before {
+		content: '';
+		flex: none;
+		width: 3px;
+		height: 0.95em;
+		border-radius: var(--r-pill);
+		background: var(--accent);
 	}
 
 	.settings-fields {
@@ -2869,7 +3104,7 @@
 
 	.setting-hint {
 		margin: 0;
-		font-size: 0.78rem;
+		font-size: var(--fs-xs);
 		line-height: 1.45;
 		color: var(--muted);
 	}
@@ -2897,37 +3132,118 @@
 		flex-direction: column;
 		width: min(26rem, 100%);
 		overflow: hidden;
-		padding: 1rem 1rem 0;
-		padding-top: max(1rem, env(safe-area-inset-top));
-		background: var(--bg);
+		padding: 0.9rem 1rem 0;
+		padding-top: max(0.9rem, env(safe-area-inset-top));
+		border-left: 1px solid var(--chip-border);
+		background: var(--raised);
 		color: var(--fg);
+		box-shadow: var(--shadow-pop);
 		user-select: text;
 		-webkit-user-select: text;
 	}
 
 	.panel.wide {
 		width: min(48rem, 100%);
-		padding-bottom: 1rem;
+		padding-bottom: 0.85rem;
 		/* 屏幕太矮（例如手机转过来）放不下时，中间缩到最小以后整个面板滚动。 */
 		overflow-y: auto;
 	}
 
-	/* 标签很多时上面这块自己滚，最多占四成高度，给中间的缩略图留地方。 */
+	/* 宽屏合并视图中把头部控制在 32% 内，把垂直空间让给 PageGrid。 */
 	.detail-top {
 		flex: none;
-		max-height: 40%;
+		max-height: 32%;
 		overflow-y: auto;
 	}
 
 	.detail-top :global(.picker) {
-		margin-bottom: 0.6rem;
+		margin-bottom: 0.5rem;
+	}
+
+	.meta-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: 0.45rem 0.6rem;
+	}
+
+	.meta-bar > :global(.picker) {
+		margin-bottom: 0;
+	}
+
+	.meta-bar :global(.picker .toggle) {
+		padding: 0.35rem 0.7rem;
+		background: var(--surface);
+		color: var(--fg);
+		font-size: var(--fs-xs);
+	}
+
+	.meta-disclosure {
+		min-width: 0;
+		max-width: 100%;
+	}
+
+	.meta-disclosure[open] {
+		flex: 1 0 100%;
+		order: 3;
+	}
+
+	.meta-disclosure > summary {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+		padding: 0.35rem 0.7rem;
+		border: 1px solid var(--border);
+		border-radius: var(--r-sm);
+		background: var(--surface);
+		color: var(--fg);
+		font-size: var(--fs-xs);
+		cursor: pointer;
+		user-select: none;
+		transition: border-color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.meta-disclosure > summary:hover {
+			border-color: var(--chip-border);
+		}
+	}
+
+	.meta-disclosure[open] > summary {
+		border-color: var(--accent);
+	}
+
+	.meta-disclosure-body {
+		margin-top: 0.55rem;
+		padding: 0.65rem 0.75rem;
+		border: 1px solid var(--chip-border);
+		border-radius: var(--r-md);
+		background: var(--surface);
 	}
 
 	.detail-bottom {
 		flex: none;
+		margin-top: 0.55rem;
+		padding-top: 0.55rem;
+		border-top: 1px solid var(--chip-border);
+	}
+
+	.detail-bottom > summary {
+		color: var(--muted);
+		font-size: var(--fs-xs);
+		font-weight: 600;
+		cursor: pointer;
+		user-select: none;
+	}
+
+	@media (hover: hover) {
+		.detail-bottom > summary:hover {
+			color: var(--fg);
+		}
+	}
+
+	.detail-bottom-body {
 		margin-top: 0.5rem;
-		padding-top: 0.75rem;
-		border-top: 1px solid var(--border);
 	}
 
 	/* 宽屏上三块同时显示，没有分页标签，也不用窄屏页面页的首尾页栏。 */
@@ -2993,10 +3309,10 @@
 	}
 
 	.btn.quick-nav-btn:disabled {
-		background: color-mix(in srgb, var(--sunken) 65%, var(--bg));
-		border-color: color-mix(in srgb, var(--border) 70%, transparent);
-		color: var(--muted);
-		opacity: 0.7;
+		background: var(--chip);
+		border-color: var(--border);
+		color: var(--faint);
+		opacity: 1;
 		font-weight: 400;
 	}
 
@@ -3113,12 +3429,32 @@
 	.actions {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.5rem;
-		margin-bottom: 1rem;
+		align-items: center;
+		gap: 0.45rem 0.5rem;
+		margin-bottom: 0.75rem;
+	}
+
+	.action-group {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.4rem;
+	}
+
+	.action-group + .action-group {
+		padding-left: 0.5rem;
+		border-left: 1px solid var(--chip-border);
+	}
+
+	@container reader (max-width: 420px) {
+		.action-group + .action-group {
+			padding-left: 0;
+			border-left: none;
+		}
 	}
 
 	.actions .jump {
-		padding: 0.4rem 0.5rem;
+		padding: 0.4rem 0.6rem;
 	}
 
 	.page-jumps .jump {
@@ -3130,8 +3466,21 @@
 			top: auto;
 			width: 100%;
 			max-height: 75%;
-			border-radius: 12px 12px 0 0;
-			padding-top: 1rem;
+			border-left: none;
+			border-top: 1px solid var(--chip-border);
+			border-radius: var(--r-lg) var(--r-lg) 0 0;
+			padding-top: 0;
+		}
+
+		.panel::before {
+			content: '';
+			display: block;
+			flex: none;
+			width: 36px;
+			height: 4px;
+			margin: 6px auto 4px;
+			border-radius: var(--r-pill);
+			background: var(--chip-border);
 		}
 
 		.panel .settings {
@@ -3139,8 +3488,8 @@
 		}
 
 		.panel.wide {
-			height: 90%;
-			max-height: 90%;
+			height: 85dvh;
+			max-height: 85dvh;
 			padding-bottom: max(1rem, env(safe-area-inset-bottom));
 		}
 	}
@@ -3150,7 +3499,15 @@
 		display: flex;
 		align-items: flex-start;
 		gap: 0.5rem;
-		margin-bottom: 0.75rem;
+		margin: 0 -1rem 0.75rem;
+		padding: 0.15rem 0.75rem 0.6rem 1rem;
+		border-bottom: 1px solid var(--chip-border);
+		background: var(--raised);
+	}
+
+	.panel-close {
+		width: 2.5rem;
+		height: 2.5rem;
 	}
 
 	/* 没有空格的长标题也要折行，否则会把右边的关闭按钮挤出面板。 */
@@ -3158,12 +3515,12 @@
 		flex: 1;
 		min-width: 0;
 		margin: 0.35rem 0 0;
-		font-size: 1rem;
+		font-size: var(--fs-md);
 		line-height: 1.4;
 	}
 
 	.summary {
-		margin: 1rem 0 0;
+		margin: 0.75rem 0 0;
 		line-height: 1.7;
 		white-space: pre-wrap;
 	}
@@ -3180,18 +3537,31 @@
 		max-width: calc(100% - 1.5rem);
 		transform: translateX(-50%);
 		margin: 0;
-		padding: 0.3rem 0.3rem 0.3rem 0.9rem;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: var(--sunken);
+		padding: 0.35rem 0.35rem 0.35rem 0.9rem;
+		border: 1px solid var(--chip-border);
+		border-radius: var(--r-md);
+		background: var(--raised);
 		color: var(--fg);
-		font-size: 0.9rem;
-		box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+		font-size: var(--fs-sm);
+		box-shadow: var(--shadow-pop);
+	}
+
+	.prompt-copy {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		overflow: hidden;
 	}
 
 	.volume-prompt .prompt-text {
 		min-width: 0;
 		line-height: 1.3;
+	}
+
+	.volume-prompt .prompt-sub {
+		color: var(--muted);
+		font-size: var(--fs-xs);
+		line-height: 1.25;
 	}
 
 	.volume-prompt a {

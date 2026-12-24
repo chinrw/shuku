@@ -24,37 +24,46 @@
 	}
 </script>
 
-<section class="pages" aria-label="页面">
-	{#each pages as page, index (index)}
-		<a
-			href="/a/{archive}/read?page={index}"
-			class:current={index === current}
-			aria-current={index === current ? 'page' : undefined}
-			onclick={(event) => pick(event, index)}
-		>
-			<img
-				src={page.thumbnail_url}
-				width={page.width}
-				height={page.height}
-				loading="lazy"
-				alt="第 {index + 1} 页"
-			/>
-			<span>{index + 1}</span>
-		</a>
-	{/each}
+<section class="pages-wrap" aria-label="页面">
+	<div class="pages">
+		{#each pages as page, index (index)}
+			<a
+				href="/a/{archive}/read?page={index}"
+				class:current={index === current}
+				aria-current={index === current ? 'page' : undefined}
+				onclick={(event) => pick(event, index)}
+			>
+				<img
+					src={page.thumbnail_url}
+					width={page.width}
+					height={page.height}
+					loading="lazy"
+					decoding="async"
+					alt="第 {index + 1} 页"
+				/>
+				<span class="tabular">{index + 1}</span>
+			</a>
+		{/each}
+	</div>
 </section>
 
 <style>
-	/* 缩略图按原图宽高比占位，懒加载时网格不会跳动。 */
+	.pages-wrap {
+		container-type: inline-size;
+		min-width: 0;
+	}
+
+	/* 缩略图按原图宽高比占位，懒加载时网格不会跳动；按容器宽度切换列宽，阅读器面板保持高密度 96px 列。 */
 	.pages {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-		gap: 0.75rem 0.6rem;
+		gap: 0.7rem 0.55rem;
 	}
 
-	@media (min-width: 720px) {
+	@container (min-width: 780px) {
 		.pages {
-			grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+			grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+			gap: 0.75rem 0.65rem;
 		}
 	}
 
@@ -64,7 +73,7 @@
 		align-items: center;
 		gap: 0.25rem;
 		color: var(--muted);
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 		text-decoration: none;
 	}
 
@@ -76,8 +85,20 @@
 		object-fit: cover;
 		object-position: top;
 		border: 2px solid transparent;
-		border-radius: 4px;
+		border-radius: var(--r-xs);
 		background: var(--chip);
+		transition: border-color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.pages a:not(.current):hover {
+			color: var(--link);
+		}
+
+		.pages a:not(.current):hover img {
+			border-color: var(--chip-border);
+			filter: brightness(1.06);
+		}
 	}
 
 	.pages a.current img {
@@ -85,6 +106,7 @@
 	}
 
 	.pages a.current {
-		color: var(--accent);
+		color: var(--link);
+		font-weight: 600;
 	}
 </style>

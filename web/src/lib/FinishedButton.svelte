@@ -9,7 +9,7 @@
 		archive,
 		progress,
 		save = markFinished,
-		class: cls = ''
+		class: cls = 'btn xs'
 	}: {
 		archive: number;
 		progress: Progress | null;
@@ -36,6 +36,7 @@
 </script>
 
 <button
+	type="button"
 	class="finished-button {cls}"
 	class:on={finished}
 	aria-pressed={finished}
@@ -43,17 +44,39 @@
 	disabled={busy}
 	onclick={toggle}
 >
-	{#if finished}<Icon name="check" size={14} />已读完{:else}标记读完{/if}
+	<span class="check-icon" aria-hidden="true"><Icon name="check" size={14} /></span>
+	<span>{finished ? '已读完' : '标记读完'}</span>
 </button>
 
 <style>
 	.finished-button {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.25rem;
+		gap: 0.3rem;
 	}
 
-	.finished-button:disabled {
-		opacity: 0.6;
+	.check-icon {
+		display: inline-flex;
+		align-items: center;
+		color: var(--muted);
+	}
+
+	.finished-button.on .check-icon {
+		color: var(--link);
+	}
+
+	.finished-button.btn-reset .check-icon {
+		color: currentColor;
+	}
+
+	.finished-button.btn.on {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+		color: var(--fg);
+	}
+
+	.finished-button.btn-reset:disabled {
+		color: var(--faint);
+		cursor: default;
 	}
 </style>
