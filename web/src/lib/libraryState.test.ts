@@ -180,6 +180,14 @@ it.each([
 	expect(data?.readingRevision).toBe(expected);
 });
 
+it('preserves saved tags from shell when search returns 400 query error', async () => {
+	const tags = savedTagStore();
+	tags.set([], tags.mark());
+	const data = await page(7, Promise.resolve(Response.json({ error: '无效的搜索词条' }, { status: 400 })));
+	expect(data).toMatchObject({ result: null, queryError: '无效的搜索词条' });
+	expect(tags.tags).toEqual(['artist:7']);
+});
+
 it('ignores both shell and tag responses from a cleared load', async () => {
 	const tags = savedTagStore();
 	tags.set(['artist:kept'], tags.mark());

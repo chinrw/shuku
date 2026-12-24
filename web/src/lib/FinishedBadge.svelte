@@ -28,5 +28,6 @@
 		height: 1.25rem;
 		padding: 0;
 		border-radius: var(--r-pill);
+		box-shadow: 0 0 0 1.5px rgb(255 255 255 / 0.85);
 	}
 </style>
