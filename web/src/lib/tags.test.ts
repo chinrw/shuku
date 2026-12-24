@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { forAll } from './prop.test-util';
 import { parseTags } from './libraryUrl';
-import { byline, namespaceClass, parseTagText, rowTags, tagLine, tagRows, tagText } from './tags';
+import {
+	byline,
+	canonicalNamespace,
+	formatDate,
+	namespaceClass,
+	parseTagText,
+	rowTags,
+	tagLine,
+	tagRows,
+	tagText,
+	titleLang
+} from './tags';
 import { httpUrl } from './url';
 
 const item = {
@@ -47,13 +58,15 @@ describe('tagRows', () => {
 		expect(other.values.map((value) => value.tag)).toEqual(['独立标签', 'other:full color']);
 	});
 
-	it('shows times as dates and the source as an external link', () => {
-		const date = new Date(1_700_000_000 * 1000).toLocaleDateString();
+	it('shows times as deterministic YYYY-MM-DD dates and the source as an external link', () => {
+		const date = formatDate(1_700_000_000);
+		expect(date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+		expect(formatDate(new Date(2026, 0, 5).getTime() / 1000)).toBe('2026-01-05');
 		expect(rows.find((row) => row.label === 'Date Added')?.values).toEqual([
 			{ text: date, href: null, external: false, tag: null }
 		]);
 		expect(rows.find((row) => row.label === 'Timestamp')?.values[0].text).toBe(
-			new Date(1_600_000_000 * 1000).toLocaleDateString()
+			formatDate(1_600_000_000)
 		);
 		expect(rows.find((row) => row.label === 'Source')?.values).toEqual([
 			{
@@ -114,14 +127,55 @@ describe('tagLine', () => {
 		expect(tagLine(aFirst).map((t) => t.text)).toEqual(['bare', 'explicit']);
 		expect(tagLine(bFirst).map((t) => t.text)).toEqual(['explicit', 'bare']);
 	});
+	it('sorts translated Chinese namespaces alongside canonical English keys and skips 时间戳', () => {
+		const translated = [
+			{ namespace: 'uploader', values: ['someone'] },
+			{ namespace: '原作', values: ['蔚蓝档案'] },
+			{ namespace: '团队', values: ['月光堂'] },
+			{ namespace: '女性', values: ['眼镜'] },
+			{ namespace: '艺术家', values: ['三日月'] },
+			{ namespace: '时间戳', values: ['1600000000'] }
+		];
+		expect(tagLine(translated)).toEqual([
+			{ text: '三日月', namespace: '艺术家' },
+			{ text: '眼镜', namespace: '女性' },
+			{ text: '月光堂', namespace: '团队' },
+			{ text: '蔚蓝档案', namespace: '原作' },
+			{ text: 'someone', namespace: 'uploader' }
+		]);
+	});
 });
 
-describe('namespaceClass', () => {
-	it('uses the LRR colors for artist, group or circle, and parody or series', () => {
+describe('canonicalNamespace and namespaceClass', () => {
+	it('normalizes case and EhTagTranslation Chinese namespace aliases', () => {
+		expect(canonicalNamespace('Artist')).toBe('artist');
+		expect(canonicalNamespace('艺术家')).toBe('artist');
+		expect(canonicalNamespace('团队')).toBe('group');
+		expect(canonicalNamespace('原作')).toBe('parody');
+		expect(canonicalNamespace('其他')).toBe('other');
+		expect(canonicalNamespace('时间戳')).toBe('timestamp');
+		expect(canonicalNamespace('circle')).toBe('circle');
+	});
+
+	it('uses the LRR colors for artist, group or circle, parody or series, and Chinese aliases', () => {
 		expect(namespaceClass('Artist')).toBe('ns-artist');
+		expect(namespaceClass('艺术家')).toBe('ns-artist');
 		expect(namespaceClass('circle')).toBe('ns-group');
+		expect(namespaceClass('团队')).toBe('ns-group');
 		expect(namespaceClass('series')).toBe('ns-parody');
+		expect(namespaceClass('原作')).toBe('ns-parody');
 		expect(namespaceClass('female')).toBe('');
+		expect(namespaceClass('女性')).toBe('');
+	});
+});
+
+describe('titleLang', () => {
+	it('returns ja when a title contains hiragana or katakana and undefined otherwise', () => {
+		expect(titleLang('葬送のフリーレン')).toBe('ja');
+		expect(titleLang('ブルーアーカイブ')).toBe('ja');
+		expect(titleLang('葬送的芙莉莲')).toBeUndefined();
+		expect(titleLang('One Piece')).toBeUndefined();
+		expect(titleLang('')).toBeUndefined();
 	});
 });
 
@@ -164,6 +218,21 @@ describe('byline and rowTags', () => {
 	it('leaves artists, groups and dates out of the tag column', () => {
 		expect(rowTags(groups, 5).map((tag) => tag.text)).toEqual(['独立', 'original']);
 		expect(rowTags(groups, 1)).toHaveLength(1);
+	});
+
+	it('handles translated Chinese namespaces in byline and rowTags', () => {
+		const translated = [
+			{ namespace: '团队', values: ['月光堂'] },
+			{ namespace: '女性', values: ['短发'] },
+			{ namespace: '艺术家', values: ['三日月'] },
+			{ namespace: '原作', values: ['原创'] },
+			{ namespace: '时间戳', values: ['1700000000'] }
+		];
+		expect(byline(translated)).toBe('三日月 · 月光堂');
+		expect(rowTags(translated, 5)).toEqual([
+			{ text: '短发', namespace: '女性' },
+			{ text: '原创', namespace: '原作' }
+		]);
 	});
 });
 
