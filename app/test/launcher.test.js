@@ -153,6 +153,71 @@ for (const manual of [true, false]) {
 	});
 }
 
+test('点击服务器卡片立即显示正在连接并禁用按钮，且过期初始探测不会覆盖该状态，角标带确定色调', async (t) => {
+	const servers = [
+		{ id: 's1', name: '书库', url: 'http://library', lastUrl: 'http://library/' },
+		{ id: 's2', name: '本子', url: 'http://doujin', lastUrl: 'http://doujin/' }
+	];
+	const pending = [];
+	const { document, navigations } = launcher(t, {
+		servers,
+		started: true,
+		fetcher: (url) => new Promise((resolve, reject) => pending.push({ url, resolve, reject })),
+		invoke: async (command) => {
+			if (command === 'client_info') return { channel: 'stable', version: '0.2.5', managed: false };
+			if (command === 'plugin:lan|after_failure') return { retry: false };
+			return null;
+		}
+	});
+	await import('../ui/app.js?connecting-feedback');
+	const items = document.getElementById('servers').children;
+	const firstBtn = items[0].children[0];
+	const secondBtn = items[1].children[0];
+	const firstBadge = firstBtn.children[0];
+	const secondBadge = secondBtn.children[0];
+	const firstState = firstBtn.children[1].children[2];
+
+	// Deterministic server-name tones are assigned via data-tone without inline styles.
+	assert.match(firstBadge.dataset.tone, /^\d+$/);
+	assert.match(secondBadge.dataset.tone, /^\d+$/);
+	assert.notEqual(firstBadge.dataset.tone, secondBadge.dataset.tone);
+
+	// Resolve initial probe for s1 as offline first, then click s1 while a second probe is pending.
+	pending[0].reject(new TypeError('network down'));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(firstState.className, 'state offline');
+	assert.equal(firstState.textContent, '连不上这个地址');
+
+	firstBtn.dispatchEvent(new Event('click'));
+	assert.equal(firstBtn.disabled, true);
+	assert.equal(firstState.className, 'state');
+	assert.equal(firstState.textContent, '正在连接…');
+
+	// Resolve click probe and confirm card re-enables and navigates.
+	pending[2].resolve(info('书库'));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(firstBtn.disabled, false);
+	assert.equal(firstState.className, 'state online');
+	assert.equal(firstState.textContent, '在线 · 3 本');
+	assert.equal(navigations.length, 1);
+
+	// Also verify a stale initial probe settling after click does not clobber "正在连接…".
+	const secondState = secondBtn.children[1].children[2];
+	secondBtn.dispatchEvent(new Event('click'));
+	assert.equal(secondBtn.disabled, true);
+	assert.equal(secondState.className, 'state');
+	assert.equal(secondState.textContent, '正在连接…');
+	pending[1].reject(new TypeError('stale initial timeout'));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(secondState.className, 'state');
+	assert.equal(secondState.textContent, '正在连接…');
+	pending[3].reject(new TypeError('still offline'));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(secondBtn.disabled, false);
+	assert.equal(secondState.className, 'state offline');
+	assert.equal(secondState.textContent, '连不上这个地址');
+});
+
 test('升级后残留的阅读器 lastUrl 会在启动时清洗并回落到书库首页', async (t) => {
 	const server = { id: 's', name: '书库', url: 'http://library', lastUrl: 'http://library/%61/2/r%65ad?page=3' };
 	const { navigations } = launcher(t, {
