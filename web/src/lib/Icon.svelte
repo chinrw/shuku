@@ -1,13 +1,14 @@
 <script lang="ts">
 	// 线条图标，路径取自 Feather Icons（MIT）的同名图标。
+	const CHEVRON_LEFT = 'M15 18l-6-6 6-6';
 	const paths = {
 		grid: 'M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z',
 		list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
-		back: 'M15 18l-6-6 6-6',
+		back: CHEVRON_LEFT,
 		rotate: 'M23 4v6h-6M20.49 15a9 9 0 1 1-2.12-9.36L23 10',
 		edit: 'M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z',
 		bookmark: 'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z',
-		'chevron-left': 'M15 18l-6-6 6-6',
+		'chevron-left': CHEVRON_LEFT,
 		'chevron-right': 'M9 18l6-6-6-6',
 		'chevrons-left': 'M11 17l-5-5 5-5M18 17l-5-5 5-5',
 		'chevrons-right': 'M13 17l5-5-5-5M6 17l5-5-5-5',
@@ -40,6 +41,8 @@
 		size = 20,
 		filled = false
 	}: { name: keyof typeof paths; size?: number; filled?: boolean } = $props();
+
+	const strokeWidth = $derived(size <= 14 ? 2.25 : size >= 20 ? 1.75 : 2);
 </script>
 
 <svg
@@ -48,7 +51,7 @@
 	viewBox="0 0 24 24"
 	fill={filled ? 'currentColor' : 'none'}
 	stroke="currentColor"
-	stroke-width="2"
+	stroke-width={strokeWidth}
 	stroke-linecap="round"
 	stroke-linejoin="round"
 	aria-hidden="true"><path d={paths[name]} /></svg

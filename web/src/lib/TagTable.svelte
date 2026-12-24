@@ -54,13 +54,13 @@
 	dl {
 		display: grid;
 		grid-template-columns: max-content minmax(0, 1fr);
-		gap: 0.3rem 0.6rem;
+		gap: 0.35rem 0.6rem;
 		margin: 0;
 	}
 
 	dt {
 		padding-top: 0.2rem;
-		font-size: 0.82rem;
+		font-size: var(--fs-xs);
 		font-weight: 600;
 		color: var(--muted);
 	}
@@ -87,52 +87,95 @@
 		max-width: 100%;
 		padding: 0.1rem 0.45rem;
 		color: var(--fg);
-		font-size: 0.85rem;
-	}
-
-	a.chip:hover {
-		color: var(--link);
+		font-size: var(--fs-sm);
 	}
 
 	/* 收藏按钮紧跟在标签后面，平时淡一些，收藏了用强调色。 */
 	.save {
 		display: inline-flex;
 		align-items: center;
-		margin-left: -0.2rem;
-		padding: 0.1rem;
+		justify-content: center;
+		margin-left: 0.05rem;
+		padding: 0.15rem;
 		border: none;
+		border-radius: var(--r-xs);
 		background: transparent;
-		color: var(--faint, #7c8087);
+		color: var(--faint);
 		cursor: pointer;
 	}
 
-	/* 手机上左边那列命名空间太占宽度：改成命名空间一行、标签在下面一行。 */
+	.save.on {
+		color: var(--accent);
+	}
+
+	.save:disabled {
+		color: var(--faint);
+		cursor: default;
+	}
+
+	@media (hover: hover) {
+		a.chip:hover {
+			color: var(--link);
+		}
+
+		.save:hover:not(:disabled) {
+			color: var(--accent);
+		}
+	}
+
+	/* Desktop hover-capable devices keep unsaved bookmark toggles quiet until row hover/focus. */
+	@media (hover: hover) and (pointer: fine) {
+		.save:not(.on) {
+			opacity: 0;
+		}
+
+		dt:hover + dd .save:not(.on),
+		dd:hover .save:not(.on),
+		dd:focus-within .save:not(.on),
+		.item:hover .save:not(.on),
+		.item:focus-within .save:not(.on) {
+			opacity: 1;
+		}
+	}
+
+	/* 手机上左边那列命名空间太占宽度：改成命名空间一行、标签在下面一行，用 --chip-border 分隔。 */
 	@media (max-width: 599px) {
 		dl:not(.compact) {
 			grid-template-columns: minmax(0, 1fr);
-			gap: 0.1rem;
+			gap: 0.15rem;
 		}
 
 		dl:not(.compact) dt {
+			margin-top: 0.35rem;
 			padding-top: 0.45rem;
-			font-size: 0.75rem;
+			border-top: 1px solid var(--chip-border);
+			font-size: var(--fs-xs);
 		}
 
 		dl:not(.compact) dt:first-of-type {
+			margin-top: 0;
 			padding-top: 0;
+			border-top: none;
 		}
 	}
 
-	/* 手指点的地方要大一些。 */
+	/* Coarse pointers get a >= 2.25rem tap target separated cleanly from the tag chip. */
 	@media (pointer: coarse) {
-		.save {
-			padding: 0.25rem 0.3rem;
+		dd {
+			gap: 0.35rem 0.45rem;
 		}
-	}
 
-	.save:hover,
-	.save.on {
-		color: var(--accent, #3b97ea);
+		.item {
+			gap: 0.25rem;
+		}
+
+		.save {
+			min-width: 2.25rem;
+			min-height: 2.25rem;
+			margin-left: 0;
+			padding: 0;
+			border-radius: var(--r-sm);
+		}
 	}
 
 	.chip.plain {
@@ -145,11 +188,11 @@
 
 	.compact dt {
 		padding-top: 0.1rem;
-		font-size: 0.72rem;
+		font-size: var(--fs-2xs);
 	}
 
 	.compact .chip {
 		padding: 0 0.35rem;
-		font-size: 0.75rem;
+		font-size: var(--fs-xs);
 	}
 </style>

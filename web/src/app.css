@@ -1,12 +1,55 @@
 /*
- * 颜色变量（--bg、--fg 等）不在这里定义：全部配色在 src/lib/themes.ts，由 app.html 的内联脚本
- * 和根布局写到 <html> 的 style 上。
+ * Color variables (--bg, --fg, etc.) are defined in src/lib/themes.ts and applied to <html> by
+ * the inline boot script in app.html and the root layout.
  */
 :root {
-	font-family: system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', sans-serif;
-	color: var(--fg);
-	background: var(--bg);
+	/* CJK-aware sans stack: keep native Latin sans on macOS/Windows and prefer CJK sans over system-ui on Linux. */
+	--font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+		'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', system-ui,
+		sans-serif;
+	/* Reserved strictly for the brand wordmark, /login title, and +error.svelte title. */
+	--font-serif: 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', Georgia, serif;
+	--font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+	/* 6-step type scale (floor at 0.72rem). */
+	--fs-2xs: 0.72rem;
+	--fs-xs: 0.78rem;
+	--fs-sm: 0.85rem;
+	--fs-md: 0.92rem;
+	--fs-lg: 1.1rem;
+	--fs-xl: 1.4rem;
+
+	/* 4-step radius scale + pill. */
+	--r-xs: 4px;
+	--r-sm: 6px;
+	--r-md: 10px;
+	--r-lg: 14px;
+	--r-pill: 999px;
+
+	/* Desktop column widths. */
+	--w-form: 56rem;
+	--w-page: 62rem;
+	--w-input: 28rem;
+	--w-kv: 32rem;
+
+	/* Popover/sheet elevation and backdrop scrim (no blur on scrims). */
+	--shadow-pop: 0 8px 24px rgb(0 0 0 / 0.32), inset 0 1px 0 rgb(255 255 255 / 0.04);
+	--scrim: rgb(0 0 0 / 0.45);
+
+	font-family: var(--font-sans);
+	/* Fall back to system Canvas/CanvasText before the theme script runs on a fresh origin. */
+	color: var(--fg, CanvasText);
+	background: var(--bg, Canvas);
 	-webkit-text-size-adjust: 100%;
+}
+
+/* Lighter elevation shadow and scrim on light themes; keep theme-id selectors as pre-hydration fallback. */
+:root[data-scheme='light'],
+:root[data-theme='ehentai'],
+:root[data-theme='tokyonight-day'],
+:root[data-theme='catppuccin-latte'] {
+	--shadow-pop: 0 8px 24px rgb(0 0 0 / 0.14), 0 1px 2px rgb(0 0 0 / 0.08);
+	--scrim: rgb(0 0 0 / 0.35);
 }
 
 * {
@@ -34,8 +77,9 @@ textarea {
 	color: inherit;
 }
 
+/* Use --link for focus rings so ExHentai dark stays >= 4:1 on raised and surface backgrounds. */
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
-	outline: 2px solid var(--accent);
+	outline: 2px solid var(--link);
 	outline-offset: 2px;
 }
 
@@ -63,7 +107,7 @@ textarea {
 	height: 2.25rem;
 	padding: 0 0.5rem;
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--r-sm);
 	background: var(--surface);
 	cursor: pointer;
 	text-decoration: none;
@@ -87,16 +131,9 @@ textarea {
 	color: var(--on-accent);
 }
 
-@media (hover: hover) {
-	.icon-button.on:hover:not(:disabled),
-	.icon-button[aria-pressed='true']:hover:not(:disabled) {
-		border-color: var(--accent);
-		color: var(--on-accent);
-		filter: brightness(1.08);
-	}
-}
-
 .back-nav {
+	max-width: var(--w-page);
+	margin: 0 auto;
 	padding: 0.6rem 1rem 0;
 	padding-top: max(0.6rem, env(safe-area-inset-top));
 }
@@ -107,34 +144,22 @@ textarea {
 	gap: 0.3rem;
 	padding: 0.5rem 0.9rem;
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--r-sm);
 	background: var(--surface);
 	color: inherit;
 	font: inherit;
 	text-decoration: none;
 	cursor: pointer;
-}
-
-.btn:disabled {
-	opacity: 0.6;
-	cursor: default;
+	transition:
+		background-color 120ms ease,
+		border-color 120ms ease,
+		color 120ms ease;
 }
 
 .btn.primary {
 	border-color: var(--accent);
 	background: var(--accent);
 	color: var(--on-accent);
-}
-
-@media (hover: hover) {
-	.btn:hover:not(:disabled) {
-		border-color: var(--chip-border);
-	}
-
-	.btn.primary:hover:not(:disabled) {
-		border-color: var(--accent);
-		filter: brightness(1.08);
-	}
 }
 
 .btn.danger {
@@ -146,12 +171,34 @@ textarea {
 	padding: 0.4rem 0.8rem;
 	background: transparent;
 	color: var(--fg);
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .btn.xs {
 	padding: 0.4rem 0.7rem;
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
+}
+
+@media (hover: hover) {
+	.btn:hover:not(:disabled) {
+		border-color: var(--chip-border);
+	}
+
+	/* Shift accent toward --fg so hover contrast rises on both dark and light themes. */
+	.btn.primary:hover:not(:disabled),
+	.icon-button.on:hover:not(:disabled),
+	.icon-button[aria-pressed='true']:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--accent) 88%, var(--fg));
+		border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+		color: var(--on-accent);
+		filter: none;
+	}
+
+	.btn.danger:hover:not(:disabled) {
+		border-color: var(--danger);
+		color: var(--danger);
+		background: color-mix(in srgb, var(--danger) 12%, transparent);
+	}
 }
 
 .btn-reset {
@@ -166,7 +213,7 @@ textarea {
 .cover-img {
 	display: block;
 	width: 100%;
-	border-radius: 6px;
+	border-radius: var(--r-sm);
 	background: var(--chip);
 }
 
@@ -174,14 +221,14 @@ textarea {
 	position: relative;
 	display: block;
 	overflow: hidden;
-	border-radius: 6px;
+	border-radius: var(--r-sm);
 	background: var(--chip);
 }
 
 .cover-box.outlined {
 	outline: 2px solid transparent;
 	outline-offset: 2px;
-	transition: outline-color 0.15s;
+	transition: outline-color 120ms ease;
 }
 
 .cover-box.outlined.is-active {
@@ -229,44 +276,246 @@ textarea {
 	min-width: 0;
 	padding: 0.45rem 0.6rem;
 	border: 1px solid var(--border);
-	border-radius: 6px;
-	background: var(--sunken);
+	border-radius: var(--r-sm);
+	background-color: var(--sunken);
 	color: inherit;
+	transition: border-color 120ms ease;
+}
+
+/* Keep native <select> for OS pickers while unifying height and chevron appearance. */
+.select-field {
+	appearance: none;
+	height: 2.25rem;
+	padding: 0 1.9rem 0 0.6rem;
+	border: 1px solid var(--border);
+	border-radius: var(--r-sm);
+	background-color: var(--surface);
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 0.5rem center;
+	background-size: 0.9rem;
+	color: var(--fg);
+	font-size: var(--fs-sm);
+	cursor: pointer;
+	transition: border-color 120ms ease;
+}
+
+select.input-box {
+	appearance: none;
+	min-height: 2.25rem;
+	padding-right: 1.9rem;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 0.5rem center;
+	background-size: 0.9rem;
+	cursor: pointer;
+}
+
+@media (hover: hover) {
+	.select-field:hover:not(:disabled),
+	select.input-box:hover:not(:disabled) {
+		border-color: var(--chip-border);
+	}
+}
+
+/* Unified disabled state (replaces opacity dimming); use background-color to keep select chevrons intact. */
+.btn:disabled,
+.btn.primary:disabled,
+.btn.danger:disabled,
+.btn.sm:disabled,
+.icon-button:disabled,
+.icon-button.on:disabled,
+.icon-button[aria-pressed='true']:disabled,
+.select-field:disabled,
+.input-box:disabled {
+	background-color: var(--chip);
+	border-color: var(--border);
+	color: var(--faint);
+	opacity: 1;
+	cursor: default;
+	filter: none;
+}
+
+/* Inline status badges: borderless (borders stay reserved for clickable controls). */
+.badge-inline {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.25rem;
+	padding: 0.08rem 0.5rem;
+	border: none;
+	border-radius: var(--r-pill);
+	background: var(--chip);
+	color: var(--fg);
+	font-size: var(--fs-2xs);
+	font-weight: 500;
+	line-height: 1.45;
+	white-space: nowrap;
+}
+
+.badge-inline.accent {
+	background: var(--accent);
+	color: var(--on-accent);
+	font-weight: 600;
+}
+
+.badge-inline.warn {
+	background: var(--new);
+	color: var(--on-accent);
+	font-weight: 600;
+}
+
+.badge-inline.danger {
+	background: var(--danger);
+	color: var(--on-accent);
+	font-weight: 600;
+}
+
+/* Cover overlay badges: 1px outer ring prevents merging into pure white covers. */
+.badge-cover {
+	position: absolute;
+	display: inline-flex;
+	align-items: center;
+	gap: 0.15rem;
+	padding: 0.06rem 0.36rem;
+	border-radius: var(--r-xs);
+	background: rgb(0 0 0 / 0.6);
+	color: #ffffff;
+	font-size: var(--fs-2xs);
+	line-height: 1.4;
+	box-shadow: 0 0 0 1px rgb(0 0 0 / 0.25);
+}
+
+.badge-cover.new {
+	background: var(--new);
+	color: var(--on-accent);
+	font-weight: 600;
+}
+
+.badge-cover.editions {
+	background: var(--accent);
+	color: var(--on-accent);
+	font-weight: 600;
+}
+
+/* Primary navigation / facet selected pill (inverted foreground). */
+.pill-selected {
+	background: var(--fg);
+	border-color: var(--fg);
+	color: var(--bg);
 }
 
 .surface-box {
 	padding: 0.75rem;
-	border-radius: 9px;
+	border-radius: var(--r-md);
 	background: var(--surface);
 }
 
+/* Raised-surface chrome uses --chip-border so Tokyo Night dark themes keep visible edges and dividers. */
 .modal-dialog {
 	box-sizing: border-box;
 	width: min(26rem, calc(100% - 2rem));
 	max-height: calc(100% - 2rem);
 	padding: 1.1rem 1.2rem;
-	border: 1px solid var(--border);
-	border-radius: 10px;
+	border: 1px solid var(--chip-border);
+	border-radius: var(--r-md);
 	background: var(--raised);
 	color: var(--fg);
+	box-shadow: var(--shadow-pop);
 }
 
 .modal-dialog::backdrop {
-	background: rgb(0 0 0 / 0.55);
+	background: var(--scrim);
 }
 
 .scrim-layer {
 	position: fixed;
 	inset: 0;
 	z-index: 19;
-	background: rgb(0 0 0 / 0.45);
+	background: var(--scrim);
 }
 
 .popover-box {
-	border: 1px solid var(--border);
-	border-radius: 6px;
+	border: 1px solid var(--chip-border);
+	border-radius: var(--r-md);
 	background: var(--raised);
-	box-shadow: 0 6px 18px rgb(0 0 0 / 0.25);
+	box-shadow: var(--shadow-pop);
+}
+
+/* Unified mobile bottom sheet primitive (static grab handle, sticky header/footer, --chip-border dividers). */
+.sheet-box {
+	position: fixed;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	z-index: 20;
+	display: flex;
+	flex-direction: column;
+	max-height: 85dvh;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	border: 1px solid var(--chip-border);
+	border-bottom: none;
+	border-radius: var(--r-lg) var(--r-lg) 0 0;
+	background: var(--raised);
+	color: var(--fg);
+	box-shadow: var(--shadow-pop);
+	padding: 0 1rem max(1rem, env(safe-area-inset-bottom));
+}
+
+.sheet-box::before {
+	content: '';
+	display: block;
+	flex: none;
+	width: 36px;
+	height: 4px;
+	margin: 6px auto 4px;
+	border-radius: var(--r-pill);
+	background: var(--chip-border);
+}
+
+.sheet-head {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+	min-height: 2.75rem;
+	margin: 0 -1rem 0.75rem;
+	padding: 0.25rem 0.5rem 0.5rem 1rem;
+	background: var(--raised);
+	border-bottom: 1px solid var(--chip-border);
+}
+
+.sheet-head .close {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 2.75rem;
+	min-height: 2.75rem;
+	border: none;
+	border-radius: var(--r-sm);
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+}
+
+@media (hover: hover) {
+	.sheet-head .close:hover {
+		color: var(--fg);
+	}
+}
+
+.sheet-foot {
+	position: sticky;
+	bottom: 0;
+	z-index: 1;
+	margin: auto -1rem 0;
+	padding: 0.75rem 1rem 0;
+	background: var(--raised);
+	border-top: 1px solid var(--chip-border);
 }
 
 .strip-row {
@@ -281,7 +530,7 @@ textarea {
 
 .chip-pill {
 	border: 1px solid var(--chip-border);
-	border-radius: 5px;
+	border-radius: var(--r-sm);
 	background: var(--chip);
 	color: inherit;
 	text-decoration: none;
@@ -297,7 +546,7 @@ textarea {
 
 .muted-sm {
 	color: var(--muted);
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .tight {
@@ -311,7 +560,7 @@ textarea {
 	padding: 2px;
 	gap: 2px;
 	border: 1px solid var(--border);
-	border-radius: 8px;
+	border-radius: calc(var(--r-sm) + 2px);
 	background: var(--sunken);
 }
 
@@ -319,10 +568,10 @@ textarea {
 	min-height: 2.1rem;
 	padding: 0.3rem 0.85rem;
 	border: none;
-	border-radius: 6px;
+	border-radius: var(--r-sm);
 	background: transparent;
 	color: color-mix(in srgb, var(--fg) 78%, var(--muted));
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 	cursor: pointer;
 	transition:
 		background-color 120ms ease,
@@ -350,7 +599,7 @@ textarea {
 	flex-grow: 1;
 	min-width: 2.25rem;
 	padding: 0.3rem 0.5rem;
-	font-size: 0.82rem;
+	font-size: var(--fs-xs);
 	word-break: keep-all;
 }
 

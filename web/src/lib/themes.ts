@@ -5,6 +5,11 @@
  * ExHentai 深色和 E-Hentai 浅色取自 LRR 自带的两套主题；Tokyo Night 和 Catppuccin 用官方调色板，
  * 只有 Latte 的“新”和作者、社团、原作几种颜色在官方色的基础上调深，否则在浅底上看不清。
  * themes.test.ts 检查每套配色的文字对比度。
+ *
+ * DARK_BASE and LIGHT_BASE keep the LRR originals (graphite inherits from DARK_BASE). The exhentai and
+ * ehentai entries override only the tokens that miss the readability floors in themes.test.ts.
+ * Catppuccin Latte swaps base/mantle so cards sit above the page, and the dark Catppuccin flavors
+ * lift raised to the surface0/surface1 midpoint so popovers separate from cards.
  */
 
 export type Scheme = 'dark' | 'light';
@@ -73,13 +78,21 @@ type CatppuccinTuple = readonly [
 	string, string, string, string, string, string, string
 ];
 
+/** Per-channel midpoint of two #rrggbb colors, rounded half up. */
+function midpoint(a: string, b: string): string {
+	const channel = (color: string, i: number) => parseInt(color.slice(i, i + 2), 16);
+	return '#' + [1, 3, 5]
+		.map((i) => Math.round((channel(a, i) + channel(b, i)) / 2).toString(16).padStart(2, '0'))
+		.join('');
+}
+
 function catppuccinDark(p: CatppuccinTuple): Palette {
 	const [
 		base, mantle, crust, surface0, surface1, surface2, overlay1, subtext0,
 		text, blue, peach, red, sapphire, teal, pink
 	] = p;
 	return {
-		bg: base, surface: surface0, sunken: mantle, raised: surface0,
+		bg: base, surface: surface0, sunken: mantle, raised: midpoint(surface0, surface1),
 		chip: surface1, 'chip-border': surface2, fg: text, muted: subtext0,
 		faint: overlay1, border: surface1, link: blue, accent: blue,
 		'on-accent': crust, new: peach, danger: red, artist: sapphire, group: teal, parody: pink
@@ -91,8 +104,16 @@ const entry = (id: string, label: string, family: string, scheme: Scheme, colors
 });
 
 export const THEMES: readonly Theme[] = [
-	entry('exhentai', 'ExHentai 深色', '', 'dark', DARK_BASE),
-	entry('ehentai', 'E-Hentai 浅色', '', 'light', LIGHT_BASE),
+	// White on the LRR blue is 3.09:1; use dark ink like graphite and Tokyo Night, and lift the
+	// link, namespace, danger and muted colors that fall under 3:1 (4:1 for muted) on raised and chip.
+	entry('exhentai', 'ExHentai 深色', '', 'dark', derive(DARK_BASE, {
+		muted: '#b4b7bc', link: '#7dbbf3', 'on-accent': '#0f1b2a', danger: '#fb8c8c',
+		artist: '#5fc0f5', parody: '#ea8db0'
+	})),
+	// LRR muted is 3.90:1 on the page, white on "new" 4.47:1, and raised only 1.036x brighter than cards.
+	entry('ehentai', 'E-Hentai 浅色', '', 'light', derive(LIGHT_BASE, {
+		raised: '#f4f1e2', muted: '#735a5c', new: '#bb5219'
+	})),
 	entry('graphite', '石墨', '', 'dark', derive(DARK_BASE, {
 		bg: '#1c1d20', surface: '#26272b', sunken: '#161719', raised: '#2f3035',
 		chip: '#34353a', 'chip-border': '#55565c', fg: '#e6e6e6', muted: '#a3a3a8',
@@ -105,26 +126,27 @@ export const THEMES: readonly Theme[] = [
 	})),
 	entry('tokyonight-moon', 'Tokyo Night Moon', 'Tokyo Night', 'dark', derive(TOKYO_DARK, {
 		bg: '#222436', surface: '#2f334d', sunken: '#1e2030', 'on-accent': '#1e2030',
-		fg: '#c8d3f5', muted: '#828bb8', accent: '#82aaff',
+		fg: '#c8d3f5', accent: '#82aaff',
 		new: '#ff966c', danger: '#ff757f', artist: '#86e1fc', group: '#4fd6be', parody: '#c099ff'
 	})),
 	entry('tokyonight-day', 'Tokyo Night Day', 'Tokyo Night', 'light', derive(LIGHT_BASE, {
-		bg: '#e1e2e7', surface: '#e9e9ed', sunken: '#d0d5e3', raised: '#ececf0',
-		chip: '#ececf0', 'chip-border': '#8990b3', fg: '#3760bf', muted: '#6172b0',
-		faint: '#848cb5', border: '#c4c8da', accent: '#2e7de9',
+		bg: '#e1e2e7', surface: '#e9e9ed', sunken: '#d0d5e3', raised: '#f3f3f6',
+		chip: '#ececf0', 'chip-border': '#8990b3', fg: '#2e4f9e', muted: '#4f5d95',
+		faint: '#848cb5', border: '#c4c8da', accent: '#2563c9',
 		new: '#b15c00', danger: '#c64343', artist: '#007197', group: '#387068', parody: '#7847bd'
 	})),
 	// 官方的 peach、sapphire、teal、pink 在 base 上对比度不到 3，按原色相调深。
 	entry('catppuccin-latte', 'Catppuccin Latte', 'Catppuccin', 'light', derive(LIGHT_BASE, {
-		bg: '#eff1f5', surface: '#e6e9ef', sunken: '#dce0e8', raised: '#e6e9ef',
-		chip: '#e6e9ef', 'chip-border': '#9ca0b0', fg: '#4c4f69', muted: '#6c6f85',
-		faint: '#8c8fa1', border: '#ccd0da', accent: '#1e66f5', 'on-accent': '#eff1f5',
+		bg: '#e6e9ef', surface: '#eff1f5', sunken: '#dce0e8', raised: '#f7f8fa',
+		chip: '#e6e9ef', 'chip-border': '#9ca0b0', fg: '#4c4f69', muted: '#5c5f77',
+		faint: '#8c8fa1', border: '#ccd0da', accent: '#1e66f5', 'on-accent': '#ffffff',
 		new: '#c94f06', danger: '#d20f39', artist: '#13707f', group: '#0f6e73', parody: '#b3348f'
 	})),
-	entry('catppuccin-frappe', 'Catppuccin Frappé', 'Catppuccin', 'dark', catppuccinDark([
+	// Official subtext0 is 3.71:1 on raised and red 2.70:1 on chip; use the official subtext1 and maroon.
+	entry('catppuccin-frappe', 'Catppuccin Frappé', 'Catppuccin', 'dark', derive(catppuccinDark([
 		'#303446', '#292c3c', '#232634', '#414559', '#51576d', '#626880', '#838ba7', '#a5adce',
 		'#c6d0f5', '#8caaee', '#ef9f76', '#e78284', '#85c1dc', '#81c8be', '#f4b8e4'
-	])),
+	]), { muted: '#b5bfe2', danger: '#ea999c' })),
 	entry('catppuccin-macchiato', 'Catppuccin Macchiato', 'Catppuccin', 'dark', catppuccinDark([
 		'#24273a', '#1e2030', '#181926', '#363a4f', '#494d64', '#5b6078', '#8087a2', '#a5adcb',
 		'#cad3f5', '#8aadf4', '#f5a97f', '#ed8796', '#7dc4e4', '#8bd5ca', '#f5bde6'
@@ -176,6 +198,7 @@ const BOOT_KEY = 'shuku.theme';
 export function applyTheme(theme: Theme, pair: { dark: Theme; light: Theme }) {
 	const root = document.documentElement;
 	root.dataset.theme = theme.id;
+	root.dataset.scheme = theme.scheme;
 	root.style.colorScheme = theme.scheme;
 	for (const token of TOKENS) root.style.setProperty(`--${token}`, theme.colors[token]);
 	// app.html 里按系统深浅色各有一个 theme-color，选了固定配色时两个都换成它的底色。

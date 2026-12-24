@@ -3,13 +3,26 @@
 	import { onMount } from 'svelte';
 	import { dev } from '$app/env';
 	import { afterNavigate } from '$app/navigation';
-	import { page } from '$app/state';
+	import { navigating, page } from '$app/state';
 	import { navHistory, readHistoryMeta } from '#lib/navHistory.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { activeThemes, applyTheme } from '#lib/themes.ts';
 	import { warmUp } from '#lib/warmup.ts';
 
 	let { children } = $props();
+	let navPending = $state(false);
+
+	// 路由切换超过 200ms 才在顶部显示 2px 静态指示条，不加透明度过渡（遵守动画白名单）。
+	$effect(() => {
+		if (!navigating.to) {
+			navPending = false;
+			return;
+		}
+		const timer = setTimeout(() => {
+			navPending = true;
+		}, 200);
+		return () => clearTimeout(timer);
+	});
 
 	afterNavigate((nav) => {
 		if (!nav.to) return;
@@ -56,4 +69,20 @@
 	});
 </script>
 
+{#if navPending}
+	<div class="nav-progress" role="progressbar" aria-label="正在加载"></div>
+{/if}
 {@render children()}
+
+<style>
+	.nav-progress {
+		position: fixed;
+		top: 0;
+		left: 0;
+		right: 0;
+		height: 2px;
+		z-index: 100;
+		background: var(--accent);
+		pointer-events: none;
+	}
+</style>

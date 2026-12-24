@@ -14,31 +14,50 @@ describe('THEMES', () => {
 		}
 	});
 
-	// 下限取原来 ExHentai 和 E-Hentai 两套能达到的值，新加的配色不能比它们更难看清。
+	// WCAG 2.1: body text 4.5:1 on every background; muted text 4.5:1 on the page and 4:1 on cards and
+	// popovers; solid fills 4.5:1 under on-accent; colored text, focus rings (link) and the segmented
+	// control (accent on sunken, reading.mjs) 3:1.
 	test.each(THEMES.map((theme) => [theme.id, theme.colors] as const))('%s is readable', (_, c) => {
-		for (const background of [c.bg, c.surface, c.raised, c.chip]) {
+		for (const background of [c.bg, c.surface, c.raised, c.chip, c.sunken]) {
 			expect(contrast(c.fg, background)).toBeGreaterThanOrEqual(4.5);
 		}
-		expect(contrast(c.muted, c.bg)).toBeGreaterThanOrEqual(3.5);
-		for (const color of [c.link, c.danger, c.new, c.artist, c.group, c.parody]) {
-			expect(contrast(color, c.bg)).toBeGreaterThanOrEqual(3);
+		expect(contrast(c.muted, c.bg)).toBeGreaterThanOrEqual(4.5);
+		for (const background of [c.surface, c.raised]) {
+			expect(contrast(c.muted, background)).toBeGreaterThanOrEqual(4);
 		}
-		expect(contrast(c['on-accent'], c.accent)).toBeGreaterThanOrEqual(3);
-		expect(contrast(c['on-accent'], c.new)).toBeGreaterThanOrEqual(2.5);
-		expect(contrast(c['on-accent'], c.danger)).toBeGreaterThanOrEqual(2.5);
+		for (const fill of [c.accent, c.new, c.danger]) {
+			expect(contrast(c['on-accent'], fill)).toBeGreaterThanOrEqual(4.5);
+		}
+		for (const color of [c.link, c.danger, c.artist, c.group, c.parody]) {
+			for (const background of [c.bg, c.surface, c.raised, c.chip]) {
+				expect(contrast(color, background)).toBeGreaterThanOrEqual(3);
+			}
+		}
+		expect(contrast(c.new, c.bg)).toBeGreaterThanOrEqual(3);
+		expect(contrast(c.accent, c.sunken)).toBeGreaterThanOrEqual(3);
+	});
+
+	// Popovers and drawers (raised) sit visibly above cards (surface), dividers on raised use
+	// chip-border, and light cards are not darker than the page.
+	test.each(THEMES.map((theme) => [theme.id, theme] as const))('%s keeps its elevation order', (_, theme) => {
+		const c = theme.colors;
+		expect(luminance(c.raised)).toBeGreaterThan(luminance(c.surface));
+		expect(contrast(c.raised, c.surface)).toBeGreaterThanOrEqual(1.04);
+		expect(contrast(c['chip-border'], c.raised)).toBeGreaterThanOrEqual(1.35);
+		if (theme.scheme === 'light') expect(luminance(c.surface)).toBeGreaterThanOrEqual(luminance(c.bg));
 	});
 
 	test('delta-derived palettes match every original CSS variable byte-for-byte', () => {
 		const expected: Record<string, readonly string[]> = {
 			exhentai: [
 				'#34353b', '#43464e', '#2b2c31', '#4b4f57', '#4f535b', '#6d7179',
-				'#dddddd', '#a6a9ae', '#7c8087', '#50545c', '#3b97ea', '#3b97ea',
-				'#ffffff', '#e8833a', '#f87171', '#22a7f0', '#36d7b7', '#d2527f'
+				'#dddddd', '#b4b7bc', '#7c8087', '#50545c', '#7dbbf3', '#3b97ea',
+				'#0f1b2a', '#e8833a', '#fb8c8c', '#5fc0f5', '#36d7b7', '#ea8db0'
 			],
 			ehentai: [
-				'#e3e0d1', '#edebdf', '#d6d1bd', '#f2efdf', '#f2efdf', '#806769',
-				'#5c0d11', '#806769', '#a8999a', '#cfcab6', '#9b4e03', '#9b4e03',
-				'#ffffff', '#c4561b', '#b91c1c', '#0f6ba8', '#0e7f69', '#a8325e'
+				'#e3e0d1', '#edebdf', '#d6d1bd', '#f4f1e2', '#f2efdf', '#806769',
+				'#5c0d11', '#735a5c', '#a8999a', '#cfcab6', '#9b4e03', '#9b4e03',
+				'#ffffff', '#bb5219', '#b91c1c', '#0f6ba8', '#0e7f69', '#a8325e'
 			],
 			graphite: [
 				'#1c1d20', '#26272b', '#161719', '#2f3035', '#34353a', '#55565c',
@@ -57,31 +76,31 @@ describe('THEMES', () => {
 			],
 			'tokyonight-moon': [
 				'#222436', '#2f334d', '#1e2030', '#3b4261', '#3b4261', '#545c7e',
-				'#c8d3f5', '#828bb8', '#737aa2', '#3b4261', '#82aaff', '#82aaff',
+				'#c8d3f5', '#a9b1d6', '#737aa2', '#3b4261', '#82aaff', '#82aaff',
 				'#1e2030', '#ff966c', '#ff757f', '#86e1fc', '#4fd6be', '#c099ff'
 			],
 			'tokyonight-day': [
-				'#e1e2e7', '#e9e9ed', '#d0d5e3', '#ececf0', '#ececf0', '#8990b3',
-				'#3760bf', '#6172b0', '#848cb5', '#c4c8da', '#2e7de9', '#2e7de9',
+				'#e1e2e7', '#e9e9ed', '#d0d5e3', '#f3f3f6', '#ececf0', '#8990b3',
+				'#2e4f9e', '#4f5d95', '#848cb5', '#c4c8da', '#2563c9', '#2563c9',
 				'#ffffff', '#b15c00', '#c64343', '#007197', '#387068', '#7847bd'
 			],
 			'catppuccin-latte': [
-				'#eff1f5', '#e6e9ef', '#dce0e8', '#e6e9ef', '#e6e9ef', '#9ca0b0',
-				'#4c4f69', '#6c6f85', '#8c8fa1', '#ccd0da', '#1e66f5', '#1e66f5',
-				'#eff1f5', '#c94f06', '#d20f39', '#13707f', '#0f6e73', '#b3348f'
+				'#e6e9ef', '#eff1f5', '#dce0e8', '#f7f8fa', '#e6e9ef', '#9ca0b0',
+				'#4c4f69', '#5c5f77', '#8c8fa1', '#ccd0da', '#1e66f5', '#1e66f5',
+				'#ffffff', '#c94f06', '#d20f39', '#13707f', '#0f6e73', '#b3348f'
 			],
 			'catppuccin-frappe': [
-				'#303446', '#414559', '#292c3c', '#414559', '#51576d', '#626880',
-				'#c6d0f5', '#a5adce', '#838ba7', '#51576d', '#8caaee', '#8caaee',
-				'#232634', '#ef9f76', '#e78284', '#85c1dc', '#81c8be', '#f4b8e4'
+				'#303446', '#414559', '#292c3c', '#494e63', '#51576d', '#626880',
+				'#c6d0f5', '#b5bfe2', '#838ba7', '#51576d', '#8caaee', '#8caaee',
+				'#232634', '#ef9f76', '#ea999c', '#85c1dc', '#81c8be', '#f4b8e4'
 			],
 			'catppuccin-macchiato': [
-				'#24273a', '#363a4f', '#1e2030', '#363a4f', '#494d64', '#5b6078',
+				'#24273a', '#363a4f', '#1e2030', '#40445a', '#494d64', '#5b6078',
 				'#cad3f5', '#a5adcb', '#8087a2', '#494d64', '#8aadf4', '#8aadf4',
 				'#181926', '#f5a97f', '#ed8796', '#7dc4e4', '#8bd5ca', '#f5bde6'
 			],
 			'catppuccin-mocha': [
-				'#1e1e2e', '#313244', '#181825', '#313244', '#45475a', '#585b70',
+				'#1e1e2e', '#313244', '#181825', '#3b3d4f', '#45475a', '#585b70',
 				'#cdd6f4', '#a6adc8', '#7f849c', '#45475a', '#89b4fa', '#89b4fa',
 				'#11111b', '#fab387', '#f38ba8', '#74c7ec', '#94e2d5', '#f5c2e7'
 			]

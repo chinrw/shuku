@@ -22,8 +22,41 @@ export interface TagRow {
 /** LRR 把以 date 或 time 开头的命名空间当作 Unix 秒显示成日期。 */
 const TIME = /^(date|time)/;
 
+// EhTagTranslation (ETagCN / built-in translator) Chinese namespace aliases.
+const NAMESPACE_ALIASES: Record<string, string> = {
+	艺术家: 'artist',
+	团队: 'group',
+	原作: 'parody',
+	角色: 'character',
+	女性: 'female',
+	男性: 'male',
+	混合: 'mixed',
+	语言: 'language',
+	重新分类: 'reclass',
+	其他: 'other',
+	coser: 'cosplayer',
+	上传者: 'uploader',
+	时间戳: 'timestamp'
+};
+
+/** Map lowercased or EhTagTranslation Chinese namespaces to their canonical English key. */
+export function canonicalNamespace(namespace: string): string {
+	const lower = namespace.toLowerCase();
+	return NAMESPACE_ALIASES[lower] ?? lower;
+}
+
+const KANA = /[\u3040-\u30ff]/;
+
+/** Return `'ja'` when a title contains hiragana or katakana so CJK fonts render Japanese kanji glyphs. */
+export function titleLang(title: string): 'ja' | undefined {
+	return KANA.test(title) ? 'ja' : undefined;
+}
+
+/** Format Unix seconds as a deterministic local YYYY-MM-DD date. */
 export function formatDate(seconds: number): string {
-	return new Date(seconds * 1000).toLocaleDateString();
+	const date = new Date(seconds * 1000);
+	const pad = (n: number) => String(n).padStart(2, '0');
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 function sourceValue(raw: string): TagValue {
@@ -34,7 +67,8 @@ function sourceValue(raw: string): TagValue {
 function tagValue(namespace: string, value: string): TagValue {
 	if (namespace === 'source') return sourceValue(value);
 	const seconds = Number(value);
-	const text = TIME.test(namespace) && Number.isFinite(seconds) ? formatDate(seconds) : value;
+	const text =
+		TIME.test(canonicalNamespace(namespace)) && Number.isFinite(seconds) ? formatDate(seconds) : value;
 	return {
 		text,
 		// 没有命名空间时，带引号的 q 也会匹配标题子串；改走和收藏标签相同的精确筛选。
@@ -86,10 +120,10 @@ export function tagRows(item: {
 /** 卡片底部那一行：按命名空间名排序，只显示值，不显示时间类命名空间。 */
 export function tagLine(groups: TagGroup[]): { text: string; namespace: string }[] {
 	return [...groups]
-		.filter((group) => !TIME.test(group.namespace))
+		.filter((group) => !TIME.test(canonicalNamespace(group.namespace)))
 		.sort((a, b) => {
-			const ka = groupKey(a.namespace);
-			const kb = groupKey(b.namespace);
+			const ka = groupKey(canonicalNamespace(a.namespace));
+			const kb = groupKey(canonicalNamespace(b.namespace));
 			return ka < kb ? -1 : ka > kb ? 1 : 0;
 		})
 		.flatMap((group) => group.values.map((text) => ({ text, namespace: group.namespace })));
@@ -101,13 +135,15 @@ const BYLINE = ['artist', 'group', 'circle'];
 /** 列表视图标题下面的作者和社团，按作者在前、社团在后，用“ · ”连起来。 */
 export function byline(groups: TagGroup[]): string {
 	const values = (namespace: string) =>
-		groups.filter((group) => group.namespace.toLowerCase() === namespace).flatMap((group) => group.values);
+		groups
+			.filter((group) => canonicalNamespace(group.namespace) === namespace)
+			.flatMap((group) => group.values);
 	return BYLINE.flatMap(values).join(' · ');
 }
 
 /** 列表视图标签列里的前几个标签：去掉作者和社团，其余和卡片底部那一行同样排序。 */
 export function rowTags(groups: TagGroup[], limit: number): { text: string; namespace: string }[] {
-	return tagLine(groups.filter((group) => !BYLINE.includes(group.namespace.toLowerCase()))).slice(
+	return tagLine(groups.filter((group) => !BYLINE.includes(canonicalNamespace(group.namespace)))).slice(
 		0,
 		limit
 	);
@@ -115,7 +151,7 @@ export function rowTags(groups: TagGroup[], limit: number): { text: string; name
 
 /** LRR 只给这几类命名空间着色：作者蓝、社团青绿、原作粉。 */
 export function namespaceClass(namespace: string): string {
-	switch (namespace.toLowerCase()) {
+	switch (canonicalNamespace(namespace)) {
 		case 'artist':
 			return 'ns-artist';
 		case 'group':

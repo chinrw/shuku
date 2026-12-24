@@ -41,17 +41,31 @@ export function panelEdge(): 'bottom' | 'right' {
 }
 
 /** 面板从 `from` 那一边滑进来，关上时滑回去。`from` 为 null 时不动，例如宽屏上的标签浮层。 */
-export function slide(_node: Element, { from }: { from: 'bottom' | 'right' | null }): TransitionConfig {
+export function slide(
+	_node: Element,
+	{ from }: { from: 'bottom' | 'right' | null },
+	options?: Options
+): TransitionConfig {
 	const axis = from === 'bottom' ? 'Y' : 'X';
+	const ms = options?.direction === 'out' ? 210 : 320;
 	return {
-		duration: from ? duration(320) : 0,
+		duration: from ? duration(ms) : 0,
 		easing: easeOut,
 		css: (t) => `transform: translate${axis}(${(1 - t) * 100}%)`
 	};
 }
 
-export function fade(_node: Element): TransitionConfig {
-	return { duration: duration(280), css: (t) => `opacity: ${t}` };
+export function fade(
+	_node: Element,
+	_params?: Record<string, never>,
+	options?: Options
+): TransitionConfig {
+	const ms = options?.direction === 'out' ? 200 : 280;
+	return {
+		duration: duration(ms),
+		easing: easeOut,
+		css: (t) => `opacity: ${t}`
+	};
 }
 
 /**
