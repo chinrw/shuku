@@ -11,6 +11,7 @@
 	import ArchiveSources from '#lib/ArchiveSources.svelte';
 	import { bytes, count } from '#lib/format.ts';
 	import { titleLang } from '#lib/tags.ts';
+	import { scrollCue } from '../scrollCue.ts';
 	import {
 		SOURCE_REVIEW_FILTERS,
 		conflictReasonLabel,
@@ -259,7 +260,7 @@
 		<p class="adm-note">正在加载来源审计摘要…</p>
 	{/if}
 
-	<div class="adm-subtabs" role="tablist" aria-label="来源审核筛选">
+	<div class="adm-subtabs" role="tablist" aria-label="来源审核筛选" use:scrollCue={filter}>
 		{#each SOURCE_REVIEW_FILTERS as tabItem (tabItem.value)}
 			{@const badge = tabCount(tabItem.value)}
 			<button

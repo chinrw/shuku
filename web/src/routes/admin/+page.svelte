@@ -87,7 +87,7 @@
 			{/if}
 		</section>
 
-		<div class="adm-grid stats" style:--min="9rem">
+		<div class="adm-grid" style:--min="9rem">
 			<div class="adm-card">
 				<span class="adm-label">归档</span>
 				<span class="adm-figure">{count(library.archives)}<small>本</small></span>
@@ -116,10 +116,7 @@
 		<div class="adm-grid" style:--min="16rem">
 			<section class="adm-card">
 				<h2>完整指纹</h2>
-				<div class="adm-row">
-					<span class="adm-figure">{count(library.hashed)}</span>
-					<span class="adm-label">/ {count(library.archives)} 本</span>
-				</div>
+				<span class="adm-figure">{count(library.hashed)}<small>/ {count(library.archives)} 本</small></span>
 				<div class="adm-meter done"><span style:width="{percent(library.hashed, library.archives)}%"></span></div>
 				<p class="adm-note">
 					{status.hash.running ? '正在补算，逐本顺序读整个文件' : '扫描结束后自动补算，用来认出重复文件'}
@@ -242,12 +239,6 @@
 	@media (hover: hover) {
 		.strip-ok:hover {
 			color: var(--link);
-		}
-	}
-
-	@media (min-width: 960px) {
-		.stats {
-			grid-template-columns: repeat(5, 1fr);
 		}
 	}
 
