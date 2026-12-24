@@ -1573,6 +1573,9 @@
 		const ratio = scrubPage / (pages.length - 1);
 		return (turnRtl ? 1 - ratio : ratio) * 100;
 	});
+	let scrubberPct = $derived(
+		pages.length <= 1 ? 100 : ((scrubPage ?? current) / (pages.length - 1)) * 100
+	);
 	let prevVolumeTitle = $derived.by(() => {
 		if (previousVolume === null || !book.series) return null;
 		const entry = seriesToc?.items.find((item) => item.id === previousVolume);
@@ -2013,6 +2016,7 @@
 					max={Math.max(pages.length - 1, 0)}
 					value={scrubPage ?? current}
 					dir={turnRtl ? 'rtl' : 'ltr'}
+					style:--pct="{scrubberPct}%"
 					oninput={(event) => (scrubPage = Number(event.currentTarget.value))}
 					onchange={(event) => {
 						const target = Number(event.currentTarget.value);
@@ -2955,7 +2959,19 @@
 	.bar input[type='range']::-webkit-slider-runnable-track {
 		height: 6px;
 		border-radius: var(--r-pill);
-		background: rgb(255 255 255 / 0.24);
+		background: linear-gradient(
+			to right,
+			var(--accent) var(--pct, 0%),
+			rgb(255 255 255 / 0.24) var(--pct, 0%)
+		);
+	}
+
+	.bar input[type='range'][dir='rtl']::-webkit-slider-runnable-track {
+		background: linear-gradient(
+			to left,
+			var(--accent) var(--pct, 0%),
+			rgb(255 255 255 / 0.24) var(--pct, 0%)
+		);
 	}
 
 	.bar input[type='range']::-webkit-slider-thumb {
@@ -2974,6 +2990,12 @@
 		height: 6px;
 		border-radius: var(--r-pill);
 		background: rgb(255 255 255 / 0.24);
+	}
+
+	.bar input[type='range']::-moz-range-progress {
+		height: 6px;
+		border-radius: var(--r-pill);
+		background: var(--accent);
 	}
 
 	.bar input[type='range']::-moz-range-thumb {

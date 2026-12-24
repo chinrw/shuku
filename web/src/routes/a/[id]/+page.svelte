@@ -14,7 +14,6 @@
 	import { effectiveProgress } from '#lib/finished.svelte.ts';
 	import { bytes } from '#lib/format.ts';
 	import { clearLibraryCache } from '#lib/libraryCache.ts';
-	import { membersOf } from '#lib/membership.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import MetadataFetcher from '#lib/MetadataFetcher.svelte';
 	import PageGrid from '#lib/PageGrid.svelte';
@@ -32,12 +31,7 @@
 	let resumePage = $derived(latestProgress?.page ?? 0);
 	// 页面加载时这本书所在的分类，换到另一本书时跟着数据重置。
 	let members = $derived(book.categories);
-	// 抽屉、阅读器里改过的分类以 membership.svelte.ts 里记下的为准。
-	let currentMembers = $derived(membersOf(book.id, members));
 	let categoryList = $derived(data.categories);
-	let memberCategories = $derived(
-		categoryList.filter((category) => currentMembers.includes(category.id))
-	);
 	let sourceSnapshot = $derived(snapshotFromDetail(book));
 	let sourcesExpandedByDefault = $derived(
 		Boolean(
@@ -140,15 +134,8 @@
 	<section class="head">
 		<h1 class="wrap-any" lang={titleLang(book.title)}>{book.title}</h1>
 		<p class="meta">
-			<span class="tabular">{book.page_count} 页 · {bytes(book.file_size)}</span>{#if latestProgress && book.page_count > 0}
-				<span class="tabular"> · {resumePage + 1} / {book.page_count} 页</span>
-			{/if}
+			<span class="tabular">{book.page_count} 页</span><wbr /><span class="meta-item tabular"><span class="sep" aria-hidden="true">·</span>{bytes(book.file_size)}</span>{#if latestProgress && book.page_count > 0}<wbr /><span class="meta-item tabular"><span class="sep" aria-hidden="true">·</span>{resumePage + 1} / {book.page_count} 页</span>{/if}
 			{#if book.series}<br />系列：<a href="/s/{book.series.id}">{book.series.name}</a>{/if}
-			{#if memberCategories.length}
-				<br />分类：{#each memberCategories as category, index (category.id)}{#if index}、{/if}<a
-						href="/?c={category.id}">{category.name}</a
-					>{/each}
-			{/if}
 		</p>
 		{#if book.files && book.files.length > 1}
 			<details class="locations wrap-any">
@@ -241,6 +228,19 @@
 		{/key}
 	</div>
 
+	{#if !book.missing && data.pages.length}
+		<div class="pages">
+			<PageGrid archive={book.id} pages={data.pages} current={latestProgress ? resumePage : null} />
+		</div>
+	{/if}
+
+	<div class="related">
+		{#each relatedQueries(book.tags) as query (book.id + query.term)}
+			<RelatedRow label={query.label} term={query.term} archive={book.id} />
+		{/each}
+		{#key book.id}<RelatedRow label="相似作品" archive={book.id} />{/key}
+	</div>
+
 	{#if !book.missing}
 		<section class="danger-zone surface-box" aria-label="文件操作">
 			<div class="danger-copy">
@@ -254,19 +254,6 @@
 			{/key}
 		</section>
 	{/if}
-
-	{#if !book.missing && data.pages.length}
-		<div class="pages">
-			<PageGrid archive={book.id} pages={data.pages} current={latestProgress ? resumePage : null} />
-		</div>
-	{/if}
-
-	<div class="related">
-		{#each relatedQueries(book.tags) as query (book.id + query.term)}
-			<RelatedRow label={query.label} term={query.term} archive={book.id} />
-		{/each}
-		{#key book.id}<RelatedRow label="相似作品" archive={book.id} />{/key}
-	</div>
 </main>
 
 <style>
@@ -282,9 +269,9 @@
 			'tags tags'
 			'summary summary'
 			'sources sources'
-			'danger danger'
 			'pages pages'
-			'related related';
+			'related related'
+			'danger danger';
 		gap: 1rem;
 		max-width: var(--w-page);
 		margin: 0 auto;
@@ -301,9 +288,9 @@
 			'tags tags'
 			'summary summary'
 			'sources sources'
-			'danger danger'
 			'pages pages'
-			'related related';
+			'related related'
+			'danger danger';
 	}
 
 	@media (min-width: 720px) {
@@ -318,9 +305,9 @@
 				'cover tags'
 				'cover summary'
 				'sources sources'
-				'danger danger'
 				'pages pages'
-				'related related';
+				'related related'
+				'danger danger';
 			column-gap: 1.75rem;
 		}
 
@@ -335,9 +322,9 @@
 				'cover tags'
 				'cover summary'
 				'sources sources'
-				'danger danger'
 				'pages pages'
-				'related related';
+				'related related'
+				'danger danger';
 		}
 	}
 
@@ -415,6 +402,10 @@
 		line-height: 1.65;
 	}
 
+	.meta-item {
+		white-space: nowrap;
+	}
+
 	.meta a {
 		color: var(--link);
 		text-decoration: none;
@@ -440,24 +431,38 @@
 	}
 
 	@media (max-width: 719px) {
-		.actions .btn.primary {
-			flex: 1 1 auto;
+		.actions {
+			display: grid;
+			grid-template-columns: repeat(3, minmax(0, 1fr));
+		}
+
+		.actions > :global(.btn) {
 			justify-content: center;
+			min-width: 0;
+			padding-inline: 0.5rem;
+		}
+
+		.actions > .btn.primary {
+			grid-column: 1 / -1;
+		}
+
+		.actions > .btn.primary:nth-last-child(5) {
+			grid-column: span 2;
 		}
 	}
 
 	.edit-toggle[aria-pressed='true'] {
 		border-color: var(--accent);
-		background: var(--accent);
-		color: var(--on-accent);
+		background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+		color: var(--fg);
 		font-weight: 600;
 	}
 
 	@media (hover: hover) {
 		.edit-toggle[aria-pressed='true']:hover:not(:disabled) {
-			background: color-mix(in srgb, var(--accent) 88%, var(--fg));
-			border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
-			color: var(--on-accent);
+			border-color: var(--accent);
+			background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+			color: var(--fg);
 		}
 	}
 
@@ -498,11 +503,12 @@
 	}
 
 	.categories > :global(.picker),
+	.categories > :global(.picker > .trigger-row),
 	.categories > :global(.fetcher) {
 		display: contents;
 	}
 
-	.categories > :global(.picker > :not(.choices)) {
+	.categories > :global(.picker > .trigger-row > .toggle) {
 		order: 1;
 	}
 
@@ -510,14 +516,18 @@
 		order: 2;
 	}
 
-	.categories > :global(.picker > .choices) {
+	.categories > :global(.picker > .trigger-row > .selected-chips) {
 		order: 3;
+	}
+
+	.categories > :global(.picker > .choices) {
+		order: 4;
 		flex: 1 0 100%;
 		max-width: 100%;
 	}
 
 	.categories > :global(.fetcher > .panel) {
-		order: 4;
+		order: 5;
 		flex: 1 0 100%;
 		margin-top: 0;
 	}

@@ -554,6 +554,11 @@ select.input-box {
 	margin: 0;
 }
 
+.sep {
+	color: var(--faint);
+	margin-inline: 0.35em;
+}
+
 .segmented {
 	display: flex;
 	width: fit-content;

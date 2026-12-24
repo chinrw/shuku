@@ -112,12 +112,10 @@
 				<p class="hero-tags">
 					{#if authorLine}<span class="hero-byline">{authorLine}</span>{/if}
 					{#each summaryTags as tag, index (tag.namespace + ':' + tag.text + ':' + index)}
-						{#if authorLine || index > 0}<span class="sep" aria-hidden="true"> · </span>{/if}
-						<span class={namespaceClass(tag.namespace)}>{tag.text}</span>
+						{#if authorLine || index > 0}<wbr /><span class="meta-item"><span class="sep" aria-hidden="true">·</span><span class={namespaceClass(tag.namespace)}>{tag.text}</span></span>{:else}<span class={namespaceClass(tag.namespace)}>{tag.text}</span>{/if}
 					{/each}
 					{#if totalPages > 0}
-						{#if authorLine || summaryTags.length > 0}<span class="sep" aria-hidden="true"> · </span>{/if}
-						<span class="tabular">{totalPages} 页</span>
+						{#if authorLine || summaryTags.length > 0}<wbr /><span class="meta-item tabular"><span class="sep" aria-hidden="true">·</span>{totalPages} 页</span>{:else}<span class="tabular">{totalPages} 页</span>{/if}
 					{/if}
 				</p>
 			{/if}
@@ -134,15 +132,15 @@
 					</div>
 				{/if}
 			</div>
-			{#if resume}
-				<div class="hero-actions">
-					<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{resume.id}/read">{resume.progress && resume.page_count > 0 ? `继续阅读 · ${label(resume)} ${resume.progress.page + 1}/${resume.page_count}` : `${resume.progress ? '继续阅读' : '开始阅读'} · ${label(resume)}`}</a>
-					{#if volumes[0] && (resume.id !== volumes[0].id || resume.progress)}
-						<a class="btn" href="/a/{volumes[0].id}/read?page=0">从第 1 {unit}开始</a>
-					{/if}
-				</div>
-			{/if}
 		</div>
+		{#if resume}
+			<div class="hero-actions">
+				<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{resume.id}/read">{resume.progress && resume.page_count > 0 ? `继续阅读 · ${label(resume)} ${resume.progress.page + 1}/${resume.page_count}` : `${resume.progress ? '继续阅读' : '开始阅读'} · ${label(resume)}`}</a>
+				{#if volumes[0] && (resume.id !== volumes[0].id || resume.progress)}
+					<a class="btn" href="/a/{volumes[0].id}/read?page=0">从第 1 {unit}开始</a>
+				{/if}
+			</div>
+		{/if}
 	</header>
 	<div class="catalog">
 		<ChapterPicker
@@ -167,6 +165,9 @@
 	.hero {
 		display: grid;
 		grid-template-columns: 96px minmax(0, 1fr);
+		grid-template-areas:
+			'cover body'
+			'actions actions';
 		gap: 0.9rem 1rem;
 		align-items: start;
 		padding-bottom: 1.25rem;
@@ -176,16 +177,29 @@
 	@media (min-width: 600px) {
 		.hero {
 			grid-template-columns: 140px minmax(0, 1fr);
-			gap: 1.25rem 1.5rem;
-			align-items: center;
+			grid-template-rows: 1fr auto auto 1fr;
+			grid-template-areas:
+				'cover .'
+				'cover body'
+				'cover actions'
+				'cover .';
+			gap: 0 1.5rem;
+			align-items: start;
 		}
 	}
 
 	.hero-cover {
+		grid-area: cover;
 		width: 100%;
 		border: 1px solid var(--border);
 		border-radius: var(--r-md);
 		transition: border-color 120ms ease;
+	}
+
+	@media (min-width: 600px) {
+		.hero-cover {
+			align-self: center;
+		}
 	}
 
 	@media (hover: hover) {
@@ -199,6 +213,7 @@
 	}
 
 	.hero-body {
+		grid-area: body;
 		display: flex;
 		flex-direction: column;
 		gap: 0.55rem;
@@ -231,8 +246,8 @@
 		font-weight: 500;
 	}
 
-	.sep {
-		color: var(--faint);
+	.meta-item {
+		white-space: nowrap;
 	}
 
 	.progress-block {
@@ -275,11 +290,28 @@
 	}
 
 	.hero-actions {
+		grid-area: actions;
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.5rem;
-		margin-top: 0.2rem;
+	}
+
+	@media (min-width: 600px) {
+		.hero-actions {
+			margin-top: 0.75rem;
+		}
+	}
+
+	@media (max-width: 599px) {
+		.hero-actions {
+			grid-column: 1 / -1;
+		}
+
+		.hero-actions .primary {
+			flex: 1 1 auto;
+			justify-content: center;
+		}
 	}
 
 	.hero-actions .primary {
