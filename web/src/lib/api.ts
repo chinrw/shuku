@@ -376,6 +376,8 @@ export interface ArchiveDetail extends Omit<ArchiveItem, 'series' | 'editions'> 
 export interface PageInfo {
 	width: number;
 	height: number;
+	/** 页面是动图（GIF、APNG、动画 WebP）；旧服务端省略时视为 false。 */
+	animated?: boolean;
 	url: string;
 	/** 图片文件的字节数。 */
 	size: number;

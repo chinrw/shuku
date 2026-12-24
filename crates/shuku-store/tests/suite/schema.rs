@@ -2,8 +2,8 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const CURRENT_VERSION: i64 = 22;
-const MIGRATIONS: [&str; 21] = [
+const CURRENT_VERSION: i64 = 23;
+const MIGRATIONS: [&str; 22] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
     concat!(
@@ -31,6 +31,7 @@ const MIGRATIONS: [&str; 21] = [
     include_str!("../../src/migrations/019_source_lookup.sql"),
     include_str!("../../src/migrations/020_archive_sources.sql"),
     include_str!("../../src/migrations/021_near_version_reviews.sql"),
+    include_str!("../../src/migrations/022_edition_groups.sql"),
 ];
 
 fn apply_up_to(conn: &Connection, version: usize) {
@@ -1144,4 +1145,127 @@ fn migration_021_to_022_edition_groups_crud_merge_and_lifecycle() {
     store.write(|w| w.delete_archive(f_id)).unwrap();
     assert!(store.edition_group(gc.group_id).unwrap().is_none());
     assert!(store.archive(a).unwrap().is_some());
+}
+
+#[test]
+fn migration_022_to_023_persists_page_animated_bitmap_and_preserves_legacy_pages() {
+    use serde::Serialize;
+    use shuku_store::{CompressionMethod, Page};
+
+    #[derive(Serialize)]
+    struct LegacyPageV22 {
+        entry_name: String,
+        data_offset: u64,
+        compressed_size: u64,
+        size: u64,
+        method: CompressionMethod,
+        width: u32,
+        height: u32,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v22.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    apply_up_to(&conn, 22);
+    let legacy_pages = vec![
+        LegacyPageV22 {
+            entry_name: "01.jpg".into(),
+            data_offset: 30,
+            compressed_size: 100,
+            size: 100,
+            method: CompressionMethod::Stored,
+            width: 800,
+            height: 1200,
+        },
+        LegacyPageV22 {
+            entry_name: "02.webp".into(),
+            data_offset: 160,
+            compressed_size: 200,
+            size: 200,
+            method: CompressionMethod::Stored,
+            width: 600,
+            height: 800,
+        },
+    ];
+    let blob = postcard::to_stdvec(&legacy_pages).unwrap();
+    conn.execute(
+        "INSERT INTO archive (id, path, title, summary, page_count, file_size, mtime, quick_hash, content_hash, date_added, is_new)
+         VALUES (1, 'legacy.cbz', 'Legacy', '', 2, 1000, 1, 'q1', 'c1', 1, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO page_list (archive_id, pages) VALUES (1, ?1)",
+        [blob],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Upgrade v22 -> v23 in O(1) without rewriting legacy blobs; existing pages default to animated=false.
+    let mut store = Store::open(&path).unwrap();
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
+    assert!(
+        scalar::<Option<Vec<u8>>>(&conn, "SELECT animated FROM page_list WHERE archive_id = 1")
+            .is_none()
+    );
+
+    let loaded = store.pages(1).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(!loaded[0].animated && !loaded[1].animated);
+
+    // Re-saving unchanged static archive preserves image_revision == 0 (NULL IS NULL).
+    let mut m = store.archive(1).unwrap().unwrap().metadata;
+    m.path = "moved-legacy.cbz".into();
+    store.save_archive(Some(1), &m, &loaded).unwrap();
+    assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 0);
+
+    // Marking page 1 animated bumps image_revision and persists the animated bitmap.
+    let mut updated = loaded.clone();
+    updated[1].animated = true;
+    store.save_archive(Some(1), &m, &updated).unwrap();
+    assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 1);
+    let reloaded = store.pages(1).unwrap();
+    assert!(!reloaded[0].animated && reloaded[1].animated);
+
+    // Re-saving identical animated pages keeps image_revision == 1.
+    store.save_archive(Some(1), &m, &updated).unwrap();
+    assert_eq!(store.archive(1).unwrap().unwrap().image_revision, 1);
+
+    // Multi-byte animated bitmap round-trip across >8 pages (indices 0, 7, 8, 11).
+    let multi: Vec<Page> = (0..12)
+        .map(|i| Page {
+            entry_name: format!("{i:02}.webp"),
+            data_offset: (i as u64 + 1) * 64,
+            compressed_size: 50,
+            size: 50,
+            method: CompressionMethod::Stored,
+            width: 400,
+            height: 600,
+            animated: matches!(i, 0 | 7 | 8 | 11),
+        })
+        .collect();
+    let id2 = store
+        .save_archive(None, &metadata("multi-anim.cbz"), &multi)
+        .unwrap();
+    assert_eq!(store.pages(id2).unwrap(), multi);
+    assert_eq!(
+        scalar::<Option<Vec<u8>>>(
+            &conn,
+            &format!("SELECT animated FROM page_list WHERE archive_id = {id2}")
+        ),
+        Some(vec![0b1000_0001, 0b0000_1001])
+    );
+
+    // Static-only archive stores NULL in page_list.animated (zero storage overhead).
+    let id3 = store
+        .save_archive(None, &metadata("static-only.cbz"), &pages())
+        .unwrap();
+    assert!(
+        scalar::<Option<Vec<u8>>>(
+            &conn,
+            &format!("SELECT animated FROM page_list WHERE archive_id = {id3}")
+        )
+        .is_none()
+    );
 }

@@ -125,6 +125,7 @@ fn dummy_page(size: u64) -> Page {
         method: CompressionMethod::Deflate,
         width: 0,
         height: 0,
+        animated: false,
     }
 }
 
@@ -1368,4 +1369,134 @@ fn jxl_container_across_4096_boundary_and_large_deflate_jpeg_fallback_succeed() 
     assert_eq!(dims(&ps), [("1.jpg", 30, 40), ("2.jpg", 0, 0)]);
     assert_eq!(br.len(), 1);
     assert_eq!(br[0].entry_name, "2.jpg");
+}
+
+fn vp8x_webp(w: u32, h: u32, flags: u8) -> Vec<u8> {
+    let mut b = Vec::with_capacity(44);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&36_u32.to_le_bytes());
+    b.extend_from_slice(b"WEBPVP8X");
+    b.extend_from_slice(&10_u32.to_le_bytes());
+    b.push(flags);
+    b.extend_from_slice(&[0, 0, 0]);
+    let (wm1, hm1) = (w - 1, h - 1);
+    b.extend_from_slice(&[wm1 as u8, (wm1 >> 8) as u8, (wm1 >> 16) as u8]);
+    b.extend_from_slice(&[hm1 as u8, (hm1 >> 8) as u8, (hm1 >> 16) as u8]);
+    b.extend_from_slice(b"ANIM");
+    b.extend_from_slice(&6_u32.to_le_bytes());
+    b.extend_from_slice(&[0; 6]);
+    b
+}
+
+fn png_with_chunks(w: u32, h: u32, extra_before_idat: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut push_chunk = |kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0; 4]);
+    };
+    let mut ihdr = [0_u8; 13];
+    ihdr[..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    push_chunk(b"IHDR", &ihdr);
+    for (kind, data) in extra_before_idat {
+        push_chunk(kind, data);
+    }
+    push_chunk(b"IDAT", &[1, 2, 3, 4]);
+    push_chunk(b"IEND", &[]);
+    out
+}
+
+#[test]
+fn detects_animated_webp_gif_and_apng_across_zip_and_folder_and_header_probes() {
+    let anim_webp = vp8x_webp(320, 240, 0x02);
+    let static_webp = vp8x_webp(320, 240, 0x10);
+    let gif = b"GIF89a\x20\x00\x10\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x20\x00\x10\x00\x00\x02\x02D\x01\x00;";
+    let big_text = vec![b'a'; 6000];
+    let apng_small = png_with_chunks(40, 50, &[(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0])]);
+    let apng_after_6k = png_with_chunks(
+        40,
+        50,
+        &[(b"tEXt", &big_text), (b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0])],
+    );
+    let static_png_after_6k = png_with_chunks(40, 50, &[(b"tEXt", &big_text)]);
+    let static_bmp = bmp(16, 20);
+    let broken_gif = b"GIF89a\0\0\x64\0\0\0\0;";
+
+    assert!(is_animated(&anim_webp));
+    assert!(!is_animated(&static_webp));
+    assert!(is_animated(gif));
+    assert!(is_animated(&apng_small));
+    assert!(is_animated(&apng_after_6k));
+    assert!(!is_animated(&static_png_after_6k));
+    assert!(!is_animated(&static_bmp));
+
+    let expected = [
+        ("01-anim.webp", 320, 240, true),
+        ("02-static.webp", 320, 240, false),
+        ("03-anim.gif", 32, 16, true),
+        ("04-apng.png", 40, 50, true),
+        ("05-apng-6k.png", 40, 50, true),
+        ("06-png-6k.png", 40, 50, false),
+        ("07-static.bmp", 16, 20, false),
+        ("08-broken.gif", 0, 0, false),
+    ];
+
+    for method in [Stored, Deflated] {
+        let (_d, p) = temp_zip(&[
+            ("01-anim.webp", method, &anim_webp),
+            ("02-static.webp", method, &static_webp),
+            ("03-anim.gif", method, gif),
+            ("04-apng.png", method, &apng_small),
+            ("05-apng-6k.png", method, &apng_after_6k),
+            ("06-png-6k.png", method, &static_png_after_6k),
+            ("07-static.bmp", method, &static_bmp),
+            ("08-broken.gif", method, broken_gif),
+        ]);
+        let (ps, br) = list_pages_with_broken(&p).unwrap();
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].entry_name, "08-broken.gif");
+        let got: Vec<_> = ps
+            .iter()
+            .map(|pg| (pg.entry_name.as_str(), pg.width, pg.height, pg.animated))
+            .collect();
+        assert_eq!(got, expected, "method={method:?}");
+        for pg in &ps[..7] {
+            assert_eq!(
+                probe_page_animated(&p, pg).unwrap(),
+                pg.animated,
+                "probe_page_animated mismatch for {} ({method:?})",
+                pg.entry_name
+            );
+        }
+    }
+
+    let (_df, book) = temp_folder(&[
+        ("01-anim.webp", &anim_webp),
+        ("02-static.webp", &static_webp),
+        ("03-anim.gif", gif),
+        ("04-apng.png", &apng_small),
+        ("05-apng-6k.png", &apng_after_6k),
+        ("06-png-6k.png", &static_png_after_6k),
+        ("07-static.bmp", &static_bmp),
+        ("08-broken.gif", broken_gif),
+    ]);
+    let insp = inspect_folder(&book).unwrap();
+    let got: Vec<_> = insp
+        .pages
+        .iter()
+        .map(|pg| (pg.entry_name.as_str(), pg.width, pg.height, pg.animated))
+        .collect();
+    assert_eq!(got, expected);
+    for pg in &insp.pages[..7] {
+        assert_eq!(
+            probe_page_animated(&book, pg).unwrap(),
+            pg.animated,
+            "folder probe mismatch for {}",
+            pg.entry_name
+        );
+    }
 }

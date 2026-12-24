@@ -75,6 +75,7 @@ pub struct Page {
     pub method: CompressionMethod,
     pub width: u32,
     pub height: u32,
+    pub animated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,121 @@ pub(crate) fn valid_size(
         (Ok(w), Ok(h)) if w > 0 && h > 0 => Ok((w, h)),
         _ => Err("图片尺寸无效".into()),
     }
+}
+
+const MAX_PNG_CHUNKS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnimProbe {
+    Animated,
+    Static,
+    NeedMoreHeader,
+    NeedMorePng(u64),
+}
+
+/// Detect whether raw image bytes represent an animated image (GIF8, APNG with `acTL` before
+/// `IDAT`, or animated WebP with `VP8X` animation flag `0x02`).
+pub fn is_animated(bytes: &[u8]) -> bool {
+    matches!(probe_animated_prefix(bytes, true), AnimProbe::Animated)
+}
+
+pub(crate) fn probe_animated_prefix(bytes: &[u8], full: bool) -> AnimProbe {
+    if bytes.starts_with(b"GIF8") {
+        return AnimProbe::Animated;
+    }
+    if !full && bytes.len() < 4 && b"GIF8".starts_with(bytes) {
+        return AnimProbe::NeedMoreHeader;
+    }
+    if bytes.len() > 20 && &bytes[..4] == b"RIFF" && &bytes[8..16] == b"WEBPVP8X" {
+        return if bytes[20] & 0x02 != 0 {
+            AnimProbe::Animated
+        } else {
+            AnimProbe::Static
+        };
+    }
+    if !full && bytes.len() <= 20 && (bytes.starts_with(b"RIFF") || b"RIFF".starts_with(bytes)) {
+        return AnimProbe::NeedMoreHeader;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut pos: usize = 8;
+        loop {
+            let Some(hdr) = bytes.get(pos..pos + 8) else {
+                return if full {
+                    AnimProbe::Static
+                } else {
+                    AnimProbe::NeedMorePng(pos as u64)
+                };
+            };
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+            match &hdr[4..8] {
+                b"acTL" => return AnimProbe::Animated,
+                b"IDAT" | b"IEND" => return AnimProbe::Static,
+                _ => {}
+            }
+            let Some(next) = (pos as u64)
+                .checked_add(8)
+                .and_then(|p| p.checked_add(len))
+                .and_then(|p| p.checked_add(4))
+            else {
+                return AnimProbe::Static;
+            };
+            if next > bytes.len() as u64 {
+                return if full {
+                    AnimProbe::Static
+                } else {
+                    AnimProbe::NeedMorePng(next)
+                };
+            }
+            pos = next as usize;
+        }
+    }
+    if !full && bytes.len() < 8 && b"\x89PNG\r\n\x1a\n".starts_with(bytes) {
+        return AnimProbe::NeedMoreHeader;
+    }
+    AnimProbe::Static
+}
+
+/// Scan PNG chunks strictly forward from `base + start_offset` within `[base, base + size)`.
+pub(crate) fn probe_png_chunks<R: Read + Seek>(
+    r: &mut R,
+    base: u64,
+    size: u64,
+    start_offset: u64,
+) -> io::Result<bool> {
+    if start_offset < 8 || start_offset >= size {
+        return Ok(false);
+    }
+    let end = base.saturating_add(size);
+    let mut pos = base.saturating_add(start_offset);
+    r.seek(SeekFrom::Start(pos))?;
+    let mut hdr = [0u8; 8];
+    for _ in 0..MAX_PNG_CHUNKS {
+        if end.saturating_sub(pos) < 8 {
+            return Ok(false);
+        }
+        if read_up_to(r, &mut hdr)? < 8 {
+            return Ok(false);
+        }
+        let len = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        match &hdr[4..8] {
+            b"acTL" => return Ok(true),
+            b"IDAT" | b"IEND" => return Ok(false),
+            _ => {}
+        }
+        let Some(next) = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(len))
+            .and_then(|p| p.checked_add(4))
+        else {
+            return Ok(false);
+        };
+        if next > end {
+            return Ok(false);
+        }
+        pos = next;
+        r.seek(SeekFrom::Start(pos))?;
+    }
+    Ok(false)
 }
 
 pub(crate) fn probe_head(head: &[u8], full: bool) -> std::result::Result<(u32, u32), String> {
@@ -176,6 +292,7 @@ pub(crate) fn validate_zip_entry<R: Read>(
         method,
         width: 0,
         height: 0,
+        animated: false,
     })
 }
 
@@ -250,25 +367,43 @@ pub fn inspect_zip_file(
             continue;
         }
         let mut page = validate_zip_entry(&entry, name, file_size)?;
-        let dims = if page.method == CompressionMethod::Stored {
+        let (dims, animated) = if page.method == CompressionMethod::Stored {
             let cap = HEADER_BUF_LEN.min(page.size as usize);
             let n = read_up_to(&mut entry, &mut head[..cap])?;
             drop(entry);
             let full = n as u64 == page.size;
-            match probe_head(&head[..n], full) {
+            let dims = match probe_head(&head[..n], full) {
                 Err(_) if !full => probe_seekable(a.by_index_seek(i)?)?,
                 res => res,
-            }
+            };
+            let animated = if dims.is_ok() {
+                match probe_animated_prefix(&head[..n], full) {
+                    AnimProbe::Animated => true,
+                    AnimProbe::Static | AnimProbe::NeedMoreHeader => false,
+                    AnimProbe::NeedMorePng(off) => {
+                        let mut r = header::FullBufReader::new(a.by_index_seek(i)?);
+                        probe_png_chunks(&mut r, 0, page.size, off).unwrap_or(false)
+                    }
+                }
+            } else {
+                false
+            };
+            (dims, animated)
         } else {
             match header::probe_deflate(entry, page.size)? {
-                header::DeflateProbe::Done(res) => res,
-                header::DeflateProbe::NeedJpegRescan(e) => {
-                    header::probe_deflate_jpeg(a.by_index_raw(i)?, page.size).ok_or(e)
-                }
+                header::DeflateProbe::Done(res, animated) => (res, animated),
+                header::DeflateProbe::NeedJpegRescan(e) => (
+                    header::probe_deflate_jpeg(a.by_index_raw(i)?, page.size).ok_or(e),
+                    false,
+                ),
             }
         };
         match dims {
-            Ok((w, h)) => (page.width, page.height) = (w, h),
+            Ok((w, h)) => {
+                page.width = w;
+                page.height = h;
+                page.animated = animated;
+            }
             Err(reason) => broken.push(BrokenPage {
                 entry_name: page.entry_name.clone(),
                 reason,
@@ -287,6 +422,47 @@ pub fn inspect_zip_file(
         broken,
         named_entry,
     })
+}
+
+pub fn probe_page_animated(path: impl AsRef<Path>, page: &Page) -> Result<bool> {
+    let p = path.as_ref();
+    if p.is_dir() {
+        folder::probe_folder_page_animated(p, page)
+    } else {
+        probe_zip_page_animated(&mut File::open(p)?, page)
+    }
+}
+
+/// Probe only the page header (plus forward PNG chunk skips if needed) to determine whether a
+/// ZIP entry is animated without reading the full image into memory.
+pub fn probe_zip_page_animated(file: &mut File, page: &Page) -> Result<bool> {
+    if page.size > MAX_PAGE_SIZE
+        || (page.method == CompressionMethod::Stored && page.compressed_size != page.size)
+    {
+        return Err(corrupt(&page.entry_name, "图片大小超过上限或与清单不符"));
+    }
+    file.seek(SeekFrom::Start(page.data_offset))?;
+    match page.method {
+        CompressionMethod::Stored => {
+            let mut head = [0_u8; HEADER_BUF_LEN];
+            let cap = HEADER_BUF_LEN.min(page.size as usize);
+            let n = read_up_to(&mut file.take(page.compressed_size), &mut head[..cap])?;
+            if n < cap {
+                return Err(corrupt(&page.entry_name, "实际解压大小与中央目录不符"));
+            }
+            let full = n as u64 == page.size;
+            match probe_animated_prefix(&head[..n], full) {
+                AnimProbe::Animated => Ok(true),
+                AnimProbe::Static | AnimProbe::NeedMoreHeader => Ok(false),
+                AnimProbe::NeedMorePng(off) => {
+                    Ok(probe_png_chunks(file, page.data_offset, page.size, off)?)
+                }
+            }
+        }
+        CompressionMethod::Deflate => {
+            header::probe_deflate_stream_animated(file.take(page.compressed_size), page.size)
+        }
+    }
 }
 
 pub fn read_page(path: impl AsRef<Path>, page: &Page) -> Result<Vec<u8>> {
@@ -566,6 +742,7 @@ mod tests {
             method: CompressionMethod::Deflate,
             width: 0,
             height: 0,
+            animated: false,
         };
         let mut buf = vec![0_u8; 4096];
         for kind in [

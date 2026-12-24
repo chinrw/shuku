@@ -544,7 +544,7 @@ impl FromSql for CompressionMethod {
 }
 
 /// 页面在清单中的下标就是从 0 开始的 page_no。宽和高为 0 表示读不出尺寸的坏页。
-/// 清单用 postcard 按字段顺序编码存进数据库，增删或调换字段都要加一项迁移重写旧数据。
+/// `page_list.pages` 保存前 7 个字段的 postcard 编码，`animated` 单独存放在 `page_list.animated` 位图列。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     pub entry_name: String,
@@ -554,6 +554,73 @@ pub struct Page {
     pub method: CompressionMethod,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub animated: bool,
+}
+
+#[derive(Serialize)]
+struct StoredPageRef<'a> {
+    entry_name: &'a str,
+    data_offset: u64,
+    compressed_size: u64,
+    size: u64,
+    method: CompressionMethod,
+    width: u32,
+    height: u32,
+}
+
+impl<'a> From<&'a Page> for StoredPageRef<'a> {
+    fn from(p: &'a Page) -> Self {
+        Self {
+            entry_name: &p.entry_name,
+            data_offset: p.data_offset,
+            compressed_size: p.compressed_size,
+            size: p.size,
+            method: p.method,
+            width: p.width,
+            height: p.height,
+        }
+    }
+}
+
+pub(crate) struct PageListWire<'a>(pub(crate) &'a [Page]);
+
+impl Serialize for PageListWire<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(StoredPageRef::from))
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StoredPage {
+    pub(crate) entry_name: String,
+    pub(crate) data_offset: u64,
+    pub(crate) compressed_size: u64,
+    pub(crate) size: u64,
+    pub(crate) method: CompressionMethod,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Canonical LSB-first animated bitmap (`None` when all pages are static, no trailing zero bytes).
+pub(crate) fn encode_animated_bitmap(pages: &[Page]) -> Option<Vec<u8>> {
+    let last_animated = pages.iter().rposition(|p| p.animated)?;
+    let mut bits = vec![0_u8; last_animated / 8 + 1];
+    for (i, page) in pages.iter().enumerate() {
+        if page.animated {
+            bits[i / 8] |= 1 << (i % 8);
+        }
+    }
+    Some(bits)
+}
+
+pub(crate) fn is_animated_bit(bitmap: Option<&[u8]>, index: usize) -> bool {
+    bitmap
+        .and_then(|bytes| bytes.get(index / 8))
+        .is_some_and(|&byte| (byte >> (index % 8)) & 1 != 0)
 }
 
 /// 在线来源查到、等人或 agent 确认的结果，见 `metadata_candidate` 表。

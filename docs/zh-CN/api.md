@@ -473,6 +473,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
       "width": 1200,
       "height": 1700,
       "broken": false,
+      "animated": false,
       "size": 482133,
       "url": "/api/archives/42/pages/0?v=<图片版本>",
       "thumbnail_url": "/api/archives/42/pages/0/thumbnail?v=<图片版本>"
@@ -488,6 +489,8 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `broken` 为 `true` 的是读不出尺寸的坏页（全是 0 的图、0 字节的文件、改了扩展名的别的文件），这时 `width` 和 `height` 是 1000×1414 的占位值，请求它的图片通常返回 422。和 LRR 一样，有坏页的书照样入库。
 
+`animated` 为 `true` 表示扫描时检测到该页是动图（GIF、在 `IDAT` 前含 `acTL` 块的 APNG，或带 `VP8X` 动画标志的动画 WebP），客户端据此直接跳过 `?upscale=1` 请求与超分状态提示。迁移 `023` 之前入库且尚未重扫的归档默认返回 `false`，服务端在超分入口仍会在获取算力锁前探测头部并立即跳过，不会排在静态页超分队列之后。
+
 ## 图片
 
 `GET /api/archives/{id}/pages/{n}?v=<图片版本>[&w=<宽度>][&upscale=1]`
@@ -496,7 +499,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 可选参数 `upscale` 接受 `1`/`true` 或 `0`/`false`（不区分大小写，默认 `false`，其他值返回 400）。当 `upscale` 开启时：
 
-- 若服务端未启用超分（`--upscale-bin` 和 `--upscale-cpu-bin` 都未设置）、页面为动图（GIF、APNG、动画 WebP），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped`。不可读的 `0x0` 坏页仍返回 422。
+- 若服务端未启用超分（`--upscale-bin` 和 `--upscale-cpu-bin` 都未设置）、页面为动图（GIF、APNG、动画 WebP——优先根据 `page_list.animated` 判定，对未重扫旧归档则在获取算力锁前探测文件头），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不等待繁忙的超分工作槽位、不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped`。不可读的 `0x0` 坏页仍返回 422。
 - 其余页面由本地 2x 超分工作池处理（按当前 `upscale_mode` 使用 `gpu`、`cpu` 或 GPU+CPU 并行 `hybrid` 池 + singleflight 去重；拿到算力锁后脱离 HTTP 连接跑完落盘，翻页不会中断已开始的超分），通过尺寸与像素方差校验后，彩页保留源图内嵌 ICC 色彩配置文件、自动识别的黑白/灰度页以纯 `L8` 灰度编码为 92 质量 JPEG 缓存至 `<data_dir>/cache/upscale/`（若同时传了小于超分后宽度的 `w`，会再缩放到该宽度并缓存），响应带 `X-Shuku-Upscaled: 1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。缓存命中时会按 60 秒节流刷新文件修改时间，以便在启用 `upscale_cache_max_mb` 时按 LRU 淘汰。
 - 若超分遇到瞬时故障（超时、非零退出、`-t 256` 重试后仍报 Vulkan 提交/上下文丢失错误、输出尺寸异常或静默纯色/全黑帧），服务端记录警告日志、不写入缓存，并优雅回退为普通页面，带 `Cache-Control: no-store`、不带 `ETag` 且带 `X-Shuku-Upscaled: fallback`。
 

@@ -1330,3 +1330,150 @@ rm -f '{ca}'
     assert_eq!(r_cpu.headers["x-shuku-upscaled"], "1");
     assert_eq!(cpu_only_fake.invocations().len(), 1);
 }
+
+fn vp8x_webp(w: u32, h: u32, flags: u8) -> Vec<u8> {
+    let mut b = Vec::with_capacity(44);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&36_u32.to_le_bytes());
+    b.extend_from_slice(b"WEBPVP8X");
+    b.extend_from_slice(&10_u32.to_le_bytes());
+    b.push(flags);
+    b.extend_from_slice(&[0, 0, 0]);
+    let (wm1, hm1) = (w - 1, h - 1);
+    b.extend_from_slice(&[wm1 as u8, (wm1 >> 8) as u8, (wm1 >> 16) as u8]);
+    b.extend_from_slice(&[hm1 as u8, (hm1 >> 8) as u8, (hm1 >> 16) as u8]);
+    b.extend_from_slice(b"ANIM");
+    b.extend_from_slice(&6_u32.to_le_bytes());
+    b.extend_from_slice(&[0; 6]);
+    b
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upscale_scans_animated_webp_and_never_blocks_behind_busy_worker() {
+    let mut f = Fixture::new();
+    let static_p0 = varied_png(64, 96, 12);
+    let anim_p1 = vp8x_webp(400, 600, 0x02);
+    let static_p2 = varied_png(64, 96, 34);
+    let anim_p3 = vp8x_webp(400, 600, 0x02);
+    f.zip(
+        "anim.cbz",
+        CompressionMethod::Stored,
+        &[
+            ("01.png", &static_p0),
+            ("02.webp", &anim_p1),
+            ("03.png", &static_p2),
+            ("04.webp", &anim_p3),
+        ],
+    );
+
+    let good = f.root.path().join("good-2x.png");
+    fs::write(&good, varied_png(128, 192, 77)).unwrap();
+    let started_marker = f.root.path().join("worker-busy.marker");
+    let fake = standard_fake(
+        f.root.path(),
+        &good,
+        &format!("touch '{}'\nsleep 1.2\n", started_marker.display()),
+    );
+    f.config.upscale = Some(UpscaleConfig::new(&fake.bin));
+
+    let e = f.boot_scan().await;
+    let id = e.id("anim.cbz");
+
+    // 1. Freshly scanned archive sets `animated: true` on animated WebP pages in `/api/archives/{id}/pages`.
+    let pages_json = e.pages(id).await;
+    let page_arr = arr(&pages_json, "pages");
+    assert_eq!(page_arr[0]["animated"], false);
+    assert_eq!(page_arr[1]["animated"], true);
+    assert_eq!(page_arr[2]["animated"], false);
+    assert_eq!(page_arr[3]["animated"], true);
+
+    let u0 = format!("{}&upscale=1", page_arr[0]["url"].as_str().unwrap());
+    let u1 = format!("{}&upscale=1", page_arr[1]["url"].as_str().unwrap());
+    let u2 = format!("{}&upscale=1", page_arr[2]["url"].as_str().unwrap());
+    let u3 = format!("{}&upscale=1", page_arr[3]["url"].as_str().unwrap());
+
+    // Scanned animated WebP skips immediately without invoking the upscaler.
+    let r_scanned = e.gs(&u1, S::OK).await;
+    assert_eq!(r_scanned.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(r_scanned.headers["content-type"], "image/webp");
+    assert_eq!(r_scanned.bytes, anim_p1);
+    assert!(fake.invocations().is_empty());
+
+    // 2. Simulate an un-rescanned legacy DB archive (`page_list.animated = NULL` -> `animated: false` in DB),
+    //    hold the ONLY GPU Semaphore(1) slot with slow static page 0, and verify that concurrent `?upscale=1`
+    //    requests for animated WebP pages return immediately WITHOUT queuing behind the busy worker!
+    e.sql_batch("UPDATE page_list SET animated = NULL;");
+    let legacy_pages = e.pages(id).await;
+    assert_eq!(arr(&legacy_pages, "pages")[3]["animated"], false);
+
+    let slow_task = tokio::spawn({
+        let e_url = u0.clone();
+        let router = e.router.clone();
+        async move {
+            let req = axum::http::Request::builder()
+                .uri(&e_url)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+            let status = resp.status();
+            let upscaled = resp
+                .headers()
+                .get("x-shuku-upscaled")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            (status, upscaled)
+        }
+    });
+
+    // Wait until static page 0 is actively inside the fake GPU subprocess holding Semaphore(1).
+    let wait_start = Instant::now();
+    while !started_marker.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "slow static upscale never acquired worker slot"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Fire two concurrent `?upscale=1` requests for legacy un-rescanned animated WebP page 3
+    // while the ONLY worker permit is held by page 0 (sleeping 1.2s).
+    let anim_start = Instant::now();
+    let (r_legacy_a, r_legacy_b) = tokio::join!(e.gs(&u3, S::OK), e.gs(&u3, S::OK));
+    let anim_elapsed = anim_start.elapsed();
+    assert!(
+        anim_elapsed < Duration::from_millis(500),
+        "legacy animated WebP blocked behind busy static upscale worker ({anim_elapsed:?})"
+    );
+    for r in [&r_legacy_a, &r_legacy_b] {
+        assert_eq!(r.headers["x-shuku-upscaled"], "skipped");
+        assert_eq!(r.headers["content-type"], "image/webp");
+        assert_eq!(r.bytes, anim_p3);
+    }
+
+    // Also verify page 1 (now also `animated = 0` in DB) skips immediately while page 0 is still busy.
+    let anim1_start = Instant::now();
+    let r_legacy_p1 = e.gs(&u1, S::OK).await;
+    let anim1_elapsed = anim1_start.elapsed();
+    assert!(
+        anim1_elapsed < Duration::from_millis(500),
+        "legacy animated WebP p1 blocked behind busy worker ({anim1_elapsed:?})"
+    );
+    assert_eq!(r_legacy_p1.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(r_legacy_p1.bytes, anim_p1);
+
+    // Static page 0 finishes normally and was the ONLY subprocess invocation.
+    let (slow_status, slow_hdr) = slow_task.await.unwrap();
+    assert_eq!(slow_status, S::OK);
+    assert_eq!(slow_hdr.as_deref(), Some("1"));
+    assert_eq!(fake.invocations().len(), 1);
+    assert!(!fake.had_concurrency_violation());
+
+    // Sanity check: static page 2 still upscales normally and hits warm cache on second request.
+    let r_p2 = e.gs(&u2, S::OK).await;
+    assert_eq!(r_p2.headers["x-shuku-upscaled"], "1");
+    assert_eq!(fake.invocations().len(), 2);
+    let r_p2_warm = e.gs(&u2, S::OK).await;
+    assert_eq!(r_p2_warm.headers["x-shuku-upscaled"], "1");
+    assert_eq!(r_p2_warm.bytes, r_p2.bytes);
+    assert_eq!(fake.invocations().len(), 2);
+}

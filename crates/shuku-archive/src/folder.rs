@@ -10,9 +10,10 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BrokenPage, CompressionMethod, HEADER_BUF_LEN, MAX_PAGE_SIZE, Page, Result, corrupt,
+    AnimProbe, BrokenPage, CompressionMethod, HEADER_BUF_LEN, MAX_PAGE_SIZE, Page, Result, corrupt,
     fingerprint::{QUICK_SAMPLE_LEN, hash_stream, quick_hash_from_head},
-    is_image, is_zip_magic, probe_head, probe_seekable, read_up_to,
+    is_image, is_zip_magic, probe_animated_prefix, probe_head, probe_png_chunks, probe_seekable,
+    read_up_to,
 };
 
 #[derive(Debug)]
@@ -248,6 +249,7 @@ fn scan_folder(dir: &Path, need_pages: bool, need_quick: bool) -> Result<FolderI
         }
         let full = n as u64 == size;
         let fast = need_pages.then(|| probe_head(&buf[..n], full));
+        let fast_anim = need_pages.then(|| probe_animated_prefix(&buf[..n], full));
         if need_quick {
             feed_name(&mut quick, &name);
             quick.update(quick_hash_from_head(&mut file, size, &mut buf)?.as_bytes());
@@ -259,6 +261,17 @@ fn scan_folder(dir: &Path, need_pages: bool, need_quick: bool) -> Result<FolderI
                     probe_seekable(&mut file)?
                 }
                 res => res,
+            };
+            let animated = if dims.is_ok() {
+                match fast_anim.unwrap_or(AnimProbe::Static) {
+                    AnimProbe::Animated => true,
+                    AnimProbe::Static | AnimProbe::NeedMoreHeader => false,
+                    AnimProbe::NeedMorePng(off) => {
+                        probe_png_chunks(&mut file, 0, size, off).unwrap_or(false)
+                    }
+                }
+            } else {
+                false
             };
             let (width, height) = dims.unwrap_or_else(|reason| {
                 broken.push(BrokenPage {
@@ -275,6 +288,7 @@ fn scan_folder(dir: &Path, need_pages: bool, need_quick: bool) -> Result<FolderI
                 method: CompressionMethod::Stored,
                 width,
                 height,
+                animated,
             });
         }
     }
@@ -386,6 +400,31 @@ pub(super) fn hash_folder_page_with_sink(
         Some(sink),
     )?;
     Ok(sha.finalize().into())
+}
+
+pub(crate) fn probe_folder_page_animated(dir: &Path, page: &Page) -> Result<bool> {
+    let name = &page.entry_name;
+    let mut c = Path::new(name).components();
+    let ok = matches!((c.next(), c.next()), (Some(std::path::Component::Normal(p)), None) if p == name.as_str());
+    if !ok || page.size > MAX_PAGE_SIZE {
+        return Err(corrupt(name, "文件夹页面无效或超过上限"));
+    }
+    let (mut file, meta) = open_image(&dir.join(name))?;
+    if meta.len() != page.size {
+        return Err(corrupt(name, "图片大小与清单不符"));
+    }
+    let mut head = [0_u8; HEADER_BUF_LEN];
+    let cap = HEADER_BUF_LEN.min(page.size as usize);
+    let n = read_up_to(&mut file, &mut head[..cap])?;
+    if n < cap {
+        return Err(corrupt(name, "图片大小与清单不符"));
+    }
+    let full = n as u64 == page.size;
+    match probe_animated_prefix(&head[..n], full) {
+        AnimProbe::Animated => Ok(true),
+        AnimProbe::Static | AnimProbe::NeedMoreHeader => Ok(false),
+        AnimProbe::NeedMorePng(off) => Ok(probe_png_chunks(&mut file, 0, page.size, off)?),
+    }
 }
 
 pub(crate) fn read_folder_page(dir: &Path, page: &Page) -> Result<Vec<u8>> {

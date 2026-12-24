@@ -309,7 +309,8 @@ async fn serve_upscaled(
             let skip = match &app.0.upscaler {
                 None => true,
                 Some(upscaler) => {
-                    page.height == 0
+                    page.animated
+                        || page.height == 0
                         || page.width.max(page.height) > upscaler.max_edge()
                         || u64::from(page.width)
                             .saturating_mul(u64::from(page.height))
@@ -370,14 +371,25 @@ async fn serve_upscaled(
     }
 
     let verified_slot = Arc::new(Mutex::new(prep.verified));
+    let probe_path = prep.path.clone();
+    let probe_page = prep.page.clone();
+    let probe_verified = verified_slot.clone();
     let read_path = prep.path.clone();
     let read_page = prep.page.clone();
     let read_verified = verified_slot.clone();
     let outcome = upscaler
-        .get_or_upscale(&app, &base_key, move || {
-            let mut v = lock(&read_verified);
-            read_source(&read_path, &read_page, &mut v)
-        })
+        .get_or_upscale(
+            &app,
+            &base_key,
+            move || {
+                let mut v = lock(&probe_verified);
+                probe_source_animated(&probe_path, &probe_page, &mut v)
+            },
+            move || {
+                let mut v = lock(&read_verified);
+                read_source(&read_path, &read_page, &mut v)
+            },
+        )
         .await?;
 
     match outcome {
@@ -687,6 +699,28 @@ fn verify_source(
     Ok(Some((open, stamp)))
 }
 
+fn probe_source_animated(path: &Path, page: &Page, verified: &mut VerifiedZip) -> Result<bool> {
+    let ap = to_archive_page(page);
+    let Some((open, stamp)) = verified else {
+        return Ok(shuku_archive::probe_page_animated(path, &ap)?);
+    };
+    let mut file = match open.take() {
+        Some(f) => f,
+        None => {
+            let f = fs::File::open(path).map_err(file_error)?;
+            if crate::copies::file_stamp(&f.metadata()?)? != *stamp {
+                return Err(changed_file());
+            }
+            f
+        }
+    };
+    let animated = shuku_archive::probe_zip_page_animated(&mut file, &ap);
+    if crate::copies::file_stamp(&file.metadata()?)? != *stamp {
+        return Err(changed_file());
+    }
+    Ok(animated?)
+}
+
 fn read_source(path: &Path, page: &Page, verified: &mut VerifiedZip) -> Result<Vec<u8>> {
     let ap = to_archive_page(page);
     let Some((open, stamp)) = verified else {
@@ -963,30 +997,7 @@ fn resize_jpeg(bytes: &[u8], width: u32, quality: u8) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn animated(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"GIF8") {
-        return true;
-    }
-    if let Some(mut chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") {
-        while let [a, b, c, d, kind @ ..] = chunks
-            && kind.len() >= 4
-        {
-            let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
-            match &kind[..4] {
-                b"acTL" => return true,
-                b"IDAT" => return false,
-                _ => {}
-            }
-            let Some(rest) = kind.get(len.saturating_add(8)..) else {
-                return false;
-            };
-            chunks = rest;
-        }
-        return false;
-    }
-    bytes.len() > 20
-        && &bytes[..4] == b"RIFF"
-        && &bytes[8..16] == b"WEBPVP8X"
-        && bytes[20] & 0x02 != 0
+    shuku_archive::is_animated(bytes)
 }
 
 fn content_type(bytes: &[u8]) -> Result<&'static str> {

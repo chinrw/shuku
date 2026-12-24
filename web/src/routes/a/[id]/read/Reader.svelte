@@ -625,7 +625,9 @@
 
 	function pageUpscaled(index: number): boolean {
 		const page = pages[index];
-		return page ? shouldUpscalePage(prefs.upscale, upscale, page.width, page.height) : false;
+		return page
+			? shouldUpscalePage(prefs.upscale, upscale, page.width, page.height, page.animated)
+			: false;
 	}
 
 	/** 这一页按当前超分开关该取的全尺寸图地址；高清页或未开超分时保持原地址。 */

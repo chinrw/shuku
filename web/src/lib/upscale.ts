@@ -112,16 +112,17 @@ export function stalePrefetchUrls(
 }
 
 /**
- * 仅在用户开启、服务端启用、页面尺寸有效且长边不超过服务端上限时启用超分。
- * 高分辨率页保持原始地址，避免缓存碎片和无效的 GPU 调用。
+ * 仅在用户开启、服务端启用、页面非动图、尺寸有效且长边不超过服务端上限时启用超分。
+ * 动图和高分辨率页保持原始地址，避免缓存碎片和无效的 GPU 调用。
  */
 export function shouldUpscalePage(
 	enabled: boolean,
 	capability: UpscaleInfo | undefined,
 	width: number,
-	height: number
+	height: number,
+	animated = false
 ): boolean {
-	if (!enabled || !capability?.enabled) return false;
+	if (!enabled || !capability?.enabled || animated) return false;
 	if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false;
 	if (!Number.isFinite(capability.max_edge) || capability.max_edge <= 0) return false;
 	return Math.max(width, height) <= capability.max_edge;
@@ -133,16 +134,17 @@ export function upscaleScale(capability: UpscaleInfo | undefined): number {
 	return typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : DEFAULT_UPSCALE_SCALE;
 }
 
-/** 结合超分开关与可选缩放宽度构造页面图片地址；高清页或未启用时保持原地址。 */
+/** 结合超分开关与可选缩放宽度构造页面图片地址；动图、高清页或未启用时保持原地址。 */
 export function readerPageUrl(
 	base: string,
 	width: number,
 	height: number,
 	enabled: boolean,
 	capability: UpscaleInfo | undefined,
-	variantWidth?: number
+	variantWidth?: number,
+	animated = false
 ): string {
-	const upscale = shouldUpscalePage(enabled, capability, width, height);
+	const upscale = shouldUpscalePage(enabled, capability, width, height, animated);
 	return pageUrl(base, { w: variantWidth, upscale });
 }
 
@@ -304,7 +306,7 @@ export interface NextChapterPrefetchTarget {
 export interface NextChapterPrefetchOptions {
 	/** Canonical archive ID of the next chapter (`detail.id` after any redirect). */
 	archiveId: number;
-	pages: readonly Pick<PageInfo, 'width' | 'height' | 'url'>[];
+	pages: readonly Pick<PageInfo, 'width' | 'height' | 'url' | 'animated'>[];
 	/** Server-detected webtoon flag from `/api/archives/{id}/pages`. */
 	detectedWebtoon: boolean;
 	/** Exact starting page from `resumePage(canonicalId, effectiveProgress(...))`. */
@@ -395,7 +397,7 @@ export function nextChapterUpscaleQueue(
 	const targets: NextChapterPrefetchTarget[] = [];
 	for (const { index, spreadLength, decode } of selected) {
 		const page = pages[index];
-		if (!shouldUpscalePage(prefs.upscale, upscale, page.width, page.height)) continue;
+		if (!shouldUpscalePage(prefs.upscale, upscale, page.width, page.height, page.animated)) continue;
 		const url = pageImageUrl(page, layout, spreadLength, {
 			variants: options.variants,
 			upgraded: false,

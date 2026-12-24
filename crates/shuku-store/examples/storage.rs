@@ -147,6 +147,7 @@ impl Generator {
                     method: CompressionMethod::Stored,
                     width: 1280,
                     height: rng.random_range(1600..2000),
+                    animated: false,
                 };
                 offset += size + 60;
                 page
