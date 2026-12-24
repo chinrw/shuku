@@ -5,6 +5,7 @@
 	import { effectiveProgress } from './finished.svelte';
 	import Icon from './Icon.svelte';
 	import { seriesEntryLabel } from './series';
+	import { titleLang } from './tags';
 	import { ago } from './time';
 
 	// 点封面直接继续读。链接不带页码，阅读器自己读详情接口，避免在途的上报被旧链接盖过。
@@ -88,31 +89,31 @@
 					aria-label="接着读 {series ? (subLabel ? `${series.name} ${subLabel}` : series.name) : item.title}"
 				>
 					<img src={target.cover_url} alt="" loading="lazy" />
-					{#if showFinished}<FinishedBadge />{/if}
-					{#if editions}<span class="badge editions">{editions.count} 版</span>{/if}
+					{#if showFinished}<FinishedBadge compact />{/if}
+					{#if editions}<span class="badge-cover badge editions">{editions.count} 版</span>{/if}
 					{#if target.page_count > 0 && (!series || targetProgress)}
 						<span class="cover-progress" style:width="{((page + 1) / target.page_count) * 100}%"></span>
 					{/if}
 				</a>
 				{#if series}
-					<a class="title clamp-2" href="/s/{series.id}" title={series.name}>{series.name}</a>
+					<a class="title clamp-2" href="/s/{series.id}" title={series.name} lang={titleLang(series.name)}>{series.name}</a>
 					{#if advancing && !targetProgress}
-						<span class="meta trunc" title={target.title}>{subLabel ? `接着 ${subLabel}` : '接着读'}</span>
+						<span class="meta trunc" title={target.title} lang={subLabel ? titleLang(subLabel) : undefined}>{subLabel ? `接着 ${subLabel}` : '接着读'}</span>
 						{#if readTime !== undefined}
 							<span class="meta">{ago(readTime, now)}</span>
 						{/if}
 					{:else}
 						{#if subLabel}
-							<span class="meta trunc" title={target.title}>{subLabel}</span>
+							<span class="meta trunc" title={target.title} lang={titleLang(subLabel)}>{subLabel}</span>
 						{/if}
-						<span class="meta">
+						<span class="meta tabular">
 							{page + 1}/{target.page_count}
 							{#if readTime !== undefined}· {ago(readTime, now)}{/if}
 						</span>
 					{/if}
 				{:else}
-					<button class="btn-reset title clamp-2" title={item.title} onclick={() => ondetail(item)}>{item.title}</button>
-					<span class="meta">
+					<button class="btn-reset title clamp-2" title={item.title} lang={titleLang(item.title)} onclick={() => ondetail(item)}>{item.title}</button>
+					<span class="meta tabular">
 						{page + 1}/{target.page_count}
 						{#if readTime !== undefined}· {ago(readTime, now)}{/if}
 					</span>
@@ -128,12 +129,26 @@
 
 <style>
 	section {
+		--recent-w: 6.25rem;
 		padding: 0.4rem 1rem 0.2rem;
+	}
+
+	@media (min-width: 600px) {
+		section {
+			--recent-w: 7.5rem;
+		}
+	}
+
+	@media (min-width: 1024px) {
+		section {
+			--recent-w: 8.5rem;
+			padding: 0.4rem 1.25rem 0.2rem;
+		}
 	}
 
 	h2 {
 		margin: 0 0 0.5rem;
-		font-size: 0.95rem;
+		font-size: var(--fs-md);
 	}
 
 	.carousel {
@@ -149,7 +164,7 @@
 		align-items: center;
 		justify-content: center;
 		width: 2.25rem;
-		height: calc(7.5rem * 7 / 5);
+		height: calc(var(--recent-w) * 7 / 5);
 		border: none;
 		background: color-mix(in srgb, var(--bg) 75%, transparent);
 		color: var(--fg);
@@ -158,12 +173,12 @@
 
 	.nav.prev {
 		left: 0;
-		border-radius: 6px 0 0 6px;
+		border-radius: var(--r-sm) 0 0 var(--r-sm);
 	}
 
 	.nav.next {
 		right: 0;
-		border-radius: 0 6px 6px 0;
+		border-radius: 0 var(--r-sm) var(--r-sm) 0;
 	}
 
 	@media (hover: hover) {
@@ -177,8 +192,15 @@
 	}
 
 	.strip {
-		gap: 0.75rem;
+		grid-auto-columns: var(--recent-w);
+		gap: 0.65rem;
 		padding-bottom: 0.5rem;
+	}
+
+	@media (min-width: 600px) {
+		.strip {
+			gap: 0.75rem;
+		}
 	}
 
 	.book {
@@ -188,8 +210,23 @@
 		min-width: 0;
 		scroll-snap-align: start;
 		text-decoration: none;
-		font-size: 0.78rem;
+		font-size: var(--fs-xs);
 		line-height: 1.3;
+	}
+
+	.book .cover-box {
+		border: 1px solid transparent;
+		transition: border-color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.book .cover-box:hover {
+			border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+		}
+
+		.book .cover-box:hover img {
+			filter: brightness(1.06);
+		}
 	}
 
 	.title {
@@ -199,23 +236,17 @@
 
 	.meta {
 		color: var(--muted);
-		font-size: 0.72rem;
+		font-size: var(--fs-2xs);
 	}
 
-	.title:hover {
-		color: var(--link);
+	@media (hover: hover) {
+		.title:hover {
+			color: var(--link);
+		}
 	}
 
 	.badge.editions {
-		position: absolute;
 		top: 0.3rem;
 		right: 0.3rem;
-		padding: 0.05rem 0.35rem;
-		border-radius: 4px;
-		background: var(--accent);
-		color: var(--on-accent);
-		font-size: 0.7rem;
-		font-weight: 600;
-		line-height: 1.4;
 	}
 </style>
