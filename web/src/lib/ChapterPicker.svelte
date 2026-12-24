@@ -176,6 +176,7 @@
 					>
 				</div>
 				{#if toolbarExtra}
+					<span class="actions-divider" aria-hidden="true"></span>
 					{@render toolbarExtra()}
 				{/if}
 			</div>
@@ -238,6 +239,9 @@
 							onclick={onpick ? (event) => onpick(event, item) : undefined}
 						>
 							<span class="tile-label trunc tabular">{entry.label}</span>
+							{#if isFinished && !isActive && !inProgress}
+								<span class="tile-check" aria-hidden="true"><Icon name="check" size={11} /></span>
+							{/if}
 							{#if inProgress}
 								<span class="tile-progress" style:width="{progressPct}%"></span>
 							{/if}
@@ -337,8 +341,21 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.45rem;
+		gap: 0.5rem 0.65rem;
 		max-width: 100%;
+	}
+
+	.actions-divider {
+		width: 1px;
+		height: 1.25rem;
+		background: var(--border);
+		flex: none;
+	}
+
+	@container (max-width: 340px) {
+		.actions-divider {
+			display: none;
+		}
 	}
 
 	.range-row {
@@ -445,7 +462,7 @@
 
 	.chapter-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(min(4rem, 100%), 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(min(4.6rem, 100%), 1fr));
 		gap: 0.4rem;
 		margin: 0;
 		padding: 0;
@@ -473,10 +490,10 @@
 		min-height: 2.5rem;
 		padding: 0.35rem 0.4rem;
 		border: 1px solid var(--border);
-		border-radius: 6px;
+		border-radius: var(--r-sm);
 		background: var(--surface);
 		color: var(--fg);
-		font-size: 0.82rem;
+		font-size: var(--fs-sm);
 		font-weight: 500;
 		line-height: 1.25;
 		text-decoration: none;
@@ -498,10 +515,19 @@
 		max-width: 100%;
 	}
 
-	.chapter-tile.finished {
-		background: color-mix(in srgb, var(--sunken) 65%, var(--bg));
+	.tile-check {
+		position: absolute;
+		top: 2px;
+		right: 3px;
+		display: inline-flex;
 		color: var(--muted);
-		border-color: color-mix(in srgb, var(--border) 70%, transparent);
+		pointer-events: none;
+	}
+
+	.chapter-tile.finished {
+		background: color-mix(in srgb, var(--sunken) 55%, var(--surface));
+		color: color-mix(in srgb, var(--fg) 75%, var(--muted));
+		border-color: var(--border);
 		font-weight: 400;
 	}
 
@@ -523,9 +549,9 @@
 		}
 
 		.chapter-tile.active:hover {
-			border-color: var(--accent);
+			border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+			background: color-mix(in srgb, var(--accent) 88%, var(--fg));
 			color: var(--on-accent);
-			filter: brightness(1.08);
 		}
 	}
 

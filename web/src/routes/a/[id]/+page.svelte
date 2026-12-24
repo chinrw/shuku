@@ -10,6 +10,9 @@
 	import DeleteBook from '#lib/DeleteBook.svelte';
 	import EditionSwitcher from '#lib/EditionSwitcher.svelte';
 	import type { EditionMutationEvent } from '#lib/editions.ts';
+	import FinishedButton from '#lib/FinishedButton.svelte';
+	import { effectiveProgress } from '#lib/finished.svelte.ts';
+	import { bytes } from '#lib/format.ts';
 	import { clearLibraryCache } from '#lib/libraryCache.ts';
 	import { membersOf } from '#lib/membership.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
@@ -20,12 +23,13 @@
 	import { nextSeriesEntryLabel } from '#lib/series.ts';
 	import { snapshotFromDetail } from '#lib/sources.ts';
 	import TagTable from '#lib/TagTable.svelte';
-	import { tagRows } from '#lib/tags.ts';
+	import { tagRows, titleLang } from '#lib/tags.ts';
 
 	let { data } = $props();
 	let book = $derived(data.archive);
 	let offline = $derived(offlineBookHref(book.id, book.title));
-	let resumePage = $derived(book.progress?.page ?? 0);
+	let latestProgress = $derived(effectiveProgress(book.id, book.progress, book.page_count));
+	let resumePage = $derived(latestProgress?.page ?? 0);
 	// 页面加载时这本书所在的分类，换到另一本书时跟着数据重置。
 	let members = $derived(book.categories);
 	// 抽屉、阅读器里改过的分类以 membership.svelte.ts 里记下的为准。
@@ -46,6 +50,7 @@
 	// 每次点开编辑是一个新对象，换到另一本书时编辑框自动收起。保存返回前可能已经
 	// 换了书或重新点开过编辑，只收起发起保存的那一次。
 	let editing = $state.raw<{ id: number } | null>(null);
+	let isEditing = $derived(editing?.id === book.id);
 	let deleting = $state(false);
 	let deleteError = $state('');
 	let mounted = true;
@@ -103,12 +108,6 @@
 		// 书库的详情抽屉和阅读器的详情面板用 `?edit` 直接打开编辑。
 		if (to?.url.searchParams.has('edit')) editing = { id: book.id };
 	});
-
-	function formatSize(bytes: number) {
-		if (bytes >= 1 << 30) return `${(bytes / (1 << 30)).toFixed(1)} GiB`;
-		if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MiB`;
-		return `${Math.ceil(bytes / 1024)} KiB`;
-	}
 </script>
 
 <svelte:head>
@@ -120,20 +119,31 @@
 </nav>
 
 <main class:has-editions={hasEditions}>
-	{#if book.missing}
-		<div class="cover"><img src="/missing-cover.webp" alt="文件缺失" width="512" height="768" /></div>
-	{:else}
-		<a class="cover" data-sveltekit-preload-data="off" href="/a/{book.id}/read" aria-label="阅读 {book.title}">
-			<img src={book.cover_url} alt="" />
-		</a>
-	{/if}
+	<div class="cover-col">
+		{#if book.missing}
+			<div class="cover"><img src="/missing-cover.webp" alt="文件缺失" width="512" height="768" /></div>
+		{:else}
+			<a class="cover" data-sveltekit-preload-data="off" href="/a/{book.id}/read" aria-label="阅读 {book.title}">
+				<span class="cover-frame">
+					<img src={book.cover_url} alt="" />
+					{#if latestProgress && book.page_count > 0}
+						<span
+							class="cover-progress"
+							style:width="{Math.min(100, ((resumePage + 1) / book.page_count) * 100)}%"
+						></span>
+					{/if}
+				</span>
+			</a>
+		{/if}
+	</div>
 
 	<section class="head">
-		<h1 class="wrap-any">{book.title}</h1>
+		<h1 class="wrap-any" lang={titleLang(book.title)}>{book.title}</h1>
 		<p class="meta">
-			{book.page_count} 页 · {formatSize(book.file_size)}
+			<span class="tabular">{book.page_count} 页 · {bytes(book.file_size)}</span>{#if latestProgress && book.page_count > 0}
+				<span class="tabular"> · {resumePage + 1} / {book.page_count} 页</span>
+			{/if}
 			{#if book.series}<br />系列：<a href="/s/{book.series.id}">{book.series.name}</a>{/if}
-			{#if book.progress}<br />读到第 {resumePage + 1} 页{/if}
 			{#if memberCategories.length}
 				<br />分类：{#each memberCategories as category, index (category.id)}{#if index}、{/if}<a
 						href="/?c={category.id}">{category.name}</a
@@ -146,32 +156,35 @@
 				<ul>{#each book.files as file (file.path)}<li>{file.path}{file.missing ? '（路径已缺失）' : ''}</li>{/each}</ul>
 			</details>
 		{/if}
-		<div class="actions">
-			{#if !book.missing}
-				{#if book.progress}
-					<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">继续阅读</a>
-					<a class="btn" href="/a/{book.id}/read?page=0">从头</a>
-				{:else}
-					<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">开始阅读</a>
-				{/if}
-				{#if book.series?.next != null}
-					<a class="btn" data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">{nextSeriesEntryLabel(book.series.unit)}</a>
-				{/if}
-				<a class="btn" href={downloadUrl(book.id)} download>下载</a>
-				{#if offline}<a class="btn" href={offline}>保存到离线书架</a>{/if}
-			{/if}
-			{#if editing?.id !== book.id}
-				<button class="btn" onclick={() => (editing = { id: book.id })}>编辑</button>
-			{/if}
-			<!-- 换书时重建，上一本的确认框和勾选不会带到这一本。 -->
-			{#if !book.missing}
-				{#key book.id}
-					{@const target = book.id}
-					<DeleteBook {book} ondeleted={() => deleted(target)} />
-				{/key}
-			{/if}
-		</div>
 	</section>
+
+	<div class="actions">
+		{#if !book.missing}
+			{#if latestProgress}
+				<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">继续阅读</a>
+				<a class="btn" href="/a/{book.id}/read?page=0">从头</a>
+			{:else}
+				<a class="btn primary" data-sveltekit-preload-data="off" href="/a/{book.id}/read">开始阅读</a>
+			{/if}
+			{#if book.series?.next != null}
+				<a class="btn" data-sveltekit-preload-data="off" href="/a/{book.series.next}/read">{nextSeriesEntryLabel(book.series.unit)}</a>
+			{/if}
+			{#key book.id}
+				<FinishedButton class="btn" archive={book.id} progress={latestProgress} />
+			{/key}
+			<a class="btn" href={downloadUrl(book.id)} download>下载</a>
+			{#if offline}<a class="btn" href={offline}>保存到离线书架</a>{/if}
+		{/if}
+		<button
+			type="button"
+			class="btn edit-toggle"
+			class:on={isEditing}
+			aria-pressed={isEditing}
+			onclick={() => (editing = isEditing ? null : { id: book.id })}
+		>
+			{isEditing ? '编辑中' : '编辑'}
+		</button>
+	</div>
 
 	{#if book.missing}
 		<section class="missing" role="status">
@@ -199,7 +212,7 @@
 		{#key book.id}<MetadataFetcher archive={book.id} />{/key}
 	</div>
 
-	{#if editing?.id === book.id}
+	{#if isEditing && editing}
 		{@const session = editing}
 		<section class="tags">
 			<ArchiveEditor {book} onsaved={() => saved(session)} oncancel={() => (editing = null)} />
@@ -228,9 +241,23 @@
 		{/key}
 	</div>
 
+	{#if !book.missing}
+		<section class="danger-zone surface-box" aria-label="文件操作">
+			<div class="danger-copy">
+				<h2>文件操作</h2>
+				<p class="muted-sm tight">从书库移除此条目，并可选择同时删除磁盘上的源文件（不可撤销）。</p>
+			</div>
+			<!-- 换书时重建，上一本的确认框和勾选不会带到这一本。 -->
+			{#key book.id}
+				{@const target = book.id}
+				<DeleteBook {book} ondeleted={() => deleted(target)} />
+			{/key}
+		</section>
+	{/if}
+
 	{#if !book.missing && data.pages.length}
 		<div class="pages">
-			<PageGrid archive={book.id} pages={data.pages} current={book.progress ? resumePage : null} />
+			<PageGrid archive={book.id} pages={data.pages} current={latestProgress ? resumePage : null} />
 		</div>
 	{/if}
 
@@ -243,21 +270,23 @@
 </main>
 
 <style>
-	/* 手机上封面和标题并排，标签和摘要占满宽度；宽屏上封面固定在左列。 */
+	/* 手机上封面和标题并排，操作条占满两列；宽屏上封面吸顶固定在左列。 */
 	main {
 		display: grid;
 		grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
 		grid-template-areas:
 			'cover head'
+			'actions actions'
 			'missing missing'
 			'categories categories'
 			'tags tags'
 			'summary summary'
 			'sources sources'
+			'danger danger'
 			'pages pages'
 			'related related';
 		gap: 1rem;
-		max-width: 64rem;
+		max-width: var(--w-page);
 		margin: 0 auto;
 		padding: 0.75rem 1rem 2rem;
 	}
@@ -265,12 +294,14 @@
 	main.has-editions {
 		grid-template-areas:
 			'cover head'
+			'actions actions'
 			'missing missing'
 			'editions editions'
 			'categories categories'
 			'tags tags'
 			'summary summary'
 			'sources sources'
+			'danger danger'
 			'pages pages'
 			'related related';
 	}
@@ -278,43 +309,86 @@
 	@media (min-width: 720px) {
 		main {
 			grid-template-columns: 280px minmax(0, 1fr);
-			grid-template-rows: auto auto auto auto 1fr auto auto auto;
+			grid-template-rows: auto auto auto auto auto 1fr auto auto auto auto;
 			grid-template-areas:
 				'cover head'
+				'cover actions'
 				'cover missing'
 				'cover categories'
 				'cover tags'
 				'cover summary'
 				'sources sources'
+				'danger danger'
 				'pages pages'
 				'related related';
 			column-gap: 1.75rem;
 		}
 
 		main.has-editions {
-			grid-template-rows: auto auto auto auto auto 1fr auto auto auto;
+			grid-template-rows: auto auto auto auto auto auto 1fr auto auto auto auto;
 			grid-template-areas:
 				'cover head'
+				'cover actions'
 				'cover missing'
 				'cover editions'
 				'cover categories'
 				'cover tags'
 				'cover summary'
 				'sources sources'
+				'danger danger'
 				'pages pages'
 				'related related';
 		}
 	}
 
-	.cover {
+	/* Wrap .cover so sticky positioning is bounded by the cover grid area instead of <main>. */
+	.cover-col {
 		grid-area: cover;
+		align-self: stretch;
+		min-width: 0;
+	}
+
+	.cover {
+		display: block;
+	}
+
+	@media (min-width: 720px) {
+		.cover {
+			position: sticky;
+			top: 1rem;
+		}
+	}
+
+	.cover-frame {
+		position: relative;
+		display: block;
+		overflow: hidden;
+		border: 1px solid transparent;
+		border-radius: var(--r-md);
+		background: var(--chip);
+		transition: border-color 120ms ease;
 	}
 
 	.cover img {
+		display: block;
 		height: auto;
 		width: 100%;
-		border-radius: 8px;
+		border-radius: var(--r-md);
 		background: var(--chip);
+	}
+
+	.cover-frame img {
+		border-radius: 0;
+	}
+
+	@media (hover: hover) {
+		a.cover:hover .cover-frame {
+			border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+		}
+
+		a.cover:hover .cover-frame img {
+			filter: brightness(1.06);
+		}
 	}
 
 	.head {
@@ -324,32 +398,67 @@
 
 	h1 {
 		margin: 0 0 0.5rem;
-		font-size: 1.15rem;
+		font-size: var(--fs-lg);
 		line-height: 1.4;
 	}
 
 	@media (min-width: 720px) {
 		h1 {
-			font-size: 1.4rem;
+			font-size: var(--fs-xl);
 		}
 	}
 
 	.meta {
 		margin: 0;
 		color: var(--muted);
-		font-size: 0.85rem;
-		line-height: 1.6;
+		font-size: var(--fs-sm);
+		line-height: 1.65;
+	}
+
+	.meta a {
+		color: var(--link);
+		text-decoration: none;
+	}
+
+	.meta a:hover {
+		text-decoration: underline;
 	}
 
 	.locations {
-		margin-bottom: 0.6rem;
+		margin-top: 0.45rem;
+		font-size: var(--fs-xs);
+		color: var(--muted);
 	}
 
 	.actions {
+		grid-area: actions;
 		display: flex;
 		flex-wrap: wrap;
+		align-items: center;
 		gap: 0.5rem;
-		margin-top: 0.9rem;
+		min-width: 0;
+	}
+
+	@media (max-width: 719px) {
+		.actions .btn.primary {
+			flex: 1 1 auto;
+			justify-content: center;
+		}
+	}
+
+	.edit-toggle[aria-pressed='true'] {
+		border-color: var(--accent);
+		background: var(--accent);
+		color: var(--on-accent);
+		font-weight: 600;
+	}
+
+	@media (hover: hover) {
+		.edit-toggle[aria-pressed='true']:hover:not(:disabled) {
+			background: color-mix(in srgb, var(--accent) 88%, var(--fg));
+			border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+			color: var(--on-accent);
+		}
 	}
 
 	.missing {
@@ -359,8 +468,8 @@
 		gap: 0.5rem;
 		padding: 0.75rem;
 		border: 1px solid var(--danger);
-		border-radius: 9px;
-		font-size: 0.85rem;
+		border-radius: var(--r-md);
+		font-size: var(--fs-sm);
 		line-height: 1.6;
 	}
 
@@ -369,7 +478,7 @@
 	}
 
 	.missing .path {
-		font-family: ui-monospace, monospace;
+		font-family: var(--font-mono);
 		overflow-wrap: anywhere;
 	}
 
@@ -378,9 +487,46 @@
 		min-width: 0;
 	}
 
+	/* Keep CategoryPicker and MetadataFetcher triggers aligned on one row; expanded panels span full width below. */
 	.categories {
 		grid-area: categories;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
 		min-width: 0;
+	}
+
+	.categories > :global(.picker),
+	.categories > :global(.fetcher) {
+		display: contents;
+	}
+
+	.categories > :global(.picker > :not(.choices)) {
+		order: 1;
+	}
+
+	.categories > :global(.fetcher > .fetcher-toggle) {
+		order: 2;
+	}
+
+	.categories > :global(.picker > .choices) {
+		order: 3;
+		flex: 1 0 100%;
+		max-width: 100%;
+	}
+
+	.categories > :global(.fetcher > .panel) {
+		order: 4;
+		flex: 1 0 100%;
+		margin-top: 0;
+	}
+
+	.categories :global(.picker .toggle) {
+		padding: 0.4rem 0.8rem;
+		background: var(--surface);
+		color: var(--fg);
+		font-size: var(--fs-sm);
 	}
 
 	.tags {
@@ -391,11 +537,37 @@
 	.summary {
 		grid-area: summary;
 		line-height: 1.7;
+		font-size: var(--fs-md);
 	}
 
 	.sources {
 		grid-area: sources;
 		min-width: 0;
+	}
+
+	.danger-zone {
+		grid-area: danger;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem 1rem;
+		min-width: 0;
+		border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+	}
+
+	.danger-copy {
+		display: grid;
+		gap: 0.2rem;
+		min-width: 0;
+		flex: 1 1 16rem;
+	}
+
+	.danger-copy h2 {
+		margin: 0;
+		font-size: var(--fs-sm);
+		font-weight: 600;
+		color: var(--fg);
 	}
 
 	.pages {

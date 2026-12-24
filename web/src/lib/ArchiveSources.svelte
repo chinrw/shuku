@@ -12,6 +12,7 @@
 		type SourceSite
 	} from '#lib/api.ts';
 	import { clock } from '#lib/format.ts';
+	import Icon from '#lib/Icon.svelte';
 	import {
 		SOURCE_ROLES,
 		SOURCE_SITES,
@@ -339,7 +340,37 @@
 					(snapshot.source_url !== null && !snapshot.source_placeholder))
 		)
 	);
+	let hasPrimaryCard = $derived(Boolean(snapshot?.sources.some((record) => record.is_primary)));
+	let hasConfirmedCurrentPrimary = $derived(
+		Boolean(
+			snapshot?.sources.some(
+				(record) => record.is_primary && record.status === 'confirmed' && !record.stale_revision
+			)
+		)
+	);
+	// Keep at most one solid primary CTA visible across the whole panel at a time.
+	let recommendedPrimaryId = $derived.by(() => {
+		if (!snapshot || pending || addOpen) return null;
+		const eligible = snapshot.sources.filter(
+			(record) =>
+				record.status !== 'rejected' &&
+				(!record.is_primary || record.status !== 'confirmed' || record.stale_revision)
+		);
+		if (eligible.length === 0) return null;
+		const stalePrimary = eligible.find((record) => record.is_primary);
+		if (stalePrimary) return stalePrimary.id;
+		if (hasConfirmedCurrentPrimary) return null;
+		return (
+			eligible.find((record) => record.status === 'confirmed' && canRoleBePrimary(record.role))?.id ??
+			eligible.find((record) => canRoleBePrimary(record.role))?.id ??
+			eligible.find((record) => record.url !== null)?.id ??
+			eligible[0].id
+		);
+	});
 	let needsAttention = $derived(snapshot ? hasSourceAttention(snapshot) : false);
+	let versionTooltip = $derived(
+		snapshot ? `文件版本 rev ${snapshot.image_revision} · 来源版本 v${snapshot.source_version}` : undefined
+	);
 </script>
 
 <section class="sources-panel surface-box" aria-label="来源记录与审核">
@@ -349,20 +380,21 @@
 				type="button"
 				class="collapse-toggle btn-reset"
 				aria-expanded={open}
+				title={versionTooltip}
 				onclick={toggleOpen}
 			>
 				<span class="caret" class:open aria-hidden="true"></span>
 				<span class="title">来源记录</span>
 				{#if snapshot}
-					<span class="count-pill tabular">{snapshot.sources.length}</span>
+					<span class="badge-inline tabular">{snapshot.sources.length}</span>
 					{#if snapshot.source_conflict}
-						<span class="badge danger">存在冲突</span>
+						<span class="badge-inline danger">存在冲突</span>
 					{/if}
 					{#if snapshot.source_placeholder}
-						<span class="badge warn">历史占位</span>
+						<span class="badge-inline warn">历史占位</span>
 					{/if}
 					{#if hasStaleWarning}
-						<span class="badge warn">版本过期</span>
+						<span class="badge-inline warn">版本过期</span>
 					{/if}
 					{#if !snapshot.source_conflict && !snapshot.source_placeholder && !hasStaleWarning && snapshot.sources.length === 0}
 						<span class="muted-sm">暂无来源</span>
@@ -370,25 +402,28 @@
 				{/if}
 			</button>
 		{:else}
-			<div class="title-row">
+			<div class="title-row" title={versionTooltip}>
 				<span class="title">来源记录</span>
 				{#if snapshot}
-					<span class="count-pill tabular">{snapshot.sources.length}</span>
-					{#if needsAttention && !snapshot.source_conflict && !snapshot.source_placeholder}
-						<span class="badge warn">待核实</span>
+					<span class="badge-inline tabular">{snapshot.sources.length}</span>
+					{#if snapshot.source_conflict}
+						<span class="badge-inline danger">存在冲突</span>
+					{:else if snapshot.source_placeholder}
+						<span class="badge-inline warn">历史占位</span>
+					{:else if hasStaleWarning}
+						<span class="badge-inline warn">版本过期</span>
+					{:else if needsAttention}
+						<span class="badge-inline warn">待核实</span>
 					{/if}
 				{/if}
 			</div>
 		{/if}
 		{#if open}
 			<div class="head-meta">
-				{#if snapshot}
-					<span class="meta-chip tabular">文件 rev {snapshot.image_revision}</span>
-					<span class="meta-chip tabular">来源 v{snapshot.source_version}</span>
-				{/if}
 				<button
 					type="button"
 					class="btn xs"
+					title={versionTooltip}
 					disabled={loading || busy}
 					onclick={() => reload(true)}
 				>
@@ -444,7 +479,7 @@
 					<div class="banner warn" role="status">
 						<div class="banner-text">
 							<div class="banner-head">
-								<span class="badge warn mono">{snapshot.source_placeholder}</span>
+								<span class="badge-inline warn mono">{snapshot.source_placeholder}</span>
 								<strong>检测到历史占位来源</strong>
 							</div>
 							<p class="tight">
@@ -453,7 +488,7 @@
 						</div>
 						<button
 							type="button"
-							class="btn xs"
+							class="btn xs danger-text"
 							disabled={busy}
 							onclick={handleClearPlaceholder}
 						>
@@ -465,9 +500,9 @@
 				{#if hasStaleWarning}
 					<div class="banner warn" role="status">
 						<div class="banner-text">
-							<strong>文件版本（image_revision）在来源确认后已变化</strong>
-							<p class="tight">
-								当前文件版本为 <span class="mono">rev {snapshot.image_revision}</span>，已确认来源关联的旧版本已过期，请核对页面后重新确认或更换来源。
+							<strong title="当前 image_revision={snapshot.image_revision}">归档文件在来源确认后已变化</strong>
+							<p class="tight" title="当前文件版本 rev {snapshot.image_revision}">
+								已确认来源关联的旧文件内容已过期，请核对页面后重新确认或更换来源。
 							</p>
 						</div>
 					</div>
@@ -487,9 +522,9 @@
 				{/if}
 
 				<div class="projection-row">
-					<span class="label">当前主来源投影：</span>
+					<span class="label" title="由已确认主来源记录投影到归档的 source_url 字段">当前来源：</span>
 					{#if snapshot.source_placeholder}
-						<span class="badge warn mono">{snapshot.source_placeholder}（历史占位）</span>
+						<span class="badge-inline warn mono">{snapshot.source_placeholder}（历史占位）</span>
 					{:else if snapshot.source_url}
 						{@const projectedHref = safeSourceHref(snapshot.source_url)}
 						{#if projectedHref}
@@ -507,10 +542,10 @@
 					{:else}
 						<span class="muted-sm">无主来源（允许为空）</span>
 					{/if}
-					{#if canClearPrimary}
+					{#if canClearPrimary && !hasPrimaryCard}
 						<button
 							type="button"
-							class="btn xs danger clear-primary-btn"
+							class="btn xs danger-text clear-primary-btn"
 							disabled={busy}
 							onclick={handleClearPrimary}
 						>
@@ -524,19 +559,19 @@
 					<div class="preview-card" role="region" aria-label="来源变更预览">
 						<div class="preview-head">
 							<strong>变更预览：{pending.label}</strong>
-							<span class="badge warn">只读预览 · 未写入</span>
+							<span class="badge-inline warn">只读预览 · 未写入</span>
 						</div>
-						<p class="muted-sm tight tabular">
-							版本锁：image_revision={preview.image_revision} · source_version {preview.before.source_version} → {preview.after.source_version}
+						<p class="muted-sm tight tabular" title="image_revision={preview.image_revision} · source_version {preview.before.source_version} → {preview.after.source_version}">
+							确认后将原子写入以下变更，不影响标签、分类与阅读进度。
 						</p>
 
 						<dl class="diff-grid">
-							<dt>变更前 source_url</dt>
+							<dt title="变更前 source_url">变更前来源</dt>
 							<dd class="mono wrap-any">{preview.diff.old_source_url ?? '（空）'}</dd>
-							<dt>变更后 projected_source_url</dt>
+							<dt title="变更后 projected_source_url">变更后来源</dt>
 							<dd class="mono wrap-any">
 								{preview.diff.new_source_url ?? '（空）'}
-								<span class="badge {preview.diff.source_url_changed ? 'accent' : 'neutral'}">
+								<span class="badge-inline {preview.diff.source_url_changed ? 'accent' : ''}">
 									{preview.diff.source_url_changed ? '将更新' : '不变'}
 								</span>
 							</dd>
@@ -593,7 +628,7 @@
 						{/if}
 
 						<div class="diff-section">
-							<span class="label">来源条目对比（before → after）：</span>
+							<span class="label">来源条目对比：</span>
 							<ul class="diff-records">
 								{#each preview.after.sources as afterRec (afterRec.id + ':' + afterRec.key)}
 									{@const beforeRec = beforeRecordFor(preview, afterRec)}
@@ -603,10 +638,10 @@
 												(afterRec.kind === 'eh_gid' ? `GID ${afterRec.key}` : afterRec.key)}
 										</span>
 										{#if !beforeRec}
-											<span class="badge accent">新增</span>
+											<span class="badge-inline accent">新增</span>
 											<span>{recordStateSummary(afterRec)}</span>
 										{:else if recordStateSummary(beforeRec) !== recordStateSummary(afterRec) || beforeRec.note !== afterRec.note}
-											<span class="badge warn">变更</span>
+											<span class="badge-inline warn">变更</span>
 											<span>{recordStateSummary(beforeRec)} → {recordStateSummary(afterRec)}</span>
 										{:else}
 											<span class="muted-sm">不变（{recordStateSummary(afterRec)}）</span>
@@ -649,17 +684,24 @@
 					<ul class="record-list">
 						{#each snapshot.sources as record (record.id)}
 							{@const href = safeSourceHref(record.url)}
+							{@const isRecommendedPrimary = record.id === recommendedPrimaryId}
 							<li class="record-card" class:rejected={record.status === 'rejected'} class:primary-card={record.is_primary}>
 								<div class="record-top">
 									<div class="badges">
 										{#if record.is_primary}
-											<span class="badge accent">主来源</span>
+											<span class="badge-inline accent">主来源</span>
 										{/if}
-										<span class="badge status-{record.status}">{statusLabel(record.status)}</span>
-										<span class="badge neutral">{roleLabel(record.role)}</span>
-										<span class="badge neutral">{siteLabel(record.site)}</span>
+										{#if record.status === 'confirmed'}
+											<span class="badge-inline"><Icon name="check" size={12} />{statusLabel(record.status)}</span>
+										{:else if record.status === 'rejected'}
+											<span class="badge-inline danger">{statusLabel(record.status)}</span>
+										{:else}
+											<span class="badge-inline warn">{statusLabel(record.status)}</span>
+										{/if}
+										<span class="badge-inline">{roleLabel(record.role)}</span>
+										<span class="badge-inline">{siteLabel(record.site)}</span>
 										{#if record.stale_revision}
-											<span class="badge warn">文件版本已变化</span>
+											<span class="badge-inline warn">文件版本已变化</span>
 										{/if}
 									</div>
 									<span class="record-id muted-sm tabular">#{record.id}</span>
@@ -676,15 +718,22 @@
 										</span>
 									{/if}
 									{#if record.external_id && record.kind === 'url'}
-										<span class="meta-chip mono">ID: {record.external_id}</span>
+										<span class="badge-inline mono">ID: {record.external_id}</span>
 									{/if}
 								</div>
 
 								<div class="record-meta muted-sm">
 									{#if record.linked_image_revision !== null}
-										<span class:stale-text={record.stale_revision}>
-											关联文件版本：rev {record.linked_image_revision}{#if record.stale_revision}（当前 rev {snapshot.image_revision}）{/if}
-										</span>
+										{#if record.stale_revision}
+											<span
+												class="stale-text"
+												title="关联文件版本 rev {record.linked_image_revision}，当前 rev {snapshot.image_revision}"
+											>
+												文件已更新，需重新核对
+											</span>
+										{:else}
+											<span title="已关联文件版本 rev {record.linked_image_revision}">已关联当前文件</span>
+										{/if}
 									{:else}
 										<span>尚未绑定文件版本</span>
 									{/if}
@@ -728,7 +777,8 @@
 									{#if record.status !== 'rejected' && (!record.is_primary || record.status !== 'confirmed' || record.stale_revision)}
 										<button
 											type="button"
-											class="btn xs primary"
+											class="btn xs"
+											class:primary={isRecommendedPrimary}
 											disabled={busy}
 											onclick={() => handleSetPrimary(record)}
 										>
@@ -738,7 +788,7 @@
 									{#if record.is_primary}
 										<button
 											type="button"
-											class="btn xs danger"
+											class="btn xs danger-text"
 											disabled={busy}
 											onclick={handleClearPrimary}
 										>
@@ -757,7 +807,7 @@
 									{:else}
 										<button
 											type="button"
-											class="btn xs danger"
+											class="btn xs danger-text"
 											disabled={busy}
 											onclick={() => handleReject(record)}
 										>
@@ -772,12 +822,14 @@
 										<ul class="evidence-list">
 											{#each record.evidence as ev (ev.id)}
 												<li class="evidence-item wrap-any">
-													<span class="badge neutral">{evidenceKindLabel(ev.kind)}</span>
+													<span class="badge-inline">{evidenceKindLabel(ev.kind)}</span>
 													{#if ev.ref_label}
 														<span class="mono">{ev.ref_label}</span>
 													{/if}
 													{#if ev.image_revision !== null}
-														<span class="muted-sm tabular">rev {ev.image_revision}</span>
+														<span class="muted-sm tabular" title="文件版本 rev {ev.image_revision}"
+															>rev {ev.image_revision}</span
+														>
 													{/if}
 													{#if ev.related_archive_id !== null}
 														<a class="ev-link" href="/a/{ev.related_archive_id}">
@@ -889,7 +941,8 @@
 							<div class="form-actions">
 								<button
 									type="submit"
-									class="btn xs primary"
+									class="btn xs"
+									class:primary={!pending}
 									disabled={busy || (!addUrl.trim() && !addExternalId.trim())}
 								>
 									预览添加
@@ -954,28 +1007,11 @@
 		transform: rotate(45deg);
 	}
 
-	.count-pill {
-		padding: 0 0.45rem;
-		border-radius: 999px;
-		background: var(--chip);
-		border: 1px solid var(--chip-border);
-		font-size: 0.75rem;
-		color: var(--muted);
-	}
-
 	.head-meta {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.4rem;
-	}
-
-	.meta-chip {
-		padding: 0.1rem 0.45rem;
-		border-radius: 5px;
-		background: var(--sunken);
-		color: var(--muted);
-		font-size: 0.75rem;
 	}
 
 	.body {
@@ -991,9 +1027,9 @@
 		justify-content: space-between;
 		gap: 0.5rem 0.75rem;
 		padding: 0.65rem 0.75rem;
-		border-radius: 8px;
+		border-radius: var(--r-md);
 		border: 1px solid var(--border);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		line-height: 1.5;
 	}
 
@@ -1037,14 +1073,14 @@
 		align-items: center;
 		gap: 0.45rem;
 		padding: 0.55rem 0.7rem;
-		border-radius: 7px;
+		border-radius: var(--r-sm);
 		background: var(--sunken);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 
 	.label {
 		color: var(--muted);
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 		font-weight: 600;
 	}
 
@@ -1053,6 +1089,11 @@
 	.ev-link {
 		color: var(--link);
 		text-decoration: none;
+	}
+
+	.projected-link,
+	.record-link {
+		word-break: break-all;
 	}
 
 	.projected-link:hover,
@@ -1065,14 +1106,28 @@
 		margin-left: auto;
 	}
 
+	.btn.danger-text {
+		border-color: transparent;
+		background: transparent;
+		color: var(--danger);
+	}
+
+	@media (hover: hover) {
+		.btn.danger-text:hover:not(:disabled) {
+			border-color: var(--danger);
+			background: color-mix(in srgb, var(--danger) 12%, transparent);
+			color: var(--danger);
+		}
+	}
+
 	.preview-card {
 		display: grid;
 		gap: 0.65rem;
 		padding: 0.85rem;
 		border: 2px solid var(--accent);
-		border-radius: 9px;
+		border-radius: var(--r-md);
 		background: var(--raised);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		line-height: 1.5;
 	}
 
@@ -1093,7 +1148,7 @@
 
 	.diff-grid dt {
 		color: var(--muted);
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 	}
 
 	.diff-grid dd {
@@ -1153,7 +1208,7 @@
 		gap: 0.45rem;
 		padding: 0.7rem 0.75rem;
 		border: 1px solid var(--border);
-		border-radius: 8px;
+		border-radius: var(--r-md);
 		background: var(--bg);
 		min-width: 0;
 	}
@@ -1163,7 +1218,7 @@
 	}
 
 	.record-card.rejected {
-		opacity: 0.75;
+		background: var(--sunken);
 	}
 
 	.record-top {
@@ -1181,62 +1236,19 @@
 		gap: 0.35rem;
 	}
 
-	.badge {
-		display: inline-flex;
-		align-items: center;
-		padding: 0.08rem 0.45rem;
-		border-radius: 999px;
-		font-size: 0.74rem;
-		font-weight: 600;
-		line-height: 1.4;
-		border: 1px solid transparent;
-	}
-
-	.badge.accent {
-		background: var(--accent);
-		color: var(--on-accent);
-	}
-
-	.badge.warn,
-	.badge.status-unverified {
-		border-color: var(--new);
-		background: color-mix(in srgb, var(--new) 16%, var(--surface));
-		color: var(--fg);
-	}
-
-	.badge.danger,
-	.badge.status-rejected {
-		border-color: var(--danger);
-		background: color-mix(in srgb, var(--danger) 15%, var(--surface));
-		color: var(--danger);
-	}
-
-	.badge.status-confirmed {
-		border-color: var(--group);
-		background: color-mix(in srgb, var(--group) 16%, var(--surface));
-		color: var(--fg);
-	}
-
-	.badge.neutral {
-		border-color: var(--chip-border);
-		background: var(--chip);
-		color: var(--fg);
-		font-weight: 500;
-	}
-
 	.record-identity {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.4rem;
-		font-size: 0.88rem;
+		font-size: var(--fs-sm);
 	}
 
 	.record-meta {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 0.35rem;
-		font-size: 0.78rem;
+		font-size: var(--fs-xs);
 	}
 
 	.stale-text {
@@ -1245,7 +1257,7 @@
 	}
 
 	.record-note {
-		font-size: 0.82rem;
+		font-size: var(--fs-xs);
 		color: var(--muted);
 	}
 
@@ -1265,8 +1277,8 @@
 	.role-select {
 		width: auto;
 		min-width: 8.5rem;
-		padding: 0.32rem 0.5rem;
-		font-size: 0.82rem;
+		padding: 0.32rem 1.9rem 0.32rem 0.55rem;
+		font-size: var(--fs-xs);
 	}
 
 	.evidence-details {
