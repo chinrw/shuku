@@ -16,6 +16,7 @@
 	} from '#lib/admin.ts';
 	import { ApiError } from '#lib/api.ts';
 	import { count } from '#lib/format.ts';
+	import { namespaceClass } from '#lib/tags.ts';
 	import {
 		DEFAULT_TRANSLATION_URL,
 		formatTranslationApplySummary,
@@ -29,6 +30,7 @@
 	import Setting from './Setting.svelte';
 
 	let form = $state<MetadataSettings | null>(null);
+	let savedForm = $state<MetadataSettings | null>(null);
 	let savedTranslation = $state<TranslationConfig | null>(null);
 	let status = $state<MetadataStatus | null>(null);
 	let cookies = $state<Record<CookieName, string>>({
@@ -46,6 +48,35 @@
 	let translationError = $state('');
 	let message = $state('');
 	let error = $state('');
+
+	let hasSecretInput = $derived(
+		Object.values(cookies).some((value) => value.trim() !== '') || token.trim() !== ''
+	);
+	let dirty = $derived(
+		form !== null &&
+			savedForm !== null &&
+			(JSON.stringify(form) !== JSON.stringify(savedForm) || hasSecretInput)
+	);
+
+	function cloneSettings(settings: MetadataSettings): MetadataSettings {
+		return JSON.parse(JSON.stringify(settings)) as MetadataSettings;
+	}
+
+	function splitTag(raw: string): { ns: string; value: string; cls: string } {
+		const idx = raw.indexOf(':');
+		if (idx <= 0) return { ns: '', value: raw, cls: '' };
+		const ns = raw.slice(0, idx);
+		return { ns, value: raw.slice(idx + 1), cls: namespaceClass(ns) };
+	}
+
+	function resetUnsaved() {
+		if (!savedForm) return;
+		form = cloneSettings(savedForm);
+		cookies = { ipb_member_id: '', ipb_pass_hash: '', star: '', igneous: '' };
+		token = '';
+		message = '';
+		error = '';
+	}
 
 	const cookieFields: [CookieName, string][] = [
 		['ipb_member_id', 'ipb_member_id'],
@@ -79,6 +110,7 @@
 		metadataSettings()
 			.then((settings) => {
 				form = settings;
+				savedForm = cloneSettings(settings);
 				savedTranslation = { ...settings.translation };
 			})
 			.catch((cause) => (error = `读取设置失败：${describe(cause)}`));
@@ -92,6 +124,7 @@
 		const updated = await saveMetadataSettings({ translation: form.translation });
 		form.translation = updated.translation;
 		savedTranslation = { ...updated.translation };
+		if (savedForm) savedForm = { ...savedForm, translation: { ...updated.translation } };
 		return true;
 	}
 
@@ -175,6 +208,7 @@
 				bangumi: newToken === undefined ? bangumi : { ...bangumi, token: newToken },
 				anilist: form.anilist
 			});
+			savedForm = cloneSettings(form);
 			savedTranslation = { ...form.translation };
 			cookies = { ipb_member_id: '', ipb_pass_hash: '', star: '', igneous: '' };
 			token = '';
@@ -187,6 +221,13 @@
 		}
 	}
 </script>
+
+{#snippet tagChip(raw: string)}
+	{@const part = splitTag(raw)}
+	<span class="tag-chip">
+		{#if part.ns}<span class="tag-ns {part.cls}">{part.ns}:</span>{/if}<span class="tag-val {part.cls}">{part.value}</span>
+	</span>
+{/snippet}
 
 <section class="adm-card">
 	<CardHead
@@ -204,7 +245,7 @@
 		<details class="adm-source">
 			<summary>
 				<span class="name">文件名</span>
-				<span class="adm-sub">自动 {onOff(form.filename.auto)}</span>
+				<span class="adm-state" class:running={form.filename.auto}>自动 {onOff(form.filename.auto)}</span>
 			</summary>
 			<Check bind:checked={form.filename.auto} label="新书自动运行" />
 			<details class="adm-advanced">
@@ -221,7 +262,7 @@
 				>
 					<input
 						id="filename-regex"
-						class="adm-input adm-mono"
+						class="adm-input adm-mono full-input"
 						bind:value={form.filename.regex}
 						placeholder="默认"
 						spellcheck="false"
@@ -233,7 +274,7 @@
 		<details class="adm-source">
 			<summary>
 				<span class="name">ComicInfo.xml</span>
-				<span class="adm-sub">自动 {onOff(form.comicinfo.auto)}</span>
+				<span class="adm-state" class:running={form.comicinfo.auto}>自动 {onOff(form.comicinfo.auto)}</span>
 			</summary>
 			<Check bind:checked={form.comicinfo.auto} label="新书自动运行" />
 		</details>
@@ -241,12 +282,16 @@
 		<details class="adm-source">
 			<summary>
 				<span class="name">E-Hentai</span>
-				<span class="adm-sub"
-					>自动 {onOff(form.ehentai.auto)} · 先放候选 {onOff(form.ehentai.review)} · 每次间隔 {form.ehentai
-						.request_interval_secs} 秒 · {form.ehentai.quota_max_books > 0
-						? `${form.ehentai.quota_max_books} 本/${form.ehentai.quota_window_minutes} 分钟`
-						: '不限本数'}</span
-				>
+				<span class="adm-state" class:running={form.ehentai.auto}>自动 {onOff(form.ehentai.auto)}</span>
+				<span class="summary-meta adm-sub">
+					<span>先放候选 {onOff(form.ehentai.review)}</span>
+					<span>· 每次间隔 {form.ehentai.request_interval_secs} 秒</span>
+					<span
+						>· {form.ehentai.quota_max_books > 0
+							? `${form.ehentai.quota_max_books} 本/${form.ehentai.quota_window_minutes} 分钟`
+							: '不限本数'}</span
+					>
+				</span>
 			</summary>
 			<Check
 				bind:checked={form.ehentai.auto}
@@ -268,7 +313,7 @@
 						<span class="cookie">
 							<input class="adm-input" type="password" autocomplete="off" bind:value={cookies[name]} />
 							{#if form.ehentai.cookies_set[name]}
-								<button class="adm-button" disabled={saving} onclick={() => save(name)}>清除</button>
+								<button type="button" class="adm-button sm" disabled={saving} onclick={() => save(name)}>清除</button>
 							{/if}
 						</span>
 					</label>
@@ -283,7 +328,7 @@
 				>
 					<input
 						id="eh-request-interval"
-						class="adm-input"
+						class="adm-input num-input"
 						type="number"
 						min="2"
 						max="300"
@@ -297,7 +342,7 @@
 				>
 					<input
 						id="eh-quota-window"
-						class="adm-input"
+						class="adm-input num-input"
 						type="number"
 						min="1"
 						max="10080"
@@ -311,7 +356,7 @@
 				>
 					<input
 						id="eh-quota-max"
-						class="adm-input"
+						class="adm-input num-input"
 						type="number"
 						min="0"
 						max="10000"
@@ -333,9 +378,11 @@
 		<details class="adm-source">
 			<summary>
 				<span class="name">标签中文翻译</span>
-				<span class="adm-sub"
-					>{onOff(form.translation.enabled)} · 自动更新 {onOff(form.translation.auto_update)}{#if status
-						?.translation.entries != null} · {count(status.translation.entries)} 条{/if}</span
+				<span class="adm-state" class:running={form.translation.enabled}>{onOff(form.translation.enabled)}</span>
+				<span class="summary-meta adm-sub"
+					><span>自动更新 {onOff(form.translation.auto_update)}</span>{#if status?.translation.entries != null}<span
+							>{' · '}{count(status.translation.entries)} 条</span
+						>{/if}</span
 				>
 			</summary>
 			<Check
@@ -350,7 +397,7 @@
 			>
 				<input
 					id="translation-url"
-					class="adm-input adm-mono"
+					class="adm-input adm-mono full-input"
 					bind:value={form.translation.url}
 					placeholder={DEFAULT_TRANSLATION_URL}
 					spellcheck="false"
@@ -393,18 +440,34 @@
 			{#if translationError}<p class="bad" role="alert">{translationError}</p>{/if}
 			{#if translationPreview}
 				<div class="translation-preview">
-					<p class="adm-note">{formatTranslationApplySummary(translationPreview)}</p>
+					<div class="preview-head">
+						<p class="preview-summary">
+							{formatTranslationApplySummary(translationPreview)}
+							<strong class="warn-inline">写入后不能撤销。</strong>
+						</p>
+						{#if translationPreview.sample.length > 0}
+							<span class="adm-sub">
+								{#if translationPreview.tags_matched > translationPreview.sample.length}
+									示例前 {count(translationPreview.sample.length)} 条（共 {count(
+										translationPreview.tags_matched
+									)} 个）
+								{:else}
+									全部 {count(translationPreview.sample.length)} 条
+								{/if}
+							</span>
+						{/if}
+					</div>
 					{#if translationPreview.sample.length > 0}
 						<div class="preview-scroll">
-							<table class="adm-table">
+							<table class="adm-table preview-table">
 								<thead>
 									<tr><th>原标签</th><th>目标标签</th><th class="num">本数</th></tr>
 								</thead>
 								<tbody>
 									{#each translationPreview.sample as item (item.from)}
 										<tr>
-											<td class="adm-mono">{item.from}</td>
-											<td class="adm-mono">{item.to}</td>
+											<td>{@render tagChip(item.from)}</td>
+											<td>{@render tagChip(item.to)}</td>
 											<td class="num">{count(item.count)}</td>
 										</tr>
 									{/each}
@@ -418,7 +481,9 @@
 							class="adm-button primary"
 							disabled={applyingTranslation}
 							onclick={confirmApplyTagTranslation}
-							>{applyingTranslation ? '翻译写入中…' : '确认翻译存量标签'}</button
+							>{applyingTranslation
+								? '翻译写入中…'
+								: `写入 ${count(translationPreview.tags_matched)} 个标签`}</button
 						>
 						<button
 							type="button"
@@ -434,7 +499,8 @@
 		<details class="adm-source">
 			<summary>
 				<span class="name">Bangumi</span>
-				<span class="adm-sub">自动 {onOff(form.bangumi.auto)} · 先放候选 {onOff(form.bangumi.review)}</span>
+				<span class="adm-state" class:running={form.bangumi.auto}>自动 {onOff(form.bangumi.auto)}</span>
+				<span class="summary-meta adm-sub"><span>先放候选 {onOff(form.bangumi.review)}</span></span>
 			</summary>
 			<Check
 				bind:checked={form.bangumi.auto}
@@ -454,7 +520,7 @@
 				<span class="cookie">
 					<input class="adm-input" type="password" autocomplete="off" bind:value={token} />
 					{#if form.bangumi.token_set}
-						<button class="adm-button" disabled={saving} onclick={() => save('token')}>清除</button>
+						<button type="button" class="adm-button sm" disabled={saving} onclick={() => save('token')}>清除</button>
 					{/if}
 				</span>
 			</label>
@@ -464,7 +530,7 @@
 				<Setting label="最多加几个用户标签" id="bangumi-tags">
 					<input
 						id="bangumi-tags"
-						class="adm-input"
+						class="adm-input num-input"
 						type="number"
 						min="0"
 						max="100"
@@ -477,7 +543,8 @@
 		<details class="adm-source">
 			<summary>
 				<span class="name">AniList</span>
-				<span class="adm-sub">自动 {onOff(form.anilist.auto)} · 先放候选 {onOff(form.anilist.review)}</span>
+				<span class="adm-state" class:running={form.anilist.auto}>自动 {onOff(form.anilist.auto)}</span>
+				<span class="summary-meta adm-sub"><span>先放候选 {onOff(form.anilist.review)}</span></span>
 			</summary>
 			<Check
 				bind:checked={form.anilist.auto}
@@ -508,7 +575,7 @@
 				<Setting label="标签的最低相关度" id="anilist-rank" help="0 到 100，AniList 给每个标签的相关度打分。">
 					<input
 						id="anilist-rank"
-						class="adm-input"
+						class="adm-input num-input"
 						type="number"
 						min="0"
 						max="100"
@@ -518,22 +585,48 @@
 			</details>
 		</details>
 
-		<div class="adm-actions">
-			<button class="adm-button primary" disabled={saving} onclick={() => save()}
-				>{saving ? '保存中…' : '保存'}</button
-			>
-			{#if message}<span class="adm-note" role="status">{message}</span>{/if}
+		{#if error}<p class="bad" role="alert">{error}</p>{/if}
+
+		<div class="save-bar" class:dirty>
+			<div class="save-status">
+				{#if dirty}
+					<span class="save-hint">有未保存的更改</span>
+				{:else if message}
+					<span class="adm-note" role="status">{message}</span>
+				{/if}
+			</div>
+			<div class="save-actions">
+				{#if dirty}
+					<button type="button" class="adm-button sm" disabled={saving} onclick={resetUnsaved}>放弃更改</button>
+				{/if}
+				<button class="adm-button primary" disabled={saving} onclick={() => save()}
+					>{saving ? '保存中…' : '保存'}</button
+				>
+			</div>
 		</div>
+	{:else if error}
+		<p class="bad" role="alert">{error}</p>
 	{/if}
-	{#if error}<p class="bad" role="alert">{error}</p>{/if}
 </section>
 
 <style>
 	h4 {
 		margin: 0.5rem 0 0;
 		color: var(--muted);
-		font-size: 0.78rem;
+		font-size: var(--fs-xs);
 		font-weight: 600;
+	}
+
+	.summary-meta {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.1rem 0.35rem;
+		line-height: 1.4;
+	}
+
+	.summary-meta span {
+		white-space: nowrap;
 	}
 
 	.field {
@@ -542,15 +635,20 @@
 		min-width: 0;
 	}
 
-	.cookies,
-	.limits {
+	.cookies {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
 		gap: 0.6rem;
+	}
+
+	.limits {
+		display: flex;
+		flex-direction: column;
 	}
 
 	.cookie {
 		display: flex;
+		align-items: center;
 		gap: 0.4rem;
 		min-width: 0;
 	}
@@ -560,26 +658,139 @@
 		min-width: 0;
 	}
 
+	.full-input {
+		max-width: 100%;
+	}
+
+	.num-input {
+		max-width: 9rem;
+	}
+
 	.bad {
 		margin: 0;
 		color: var(--danger);
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 	}
 
 	.translation-preview {
 		display: flex;
 		flex-direction: column;
-		gap: 0.5rem;
+		gap: 0.55rem;
 		padding: 0.75rem;
 		border: 1px solid var(--border);
-		border-radius: 8px;
+		border-radius: var(--r-md);
 		background: var(--sunken);
+	}
+
+	.preview-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 0.3rem 0.75rem;
+	}
+
+	.preview-summary {
+		margin: 0;
+		color: var(--fg);
+		font-size: var(--fs-xs);
+		line-height: 1.5;
+	}
+
+	.warn-inline {
+		color: var(--danger);
+		font-weight: 600;
 	}
 
 	.preview-scroll {
 		max-height: 16rem;
 		overflow: auto;
-		border-radius: 6px;
+		border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+		border-radius: var(--r-sm);
 		background: var(--surface);
+	}
+
+	.preview-scroll thead th {
+		position: sticky;
+		top: 0;
+		z-index: 1;
+		background: var(--surface);
+		border-bottom: 1px solid var(--border);
+	}
+
+	.preview-table td {
+		vertical-align: middle;
+	}
+
+	.tag-chip {
+		display: inline-flex;
+		align-items: baseline;
+		max-width: 100%;
+		padding: 0.1rem 0.45rem;
+		border-radius: var(--r-xs);
+		background: var(--chip);
+		color: var(--fg);
+		font-size: var(--fs-xs);
+		line-height: 1.45;
+		overflow-wrap: break-word;
+	}
+
+	.tag-ns {
+		color: color-mix(in srgb, var(--fg) 78%, var(--muted));
+		margin-right: 0.05rem;
+	}
+
+	.tag-val {
+		color: var(--fg);
+	}
+
+	.save-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem 0.75rem;
+		padding-top: 0.65rem;
+		border-top: 1px solid var(--border);
+	}
+
+	.save-bar.dirty {
+		position: sticky;
+		bottom: 0;
+		z-index: 5;
+		margin: 0.25rem -1.1rem -1rem;
+		padding: 0.7rem 1.1rem;
+		padding-bottom: max(0.7rem, env(safe-area-inset-bottom));
+		border-top: 1px solid var(--chip-border);
+		border-radius: 0 0 var(--r-md) var(--r-md);
+		background: var(--raised);
+		box-shadow: 0 -4px 16px rgb(0 0 0 / 0.16);
+	}
+
+	.save-status {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+	}
+
+	.save-hint {
+		color: var(--fg);
+		font-size: var(--fs-sm);
+		font-weight: 500;
+	}
+
+	.save-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+		margin-left: auto;
+	}
+
+	@media (max-width: 600px) {
+		.summary-meta {
+			flex-basis: 100%;
+			padding-left: 1.05rem;
+		}
 	}
 </style>

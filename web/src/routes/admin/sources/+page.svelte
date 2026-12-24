@@ -10,6 +10,7 @@
 	} from '#lib/api.ts';
 	import ArchiveSources from '#lib/ArchiveSources.svelte';
 	import { bytes, count } from '#lib/format.ts';
+	import { titleLang } from '#lib/tags.ts';
 	import {
 		SOURCE_REVIEW_FILTERS,
 		conflictReasonLabel,
@@ -171,7 +172,7 @@
 	<span class="adm-sub">多来源审计与人工审核（每次变更先只读预览再确认写入）</span>
 	<button
 		type="button"
-		class="adm-button refresh"
+		class="adm-button sm refresh"
 		disabled={loading || previewLoading}
 		onclick={refreshAllData}
 	>
@@ -185,7 +186,7 @@
 	{/if}
 
 	{#if preview}
-		<div class="adm-grid" style:--min="9.5rem">
+		<div class="adm-grid" style:--min="10.5rem">
 			<div class="adm-card">
 				<span class="adm-label">归档总数</span>
 				<span class="adm-figure">{count(preview.total_archives)}</span>
@@ -199,7 +200,7 @@
 			<div class="adm-card" class:highlight-warn={preview.with_placeholder_source > 0}>
 				<span class="adm-label">历史占位</span>
 				<span class="adm-figure">{count(preview.with_placeholder_source)}</span>
-				<p class="adm-note">nogalleryinehentai</p>
+				<p class="adm-note" title="nogalleryinehentai">历史无画廊占位记录</p>
 			</div>
 			<div class="adm-card">
 				<span class="adm-label">待核实线索</span>
@@ -223,12 +224,12 @@
 		<section class="adm-card" aria-label="迁移与审计跳过原因">
 			<div class="adm-row">
 				<h2>迁移与审计跳过原因</h2>
-				<span class="adm-note">只读审计结果 · data_version={preview.data_version}</span>
+				<span class="adm-note" title="data_version={preview.data_version}">只读审计结果</span>
 			</div>
 			{#if skippedEntries.length === 0}
 				<p class="adm-note">当前没有跳过记录。</p>
 			{:else}
-				<dl class="adm-kv">
+				<dl class="adm-kv skipped-kv">
 					{#each skippedEntries as [reason, total] (reason)}
 						<dt>{skipReasonLabel(reason)}</dt>
 						<dd>{count(total)}</dd>
@@ -241,8 +242,8 @@
 					<summary>冲突抽样（前 {preview.conflict_samples.length} 条）</summary>
 					<ul class="sample-list">
 						{#each preview.conflict_samples as sample (sample.archive_id)}
-							<li class="wrap-any">
-								<a class="adm-link" href="/a/{sample.archive_id}">
+							<li>
+								<a class="adm-link sample-title" href="/a/{sample.archive_id}" lang={titleLang(sample.title)}>
 									#{sample.archive_id} {sample.title}
 								</a>
 								<span class="adm-note">
@@ -258,12 +259,12 @@
 		<p class="adm-note">正在加载来源审计摘要…</p>
 	{/if}
 
-	<div class="adm-tabs" role="tablist" aria-label="来源审核筛选">
+	<div class="adm-subtabs" role="tablist" aria-label="来源审核筛选">
 		{#each SOURCE_REVIEW_FILTERS as tabItem (tabItem.value)}
 			{@const badge = tabCount(tabItem.value)}
 			<button
 				type="button"
-				class="adm-tab"
+				class="adm-subtab"
 				role="tab"
 				aria-selected={filter === tabItem.value}
 				onclick={() => selectFilter(tabItem.value)}
@@ -294,12 +295,16 @@
 					<div class="item-head">
 						<div class="item-title-block">
 							<div class="title-line">
-								<a class="book-title wrap-any" href="/a/{item.archive_id}">{item.title}</a>
+								<a class="book-title" href="/a/{item.archive_id}" lang={titleLang(item.title)}>{item.title}</a>
 								<span class="adm-label tabular">#{item.archive_id}</span>
 							</div>
 							<div class="meta-line adm-note">
-								<span class="adm-mono">{item.path}</span>
-								<span>· {item.page_count} 页 · {bytes(item.file_size)} · rev {item.image_revision} · v{item.source_version}</span>
+								<span class="adm-mono path-text">{item.path}</span>
+								<span
+									class="stats-inline"
+									title="图像版本 rev {item.image_revision} · 来源版本 v{item.source_version}"
+									>· {item.page_count} 页 · {bytes(item.file_size)}</span
+								>
 							</div>
 						</div>
 						<button
@@ -313,12 +318,12 @@
 					</div>
 
 					<div class="summary-strip">
-						<span class="pill neutral tabular">{item.sources.length} 条来源</span>
+						<span class="badge-inline tabular">{item.sources.length} 条来源</span>
 						{#if item.source_conflict}
-							<span class="pill danger">冲突 {item.conflict_reasons.length}</span>
+							<span class="badge-inline danger">冲突 {item.conflict_reasons.length}</span>
 						{/if}
 						{#if item.source_placeholder}
-							<span class="pill warn adm-mono">{item.source_placeholder}（历史占位）</span>
+							<span class="badge-inline warn" title={item.source_placeholder}>历史占位</span>
 						{:else if projectedHref}
 							<a class="adm-link wrap-any" href={projectedHref} target="_blank" rel="noreferrer">
 								{item.source_url}
@@ -329,13 +334,13 @@
 							<span class="adm-note">无主来源</span>
 						{/if}
 						{#if hasStale}
-							<span class="pill warn">文件版本已变化</span>
+							<span class="badge-inline warn">文件版本已变化</span>
 						{/if}
 						{#if item.rescan_required}
-							<span class="pill warn">待重扫</span>
+							<span class="badge-inline warn">待重扫</span>
 						{/if}
 						{#if item.missing}
-							<span class="pill danger">文件缺失</span>
+							<span class="badge-inline danger">文件缺失</span>
 						{/if}
 					</div>
 
@@ -377,7 +382,6 @@
 <style>
 	.refresh {
 		margin-left: auto;
-		min-height: 2.1rem;
 	}
 
 	.highlight-danger .adm-figure {
@@ -388,12 +392,20 @@
 		color: var(--new);
 	}
 
+	.skipped-kv {
+		max-width: var(--w-kv);
+	}
+
 	.sample-list {
 		margin: 0.4rem 0 0;
 		padding-left: 1.15rem;
 		display: grid;
 		gap: 0.3rem;
-		font-size: 0.82rem;
+		font-size: var(--fs-xs);
+	}
+
+	.sample-title {
+		overflow-wrap: break-word;
 	}
 
 	.review-list {
@@ -407,7 +419,7 @@
 	}
 
 	.review-item.conflict-item {
-		border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+		border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
 	}
 
 	.item-head {
@@ -434,18 +446,30 @@
 
 	.book-title {
 		font-weight: 600;
-		font-size: 0.95rem;
+		font-size: var(--fs-md);
 		text-decoration: none;
+		overflow-wrap: break-word;
 	}
 
-	.book-title:hover {
-		color: var(--link);
+	@media (hover: hover) {
+		.book-title:hover {
+			color: var(--link);
+		}
 	}
 
 	.meta-line {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.25rem;
+		align-items: baseline;
+		gap: 0.2rem 0.4rem;
+	}
+
+	.path-text {
+		overflow-wrap: break-word;
+	}
+
+	.stats-inline {
+		white-space: nowrap;
 	}
 
 	.summary-strip {
@@ -453,41 +477,12 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.4rem;
-		font-size: 0.82rem;
-	}
-
-	.pill {
-		display: inline-flex;
-		align-items: center;
-		padding: 0.08rem 0.45rem;
-		border-radius: 999px;
-		font-size: 0.74rem;
-		font-weight: 600;
-		border: 1px solid transparent;
-	}
-
-	.pill.neutral {
-		border-color: var(--chip-border);
-		background: var(--chip);
-		color: var(--fg);
-		font-weight: 500;
-	}
-
-	.pill.warn {
-		border-color: var(--new);
-		background: color-mix(in srgb, var(--new) 16%, var(--surface));
-		color: var(--fg);
-	}
-
-	.pill.danger {
-		border-color: var(--danger);
-		background: color-mix(in srgb, var(--danger) 15%, var(--surface));
-		color: var(--danger);
+		font-size: var(--fs-xs);
 	}
 
 	.conflict-summary {
 		color: var(--danger);
-		font-size: 0.8rem;
+		font-size: var(--fs-xs);
 		line-height: 1.5;
 	}
 

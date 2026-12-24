@@ -186,13 +186,13 @@
 	<h1>设置</h1>
 </div>
 
-<nav class="adm-tabs sections" aria-label="设置分区">
+<nav class="adm-subtabs sections" aria-label="设置分区">
 	{#each sections as [key, label] (key)}
-		<a class="adm-tab" href="#{key}" data-sveltekit-replacestate aria-current={section === key ? 'page' : undefined}>{label}</a>
+		<a class="adm-subtab" href="#{key}" data-sveltekit-replacestate aria-current={section === key ? 'page' : undefined}>{label}</a>
 	{/each}
 </nav>
 
-<div class="adm-stack">
+<div class="adm-stack narrow">
 	{#if error}<p class="error">保存失败：{error}</p>{/if}
 
 	{#if section === 'scan'}
@@ -325,18 +325,22 @@
 							}`
 						: '当前实例未启用本地超分（需配置 --upscale-bin 或 --upscale-cpu-bin）。'}
 				>
-					<div class="adm-tabs" role="group" aria-label="超分算力模式">
-						{#each upscaleModes as [value, text] (value)}
-							<button
-								class="adm-tab"
-								aria-pressed={upscaleStatus?.enabled && activeUpscaleMode === value}
-								disabled={upscaleModeDisabled(value)}
-								onclick={() => changeGeneral({ upscale_mode: value })}
-							>
-								{text}
-							</button>
-						{/each}
-					</div>
+					{#if upscaleStatus?.enabled}
+						<div class="adm-tabs" role="group" aria-label="超分算力模式">
+							{#each upscaleModes as [value, text] (value)}
+								<button
+									class="adm-tab"
+									aria-pressed={activeUpscaleMode === value}
+									disabled={upscaleModeDisabled(value)}
+									onclick={() => changeGeneral({ upscale_mode: value })}
+								>
+									{text}
+								</button>
+							{/each}
+						</div>
+					{:else}
+						<span class="adm-state">未启用本地超分</span>
+					{/if}
 				</Setting>
 				<Setting
 					label="超分缓存上限"
@@ -362,7 +366,7 @@
 					>
 						<input
 							id="upscale-cache-max-mb"
-							class="adm-input bg"
+							class="adm-input lg bg"
 							type="number"
 							min="0"
 							max="1048576"
@@ -470,17 +474,20 @@
 
 <style>
 	.sections {
+		max-width: var(--w-form);
 		margin-bottom: 1rem;
 	}
 
 	.field {
 		display: flex;
+		align-items: center;
 		gap: 0.5rem;
 		min-width: 0;
 	}
 
 	.field input {
 		flex: 1;
+		max-width: var(--w-input);
 	}
 
 	.number-field {
@@ -494,6 +501,6 @@
 
 	.unit {
 		color: var(--muted);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 </style>

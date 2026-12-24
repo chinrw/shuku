@@ -9,6 +9,8 @@
 	} from '#lib/admin.ts';
 	import { categories, search, type ArchiveItem } from '#lib/api.ts';
 	import { bytes, clock, count } from '#lib/format.ts';
+	import Icon from '#lib/Icon.svelte';
+	import { titleLang } from '#lib/tags.ts';
 
 	type Tab = 'failed' | 'broken' | 'unreadable' | 'missing' | 'duplicates';
 
@@ -158,14 +160,14 @@
 	<span class="adm-sub">
 		{#if data?.scanning}来自正在进行的扫描{:else if data?.finished_at}来自 {clock(data.finished_at)} 结束的扫描{:else}服务启动以来还没有扫描过{/if}
 	</span>
-	<button class="adm-button refresh" disabled={loading} onclick={load}>刷新</button>
+	<button class="adm-button sm refresh" disabled={loading} onclick={load}>刷新</button>
 </div>
 
 <div class="adm-stack">
-	<div class="adm-tabs" role="tablist" aria-label="问题类型">
+	<div class="adm-subtabs" role="tablist" aria-label="问题类型">
 		{#each tabs as item (item.key)}
 			<button
-				class="adm-tab"
+				class="adm-subtab"
 				role="tab"
 				aria-selected={tab === item.key}
 				onclick={() => pick(item.key)}
@@ -177,26 +179,17 @@
 	<p class="adm-note">{hints[tab]}</p>
 	{#if error}<p class="error">加载失败：{error}</p>{/if}
 
-	{#if data && tab === 'missing'}
-		{#if data.missing.items.length > 0 && !data.scanning}
-			<div class="adm-row bulk">
-				<button
-					class="adm-button danger"
-					disabled={deleting}
-					onclick={() => remove(data!.missing.items.map((item) => item.id))}
-				>
-					删除列出的 {count(data.missing.items.length)} 条记录
-				</button>
-			</div>
-		{/if}
-		{#if deleteNote}<p class="adm-note" role="status">{deleteNote}</p>{/if}
+	{#if tab === 'missing' && deleteNote}
+		<p class="adm-note" role="status">{deleteNote}</p>
 	{:else if tab === 'duplicates' && mergeNote}
 		<p class="adm-note" role="status">{mergeNote}</p>
 	{/if}
 
 	{#if data}
 		{#snippet footer(listed: { total: number; items: unknown[] }, empty = '没有。')}
-			{#if listed.items.length === 0}<p class="adm-empty">{empty}</p>{/if}
+			{#if listed.items.length === 0}
+				<p class="adm-empty empty-ok"><Icon name="check" size={15} /><span>{empty}</span></p>
+			{/if}
 			{#if shown(listed)}<p class="adm-empty">{shown(listed)}</p>{/if}
 		{/snippet}
 		<div class="adm-scroll" role="tabpanel">
@@ -206,7 +199,7 @@
 					<thead><tr><th>{tab === 'failed' ? '路径' : '目录'}</th><th>原因</th></tr></thead>
 					<tbody>
 						{#each listed.items as item (item.path)}
-							<tr><td class="adm-mono">{item.path}</td><td class="error">{item.error}</td></tr>
+							<tr><td class="adm-mono path-cell">{item.path}</td><td class="error">{item.error}</td></tr>
 						{/each}
 					</tbody>
 				</table>
@@ -217,21 +210,40 @@
 					<tbody>
 						{#each data.broken.items as item (item.id)}
 							<tr>
-								<td><a href="/a/{item.id}">{item.title}</a><div class="adm-mono">{item.path}</div></td>
-								<td class="adm-mono">{item.pages.join('、')}</td>
+								<td>
+									<a href="/a/{item.id}" lang={titleLang(item.title)}>{item.title}</a>
+									<div class="adm-mono path-cell">{item.path}</div>
+								</td>
+								<td class="adm-mono pages-cell">{item.pages.join('、')}</td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
 				{@render footer(data.broken)}
 			{:else if tab === 'missing'}
+				{#if data.missing.items.length > 1 && !data.scanning}
+					<div class="table-toolbar">
+						<span class="adm-sub">共 {count(data.missing.total)} 条缺失记录</span>
+						<button
+							class="adm-button danger sm"
+							disabled={deleting}
+							onclick={() => remove(data!.missing.items.map((item) => item.id))}
+						>
+							删除列出的 {count(data.missing.items.length)} 条记录
+						</button>
+					</div>
+				{/if}
 				<table class="adm-table">
 					<thead><tr><th>标题</th><th>原路径</th><th></th></tr></thead>
 					<tbody>
 						{#each data.missing.items as item (item.id)}
 							<tr>
-								<td><a href="/a/{item.id}">{item.title ?? `#${item.id}`}</a></td>
-								<td class="adm-mono">{item.path}</td>
+								<td>
+									<a href="/a/{item.id}" lang={item.title ? titleLang(item.title) : undefined}>
+										{item.title ?? `#${item.id}`}
+									</a>
+								</td>
+								<td class="adm-mono path-cell">{item.path}</td>
 								<td class="num">
 									<button
 										class="adm-button danger sm"
@@ -248,21 +260,23 @@
 			{:else if groups}
 				<table class="adm-table">
 					<thead><tr><th>组</th><th>路径</th><th class="num">大小</th><th>书库记录</th></tr></thead>
-					<tbody>
+					<tbody class="dups">
 						{#each groups.groups as group, index (group.files[0].id)}
 							{@const merged = group.files.every((file) => file.id === group.files[0].id)}
 							{#each group.files as file, position (file.path)}
 								<tr class:first={position === 0}>
-									<td>{position === 0 ? `第 ${index + 1} 组` : ''}</td>
-									<td><a class="adm-mono" href="/a/{file.id}">{file.path}</a></td>
+									<td class="group-col">{position === 0 ? `第 ${index + 1} 组` : ''}</td>
+									<td><a class="adm-mono path-cell" href="/a/{file.id}">{file.path}</a></td>
 									<td class="num">{bytes(file.file_size)}</td>
-									<td>{#if merged}同一本 #{file.id}{:else}<button class="adm-button" disabled={merging} onclick={() => merge(file, group)}>并入 #{file.id}</button>{/if}</td>
+									<td>{#if merged}同一本 #{file.id}{:else}<button class="adm-button sm" disabled={merging} onclick={() => merge(file, group)}>并入 #{file.id}</button>{/if}</td>
 								</tr>
 							{/each}
 						{/each}
 					</tbody>
 				</table>
-				{#if groups.groups.length === 0}<p class="adm-empty">没有重复文件。</p>{/if}
+				{#if groups.groups.length === 0}
+					<p class="adm-empty empty-ok"><Icon name="check" size={15} /><span>没有重复文件。</span></p>
+				{/if}
 				{#if groups.total > groups.groups.length}
 					<p class="adm-empty">只列出前 {groups.groups.length} 组，共 {count(groups.total)} 组</p>
 				{/if}
@@ -282,21 +296,25 @@
 						<tbody>
 							{#each lrrDuplicates.items as item (item.id)}
 								<tr>
-									<td><a href="/a/{item.id}">{item.title}</a></td>
+									<td><a href="/a/{item.id}" lang={titleLang(item.title)}>{item.title}</a></td>
 									<td class="num">{item.page_count}</td>
 								</tr>
 							{/each}
 						</tbody>
 					</table>
-					{#if lrrDuplicates.items.length === 0}<p class="adm-empty">分类是空的。</p>{/if}
+					{#if lrrDuplicates.items.length === 0}
+						<p class="adm-empty empty-ok"><Icon name="check" size={15} /><span>分类是空的。</span></p>
+					{/if}
 					{#if lrrDuplicates.next !== null}
-						<button
-							class="adm-button sm more"
-							disabled={lrrLoading}
-							onclick={() => loadLrrDuplicates(true)}
-						>
-							{lrrLoading ? '加载中…' : `再列 ${LRR_PAGE} 本`}
-						</button>
+						<div class="more-wrap">
+							<button
+								class="adm-button sm"
+								disabled={lrrLoading}
+								onclick={() => loadLrrDuplicates(true)}
+							>
+								{lrrLoading ? '加载中…' : `再列 ${LRR_PAGE} 本`}
+							</button>
+						</div>
 					{/if}
 				{/if}
 			{:else}
@@ -309,23 +327,55 @@
 <style>
 	.lrr-head {
 		margin: 1.5rem 0 0.5rem;
-		font-size: 0.95rem;
+		padding: 0 0.9rem;
+		font-size: var(--fs-md);
 	}
 
-	.more {
-		margin-top: 0.75rem;
+	.more-wrap {
+		padding: 0.75rem 0.9rem;
 	}
 
-	.bulk {
-		justify-content: flex-start;
+	.table-toolbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem 0.75rem;
+		padding: 0.6rem 0.9rem;
+		border-bottom: 1px solid var(--border);
 	}
 
 	.refresh {
 		margin-left: auto;
-		min-height: 2.1rem;
 	}
 
-	tr:not(.first) td {
+	.empty-ok {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		margin: 0;
+	}
+
+	.empty-ok :global(svg) {
+		flex: none;
+		color: var(--group);
+	}
+
+	.pages-cell {
+		overflow-wrap: break-word;
+		word-break: normal;
+		min-width: 7rem;
+	}
+
+	.path-cell {
+		overflow-wrap: break-word;
+	}
+
+	.group-col {
+		white-space: nowrap;
+	}
+
+	tbody.dups tr:not(.first) td {
 		border-top-color: transparent;
 	}
 
@@ -333,7 +383,9 @@
 		text-decoration: none;
 	}
 
-	a:hover {
-		color: var(--link);
+	@media (hover: hover) {
+		a:hover {
+			color: var(--link);
+		}
 	}
 </style>

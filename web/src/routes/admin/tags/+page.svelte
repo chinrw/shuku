@@ -18,6 +18,40 @@
 	let to = $state('');
 	let renaming = $state(false);
 	let renameNote = $state('');
+	let toInput = $state<HTMLInputElement>();
+	let fromSuggestions = $state<string[]>([]);
+
+	let suggestions = $derived(
+		[...new Set([...fromSuggestions, ...top.map((tag) => tag.tag)])].slice(0, 30)
+	);
+
+	function prefillRename(tag: string) {
+		from = tag;
+		to = tag;
+		toInput?.focus();
+		const colon = tag.indexOf(':');
+		if (colon >= 0) {
+			queueMicrotask(() => toInput?.setSelectionRange(colon + 1, tag.length));
+		}
+	}
+
+	$effect(() => {
+		const query = from.trim();
+		if (query.length < 2) {
+			fromSuggestions = [];
+			return;
+		}
+		const abort = new AbortController();
+		const timer = setTimeout(() => {
+			suggestTags(query, abort.signal, 15)
+				.then((tags) => (fromSuggestions = tags.map((item) => item.tag)))
+				.catch(() => {});
+		}, 150);
+		return () => {
+			clearTimeout(timer);
+			abort.abort();
+		};
+	});
 
 	function message(cause: unknown) {
 		return cause instanceof Error ? cause.message : String(cause);
@@ -103,10 +137,30 @@
 		<span class="adm-note">写成 命名空间:值。新名字已经有了时两个标签合并；只改大小写也可以。</span>
 	</div>
 	<div class="fields">
-		<input class="adm-input lg" bind:value={from} placeholder="原标签，如 artist:alfa" aria-label="原标签" spellcheck="false" />
-		<input class="adm-input lg" bind:value={to} placeholder="新标签，如 artist:alpha" aria-label="新标签" spellcheck="false" />
+		<input
+			class="adm-input lg"
+			bind:value={from}
+			list="tag-suggestions"
+			placeholder="原标签，如 artist:alfa"
+			aria-label="原标签"
+			spellcheck="false"
+		/>
+		<input
+			class="adm-input lg"
+			bind:this={toInput}
+			bind:value={to}
+			list="tag-suggestions"
+			placeholder="新标签，如 artist:alpha"
+			aria-label="新标签"
+			spellcheck="false"
+		/>
 		<button class="adm-button primary" disabled={renaming || !from.trim() || !to.trim()}>改名</button>
 	</div>
+	<datalist id="tag-suggestions">
+		{#each suggestions as item (item)}
+			<option value={item}></option>
+		{/each}
+	</datalist>
 	{#if renameNote}<p class="adm-note" role="status">{renameNote}</p>{/if}
 </form>
 
@@ -146,11 +200,21 @@
 					<span class="adm-note">最常用的 {TOP} 个，点一下跳到搜索</span>
 				</div>
 				{#each top as tag (tag.tag)}
-					<a class="bar" href={href(tag.tag)}>
-						<span class="trunc">{value(tag.tag)}</span>
-						<span class="adm-meter"><span style:width="{percent(tag.count, top[0].count)}%"></span></span>
-						<span class="adm-label">{count(tag.count)}</span>
-					</a>
+					<div class="bar-row">
+						<a class="bar" href={href(tag.tag)}>
+							<span class="trunc">{value(tag.tag)}</span>
+							<span class="adm-meter"><span style:width="{percent(tag.count, top[0].count)}%"></span></span>
+							<span class="adm-label">{count(tag.count)}</span>
+						</a>
+						<button
+							type="button"
+							class="adm-button sm quick-rename"
+							onclick={() => prefillRename(tag.tag)}
+							title="填入改名输入框"
+						>
+							改名
+						</button>
+					</div>
 				{/each}
 			</section>
 		{/if}
@@ -166,8 +230,13 @@
 
 	.fields {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+		align-items: center;
 		gap: 0.5rem;
+	}
+
+	.fields .adm-input {
+		max-width: none;
 	}
 
 	.layout {
@@ -178,7 +247,11 @@
 	}
 
 	tr.active td {
-		background: var(--raised);
+		background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+	}
+
+	tr.active td:first-child {
+		box-shadow: inset 3px 0 0 var(--accent);
 	}
 
 	.pick {
@@ -189,26 +262,54 @@
 		text-align: left;
 	}
 
-	.pick:hover {
-		text-decoration: underline;
+	@media (hover: hover) {
+		.pick:hover {
+			text-decoration: underline;
+		}
+	}
+
+	.bar-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		align-items: center;
+		gap: 0.5rem;
 	}
 
 	.bar {
 		display: grid;
-		grid-template-columns: minmax(0, 11rem) minmax(0, 1fr) 4.5rem;
+		grid-template-columns: minmax(0, 11rem) minmax(0, 1fr) 4rem;
 		align-items: center;
 		gap: 0.75rem;
-		min-height: 1.9rem;
+		min-height: 2.1rem;
 		text-decoration: none;
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 
-	.bar:hover .trunc {
-		color: var(--link);
+	@media (hover: hover) {
+		.bar:hover .trunc {
+			color: var(--link);
+		}
 	}
 
 	.bar .adm-label {
 		text-align: right;
 		font-variant-numeric: tabular-nums;
+	}
+
+	.quick-rename {
+		min-height: 1.85rem;
+		padding: 0 0.55rem;
+		font-size: var(--fs-xs);
+	}
+
+	@media (max-width: 640px) {
+		.fields {
+			grid-template-columns: minmax(0, 1fr);
+		}
+
+		.bar {
+			grid-template-columns: minmax(0, 8rem) minmax(0, 1fr) 3.2rem;
+			gap: 0.5rem;
+		}
 	}
 </style>
