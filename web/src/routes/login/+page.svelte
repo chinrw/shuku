@@ -130,6 +130,7 @@
 	}
 
 	.sep {
+		margin-inline: 0;
 		color: var(--muted);
 		font-weight: 400;
 	}

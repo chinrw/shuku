@@ -54,7 +54,7 @@
 	dl {
 		display: grid;
 		grid-template-columns: max-content minmax(0, 1fr);
-		gap: 0.35rem 0.6rem;
+		gap: 0.3rem 0.55rem;
 		margin: 0;
 	}
 
@@ -68,7 +68,7 @@
 	dd {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.3rem;
+		gap: 0.25rem;
 		margin: 0;
 		min-width: 0;
 	}
@@ -138,40 +138,37 @@
 		}
 	}
 
-	/* 手机上左边那列命名空间太占宽度：改成命名空间一行、标签在下面一行，用 --chip-border 分隔。 */
+	/* 手机上左边那列命名空间太占宽度：改成命名空间一行、标签在下面一行，保持紧凑。 */
 	@media (max-width: 599px) {
 		dl:not(.compact) {
 			grid-template-columns: minmax(0, 1fr);
-			gap: 0.15rem;
+			gap: 0.1rem;
 		}
 
 		dl:not(.compact) dt {
-			margin-top: 0.35rem;
-			padding-top: 0.45rem;
-			border-top: 1px solid var(--chip-border);
+			margin-top: 0.3rem;
+			padding-top: 0;
 			font-size: var(--fs-xs);
 		}
 
 		dl:not(.compact) dt:first-of-type {
 			margin-top: 0;
-			padding-top: 0;
-			border-top: none;
 		}
 	}
 
-	/* Coarse pointers get a >= 2.25rem tap target separated cleanly from the tag chip. */
+	/* Coarse pointers keep compact 1.75rem tap targets separated from tag chips without making the wall sparse. */
 	@media (pointer: coarse) {
 		dd {
-			gap: 0.35rem 0.45rem;
+			gap: 0.25rem 0.35rem;
 		}
 
 		.item {
-			gap: 0.25rem;
+			gap: 0.1rem;
 		}
 
 		.save {
-			min-width: 2.25rem;
-			min-height: 2.25rem;
+			min-width: 1.75rem;
+			min-height: 1.75rem;
 			margin-left: 0;
 			padding: 0;
 			border-radius: var(--r-sm);

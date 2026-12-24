@@ -738,7 +738,7 @@
 										<span>尚未绑定文件版本</span>
 									{/if}
 									{#if record.reviewed_at}
-										<span>· 审核于 {clock(record.reviewed_at)}</span>
+										<span class="meta-item"><span class="sep" aria-hidden="true">·</span>审核于 {clock(record.reviewed_at)}</span>
 									{/if}
 								</div>
 
@@ -1247,8 +1247,13 @@
 	.record-meta {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.35rem;
+		align-items: baseline;
+		row-gap: 0.2rem;
 		font-size: var(--fs-xs);
+	}
+
+	.meta-item {
+		white-space: nowrap;
 	}
 
 	.stale-text {
