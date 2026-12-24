@@ -6,7 +6,8 @@
 		metadataStatus,
 		resumeMetadataQueue,
 		type MetadataStatus,
-		type OnlineProvider
+		type OnlineProvider,
+		type ProviderStatus
 	} from '#lib/admin.ts';
 	import { ApiError } from '#lib/api.ts';
 
@@ -60,6 +61,17 @@
 		return () => clearInterval(timer);
 	});
 
+	function queueState(queue: ProviderStatus): { label: string; cls: string } {
+		if (queue.paused) return { label: '已暂停', cls: 'paused' };
+		if (queue.current !== null) return { label: '运行中', cls: 'running' };
+		if (queue.queued > 0 && queue.quota?.reset_at) return { label: '配额等待', cls: 'paused' };
+		if (queue.queued > 0 && queue.cooldown_until && queue.cooldown_until > now) {
+			return { label: '冷却中', cls: 'paused' };
+		}
+		if (queue.queued > 0) return { label: '排队中', cls: 'running' };
+		return { label: '空闲', cls: '' };
+	}
+
 	async function resume(provider: OnlineProvider) {
 		error = '';
 		await resumeMetadataQueue(provider).catch((cause) => (error = describe(cause)));
@@ -85,23 +97,29 @@
 	{#if status}
 		{#each providers as [provider, label] (provider)}
 			{@const queue = status.providers[provider]}
+			{@const state = queueState(queue)}
 			<div class="queue">
 				<div class="adm-row">
-					<strong>{label}</strong>
-					<span class="adm-actions">
-						{#if queue.paused}
-							<button class="adm-button" onclick={() => resume(provider)}>继续</button>
-						{/if}
-						<button
-							class="adm-button danger"
-							disabled={queue.queued === 0}
-							onclick={() => clearQueue(provider, label)}>清空…</button
-						>
+					<span class="provider-head">
+						<strong class="name">{label}</strong>
+						<span class="adm-state {state.cls}">{state.label}</span>
 					</span>
+					{#if queue.paused || queue.queued > 0}
+						<span class="adm-actions">
+							{#if queue.paused}
+								<button class="adm-button sm" onclick={() => resume(provider)}>继续</button>
+							{/if}
+							{#if queue.queued > 0}
+								<button
+									class="adm-button danger sm"
+									onclick={() => clearQueue(provider, label)}>清空…</button
+								>
+							{/if}
+						</span>
+					{/if}
 				</div>
 				<span class="adm-label"
-					>排队 {queue.queued} 本 · 候选 {queue.candidates} 条 · 本次启动后完成 {queue.done}、失败 {queue.failed}{#if queue.quota}
-						· 最近 {queue.quota.window_minutes} 分钟已查 {queue.quota.used}{#if queue.quota.limit > 0}/{queue.quota
+					>排队 {queue.queued} 本 · 候选 {queue.candidates} 条 · 本次启动后完成 {queue.done}、失败 {queue.failed}{#if queue.quota}{' · '}最近 {queue.quota.window_minutes} 分钟已查 {queue.quota.used}{#if queue.quota.limit > 0}/{queue.quota
 								.limit}{/if} 本{#if queue.quota.limit === 0}（不限）{/if}{/if}</span
 				>
 				{#if queue.paused}
@@ -125,7 +143,7 @@
 			</div>
 		{/each}
 	{/if}
-	<p class="adm-note">
+	<p class="adm-note footer-note">
 		队列里的书不管自动运行开没开都会查。候选是“先放候选”时查到、等确认的结果，可通过 HTTP API 读取、改写后批准。来源的开关在设置的<a href="/admin/settings#metadata">“元数据来源”</a>里。
 	</p>
 </section>
@@ -133,9 +151,19 @@
 <style>
 	.queue {
 		display: grid;
-		gap: 0.2rem;
-		padding-top: 0.5rem;
+		gap: 0.25rem;
+		padding-top: 0.55rem;
 		border-top: 1px solid var(--border);
+	}
+
+	.provider-head {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.5rem;
+	}
+
+	.name {
+		font-weight: 700;
 	}
 
 	.queue .adm-actions {
@@ -145,5 +173,10 @@
 
 	.queue p {
 		margin: 0;
+	}
+
+	.footer-note {
+		padding-top: 0.6rem;
+		border-top: 1px solid var(--border);
 	}
 </style>

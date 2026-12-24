@@ -10,12 +10,12 @@
 
 .adm-head h1 {
 	margin: 0;
-	font-size: 1.5rem;
+	font-size: var(--fs-xl);
 }
 
 .adm-sub {
 	color: var(--muted);
-	font-size: 0.82rem;
+	font-size: var(--fs-xs);
 }
 
 .adm-stack {
@@ -24,16 +24,21 @@
 	gap: 1rem;
 }
 
+.adm-stack.narrow {
+	max-width: var(--w-form);
+}
+
 .adm-grid {
 	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--min, 12rem)), 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--min, 12rem)), 1fr));
 	gap: 0.9rem;
 }
 
 .adm-card {
 	box-sizing: border-box;
 	padding: 1rem 1.1rem;
-	border-radius: 10px;
+	border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+	border-radius: var(--r-md);
 	background: var(--surface);
 	display: flex;
 	flex-direction: column;
@@ -43,7 +48,7 @@
 
 .adm-card h2 {
 	margin: 0;
-	font-size: 0.95rem;
+	font-size: var(--fs-md);
 }
 
 .adm-card.running {
@@ -52,7 +57,13 @@
 
 .adm-label {
 	color: var(--muted);
-	font-size: 0.75rem;
+	font-size: var(--fs-xs);
+}
+
+.adm-option-name .adm-label {
+	color: var(--fg);
+	font-size: 0.875rem;
+	font-weight: 500;
 }
 
 .adm-figure,
@@ -68,10 +79,17 @@
 	line-height: 1.2;
 }
 
+.adm-figure small {
+	margin-left: 0.2rem;
+	color: var(--muted);
+	font-size: var(--fs-sm);
+	font-weight: 500;
+}
+
 .adm-note {
 	margin: 0;
 	color: var(--muted);
-	font-size: 0.75rem;
+	font-size: var(--fs-xs);
 	line-height: 1.5;
 }
 
@@ -110,7 +128,7 @@
 	grid-template-columns: max-content minmax(0, 1fr);
 	gap: 0.35rem 0.9rem;
 	margin: 0;
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .adm-kv dt {
@@ -128,27 +146,40 @@
 }
 
 .adm-state {
-	padding: 1px 8px;
-	border-radius: 999px;
-	background: var(--muted);
-	color: #1c1c1c;
-	font-size: 0.72rem;
-	font-weight: 600;
+	display: inline-flex;
+	align-items: center;
+	padding: 0.08rem 0.5rem;
+	border-radius: var(--r-pill);
+	background: var(--chip);
+	color: var(--fg);
+	font-size: var(--fs-2xs);
+	font-weight: 500;
+	line-height: 1.45;
+	white-space: nowrap;
 }
 
 .adm-state.running {
 	background: var(--accent);
 	color: var(--on-accent);
+	font-weight: 600;
+}
+
+.adm-state.paused {
+	background: var(--new);
+	color: var(--on-accent);
+	font-weight: 600;
 }
 
 .adm-state.failed {
 	background: var(--danger);
 	color: var(--on-accent);
+	font-weight: 600;
 }
 
 .adm-actions {
 	display: flex;
 	flex-wrap: wrap;
+	align-items: center;
 	gap: 0.5rem;
 	margin-top: auto;
 	padding-top: 0.3rem;
@@ -163,28 +194,27 @@
 	min-height: 2.5rem;
 	padding: 0 1rem;
 	border: 1px solid var(--chip-border);
-	border-radius: 8px;
+	border-radius: var(--r-sm);
 	background: transparent;
 	white-space: nowrap;
 	cursor: pointer;
 	text-decoration: none;
 	transition:
-		transform 120ms ease,
-		filter 120ms ease;
+		background-color 120ms ease,
+		border-color 120ms ease,
+		color 120ms ease,
+		transform 120ms ease;
 }
 
-.adm-button:hover:not(:disabled) {
-	color: var(--link);
-	border-color: var(--link);
+@media (hover: hover) {
+	.adm-button:hover:not(:disabled) {
+		color: var(--link);
+		border-color: var(--link);
+	}
 }
 
 .adm-button:active:not(:disabled) {
 	transform: scale(0.97);
-}
-
-.adm-button:disabled {
-	opacity: 0.55;
-	cursor: not-allowed;
 }
 
 .adm-button.primary {
@@ -194,14 +224,36 @@
 	font-weight: 600;
 }
 
-.adm-button.primary:hover:not(:disabled) {
-	color: var(--on-accent);
-	filter: brightness(1.1);
+@media (hover: hover) {
+	.adm-button.primary:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--accent) 88%, var(--fg));
+		border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
+		color: var(--on-accent);
+	}
 }
 
 .adm-button.danger {
 	border-color: var(--danger);
 	color: var(--danger);
+}
+
+@media (hover: hover) {
+	.adm-button.danger:hover:not(:disabled) {
+		color: var(--danger);
+		border-color: var(--danger);
+		background: color-mix(in srgb, var(--danger) 12%, transparent);
+	}
+}
+
+/* Unified disabled state matching app.css (placed after .primary/.danger to keep precedence). */
+.adm-button:disabled,
+.adm-button.primary:disabled,
+.adm-button.danger:disabled {
+	background: var(--chip);
+	border-color: var(--border);
+	color: var(--faint);
+	opacity: 1;
+	cursor: default;
 }
 
 .adm-tabs {
@@ -214,10 +266,22 @@
 	min-height: 2.3rem;
 	padding: 0 0.9rem;
 	border: 1px solid var(--chip-border);
-	border-radius: 999px;
+	border-radius: var(--r-pill);
 	background: transparent;
 	cursor: pointer;
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
+	transition:
+		border-color 120ms ease,
+		color 120ms ease;
+}
+
+@media (hover: hover) {
+	.adm-tab:hover:not(:disabled):not([aria-selected='true']):not([aria-pressed='true']):not(
+			[aria-current='page']
+		) {
+		border-color: var(--link);
+		color: var(--link);
+	}
 }
 
 .adm-tab[aria-selected='true'],
@@ -228,15 +292,76 @@
 	color: var(--bg);
 }
 
+.adm-tab:disabled {
+	background: var(--chip);
+	border-color: var(--border);
+	color: var(--faint);
+	opacity: 1;
+	cursor: default;
+}
+
 .adm-tab .count {
 	opacity: 0.7;
 	margin-left: 0.2rem;
 }
 
+/* Page-level underline sub-tabs, visually distinct from segmented option controls (.adm-tabs). */
+.adm-subtabs {
+	display: flex;
+	flex-wrap: nowrap;
+	overflow-x: auto;
+	gap: 0.25rem;
+	border-bottom: 1px solid var(--border);
+	scrollbar-width: none;
+}
+
+.adm-subtabs::-webkit-scrollbar {
+	display: none;
+}
+
+.adm-subtab {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+	flex: none;
+	min-height: 2.5rem;
+	padding: 0 0.85rem;
+	border: none;
+	border-bottom: 2px solid transparent;
+	margin-bottom: -1px;
+	background: transparent;
+	color: var(--muted);
+	font-size: var(--fs-sm);
+	text-decoration: none;
+	white-space: nowrap;
+	cursor: pointer;
+	transition:
+		color 120ms ease,
+		border-color 120ms ease;
+}
+
+@media (hover: hover) {
+	.adm-subtab:hover {
+		color: var(--fg);
+	}
+}
+
+.adm-subtab[aria-selected='true'],
+.adm-subtab[aria-current='page'] {
+	border-bottom-color: var(--accent);
+	color: var(--fg);
+	font-weight: 600;
+}
+
+.adm-subtab .count {
+	color: var(--muted);
+	font-size: var(--fs-xs);
+}
+
 .adm-table {
 	width: 100%;
 	border-collapse: collapse;
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .adm-table th {
@@ -258,13 +383,14 @@
 
 .adm-scroll {
 	overflow-x: auto;
-	border-radius: 10px;
+	border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+	border-radius: var(--r-md);
 	background: var(--surface);
 }
 
 .adm-mono {
-	font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-	font-size: 0.78rem;
+	font-family: var(--font-mono);
+	font-size: var(--fs-xs);
 	overflow-wrap: anywhere;
 }
 
@@ -299,6 +425,11 @@
 .adm-help-text {
 	grid-column: 1 / -1;
 	flex-basis: 100%;
+	margin-top: 0.25rem;
+	padding: 0.45rem 0.7rem;
+	border-left: 2px solid var(--accent);
+	border-radius: var(--r-sm);
+	background: var(--sunken);
 }
 
 /* 问号按钮的点击区域是 2.5rem 见方，用负边距抵掉，不把一行撑高。 */
@@ -312,13 +443,19 @@
 	margin: -0.6rem -0.4rem;
 	padding: 0;
 	border: none;
-	border-radius: 999px;
+	border-radius: var(--r-pill);
 	background: transparent;
 	color: var(--muted);
 	cursor: pointer;
+	transition: color 120ms ease;
 }
 
-.adm-help:hover,
+@media (hover: hover) {
+	.adm-help:hover {
+		color: var(--link);
+	}
+}
+
 .adm-help[aria-expanded='true'] {
 	color: var(--link);
 }
@@ -345,7 +482,7 @@
 	display: flex;
 	align-items: center;
 	gap: 0.5rem;
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .adm-check input {
@@ -357,18 +494,20 @@
 .adm-input {
 	box-sizing: border-box;
 	width: 100%;
-	padding: 0.4rem 0.6rem;
+	max-width: var(--w-input);
+	min-height: 2.1rem;
+	padding: 0.35rem 0.6rem;
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--r-sm);
 	background: var(--sunken);
 	color: var(--fg);
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .adm-input.lg {
 	min-height: 2.5rem;
 	padding: 0 0.7rem;
-	border-radius: 8px;
+	border-radius: var(--r-sm);
 	font-size: inherit;
 }
 
@@ -377,13 +516,14 @@
 }
 
 .adm-button.sm {
-	min-height: 1.9rem;
+	min-height: 2.1rem;
 	padding: 0 0.7rem;
+	font-size: var(--fs-sm);
 }
 
 .adm-link {
 	color: var(--link);
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 	text-decoration: none;
 }
 
@@ -398,8 +538,9 @@
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	gap: 0 0.6rem;
+	gap: 0.25rem 0.6rem;
 	min-height: 2.5rem;
+	padding: 0.35rem 0;
 	cursor: pointer;
 	list-style: none;
 }
@@ -412,6 +553,7 @@
 .adm-advanced > summary::before,
 .adm-source > summary::before {
 	content: '';
+	flex: none;
 	width: 0.45rem;
 	height: 0.45rem;
 	border-right: 2px solid currentColor;
@@ -427,12 +569,12 @@
 
 .adm-advanced > summary {
 	color: var(--muted);
-	font-size: 0.85rem;
+	font-size: var(--fs-sm);
 }
 
 .adm-source > summary .name {
-	font-weight: 600;
-	font-size: 0.9rem;
+	font-weight: 700;
+	font-size: var(--fs-md);
 }
 
 /* 折叠内容在 ::details-content 里，details 上的 flex 管不到它们，用相邻间距。 */

@@ -13,6 +13,7 @@
 
 	let level = $state<LogLevel>('info');
 	let follow = $state(true);
+	let keyword = $state('');
 	let entries = $state<LogEntry[]>([]);
 	let error = $state<string | null>(null);
 	/** 显示中的日志来自哪个服务端进程。 */
@@ -53,8 +54,17 @@
 		return () => clearInterval(timer);
 	});
 
-	// 最新的在最上面，不用滚到底。
-	let shown = $derived([...entries].reverse());
+	// 最新的在最上面，不用滚到底；支持客户端关键字筛选。
+	let shown = $derived.by(() => {
+		const needle = keyword.trim().toLowerCase();
+		const reversed = [...entries].reverse();
+		if (!needle) return reversed;
+		return reversed.filter(
+			(entry) =>
+				entry.message.toLowerCase().includes(needle) ||
+				entry.level.toLowerCase().includes(needle)
+		);
+	});
 </script>
 
 <div class="adm-head">
@@ -71,21 +81,31 @@
 				</button>
 			{/each}
 		</div>
+		<input
+			type="search"
+			class="adm-input filter-input"
+			bind:value={keyword}
+			placeholder="筛选关键字…"
+			aria-label="筛选日志关键字"
+			spellcheck="false"
+		/>
 		<label class="adm-check follow"><input type="checkbox" bind:checked={follow} />自动刷新</label>
 		{#if !follow}
-			<button class="adm-button" onclick={() => fetchNew(level)}>取新日志</button>
+			<button class="adm-button sm" onclick={() => fetchNew(level)}>取新日志</button>
 		{/if}
 	</div>
 	{#if error}<p class="error">加载失败：{error}</p>{/if}
 	<div class="log adm-mono" role="log" aria-live="off">
 		{#each shown as entry (entry.seq)}
-			<div class="line">
+			<div class="line" class:row-warn={entry.level === 'warn'} class:row-error={entry.level === 'error'}>
 				<span class="time">{clock(entry.time)}</span>
 				<span class="level {entry.level}">{entry.level.toUpperCase()}</span>
 				<span class="message">{entry.message}</span>
 			</div>
 		{:else}
-			<p class="adm-empty">没有日志。</p>
+			<p class="adm-empty">
+				{entries.length > 0 && keyword.trim() ? `没有匹配「${keyword.trim()}」的日志。` : '没有日志。'}
+			</p>
 		{/each}
 	</div>
 </div>
@@ -95,7 +115,14 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.6rem 1rem;
+		gap: 0.6rem 0.9rem;
+	}
+
+	.filter-input {
+		flex: 1 1 11rem;
+		max-width: 18rem;
+		min-height: 2.3rem;
+		background: var(--surface);
 	}
 
 	.follow {
@@ -104,21 +131,35 @@
 	}
 
 	.log {
-		padding: 0.5rem 0;
-		border-radius: 10px;
+		padding: 0.45rem 0;
+		border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+		border-radius: var(--r-md);
 		background: var(--sunken);
 		line-height: 1.5;
+		overflow: hidden;
 	}
 
 	.line {
 		display: grid;
-		grid-template-columns: 7.5rem 3.5rem minmax(0, 1fr);
-		gap: 0.75rem;
-		padding: 0.15rem 1rem;
+		grid-template-columns: 5.5rem 3.5rem minmax(0, 1fr);
+		gap: 0.6rem;
+		padding: 0.2rem 1rem 0.2rem 0.85rem;
+		border-left: 3px solid transparent;
+	}
+
+	.line.row-warn {
+		background: color-mix(in srgb, var(--new) 10%, transparent);
+		border-left-color: var(--new);
+	}
+
+	.line.row-error {
+		background: color-mix(in srgb, var(--danger) 10%, transparent);
+		border-left-color: var(--danger);
 	}
 
 	.time {
 		color: var(--muted);
+		white-space: nowrap;
 	}
 
 	.level {
@@ -139,10 +180,15 @@
 	}
 
 	@media (max-width: 600px) {
+		.filter-input {
+			max-width: none;
+			flex-basis: 100%;
+		}
+
 		.line {
 			grid-template-columns: auto minmax(0, 1fr);
 			row-gap: 0.1rem;
-			padding: 0.4rem 1rem;
+			padding: 0.4rem 0.85rem;
 		}
 
 		.message {

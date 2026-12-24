@@ -173,7 +173,7 @@
 
 	.maintenance > h2 {
 		margin: 0;
-		font-size: 0.95rem;
+		font-size: var(--fs-md);
 		font-weight: 600;
 		color: var(--muted);
 	}
@@ -181,7 +181,8 @@
 	.message {
 		margin: 0 0 1rem;
 		padding: 0.6rem 0.9rem;
-		border-radius: 8px;
+		border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+		border-radius: var(--r-sm);
 		background: var(--surface);
 	}
 

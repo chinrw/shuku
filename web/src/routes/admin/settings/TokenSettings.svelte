@@ -154,16 +154,23 @@
 
 	{#if tokens.length}
 		<div class="adm-scroll">
-			<table class="adm-table">
+			<table class="adm-table tokens-table">
 				<thead><tr><th>设备</th><th>新建</th><th>最近使用</th><th></th></tr></thead>
 				<tbody>
 					{#each tokens as token (token.id)}
 						<tr>
-							<td>{token.name}{#if status?.device?.id === token.id}（这台设备）{/if}</td>
+							<td>
+								<div class="device-cell">
+									<span>{token.name}</span>
+									{#if status?.device?.id === token.id}
+										<span class="badge-inline">这台设备</span>
+									{/if}
+								</div>
+							</td>
 							<td>{ago(token.created_at)}</td>
 							<td>{token.last_used_at ? ago(token.last_used_at) : '从未使用'}</td>
 							<td class="num">
-								<button class="adm-button danger" disabled={busy} onclick={() => revoke(token)}>吊销</button>
+								<button class="adm-button danger sm" disabled={busy} onclick={() => revoke(token)}>吊销</button>
 							</td>
 						</tr>
 					{/each}
@@ -184,7 +191,7 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.75rem;
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 	}
 
 	.created {
@@ -192,21 +199,34 @@
 		gap: 0.5rem;
 		padding: 0.8rem;
 		border: 1px solid var(--accent);
-		border-radius: 8px;
+		border-radius: var(--r-md);
 	}
 
 	.created p {
 		margin: 0;
 	}
 
+	.tokens-table td {
+		vertical-align: middle;
+	}
+
+	.device-cell {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.4rem;
+	}
+
 	.new {
 		display: flex;
 		flex-wrap: wrap;
+		align-items: center;
 		gap: 0.5rem;
 		margin-top: 0.6rem;
 	}
 
 	.new input {
 		flex: 1 1 14rem;
+		max-width: var(--w-input);
 	}
 </style>

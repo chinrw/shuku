@@ -105,8 +105,15 @@
 		min-height: 2.25rem;
 		padding: 0 0.4rem;
 		color: var(--muted);
-		font-size: 0.85rem;
+		font-size: var(--fs-sm);
 		text-decoration: none;
+		transition: color 120ms ease;
+	}
+
+	@media (hover: hover) {
+		.back:hover {
+			color: var(--fg);
+		}
 	}
 
 	.heading {
@@ -126,28 +133,37 @@
 		align-items: center;
 		gap: 0.6rem;
 		min-height: 2.5rem;
-		padding: 0 0.6rem;
-		border-radius: 6px;
+		padding: 0 0.65rem;
+		border-radius: var(--r-sm);
 		text-decoration: none;
+		transition:
+			background-color 120ms ease,
+			color 120ms ease;
 	}
 
-	.links a:hover {
-		color: var(--link);
+	@media (hover: hover) {
+		.links a:hover:not([aria-current='page']) {
+			background: color-mix(in srgb, var(--surface) 60%, transparent);
+			color: var(--fg);
+		}
 	}
 
 	.links a[aria-current='page'] {
 		background: var(--surface);
 		color: var(--fg);
 		font-weight: 600;
+		box-shadow: inset 3px 0 0 var(--accent);
 	}
 
 	.badge {
 		margin-left: auto;
-		padding: 1px 7px;
-		border-radius: 999px;
-		color: #1c1c1c;
-		font-size: 0.7rem;
+		padding: 0.05rem 0.45rem;
+		border-radius: var(--r-pill);
+		background: var(--chip);
+		color: var(--fg);
+		font-size: var(--fs-2xs);
 		font-weight: 600;
+		line-height: 1.4;
 	}
 
 	.busy {
@@ -163,10 +179,10 @@
 	.about {
 		margin: auto 0 0;
 		padding: 0.6rem;
-		border-radius: 8px;
+		border-radius: var(--r-sm);
 		background: var(--bg);
 		color: var(--muted);
-		font-size: 0.75rem;
+		font-size: var(--fs-xs);
 		line-height: 1.6;
 	}
 
@@ -181,37 +197,66 @@
 		margin: 0 0 1rem;
 	}
 
-	/* 窄屏时导航变成顶部的几排分区标签。 */
+	/* 窄屏时导航收成单行吸顶横向滚动条，把首屏空间留给正文。 */
 	@media (max-width: 800px) {
-		/* 导航和内容各占一行。不靠顶部对齐的话，内容短的页面里 min-height
-		   多出的高度会分给导航那一行，导航下面空出一大块。 */
 		.console {
-			align-content: flex-start;
+			flex-direction: column;
+			flex-wrap: nowrap;
 		}
 
 		nav {
+			position: sticky;
+			top: 0;
+			z-index: 10;
+			flex: none;
 			max-width: none;
-			flex-basis: 100%;
-			padding: 0.75rem 1rem 0.6rem;
-			padding-top: max(0.75rem, env(safe-area-inset-top));
-			gap: 0.5rem;
+			width: 100%;
+			flex-direction: row;
+			align-items: center;
+			gap: 0.4rem;
+			padding: 0.5rem 0.85rem;
+			padding-top: max(0.5rem, env(safe-area-inset-top));
 			background: var(--bg);
 			border-bottom: 1px solid var(--border);
+			overflow-x: auto;
+			scroll-snap-type: x proximity;
+			scrollbar-width: none;
+		}
+
+		nav::-webkit-scrollbar {
+			display: none;
+		}
+
+		.heading {
+			display: none;
+		}
+
+		.back {
+			flex: none;
+			padding: 0 0.6rem 0 0.2rem;
+			border-right: 1px solid var(--border);
+			margin-right: 0.1rem;
+			white-space: nowrap;
+			scroll-snap-align: start;
 		}
 
 		.links {
+			flex: none;
 			flex-direction: row;
-			flex-wrap: wrap;
-			gap: 0.5rem;
+			flex-wrap: nowrap;
+			gap: 0.4rem;
 		}
 
 		.links a {
 			flex: none;
-			min-height: 2.5rem;
-			padding: 0 0.85rem;
+			min-height: 2.25rem;
+			padding: 0 0.8rem;
 			border: 1px solid var(--chip-border);
-			border-radius: 999px;
-			gap: 0.4rem;
+			border-radius: var(--r-pill);
+			gap: 0.35rem;
+			white-space: nowrap;
+			font-size: var(--fs-sm);
+			scroll-snap-align: start;
 		}
 
 		.links a :global(svg) {
@@ -222,10 +267,11 @@
 			background: var(--fg);
 			color: var(--bg);
 			border-color: var(--fg);
+			box-shadow: none;
 		}
 
 		.badge {
-			margin-left: 0.2rem;
+			margin-left: 0.15rem;
 		}
 
 		.about {
@@ -233,6 +279,7 @@
 		}
 
 		main {
+			flex: 1 0 auto;
 			padding: 1rem 1rem 2rem;
 		}
 	}
