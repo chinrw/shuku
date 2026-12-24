@@ -29,7 +29,7 @@
 <main>
 	<section class="card" aria-labelledby="error-heading">
 		<div class="brand">
-			<img class="mark" src="/favicon.png" alt="" width="40" height="40" />
+			<img class="mark" src="/icon-192.png" alt="" width="40" height="40" />
 			<span class="wordmark">Shuku <span class="sep" aria-hidden="true">·</span> 书库</span>
 		</div>
 		<p class="code tabular" class:danger={is5xx}>{page.status}</p>

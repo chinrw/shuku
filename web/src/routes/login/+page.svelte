@@ -60,7 +60,7 @@
 <main>
 	<form class="card" onsubmit={submit}>
 		<div class="brand">
-			<img class="mark" src="/favicon.png" alt="" width="40" height="40" />
+			<img class="mark" src="/icon-192.png" alt="" width="40" height="40" />
 			<h1>Shuku <span class="sep" aria-hidden="true">·</span> 书库</h1>
 		</div>
 		<p class="hint">
