@@ -6,6 +6,14 @@ import {
 	settledImage,
 	type PrefetchImage
 } from './readerPrefetch.svelte';
+import {
+	hasPendingUpscale,
+	isUpscaleBadgeVisible,
+	progressiveDisplayUrl,
+	shouldUpscalePage,
+	upscaleStatusFromHeaders,
+	type UpscaleResponseStatus
+} from './upscale';
 
 class FakeImage implements PrefetchImage {
 	#src = '';
@@ -71,13 +79,20 @@ class FakeImage implements PrefetchImage {
 	}
 }
 
-function makeStore(maxReadyUrls?: number) {
+function makeStore(
+	maxReadyUrls?: number,
+	inspectUpscale?: (url: string) => UpscaleResponseStatus
+) {
 	const created: FakeImage[] = [];
-	const store = new ReaderPrefetchStore(() => {
-		const img = new FakeImage();
-		created.push(img);
-		return img;
-	}, maxReadyUrls);
+	const store = new ReaderPrefetchStore(
+		() => {
+			const img = new FakeImage();
+			created.push(img);
+			return img;
+		},
+		maxReadyUrls,
+		inspectUpscale
+	);
 	return { store, created };
 }
 
@@ -246,6 +261,158 @@ describe('ReaderPrefetchStore', () => {
 		await wait;
 		expect(done).toBe(true);
 		expect(img.naturalWidth).toBe(322);
+	});
+
+	it('marks x-shuku-upscaled: skipped pages for the session, keeps normal src, clears spinner, and hides badge', async () => {
+		const headersByUrl = new Map<string, Headers>([
+			[
+				'/api/archives/42/pages/1?v=abc&w=1440&upscale=1',
+				new Headers({ 'x-shuku-upscaled': 'skipped' })
+			],
+			[
+				'/api/archives/42/pages/2?v=abc&upscale=1',
+				new Headers({ 'x-shuku-upscaled': '1' })
+			]
+		]);
+		const { store, created } = makeStore(undefined, (url) =>
+			upscaleStatusFromHeaders(headersByUrl.get(url))
+		);
+		const leave = store.enterSession();
+		const cap = { enabled: true, scale: 2, max_edge: 1600 };
+		const page1Base = '/api/archives/42/pages/1?v=abc';
+		const page1UpscaleVariant = '/api/archives/42/pages/1?v=abc&w=1440&upscale=1';
+		const page1UpscaleFull = '/api/archives/42/pages/1?v=abc&upscale=1';
+		const page2Base = '/api/archives/42/pages/2?v=abc';
+		const page2Upscale = '/api/archives/42/pages/2?v=abc&upscale=1';
+
+		const isPage1Up = () =>
+			shouldUpscalePage(true, cap, 800, 1200, store.isSkipped(page1Base));
+
+		// Before response arrives: normal src shown, pending spinner active, badge NOT shown yet.
+		expect(isPage1Up()).toBe(true);
+		expect(progressiveDisplayUrl(isPage1Up(), page1Base, page1UpscaleVariant, store.readyUpscaleUrls)).toBe(
+			page1Base
+		);
+		expect(hasPendingUpscale([1], () => isPage1Up(), () => page1UpscaleVariant, store.readyUpscaleUrls)).toBe(
+			true
+		);
+		expect(isUpscaleBadgeVisible(isPage1Up(), page1UpscaleVariant, store.readyUpscaleUrls)).toBe(false);
+
+		const p1 = store.load(page1UpscaleVariant, { upscale: true, decode: 'await' });
+		created[0].succeed(800, 1200);
+		expect((await p1).status).toBe('skipped');
+		// Skipped page never decodes or enters readyUpscaleUrls.
+		expect(created[0].decodeCalls).toBe(0);
+		expect(store.isReady(page1UpscaleVariant)).toBe(false);
+		// Canonical skipped status covers base URL, w=1440 variant, and zoomed full URL alike.
+		expect(store.isSkipped(page1Base)).toBe(true);
+		expect(store.isSkipped(page1UpscaleVariant)).toBe(true);
+		expect(store.isSkipped(page1UpscaleFull)).toBe(true);
+
+		// Session closure: stays on normal src, clears spinner, hides `· 超分 2x`, and skips re-requests.
+		expect(isPage1Up()).toBe(false);
+		expect(progressiveDisplayUrl(isPage1Up(), page1Base, page1UpscaleVariant, store.readyUpscaleUrls)).toBe(
+			page1Base
+		);
+		expect(hasPendingUpscale([1], () => isPage1Up(), () => page1UpscaleVariant, store.readyUpscaleUrls)).toBe(
+			false
+		);
+		expect(isUpscaleBadgeVisible(isPage1Up(), page1UpscaleVariant, store.readyUpscaleUrls)).toBe(false);
+		const createdBeforeRetry = created.length;
+		expect((await store.load(page1UpscaleFull, { upscale: true })).status).toBe('skipped');
+		expect(created[createdBeforeRetry]?.src ?? '').toBe('');
+
+		// Confirmed static upscaled page still marks ready and displays badge.
+		const p2 = store.load(page2Upscale, { upscale: true, decode: 'await' });
+		created[created.length - 1].succeed(1600, 2400);
+		expect((await p2).status).toBe('ready');
+		expect(store.isReady(page2Upscale)).toBe(true);
+		expect(progressiveDisplayUrl(true, page2Base, page2Upscale, store.readyUpscaleUrls)).toBe(page2Upscale);
+		expect(isUpscaleBadgeVisible(true, page2Upscale, store.readyUpscaleUrls)).toBe(true);
+
+		leave();
+	});
+
+	it('treats x-shuku-upscaled: fallback as retryable failed without marking ready or permanently skipped', async () => {
+		let headerValue = 'fallback';
+		const { store, created } = makeStore(undefined, () =>
+			upscaleStatusFromHeaders(new Headers({ 'x-shuku-upscaled': headerValue }))
+		);
+		const leave = store.enterSession();
+		const url = '/api/archives/42/pages/3?v=abc&upscale=1';
+
+		const first = store.load(url, { upscale: true, decode: 'await' });
+		created[0].succeed(800, 1200);
+		expect((await first).status).toBe('failed');
+		expect(store.isReady(url)).toBe(false);
+		expect(store.isSkipped(url)).toBe(false);
+		expect(isUpscaleBadgeVisible(true, url, store.readyUpscaleUrls)).toBe(false);
+
+		// Subsequent retry succeeds cleanly when upscaler recovers.
+		headerValue = '1';
+		const retry = store.load(url, { upscale: true, decode: 'await' });
+		created[1].succeed(1600, 2400);
+		expect((await retry).status).toBe('ready');
+		expect(store.isReady(url)).toBe(true);
+		expect(isUpscaleBadgeVisible(true, url, store.readyUpscaleUrls)).toBe(true);
+
+		leave();
+	});
+
+	it('reads Server-Timing and contentType via PerformanceObserver when no custom inspector is supplied', async () => {
+		const originalObserver = globalThis.PerformanceObserver;
+		const queued: PerformanceEntry[] = [];
+		class FakePerformanceObserver {
+			observe() {}
+			takeRecords() {
+				return queued.splice(0, queued.length);
+			}
+			disconnect() {}
+		}
+		vi.stubGlobal('PerformanceObserver', FakePerformanceObserver);
+		try {
+			const { store, created } = makeStore();
+			const leave = store.enterSession();
+			const skippedUrl = '/api/archives/7/pages/0?v=r1&upscale=1';
+			const mimeFallbackUrl = '/api/archives/7/pages/1?v=r1&upscale=1';
+			const upscaledUrl = '/api/archives/7/pages/2?v=r1&upscale=1';
+
+			const p0 = store.load(skippedUrl, { upscale: true });
+			queued.push({
+				name: skippedUrl,
+				serverTiming: [{ name: 'shuku-upscaled', description: 'skipped' }],
+				contentType: 'image/webp'
+			} as unknown as PerformanceEntry);
+			created[0].succeed(600, 800);
+			expect((await p0).status).toBe('skipped');
+			expect(store.isSkipped(skippedUrl)).toBe(true);
+
+			// Proxy stripped Server-Timing -> non-JPEG animated MIME still classifies as skipped.
+			const p1 = store.load(mimeFallbackUrl, { upscale: true });
+			queued.push({
+				name: mimeFallbackUrl,
+				serverTiming: [],
+				contentType: 'image/gif'
+			} as unknown as PerformanceEntry);
+			created[1].succeed(600, 800);
+			expect((await p1).status).toBe('skipped');
+			expect(store.isSkipped(mimeFallbackUrl)).toBe(true);
+
+			// Upscaled JPEG with Server-Timing desc=1 marks ready normally.
+			const p2 = store.load(upscaledUrl, { upscale: true });
+			queued.push({
+				name: upscaledUrl,
+				serverTiming: [{ name: 'shuku-upscaled', description: '1' }],
+				contentType: 'image/jpeg'
+			} as unknown as PerformanceEntry);
+			created[2].succeed(1200, 1600);
+			expect((await p2).status).toBe('ready');
+			expect(store.isReady(upscaledUrl)).toBe(true);
+
+			leave();
+		} finally {
+			vi.stubGlobal('PerformanceObserver', originalObserver);
+		}
 	});
 });
 

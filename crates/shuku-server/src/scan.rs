@@ -572,9 +572,9 @@ fn prepare(
                 verify(&file)?;
             }
             let insp = res?;
-            let ch = needs_content_hash(existing, missing, &quick_hash)
-                .then(|| shuku_archive::content_hash_file(&mut file))
-                .transpose()?;
+            let ch = verify_unchanged_content_hash(existing, missing, &quick_hash, || {
+                Ok(shuku_archive::content_hash_file(&mut file)?)
+            })?;
             verify(&file)?;
             let ci = insp
                 .named_entry
@@ -612,9 +612,9 @@ fn prepare(
                 verify()?;
             }
             let insp = res?;
-            let ch = needs_content_hash(existing, missing, &insp.quick_hash)
-                .then(|| shuku_archive::folder_content_hash(path))
-                .transpose()?;
+            let ch = verify_unchanged_content_hash(existing, missing, &insp.quick_hash, || {
+                Ok(shuku_archive::folder_content_hash(path)?)
+            })?;
             let ci = existing
                 .is_none()
                 .then(|| plugins.comicinfo(path))
@@ -649,16 +649,27 @@ fn prepare(
     }))
 }
 
-fn needs_content_hash(
+fn verify_unchanged_content_hash(
     existing: Option<&ScanEntry>,
     missing: &HashMap<String, VecDeque<&ScanEntry>>,
     quick_hash: &str,
-) -> bool {
-    match existing {
-        Some(e) => e.missing && e.content_hash.is_some() && e.quick_hash == quick_hash,
+    compute: impl FnOnce() -> Result<String>,
+) -> Result<Option<String>> {
+    let needed = match existing {
+        Some(e) => e.content_hash.is_some() && e.quick_hash == quick_hash,
         None => missing
             .get(quick_hash)
             .is_some_and(|q| q.iter().any(|e| e.content_hash.is_some())),
+    };
+    if !needed {
+        return Ok(None);
+    }
+    let hash = compute()?;
+    match existing {
+        // An in-place archive whose bytes actually changed (despite an equal quick_hash)
+        // clears content_hash so background hashing recomputes content_hash + page_fingerprint.
+        Some(e) if !e.missing && e.content_hash.as_deref() != Some(hash.as_str()) => Ok(None),
+        _ => Ok(Some(hash)),
     }
 }
 

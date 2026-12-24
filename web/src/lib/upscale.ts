@@ -166,6 +166,80 @@ export function hasPendingUpscale(
 	return false;
 }
 
+export type UpscaleResponseStatus = 'upscaled' | 'skipped' | 'fallback' | 'unknown';
+
+export interface UpscaleResourceTimingEntry {
+	serverTiming?: ReadonlyArray<{ name: string; description?: string }>;
+	contentType?: string;
+}
+
+/**
+ * Strip layout/zoom query parameters (`w`, `upscale`) so session-local skipped-upscale state
+ * follows a page across touch variants and zoom upgrades while staying pinned to `v`.
+ */
+export function canonicalPageUrl(url: string): string {
+	if (!url) return '';
+	const queryIndex = url.indexOf('?');
+	if (queryIndex < 0) return url;
+	const path = url.slice(0, queryIndex);
+	const params = new URLSearchParams(url.slice(queryIndex + 1));
+	params.delete('w');
+	params.delete('upscale');
+	const query = params.toString();
+	return query ? `${path}?${query}` : path;
+}
+
+/** Parse server `X-Shuku-Upscaled` / `Server-Timing` `shuku-upscaled` value. */
+export function parseUpscaleHeader(value: string | null | undefined): UpscaleResponseStatus {
+	const normalized = value?.trim().toLowerCase();
+	if (normalized === '1') return 'upscaled';
+	if (normalized === 'skipped') return 'skipped';
+	if (normalized === 'fallback') return 'fallback';
+	return 'unknown';
+}
+
+/** Inspect `X-Shuku-Upscaled` from a `Headers`-like object. */
+export function upscaleStatusFromHeaders(
+	headers: Pick<Headers, 'get'> | null | undefined
+): UpscaleResponseStatus {
+	return parseUpscaleHeader(headers?.get('x-shuku-upscaled'));
+}
+
+/**
+ * Read upscale disposition from a browser `PerformanceResourceTiming` entry produced by an
+ * `Image` load (avoiding a separate `fetch` that would miss Blink's image MemoryCache).
+ * Prefers `Server-Timing: shuku-upscaled;desc=<1|skipped|fallback>`, falling back to
+ * non-JPEG animated MIME types when `Server-Timing` is absent.
+ */
+export function upscaleStatusFromResourceEntry(
+	entry: UpscaleResourceTimingEntry | null | undefined
+): UpscaleResponseStatus {
+	if (!entry) return 'unknown';
+	const timing = entry.serverTiming?.find((item) => item.name === 'shuku-upscaled');
+	if (timing) {
+		const parsed = parseUpscaleHeader(timing.description);
+		if (parsed !== 'unknown') return parsed;
+	}
+	const mime = entry.contentType?.split(';', 1)[0].trim().toLowerCase();
+	if (mime === 'image/gif' || mime === 'image/webp' || mime === 'image/png') {
+		return 'skipped';
+	}
+	return 'unknown';
+}
+
+/**
+ * Whether the toolbar `· 超分 2x` badge should be shown for a page.
+ * Driven by confirmed upscale readiness rather than `naturalWidth` (which mobile `w` variants
+ * can downscale) and automatically hidden while pending, skipped, or failed.
+ */
+export function isUpscaleBadgeVisible(
+	isUpscaled: boolean,
+	targetUrl: string,
+	readyUrls: ReadonlySet<string>
+): boolean {
+	return isUpscaled && Boolean(targetUrl) && readyUrls.has(targetUrl);
+}
+
 /**
  * Progressive image source for a reader `<img>`:
  * - Non-upscaled pages always use `normalUrl`.
@@ -326,6 +400,8 @@ export interface NextChapterPrefetchOptions {
 		upscale: boolean;
 	};
 	upscale: UpscaleInfo | undefined;
+	/** Optional session-local skipped-upscale check (e.g. legacy animated pages detected via response headers). */
+	isSkipped?: (pageUrl: string) => boolean;
 	landscape: boolean;
 	stageWidth: number;
 	stageHeight: number;
@@ -397,7 +473,8 @@ export function nextChapterUpscaleQueue(
 	const targets: NextChapterPrefetchTarget[] = [];
 	for (const { index, spreadLength, decode } of selected) {
 		const page = pages[index];
-		if (!shouldUpscalePage(prefs.upscale, upscale, page.width, page.height, page.animated)) continue;
+		const animated = Boolean(page.animated || options.isSkipped?.(page.url));
+		if (!shouldUpscalePage(prefs.upscale, upscale, page.width, page.height, animated)) continue;
 		const url = pageImageUrl(page, layout, spreadLength, {
 			variants: options.variants,
 			upgraded: false,

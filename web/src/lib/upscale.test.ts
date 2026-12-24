@@ -6,8 +6,10 @@ import { resumePage } from './progress';
 import { forAll } from './prop.test-util';
 import { parseSettings } from './settings.svelte';
 import {
+	canonicalPageUrl,
 	DEFAULT_UPSCALE_PREFETCH,
 	hasPendingUpscale,
+	isUpscaleBadgeVisible,
 	isUpscalePrefetch,
 	nextChapterUpscaleQueue,
 	pageDisplayWidth,
@@ -25,6 +27,8 @@ import {
 	UPSCALE_PREFETCH_OPTIONS,
 	upscaleConcurrency,
 	upscaleScale,
+	upscaleStatusFromHeaders,
+	upscaleStatusFromResourceEntry,
 	type PageLayoutContext
 } from './upscale';
 
@@ -209,6 +213,52 @@ describe('progressiveDisplayUrl and scrollVisibleUpscaleOrder', () => {
 		// Mid-jump: current is not in the old viewport yet.
 		expect(scrollVisibleUpscaleOrder(new Set([5, 6]), 1)).toEqual([]);
 	});
+
+	it('canonicalizes page URLs, parses upscale headers/resource timing, and gates upscale badge on readiness', () => {
+		expect(canonicalPageUrl('/api/archives/7/pages/3?v=abc.1&w=1440&upscale=1')).toBe(
+			'/api/archives/7/pages/3?v=abc.1'
+		);
+		expect(canonicalPageUrl('/api/archives/7/pages/3?v=abc&upscale=1')).toBe(
+			'/api/archives/7/pages/3?v=abc'
+		);
+		expect(canonicalPageUrl('/api/archives/7/pages/3?v=abc')).toBe('/api/archives/7/pages/3?v=abc');
+		expect(canonicalPageUrl('/api/archives/7/pages/3')).toBe('/api/archives/7/pages/3');
+
+		expect(upscaleStatusFromHeaders(new Headers({ 'x-shuku-upscaled': 'skipped' }))).toBe('skipped');
+		expect(upscaleStatusFromHeaders(new Headers({ 'x-shuku-upscaled': 'fallback' }))).toBe('fallback');
+		expect(upscaleStatusFromHeaders(new Headers({ 'x-shuku-upscaled': '1' }))).toBe('upscaled');
+		expect(upscaleStatusFromHeaders(new Headers())).toBe('unknown');
+
+		expect(
+			upscaleStatusFromResourceEntry({
+				serverTiming: [{ name: 'shuku-upscaled', description: 'skipped' }],
+				contentType: 'image/jpeg'
+			})
+		).toBe('skipped');
+		expect(
+			upscaleStatusFromResourceEntry({
+				serverTiming: [{ name: 'shuku-upscaled', description: 'fallback' }],
+				contentType: 'image/png'
+			})
+		).toBe('fallback');
+		expect(
+			upscaleStatusFromResourceEntry({
+				serverTiming: [{ name: 'shuku-upscaled', description: '1' }],
+				contentType: 'image/jpeg'
+			})
+		).toBe('upscaled');
+		expect(upscaleStatusFromResourceEntry({ contentType: 'image/gif' })).toBe('skipped');
+		expect(upscaleStatusFromResourceEntry({ contentType: 'image/webp' })).toBe('skipped');
+		expect(upscaleStatusFromResourceEntry({ contentType: 'image/png; charset=binary' })).toBe('skipped');
+		expect(upscaleStatusFromResourceEntry({ contentType: 'image/jpeg' })).toBe('unknown');
+
+		const target = '/api/archives/7/pages/0?v=1&w=1440&upscale=1';
+		const ready = new Set<string>();
+		expect(isUpscaleBadgeVisible(true, target, ready)).toBe(false);
+		ready.add(target);
+		expect(isUpscaleBadgeVisible(true, target, ready)).toBe(true);
+		expect(isUpscaleBadgeVisible(false, target, ready)).toBe(false);
+	});
 });
 
 describe('pageDisplayWidth, pageVariantUrl, and pageImageUrl', () => {
@@ -380,6 +430,26 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 		).toEqual([
 			{ index: 3, url: '/api/archives/20/pages/3?v=rev1&upscale=1', decode: true }
 		]);
+
+		// Session-local skipped pages (e.g. legacy animated book detected via skipped header) are also excluded.
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 20,
+				pages: nextPages,
+				detectedWebtoon: false,
+				startPage: 0,
+				budget: 2,
+				decodeFirstScreen: true,
+				prefs: basePrefs,
+				upscale: enabledCap,
+				isSkipped: (url) => url === '/api/archives/20/pages/1?v=rev1',
+				landscape: true,
+				stageWidth: 1440,
+				stageHeight: 900,
+				variants: false,
+				devicePixelRatio: 1
+			})
+		).toEqual([{ index: 0, url: '/api/archives/20/pages/0?v=rev1&upscale=1', decode: true }]);
 	});
 
 	it('respects canonical ID per-book webtoon/splitWide overrides and touch variant widths', () => {

@@ -56,6 +56,7 @@
 	import ThemePicker from '#lib/ThemePicker.svelte';
 	import {
 		hasPendingUpscale,
+		isUpscaleBadgeVisible,
 		nextChapterUpscaleQueue,
 		pageDisplayWidth,
 		pagedForwardRemainingBudget,
@@ -626,7 +627,13 @@
 	function pageUpscaled(index: number): boolean {
 		const page = pages[index];
 		return page
-			? shouldUpscalePage(prefs.upscale, upscale, page.width, page.height, page.animated)
+			? shouldUpscalePage(
+					prefs.upscale,
+					upscale,
+					page.width,
+					page.height,
+					page.animated || readerPrefetch.isSkipped(page.url)
+				)
 			: false;
 	}
 
@@ -783,7 +790,13 @@
 			.filter((index) => pages[index])
 				.map((index) => {
 					const { width, height } = originalDimensions(pages[index], pageSize(index));
-					const badge = pageUpscaled(index) ? ` · 超分 ${upscaleFactor}x` : '';
+					const badge = isUpscaleBadgeVisible(
+						pageUpscaled(index),
+						targetSrc(index),
+						readerPrefetch.readyUpscaleUrls
+					)
+						? ` · 超分 ${upscaleFactor}x`
+						: '';
 					return `${width}×${height} · ${bytes(pages[index].size)}${badge}`;
 				})
 			.join(' | ')
@@ -893,6 +906,7 @@
 				upscale: prefs.upscale
 			},
 			upscale,
+			isSkipped: (url) => readerPrefetch.isSkipped(url),
 			// 切话会重建 Reader 并重置 90° 旋转状态，按目标阅读器的实际视口尺寸计算档位。
 			landscape: rotated ? innerWidth > innerHeight : landscape,
 			stageWidth: rotated ? innerWidth : stageWidth,
@@ -920,7 +934,12 @@
 					const url = untrack(() => (task.upscale ? targetSrc(task.index) : normalSrc(task.index)));
 					if (
 						task.upscale &&
-						untrack(() => readerPrefetch.isReady(url) || failedUpscaleUrls.has(url))
+						untrack(
+							() =>
+								readerPrefetch.isReady(url) ||
+								readerPrefetch.isSkipped(url) ||
+								failedUpscaleUrls.has(url)
+						)
 					) {
 						continue;
 					}
@@ -932,7 +951,14 @@
 					if (result.status === 'ready') measurePage(task.index, result.image);
 					else if (task.upscale && result.status === 'failed') failedUpscaleUrls.add(url);
 				} else {
-					if (untrack(() => readerPrefetch.isReady(task.url) || failedUpscaleUrls.has(task.url))) {
+					if (
+						untrack(
+							() =>
+								readerPrefetch.isReady(task.url) ||
+								readerPrefetch.isSkipped(task.url) ||
+								failedUpscaleUrls.has(task.url)
+						)
+					) {
 						continue;
 					}
 					const result = await readerPrefetch.load(task.url, {

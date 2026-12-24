@@ -6,7 +6,13 @@ import {
 	type Fetch,
 	type PageInfo
 } from './api';
-import { stalePrefetchUrls } from './upscale';
+import {
+	canonicalPageUrl,
+	stalePrefetchUrls,
+	upscaleStatusFromResourceEntry,
+	type UpscaleResourceTimingEntry,
+	type UpscaleResponseStatus
+} from './upscale';
 
 export interface LoadedNextChapter {
 	detail: ArchiveDetail;
@@ -42,9 +48,10 @@ export async function loadNextChapterMetadata(
 export const PREDECODE_PIXELS = 12_000_000;
 
 const DEFAULT_MAX_READY_URLS = 512;
+const MAX_OBSERVED_STATUS = 1024;
 
 export type DecodeMode = 'none' | 'background' | 'await';
-export type PrefetchStatus = 'ready' | 'failed' | 'aborted';
+export type PrefetchStatus = 'ready' | 'skipped' | 'failed' | 'aborted';
 
 export interface PrefetchImage {
 	src: string;
@@ -107,6 +114,17 @@ export function settledImage(image: PrefetchImage): Promise<void> {
 	});
 }
 
+function resolveResourceUrl(url: string): string {
+	if (typeof globalThis.location?.href === 'string') {
+		try {
+			return new URL(url, globalThis.location.href).href;
+		} catch {
+			return url;
+		}
+	}
+	return url;
+}
+
 /**
  * Coordinates in-flight image prefetches and ready upscaled URLs across Reader
  * remounts (`{#key data.archive.id}`) so chapter switches preserve in-flight
@@ -114,18 +132,25 @@ export function settledImage(image: PrefetchImage): Promise<void> {
  */
 export class ReaderPrefetchStore {
 	readonly readyUpscaleUrls = new SvelteSet<string>();
+	readonly skippedUpscalePages = new SvelteSet<string>();
 	readonly #inFlight = new Map<string, InFlightEntry>();
+	readonly #observedStatus = new Map<string, UpscaleResponseStatus>();
 	readonly #createImage: () => PrefetchImage;
 	readonly #maxReadyUrls: number;
+	readonly #inspectUpscale?: (url: string) => UpscaleResponseStatus;
+	#resourceObserver: PerformanceObserver | null = null;
+	#observerInitAttempted = false;
 	#activeReaders = 0;
 	#cleanupScheduled = false;
 
 	constructor(
 		createImage: () => PrefetchImage = () => new Image(),
-		maxReadyUrls = DEFAULT_MAX_READY_URLS
+		maxReadyUrls = DEFAULT_MAX_READY_URLS,
+		inspectUpscale?: (url: string) => UpscaleResponseStatus
 	) {
 		this.#createImage = createImage;
 		this.#maxReadyUrls = maxReadyUrls;
+		this.#inspectUpscale = inspectUpscale;
 	}
 
 	get inFlightCount(): number {
@@ -140,6 +165,11 @@ export class ReaderPrefetchStore {
 		return this.readyUpscaleUrls.has(url);
 	}
 
+	isSkipped(url: string): boolean {
+		const key = canonicalPageUrl(url);
+		return Boolean(key) && this.skippedUpscalePages.has(key);
+	}
+
 	markReady(url: string): void {
 		if (!url || this.readyUpscaleUrls.has(url)) return;
 		if (this.readyUpscaleUrls.size >= this.#maxReadyUrls) {
@@ -149,8 +179,72 @@ export class ReaderPrefetchStore {
 		this.readyUpscaleUrls.add(url);
 	}
 
+	markSkipped(url: string): void {
+		const key = canonicalPageUrl(url);
+		if (!key) return;
+		this.readyUpscaleUrls.delete(url);
+		if (this.skippedUpscalePages.has(key)) return;
+		if (this.skippedUpscalePages.size >= this.#maxReadyUrls) {
+			const oldest = this.skippedUpscalePages.values().next().value;
+			if (oldest !== undefined) this.skippedUpscalePages.delete(oldest);
+		}
+		this.skippedUpscalePages.add(key);
+	}
+
 	unmarkReady(url: string): void {
 		this.readyUpscaleUrls.delete(url);
+	}
+
+	#ensureResourceObserver(): void {
+		if (this.#inspectUpscale || this.#observerInitAttempted) return;
+		this.#observerInitAttempted = true;
+		if (typeof PerformanceObserver !== 'function') return;
+		try {
+			const observer = new PerformanceObserver((list) => {
+				this.#recordResourceEntries(list.getEntries());
+			});
+			observer.observe({ type: 'resource', buffered: true });
+			this.#resourceObserver = observer;
+		} catch {
+			this.#resourceObserver = null;
+		}
+	}
+
+	#recordResourceEntries(entries: readonly PerformanceEntry[]): void {
+		for (const entry of entries) {
+			if (!entry.name.includes('upscale=')) continue;
+			const status = upscaleStatusFromResourceEntry(
+				entry as PerformanceEntry & UpscaleResourceTimingEntry
+			);
+			this.#observedStatus.delete(entry.name);
+			if (this.#observedStatus.size >= MAX_OBSERVED_STATUS) {
+				const oldest = this.#observedStatus.keys().next().value;
+				if (oldest !== undefined) this.#observedStatus.delete(oldest);
+			}
+			this.#observedStatus.set(entry.name, status);
+		}
+	}
+
+	#resolveUpscaleStatus(url: string): UpscaleResponseStatus {
+		if (this.#inspectUpscale) return this.#inspectUpscale(url);
+		if (this.#resourceObserver && typeof this.#resourceObserver.takeRecords === 'function') {
+			try {
+				this.#recordResourceEntries(this.#resourceObserver.takeRecords());
+			} catch {
+				// Ignore browsers without synchronous takeRecords support.
+			}
+		}
+		const absolute = resolveResourceUrl(url);
+		const observed = this.#observedStatus.get(absolute);
+		if (observed !== undefined) return observed;
+		if (typeof performance !== 'undefined' && typeof performance.getEntriesByName === 'function') {
+			const entries = performance.getEntriesByName(absolute);
+			const latest = entries[entries.length - 1] as
+				| (PerformanceEntry & UpscaleResourceTimingEntry)
+				| undefined;
+			return upscaleStatusFromResourceEntry(latest);
+		}
+		return 'unknown';
 	}
 
 	/**
@@ -196,6 +290,12 @@ export class ReaderPrefetchStore {
 
 	load(url: string, options: PrefetchLoadOptions): Promise<PrefetchResult> {
 		const decode = options.decode ?? 'none';
+		if (options.upscale) {
+			if (this.isSkipped(url)) {
+				return Promise.resolve({ status: 'skipped', image: this.#createImage() });
+			}
+			this.#ensureResourceObserver();
+		}
 		const existing = this.#inFlight.get(url);
 		if (existing) {
 			if (options.upscale) existing.upscale = true;
@@ -217,6 +317,16 @@ export class ReaderPrefetchStore {
 				await settledImage(image);
 				if (entry.aborted) return { status: 'aborted', image };
 				if (image.naturalWidth > 0) {
+					if (entry.upscale) {
+						const upscaleStatus = this.#resolveUpscaleStatus(url);
+						if (upscaleStatus === 'skipped') {
+							this.markSkipped(url);
+							return { status: 'skipped', image };
+						}
+						if (upscaleStatus === 'fallback') {
+							return { status: 'failed', image };
+						}
+					}
 					const small = image.naturalWidth * image.naturalHeight <= PREDECODE_PIXELS;
 					if (entry.decode === 'await') {
 						if (small && typeof image.decode === 'function') {
