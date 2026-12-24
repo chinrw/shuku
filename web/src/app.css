@@ -156,17 +156,6 @@ textarea {
 		color 120ms ease;
 }
 
-.btn.primary {
-	border-color: var(--accent);
-	background: var(--accent);
-	color: var(--on-accent);
-}
-
-.btn.danger {
-	border-color: var(--danger);
-	color: var(--danger);
-}
-
 .btn.sm {
 	padding: 0.4rem 0.8rem;
 	background: transparent;
@@ -177,6 +166,17 @@ textarea {
 .btn.xs {
 	padding: 0.4rem 0.7rem;
 	font-size: var(--fs-sm);
+}
+
+.btn.primary {
+	border-color: var(--accent);
+	background: var(--accent);
+	color: var(--on-accent);
+}
+
+.btn.danger {
+	border-color: var(--danger);
+	color: var(--danger);
 }
 
 @media (hover: hover) {
@@ -382,6 +382,7 @@ select.input-box {
 	color: #ffffff;
 	font-size: var(--fs-2xs);
 	line-height: 1.4;
+	white-space: nowrap;
 	box-shadow: 0 0 0 1px rgb(0 0 0 / 0.25);
 }
 

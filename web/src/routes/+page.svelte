@@ -1843,7 +1843,7 @@
 	/* 手机上每行三块：封面、标题和标签、书签；页数、日期和进度挤在标签下面一行。 */
 	.row {
 		display: grid;
-		grid-template-columns: 48px minmax(0, 1fr) auto auto 2.5rem;
+		grid-template-columns: 48px auto auto minmax(0, 1fr) 2.5rem;
 		grid-template-areas:
 			'thumb main main main mark'
 			'thumb chips chips chips mark'
@@ -1889,7 +1889,7 @@
 		}
 
 		.list-head .num,
-		.pages {
+		.row > .pages {
 			text-align: right;
 		}
 
@@ -1949,29 +1949,48 @@
 		line-height: 1.3rem;
 	}
 
-	.pages,
-	.added,
-	.reading {
+	.row > .pages,
+	.row > .added,
+	.row > .reading {
 		color: var(--muted);
 		font-size: var(--fs-xs);
 		white-space: nowrap;
 	}
 
-	.pages {
+	.row > .pages {
 		grid-area: pages;
 	}
 
-	.added {
+	.row > .added {
 		grid-area: added;
 	}
 
-	.reading {
+	.row > .reading {
 		grid-area: reading;
 		display: grid;
-		grid-template-columns: 1fr auto;
+		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		gap: 0.45rem;
-		min-width: 5rem;
+		min-width: 0;
+		overflow: hidden;
+	}
+
+	.row > .reading:empty {
+		display: none;
+	}
+
+	@media (max-width: 359px) {
+		.row {
+			gap: 0.25rem 0.4rem;
+		}
+
+		.row > .reading {
+			grid-template-columns: minmax(0, 1fr);
+		}
+
+		.row > .reading .track {
+			display: none;
+		}
 	}
 
 	.read-label {

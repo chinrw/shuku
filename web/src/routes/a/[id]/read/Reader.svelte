@@ -3490,8 +3490,8 @@
 		}
 
 		.panel.wide {
-			height: 85dvh;
-			max-height: 85dvh;
+			height: 85%;
+			max-height: 85%;
 			padding-bottom: max(1rem, env(safe-area-inset-bottom));
 		}
 	}

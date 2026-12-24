@@ -106,6 +106,9 @@ test('打包版书库', { timeout: 120_000 }, async (t) => {
 	await t.test('超分体验：滚动原图优先无上限挂载、请求严格限窗与跨话预超分复用', async (t) => {
 		await checkUpscaleProgressiveAndCrossChapter(browser, t);
 	});
+	await t.test('Round-2 UI 回归：旋转详情面板、手机批量应用、浅色页数角标与 320px 列表', async (t) => {
+		await checkRound2UiRegressions(browser, t);
+	});
 });
 
 async function checkUpscale(browser, t) {
@@ -1705,4 +1708,241 @@ async function checkPortraitSplitAndDirection(browser, t) {
 	await bar.locator('[aria-label="退出全屏"]').tap();
 	await client.locator('.top').waitFor();
 	assert.equal(await bar.count(), 0);
+}
+
+async function checkRound2UiRegressions(browser, t) {
+	const root = await mkdtemp(tmpdir() + '/shuku-r2-ui-');
+	const helper = await browser.newPage(mobile);
+	const png = await helper.evaluate(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = 400;
+		canvas.height = 600;
+		return canvas.toDataURL().split(',')[1];
+	});
+	await helper.close();
+
+	const makeFolder = async (rel, pages = 3) => {
+		const dir = `${root}/books/${rel}`;
+		await mkdir(dir, { recursive: true });
+		for (let i = 0; i < pages; i++) await writeFile(`${dir}/${i}.png`, png, 'base64');
+	};
+	await Promise.all([
+		...[1, 2, 3, 4, 5].map((n) => makeFolder(`测试系列/VOL_${n}`, 2)),
+		makeFolder('A_在读单本', 4),
+		makeFolder('B_未读单本', 3)
+	]);
+
+	const settingsPath = `${root}/settings.json`;
+	await writeFile(settingsPath, JSON.stringify({ scan: { series_from_top_dir: true } }));
+	const origin = await startLibrary(t, [
+		'--data-dir', `${root}/data`,
+		'--content-dir', `${root}/books`,
+		'--settings', settingsPath
+	]);
+	const api = async (path, init) => {
+		const response = await fetch(origin + path, init);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
+	const grouped = await api('/api/search?sort=title&group=series');
+	const readingBook = grouped.items.find((item) => item.title === 'A_在读单本');
+	const unreadBook = grouped.items.find((item) => item.title === 'B_未读单本');
+	assert.ok(readingBook && unreadBook);
+	await api(`/api/archives/${readingBook.id}/progress`, {
+		method: 'PUT',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ page: 1, client_time: 1000 })
+	});
+
+	// 1. P0-1：390×844 触屏下旋转 90° 后打开详情面板，.panel-head 与 .panel-close 须完全在视口内且可点关闭。
+	const touchCtx = await browser.newContext({
+		...mobile,
+		isMobile: true,
+		serviceWorkers: 'block',
+		reducedMotion: 'reduce'
+	});
+	t.after(() => touchCtx.close());
+	const page = await touchCtx.newPage();
+	await page.goto(`${origin}/a/${readingBook.id}/read`);
+	await page.locator('.paged').waitFor();
+	const rotateBtn = page.locator('.top [aria-label="把页面转 90 度"]');
+	await rotateBtn.waitFor();
+	await rotateBtn.tap();
+	await page.locator('.reader.rotated').waitFor();
+	await page.locator('.top [aria-label="详情"]').tap();
+	await page.locator('.panel.wide').waitFor();
+	const rotatedPanel = await page.evaluate(() => {
+		const inside = (rect) =>
+			rect.width > 0 &&
+			rect.height > 0 &&
+			rect.left >= -1 &&
+			rect.right <= innerWidth + 1 &&
+			rect.top >= -1 &&
+			rect.bottom <= innerHeight + 1;
+		const head = document.querySelector('.panel.wide .panel-head');
+		const close = document.querySelector('.panel.wide .panel-close');
+		const headRect = head.getBoundingClientRect();
+		const closeRect = close.getBoundingClientRect();
+		const hit = document.elementFromPoint(
+			(closeRect.left + closeRect.right) / 2,
+			(closeRect.top + closeRect.bottom) / 2
+		);
+		return {
+			headInside: inside(headRect),
+			closeInside: inside(closeRect),
+			closeHittable: close.contains(hit),
+			headRect: { left: headRect.left, right: headRect.right, top: headRect.top, bottom: headRect.bottom },
+			closeRect: { left: closeRect.left, right: closeRect.right, top: closeRect.top, bottom: closeRect.bottom }
+		};
+	});
+	assert.equal(rotatedPanel.headInside, true, `旋转后详情 .panel-head 溢出视口: ${JSON.stringify(rotatedPanel.headRect)}`);
+	assert.equal(rotatedPanel.closeInside, true, `旋转后详情 .panel-close 溢出视口: ${JSON.stringify(rotatedPanel.closeRect)}`);
+	assert.equal(rotatedPanel.closeHittable, true, '旋转后详情关闭按钮不可点击');
+	await page.locator('.panel.wide .panel-close').tap();
+	await page.locator('.panel').waitFor({ state: 'detached' });
+
+	// 2. P0-2：手机批量模式下选中书并设置操作后，「应用」按钮背景须为 --accent（非透明）。
+	await page.goto(origin);
+	await page.locator('main.grid .card').first().waitFor();
+	await page.locator('.controls [aria-label="批量操作"]').tap();
+	await page.locator('.batch-form .bar.compact').waitFor();
+	await page.locator(`main.grid .card[data-id="${unreadBook.id}"]`).tap();
+	await page.locator('.batch-form .ops-trigger').tap();
+	await page.locator('.batch-sheet').waitFor();
+	await page.locator('.batch-sheet select[aria-label="读完标记"]').selectOption('true');
+	await page.locator('.batch-sheet [aria-label="关闭操作面板"]').tap();
+	await page.locator('.batch-sheet').waitFor({ state: 'detached' });
+	const applyBtn = page.locator('.batch-form .bar.compact button[type="submit"]');
+	assert.equal(await applyBtn.isDisabled(), false, '设置操作后手机批量「应用」按钮应可用');
+	// .btn 的 background-color 有 120ms 过渡，等禁用态过渡完成后再校验终态颜色。
+	await page.waitForFunction(() => {
+		const btn = document.querySelector('.batch-form .bar.compact button[type="submit"]');
+		const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+		if (!btn || !accent) return false;
+		const probe = document.createElement('span');
+		probe.style.backgroundColor = accent;
+		document.body.append(probe);
+		const expectedBg = getComputedStyle(probe).backgroundColor;
+		probe.remove();
+		return getComputedStyle(btn).backgroundColor === expectedBg;
+	}, null, { timeout: 3000 });
+	const applyStyle = await applyBtn.evaluate((btn) => {
+		const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+		const probe = document.createElement('span');
+		probe.style.backgroundColor = accent;
+		document.body.append(probe);
+		const expectedBg = getComputedStyle(probe).backgroundColor;
+		probe.remove();
+		return {
+			bg: getComputedStyle(btn).backgroundColor,
+			expectedBg
+		};
+	});
+	assert.notEqual(applyStyle.bg, 'rgba(0, 0, 0, 0)', '手机批量「应用」按钮不应透明');
+	assert.equal(applyStyle.bg, applyStyle.expectedBg, '手机批量「应用」按钮应使用 --accent 主色填充');
+	await page.locator('.batch-form .bar.compact button', { hasText: '取消' }).tap();
+	await page.locator('.batch-form').waitFor({ state: 'detached' });
+
+	// 3. P0-3：浅色主题下网格 .badge-cover.pages 为白色且字号等于 .badge-cover，列表 .row > .pages 保持 muted。
+	await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+	await page.waitForFunction(() => document.documentElement.style.colorScheme === 'light');
+	await page.locator('main.grid .card .badge-cover.pages').first().waitFor();
+	const gridBadge = await page.evaluate(() => {
+		const badge = document.querySelector('main.grid .card .badge-cover.pages');
+		const probe = document.createElement('span');
+		probe.className = 'badge-cover';
+		probe.textContent = '0P';
+		document.body.append(probe);
+		const badgeStyle = getComputedStyle(badge);
+		const probeStyle = getComputedStyle(probe);
+		const res = {
+			color: badgeStyle.color,
+			fontSize: badgeStyle.fontSize,
+			expectedColor: probeStyle.color,
+			expectedFontSize: probeStyle.fontSize
+		};
+		probe.remove();
+		return res;
+	});
+	assert.equal(gridBadge.color, 'rgb(255, 255, 255)', '浅色主题下网格页数角标须保持白色');
+	assert.equal(gridBadge.color, gridBadge.expectedColor);
+	assert.equal(gridBadge.fontSize, gridBadge.expectedFontSize, '网格页数角标字号须与 .badge-cover 一致');
+
+	await page.locator('.controls [aria-label="列表视图"]').tap();
+	await page.locator('main.list .row > .pages').first().waitFor();
+	const listPages = await page.evaluate(() => {
+		const el = document.querySelector('main.list .row > .pages');
+		const muted = getComputedStyle(document.documentElement).getPropertyValue('--muted').trim();
+		const probe = document.createElement('span');
+		probe.style.color = muted;
+		document.body.append(probe);
+		const expectedMuted = getComputedStyle(probe).color;
+		probe.remove();
+		return { color: getComputedStyle(el).color, expectedMuted };
+	});
+	assert.equal(listPages.color, listPages.expectedMuted, '列表视图 .row > .pages 须保持 --muted 颜色');
+
+	// 4. P0-4：320px 列表视图下 .pages、.added、.reading 互不相交且不越出 .row。
+	await page.setViewportSize({ width: 320, height: 844 });
+	await page.waitForFunction(() => innerWidth === 320);
+	const list320 = await page.evaluate(() => {
+		const rows = [...document.querySelectorAll('main.list .row')];
+		const failures = [];
+		const intersects = (a, b) =>
+			!(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5);
+		let readingChecked = 0;
+		for (const row of rows) {
+			const rowRect = row.getBoundingClientRect();
+			if (row.scrollWidth > row.clientWidth + 1) {
+				failures.push({ id: row.dataset.id, issue: 'row-overflow', diff: row.scrollWidth - row.clientWidth });
+			}
+			const cols = [
+				['pages', row.querySelector(':scope > .pages')],
+				['added', row.querySelector(':scope > .added')],
+				['reading', row.querySelector(':scope > .reading')]
+			];
+			const boxes = [];
+			for (const [name, el] of cols) {
+				if (!el) continue;
+				const r = el.getBoundingClientRect();
+				if (name !== 'reading' && (r.width <= 0 || r.height <= 0)) {
+					failures.push({ id: row.dataset.id, issue: `${name}-hidden` });
+					continue;
+				}
+				if (r.width <= 0 || r.height <= 0) continue;
+				if (name === 'reading') readingChecked += 1;
+				if (
+					r.left < rowRect.left - 1 ||
+					r.right > rowRect.right + 1 ||
+					r.top < rowRect.top - 1 ||
+					r.bottom > rowRect.bottom + 1
+				) {
+					failures.push({ id: row.dataset.id, issue: `${name}-outside-row`, r, rowRect });
+				}
+				boxes.push([name, r]);
+			}
+			for (let i = 0; i < boxes.length; i++) {
+				for (let j = i + 1; j < boxes.length; j++) {
+					if (intersects(boxes[i][1], boxes[j][1])) {
+						failures.push({
+							id: row.dataset.id,
+							issue: `${boxes[i][0]}-intersects-${boxes[j][0]}`,
+							a: boxes[i][1],
+							b: boxes[j][1]
+						});
+					}
+				}
+			}
+		}
+		return {
+			rowCount: rows.length,
+			readingChecked,
+			pageOverflow: document.documentElement.scrollWidth - innerWidth,
+			failures
+		};
+	});
+	assert.equal(list320.rowCount, 3, '应渲染系列行与两本单本行');
+	assert.equal(list320.readingChecked, 2, '两本单本行的 .reading 应均参与几何检查');
+	assert.ok(list320.pageOverflow <= 1, `320px 列表页面出现横向溢出: ${list320.pageOverflow}px`);
+	assert.deepEqual(list320.failures, [], '320px 列表视图列不应重叠或越出 .row');
 }
