@@ -4,6 +4,7 @@
 	import Icon from '#lib/Icon.svelte';
 	import { clock, duration } from '#lib/format.ts';
 	import { navHistory, plainClick } from '#lib/navHistory.ts';
+	import { scrollCue } from './scrollCue.ts';
 	import './admin.css';
 
 	let { children } = $props();
@@ -46,7 +47,7 @@
 	<nav aria-label="控制台分区">
 		<a class="back" href="/" onclick={backToLibrary}><Icon name="back" size={16} />书库</a>
 		<div class="heading">控制台</div>
-		<div class="links">
+		<div class="links" use:scrollCue={page.url.pathname}>
 			{#each sections as section (section.href)}
 				<a
 					href={section.href}
@@ -218,13 +219,7 @@
 			padding-top: max(0.5rem, env(safe-area-inset-top));
 			background: var(--bg);
 			border-bottom: 1px solid var(--border);
-			overflow-x: auto;
-			scroll-snap-type: x proximity;
-			scrollbar-width: none;
-		}
-
-		nav::-webkit-scrollbar {
-			display: none;
+			overflow: visible;
 		}
 
 		.heading {
@@ -237,14 +232,26 @@
 			border-right: 1px solid var(--border);
 			margin-right: 0.1rem;
 			white-space: nowrap;
-			scroll-snap-align: start;
 		}
 
 		.links {
-			flex: none;
+			flex: 1 1 auto;
+			min-width: 0;
 			flex-direction: row;
 			flex-wrap: nowrap;
 			gap: 0.4rem;
+			overflow-x: auto;
+			scroll-snap-type: x proximity;
+			scrollbar-width: none;
+		}
+
+		.links::-webkit-scrollbar {
+			display: none;
+		}
+
+		.links:global(.more-right) {
+			-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
+			mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
 		}
 
 		.links a {

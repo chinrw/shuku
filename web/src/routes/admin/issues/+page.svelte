@@ -11,6 +11,7 @@
 	import { bytes, clock, count } from '#lib/format.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { titleLang } from '#lib/tags.ts';
+	import { scrollCue } from '../scrollCue.ts';
 
 	type Tab = 'failed' | 'broken' | 'unreadable' | 'missing' | 'duplicates';
 
@@ -164,7 +165,7 @@
 </div>
 
 <div class="adm-stack">
-	<div class="adm-subtabs" role="tablist" aria-label="问题类型">
+	<div class="adm-subtabs" role="tablist" aria-label="问题类型" use:scrollCue={tab}>
 		{#each tabs as item (item.key)}
 			<button
 				class="adm-subtab"

@@ -11,6 +11,7 @@
 	import { clearRememberedUpscale } from '#lib/load.ts';
 	import { adminStatus } from '#lib/adminStatus.svelte.ts';
 	import { page } from '$app/state';
+	import { scrollCue } from '../scrollCue.ts';
 	import CardHead from './CardHead.svelte';
 	import MetadataSettings from './MetadataSettings.svelte';
 	import Setting from './Setting.svelte';
@@ -186,7 +187,7 @@
 	<h1>设置</h1>
 </div>
 
-<nav class="adm-subtabs sections" aria-label="设置分区">
+<nav class="adm-subtabs sections" aria-label="设置分区" use:scrollCue={section}>
 	{#each sections as [key, label] (key)}
 		<a class="adm-subtab" href="#{key}" data-sveltekit-replacestate aria-current={section === key ? 'page' : undefined}>{label}</a>
 	{/each}
