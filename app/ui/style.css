@@ -220,8 +220,24 @@ ul {
 }
 
 .server:disabled {
-	opacity: 0.7;
+	border-color: var(--border);
+	background: var(--chip);
+	color: var(--muted);
+	opacity: 1;
 	cursor: progress;
+}
+
+.server.current:disabled {
+	border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.server:disabled .badge {
+	background: var(--sunken);
+	color: var(--muted);
+}
+
+.server:disabled .trailing {
+	color: var(--faint);
 }
 
 .badge {
@@ -231,7 +247,7 @@ ul {
 	justify-content: center;
 	width: 40px;
 	height: 40px;
-	border-radius: 10px;
+	border-radius: var(--r-ctrl);
 	background: var(--sunken);
 	background: color-mix(in srgb, hsl(var(--badge-hue, 210deg) 55% 50%) 22%, var(--sunken));
 	color: var(--fg);
@@ -413,18 +429,28 @@ input::placeholder {
 }
 
 [role='status'] {
+	position: relative;
 	display: flex;
 	flex-direction: column;
 	gap: 3px;
-	padding: 12px;
-	border: 1px solid var(--chip-border);
-	border-radius: var(--r-card);
-	background: var(--raised);
+	overflow: hidden;
+	padding: 11px 12px 11px 15px;
+	border: none;
+	border-radius: var(--r-ctrl);
+	background: var(--chip);
 	line-height: 1.5;
 }
 
-[role='status'].error {
-	border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+[role='status']::before {
+	content: '';
+	position: absolute;
+	inset: 0 auto 0 0;
+	width: 3px;
+	background: var(--accent);
+}
+
+[role='status'].error::before {
+	background: var(--danger);
 }
 
 [role='status'] strong {
@@ -437,6 +463,7 @@ input::placeholder {
 
 [role='status'] span {
 	color: var(--muted);
+	color: color-mix(in srgb, var(--fg) 45%, var(--muted));
 	font-size: 0.78rem;
 }
 
