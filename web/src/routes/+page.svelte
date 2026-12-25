@@ -1,15 +1,11 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import {
-		ApiError,
-		deleteCategory,
 		random,
-		suggestTags,
 		type Category,
 		type ArchiveItem,
 		type Order,
-		type Sort,
-		type TagCount
+		type Sort
 	} from '#lib/api.ts';
 	import { afterNavigate, beforeNavigate, refreshAll, snapshot } from '$app/navigation';
 	import { clearLibraryCache, updateCachedCategories } from '#lib/libraryCache.ts';
@@ -36,16 +32,11 @@
 	import TagLine from '#lib/TagLine.svelte';
 	import TagPopover from '#lib/TagPopover.svelte';
 	import { defaultOrder, filterLabel, libraryHref, SORTS, type UrlFilter } from '#lib/libraryUrl.ts';
-	import { MediaQuery, SvelteSet } from 'svelte/reactivity';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { onDestroy, untrack } from 'svelte';
-	import {
-		completeTerm,
-		completeWord,
-		lastTerm,
-		lastWord,
-		stripTrailingSeparator
-	} from '#lib/query.ts';
 	import { byline, formatDate, namespaceClass, rowTags, titleLang } from '#lib/tags.ts';
+	import LibraryFacetBar from './LibraryFacetBar.svelte';
+	import LibrarySearchBar from './LibrarySearchBar.svelte';
 
 	let { data } = $props();
 	const prefs = settings();
@@ -163,9 +154,6 @@
 	onDestroy(() => {
 		clearTimeout(reloadTimer);
 		clearTimeout(hoverTimer);
-		clearTimeout(suggestTimer);
-		suggestAbort?.abort();
-		pinRequest?.abort();
 		prefs.ungroupForBatch = false;
 		clearLibraryCache();
 	});
@@ -239,74 +227,6 @@
 		}
 	}
 
-	function submit(event: SubmitEvent) {
-		event.preventDefault();
-		closeSuggestions();
-		// 补全会在末尾留一个逗号，提交时去掉，地址栏和状态行里不显示；转义的逗号属于词条，要保留。
-		navigate(stripTrailingSeparator(query), data.sort);
-	}
-
-	// 搜索框补全：停止输入一小会儿后按最后一个词条查标签，新请求发出时取消旧请求。
-	// 整个词条查不到、里面又有空格时，像 LRR 一样改按空格后面的最后一个词查，
-	// 选中后把那个空格换成逗号（`byWord`）。
-	const SUGGEST_DELAY = 120;
-	let suggestions = $state<TagCount[]>([]);
-	let byWord = false;
-	let active = $state(-1);
-	let suggestTimer: ReturnType<typeof setTimeout> | undefined;
-	let suggestAbort: AbortController | undefined;
-
-	function closeSuggestions() {
-		clearTimeout(suggestTimer);
-		suggestAbort?.abort();
-		suggestions = [];
-		active = -1;
-	}
-
-	function onInput() {
-		closeSuggestions();
-		const term = lastTerm(query);
-		if (term.done || term.text === '') return;
-		const abort = new AbortController();
-		suggestAbort = abort;
-		suggestTimer = setTimeout(async () => {
-			try {
-				let found = await suggestTags(term.text, abort.signal);
-				const word = lastWord(query);
-				byWord = found.length === 0 && word !== null;
-				if (byWord && word) found = await suggestTags(word.text, abort.signal);
-				suggestions = found;
-			} catch (error) {
-				// 补全失败不影响搜索本身，被新输入取消的请求也走这里。
-				if (!abort.signal.aborted) console.warn('标签补全失败', error);
-			}
-		}, SUGGEST_DELAY);
-	}
-
-	function pick(tag: string) {
-		query = byWord ? completeWord(query, tag) : completeTerm(query, tag);
-		closeSuggestions();
-	}
-
-	function onKeydown(event: KeyboardEvent) {
-		// 输入法组字期间方向键和回车是给候选窗的，不能拦下来选标签。
-		// Safari 在确认组字的那次 keydown 上 isComposing 为 false，只能靠 keyCode 229 认出。
-		if (event.isComposing || event.keyCode === 229) return;
-		if (suggestions.length === 0) return;
-		if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-			event.preventDefault();
-			// -1 表示没有选中，上下键在“没有选中”和各个候选之间循环。
-			const slots = suggestions.length + 1;
-			const step = event.key === 'ArrowDown' ? 1 : -1;
-			active = ((active + 1 + step + slots) % slots) - 1;
-		} else if (event.key === 'Enter' && active >= 0) {
-			event.preventDefault();
-			pick(suggestions[active].tag);
-		} else if (event.key === 'Escape') {
-			closeSuggestions();
-		}
-	}
-
 	// 和 LRR 首页一样，搜索框下面是用户自己的分类，再点一次取消筛选。
 	const categoryHref = (id: number) => hrefWith({ category: data.category === id ? null : id });
 
@@ -323,13 +243,7 @@
 		});
 
 	const pinnedTags = savedTagStore();
-
-	// 筛选行的编辑状态：分类和收藏的标签旁边出现 ×，还能输入标签直接收藏。
-	let editing = $state(false);
 	let editError = $state<string | null>(null);
-	let newTag = $state('');
-	let pinChoices = $state<TagCount[]>([]);
-	let pinRequest: AbortController | undefined;
 
 	async function reloadShelves() {
 		try {
@@ -338,54 +252,6 @@
 			editError = `书架已保存，但分类列表未刷新：${cause instanceof Error ? cause.message : String(cause)}`;
 		}
 	}
-
-	async function removeCategory(category: Category) {
-		const ok = confirm(
-			`删除分类“${category.name}”？分类里的 ${category.count} 本书不会删除，只是不再属于这个分类。`
-		);
-		if (!ok) return;
-		editError = null;
-		try {
-			await deleteCategory(category.id);
-			setCategories(await refreshCategories().catch(() =>
-				categoryList.filter((other) => other.id !== category.id)
-			));
-			// 正在按这个分类筛选时回到不筛选。悬停时可能已经预加载了删除前的数据，
-			// 换完地址再让 load 重新跑一遍，分类列表和结果都以删除后的为准。
-			if (data.category === category.id) await goto(categoryHref(category.id));
-			clearLibraryCache();
-			await refreshAll();
-		} catch (cause) {
-			editError = `没有删除：${cause instanceof ApiError ? cause.message : String(cause)}`;
-		}
-	}
-
-	async function suggestPinned() {
-		pinRequest?.abort();
-		const prefix = newTag.trim();
-		if (!prefix) {
-			pinChoices = [];
-			return;
-		}
-		pinRequest = new AbortController();
-		try {
-			pinChoices = await suggestTags(prefix, pinRequest.signal, 8);
-		} catch (cause) {
-			if (!(cause instanceof DOMException && cause.name === 'AbortError')) pinChoices = [];
-		}
-	}
-
-	function pinTag(tag: string) {
-		if (!pinnedTags.has(tag)) pinnedTags.toggle(tag);
-		newTag = '';
-		pinChoices = [];
-	}
-
-	// 选中后又取消收藏的标签也照样显示，免得筛选着却看不到、取消不了。
-	let tagButtons = $derived([
-		...pinnedTags.tags,
-		...data.tags.filter((tag) => !pinnedTags.has(tag))
-	]);
 
 	// 早先的阅读状态和未打标签筛选没有按钮了，旧链接打开时在结果说明里写出来。
 	let hiddenFilter = $derived(
@@ -400,24 +266,6 @@
 		updateCachedCategories(next);
 	}
 
-	// LRR 查重插件标记的疑似重复是待处理的问题，放在控制台里，不当书架显示。
-	let shelves = $derived(categoryList.filter((category) => !category.duplicates));
-
-	// 手机只在选项多时收起：当前条件和最前两个置顶分类不用展开就能点。
-	const phone = new MediaQuery('(max-width: 599px)');
-	let compactFacets = $derived(phone.current && shelves.length + tagButtons.length > 3);
-	let mainShelves = $derived(
-		compactFacets
-			? shelves.filter((category, i) => category.id === data.category || (category.pinned && i < 2))
-			: shelves
-	);
-	let moreShelves = $derived(
-		compactFacets ? shelves.filter((category) => !mainShelves.includes(category)) : []
-	);
-	let mainTags = $derived(
-		compactFacets ? tagButtons.filter((tag) => data.tags.includes(tag)) : tagButtons
-	);
-	let moreTags = $derived(compactFacets ? tagButtons.filter((tag) => !data.tags.includes(tag)) : []);
 	let facetsExpanded = $state(false);
 	snapshot({
 		capture: () => facetsExpanded,
@@ -429,13 +277,6 @@
 		prefs.save();
 		clearLibraryCache();
 		refreshAll();
-	}
-
-	function splitTag(tag: string) {
-		const colon = tag.indexOf(':');
-		return colon < 0
-			? { namespace: '', value: tag }
-			: { namespace: tag.slice(0, colon), value: tag.slice(colon + 1) };
 	}
 
 	// 合并显示时，系列只占一张卡：点封面按系列续读规则直接开看，点标题进系列目录页。
@@ -682,54 +523,7 @@
 	{:else}
 		<a class="brand" href="/" data-sveltekit-preload-data="off" onclick={() => (query = '')}>{data.libraryName}</a>
 	{/if}
-	<form class="search" onsubmit={submit} role="search">
-		<Icon name="search" size={16} />
-		<input
-			type="search"
-			bind:value={query}
-			oninput={onInput}
-			onkeydown={onKeydown}
-			onblur={closeSuggestions}
-			placeholder="标题或标签，如 artist:名字，-排除"
-			enterkeyhint="search"
-			autocapitalize="off"
-			autocomplete="off"
-			spellcheck="false"
-			role="combobox"
-			aria-autocomplete="list"
-			aria-controls="tag-suggestions"
-			aria-expanded={suggestions.length > 0}
-			aria-activedescendant={active >= 0 ? `suggestion-${active}` : undefined}
-		/>
-		{#if suggestions.length > 0}
-			<ul id="tag-suggestions" class="suggestions popover-box" role="listbox">
-				{#each suggestions as suggestion, index (suggestion.tag)}
-					{@const tag = splitTag(suggestion.tag)}
-					<!-- 按下时阻止默认动作，输入框不失焦，列表不会先关掉；松开后的 click 才选中。
-					     原来在 pointerdown 里就选中并关掉列表，手机上随后的 click 会落到列表下面的元素上。 -->
-					<!-- 键盘在输入框里用上下键和回车选，见 onKeydown。 -->
-					<!-- svelte-ignore a11y_click_events_have_key_events -->
-					<li
-						id="suggestion-{index}"
-						class="wrap-any"
-						role="option"
-						aria-selected={index === active}
-						class:active={index === active}
-						onpointerdown={(event) => event.preventDefault()}
-						onmousedown={(event) => event.preventDefault()}
-						onclick={() => pick(suggestion.tag)}
-					>
-						<span>
-							{#if tag.namespace}<span class="ns {namespaceClass(tag.namespace)}"
-									>{tag.namespace}:</span
-								>{/if}{tag.value}
-						</span>
-						<span class="count tabular">{suggestion.count}</span>
-					</li>
-				{/each}
-			</ul>
-		{/if}
-	</form>
+	<LibrarySearchBar bind:query onsubmit={(cleaned) => navigate(cleaned, data.sort)} />
 	<a class="icon-button admin-link" href="/admin" aria-label="控制台" title="控制台">
 		<Icon name="settings" size={18} />
 	</a>
@@ -737,112 +531,21 @@
 
 <div class="page">
 
-{#snippet facetOptions(categories: Category[], tags: string[])}
-	{#each categories as category (category.id)}
-		<span class="item">
-			<a
-				href={categoryHref(category.id)}
-				aria-current={data.category === category.id ? 'true' : undefined}
-				title={category.dynamic ? '动态分类' : undefined}
-			>
-				{#if category.bookmark}<Icon name="bookmark" size={13} filled />{/if}
-				<span>{category.name}</span>
-				<span class="count tabular">{category.count}</span>
-			</a>
-			{#if editing}
-				<button class="remove" aria-label="删除分类 {category.name}" onclick={() => removeCategory(category)}
-					><Icon name="close" size={14} /></button
-				>
-			{/if}
-		</span>
-	{/each}
-	{#each tags as tag (tag)}
-		<span class="item">
-			<a
-				class={namespaceClass(splitTag(tag).namespace)}
-				href={tagHref(tag)}
-				aria-current={data.tags.includes(tag) ? 'true' : undefined}
-				title="收藏的标签，可以同时选几个"
-			>
-				<Icon name="tag" size={13} />
-				<span>{tag}</span>
-			</a>
-			{#if editing && pinnedTags.has(tag)}
-				<button
-					class="remove"
-					aria-label="取消收藏标签 {tag}"
-					disabled={pinnedTags.isPending(tag)}
-					onclick={() => pinnedTags.toggle(tag)}><Icon name="close" size={14} /></button
-				>
-			{/if}
-		</span>
-	{/each}
-{/snippet}
-
-<nav class="facets" data-sveltekit-preload-data="off" aria-label="筛选和分类">
-	<div class="facet-flow">
-		<a href={filterHref('new')} aria-current={data.filter === 'new' ? 'true' : undefined}>
-			<span class="dot" aria-hidden="true"></span>
-			<span>新书</span>
-			{#if data.newCount !== null}<span class="count tabular">{data.newCount}</span>{/if}
-		</a>
-		{@render facetOptions(mainShelves, mainTags)}
-	</div>
-	<span class="end">
-		<button
-			class="icon-facet"
-			aria-pressed={editing}
-			aria-label="编辑"
-			title="删除分类、管理收藏的标签"
-			onclick={() => (editing = !editing)}
-		>
-			<Icon name="edit" size={14} />
-		</button>
-		<button aria-pressed={prefs.hideFinished} onclick={toggleHideFinished}>隐藏读完的</button>
-	</span>
-	{#if moreShelves.length || moreTags.length}
-		<button
-			class="facet-toggle"
-			aria-expanded={facetsExpanded}
-			aria-controls="more-facets"
-			onclick={() => (facetsExpanded = !facetsExpanded)}
-		>
-			{facetsExpanded ? '收起筛选' : '全部筛选'}
-			<span class="count tabular">{shelves.length + tagButtons.length}</span>
-			<Icon name="chevron-right" size={13} />
-		</button>
-		<div class="more-facets" id="more-facets" hidden={!facetsExpanded}>
-			{#if facetsExpanded}{@render facetOptions(moreShelves, moreTags)}{/if}
-		</div>
-	{/if}
-</nav>
-{#if editing}
-	<!-- 输入时提示书库里已有的标签，选中就收藏，不用先打开一本书。 -->
-	<form class="add-tag" onsubmit={(event) => event.preventDefault()}>
-		<input
-			class="input-box"
-			bind:value={newTag}
-			oninput={suggestPinned}
-			placeholder="收藏标签…"
-			aria-label="收藏标签"
-			autocapitalize="off"
-			autocomplete="off"
-			spellcheck="false"
-		/>
-		{#if pinChoices.length > 0}
-			<ul class="suggestions popover-box">
-				{#each pinChoices as choice (choice.tag)}
-					<li>
-						<button class="btn-reset" type="button" onclick={() => pinTag(choice.tag)}>
-							<span class={namespaceClass(splitTag(choice.tag).namespace)}>{choice.tag}</span>
-							<span class="count tabular">{choice.count}</span>
-						</button>
-					</li>
-				{/each}
-			</ul>
-		{/if}
-	</form>
-{/if}
+<LibraryFacetBar
+	categories={categoryList}
+	selectedCategory={data.category}
+	selectedFilter={data.filter}
+	selectedTags={data.tags}
+	newCount={data.newCount}
+	hideFinished={prefs.hideFinished}
+	bind:facetsExpanded
+	bind:editError
+	{categoryHref}
+	{filterHref}
+	{tagHref}
+	oncategorieschange={setCategories}
+	ontogglehidefinished={toggleHideFinished}
+/>
 
 {#if data.queryError}
 	<p class="status error" role="alert">{data.queryError}</p>
@@ -1267,40 +970,6 @@
 		white-space: nowrap;
 	}
 
-	.search {
-		position: relative;
-		flex: 1 1 0;
-		display: flex;
-		align-items: center;
-		gap: 0.4rem;
-		min-width: 0;
-		max-width: 44rem;
-		height: 2.25rem;
-		padding: 0 0.7rem;
-		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--surface);
-		color: var(--muted);
-	}
-
-	.search:focus-within {
-		border-color: var(--accent);
-		box-shadow: 0 0 0 1px var(--accent);
-	}
-
-	.search input {
-		flex: 1;
-		min-width: 0;
-		border: none;
-		outline: none;
-		background: transparent;
-		color: var(--fg);
-	}
-
-	.search input:focus-visible {
-		outline: none;
-	}
-
 	.admin-link {
 		flex: none;
 		margin-left: auto;
@@ -1322,11 +991,6 @@
 			font-size: 1rem;
 		}
 
-		.search {
-			max-width: none;
-			padding: 0 0.55rem;
-		}
-
 		.admin-link {
 			margin-left: 0;
 		}
@@ -1344,11 +1008,6 @@
 
 		.admin-link {
 			margin-left: auto;
-		}
-
-		.search {
-			order: 3;
-			flex: 1 0 100%;
 		}
 	}
 
@@ -1451,275 +1110,6 @@
 
 	.controls .select-field {
 		max-width: 100%;
-	}
-
-	.suggestions {
-		position: absolute;
-		top: calc(100% + 4px);
-		left: 0;
-		right: 0;
-		z-index: 3;
-		margin: 0;
-		padding: 0.25rem 0;
-		list-style: none;
-		color: var(--fg);
-	}
-
-	.suggestions li {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.75rem;
-		padding: 0.35rem 0.7rem;
-		cursor: pointer;
-	}
-
-	@media (pointer: coarse) {
-		.suggestions li {
-			min-height: 2.5rem;
-			padding: 0.5rem 0.75rem;
-		}
-	}
-
-	.suggestions li.active,
-	.suggestions li:hover {
-		background: var(--chip);
-	}
-
-	.suggestions .ns:not([class*='ns-']) {
-		color: var(--muted);
-	}
-
-	.count {
-		flex: none;
-		color: var(--muted);
-		font-size: var(--fs-xs);
-	}
-
-	/* 放不下时换行。手机上原来是一排横向滑动，最右边的“编辑”和“隐藏读完的”要滑到头才看得见。 */
-	.facets {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.4rem 0.35rem;
-		margin: 0.5rem 0 0;
-		padding: 0 1rem 0.2rem;
-	}
-
-	.facets a,
-	.facets button {
-		flex: none;
-		display: inline-flex;
-		align-items: center;
-		gap: 0.35rem;
-		padding: 0.15rem 0.55rem;
-		border: 1px solid var(--chip-border);
-		border-radius: var(--r-sm);
-		background: var(--chip);
-		color: inherit;
-		font: inherit;
-		font-size: var(--fs-xs);
-		text-decoration: none;
-		cursor: pointer;
-		transition:
-			background-color 120ms ease,
-			border-color 120ms ease,
-			color 120ms ease;
-	}
-
-	.facets .icon-facet {
-		justify-content: center;
-		min-width: 2rem;
-		padding: 0.15rem 0.45rem;
-	}
-
-	@media (hover: hover) {
-		.facets a:hover,
-		.facets button:hover {
-			color: var(--link);
-		}
-	}
-
-	.facets a[aria-current='true'] {
-		background: var(--fg);
-		border-color: var(--fg);
-		color: var(--bg);
-	}
-
-	.facets button[aria-pressed='true'] {
-		background: var(--accent);
-		border-color: var(--accent);
-		color: var(--on-accent);
-		font-weight: 600;
-	}
-
-	@media (hover: hover) {
-		.facets button[aria-pressed='true']:hover {
-			background: color-mix(in srgb, var(--accent) 88%, var(--fg));
-			border-color: color-mix(in srgb, var(--accent) 88%, var(--fg));
-			color: var(--on-accent);
-		}
-	}
-
-	.facets a[aria-current='true'] .count {
-		color: inherit;
-		opacity: 0.8;
-	}
-
-	/* 编辑时分类和收藏的标签后面跟一个关闭图标。 */
-	.facets .item {
-		display: inline-flex;
-		flex: 0 1 auto;
-		align-items: center;
-		gap: 0.15rem;
-		min-width: 0;
-		max-width: 100%;
-	}
-
-	/* 很长的分类名或标签不撑出屏幕：按钮最宽到一行，名字截断成省略号。 */
-	.facets .item a {
-		flex: 0 1 auto;
-		min-width: 0;
-	}
-
-	.facets .item a > span:not(.count) {
-		overflow: hidden;
-		white-space: nowrap;
-		text-overflow: ellipsis;
-	}
-
-	.facets .remove {
-		justify-content: center;
-		min-width: 1.75rem;
-		min-height: 1.75rem;
-		padding: 0 0.35rem;
-		border-color: transparent;
-		background: transparent;
-		color: var(--muted);
-		line-height: 1;
-	}
-
-	@media (pointer: coarse) {
-		.facets .remove {
-			min-width: 2rem;
-			min-height: 2rem;
-		}
-	}
-
-	@media (hover: hover) {
-		.facets .remove:hover {
-			color: var(--danger);
-		}
-	}
-
-	.add-tag {
-		position: relative;
-		width: min(20rem, calc(100% - 2rem));
-		margin: 0.4rem 1rem 0;
-	}
-
-	.add-tag input {
-		height: 2rem;
-		padding: 0 0.6rem;
-		background: var(--surface);
-		color: var(--fg);
-	}
-
-	.add-tag .suggestions button {
-		display: flex;
-		justify-content: space-between;
-		gap: 0.75rem;
-		width: 100%;
-		padding: 0.35rem 0.7rem;
-		text-align: left;
-	}
-
-	.add-tag .suggestions button:hover {
-		background: var(--surface);
-	}
-
-	@media (min-width: 1024px) {
-		.add-tag {
-			margin: 0.4rem 1.25rem 0;
-		}
-	}
-
-	/* “新书”的图标，和卡片上“新”角标同色。 */
-	.facets .dot {
-		width: 0.5rem;
-		height: 0.5rem;
-		border-radius: var(--r-pill);
-		background: var(--new);
-	}
-
-	.facets .end {
-		display: inline-flex;
-		flex: none;
-		align-items: center;
-		gap: 0.4rem;
-		margin-left: auto;
-		padding-left: 0.4rem;
-	}
-
-	.more-facets:not([hidden]) {
-		display: flex;
-		flex: 1 1 100%;
-		flex-wrap: wrap;
-		gap: inherit;
-		padding-top: 0.4rem;
-		border-top: 1px solid var(--border);
-	}
-
-	.facet-toggle :global(svg) {
-		transform: rotate(90deg);
-	}
-
-	.facet-toggle[aria-expanded='true'] :global(svg) {
-		transform: rotate(-90deg);
-	}
-
-	@media (min-width: 600px) {
-		.facets {
-			display: grid;
-			grid-template-columns: minmax(0, 1fr) auto;
-			align-items: start;
-			column-gap: 0.75rem;
-		}
-
-		.facet-flow {
-			display: flex;
-			flex-wrap: wrap;
-			align-items: center;
-			gap: 0.4rem 0.35rem;
-			min-width: 0;
-		}
-
-		.facets .end {
-			margin-left: 0;
-			padding-left: 0;
-		}
-	}
-
-	@media (max-width: 599px) {
-		.facet-flow,
-		.facets .end {
-			display: contents;
-		}
-
-		.facets a,
-		.facets button {
-			min-height: 2rem;
-		}
-
-		.facets a[aria-current='true']::before {
-			content: '✓';
-		}
-	}
-
-	@media (min-width: 1024px) {
-		.facets {
-			margin: 0.5rem 0 0;
-			padding: 0 1.25rem 0.2rem;
-		}
 	}
 
 	.status {
