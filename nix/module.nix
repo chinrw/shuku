@@ -95,11 +95,12 @@ let
           };
           description = "额外的环境变量。会进 Nix store，不要放密码或令牌，用 environmentFile。";
         };
+        # 用 str 而不是 path：写成路径字面量时会把密钥文件以全局可读权限复制进 Nix store。
         environmentFile = mkOption {
-          type = types.nullOr types.path;
+          type = types.nullOr types.str;
           default = null;
           example = "/run/secrets/shuku-env";
-          description = "systemd 的 EnvironmentFile，放不能进 Nix store 的变量。";
+          description = "systemd 的 EnvironmentFile 绝对路径，放不能进 Nix store 的变量。";
         };
         extraArgs = mkOption {
           type = types.listOf types.str;
@@ -152,7 +153,7 @@ let
           modelsDir = mkOption {
             type = types.nullOr (types.either types.str types.path);
             default = null;
-            description = "可选的自定义模型目录，传给 --upscale-models-dir。留空且启用 CPU 后端时自动复用 upscale.package/share/models。";
+            description = "可选的自定义模型目录，传给 --upscale-models-dir。留空时由服务端自动从超分程序旁的 models 或 ../share/models 目录发现模型。";
           };
           gpu = mkOption {
             type = types.ints.unsigned;
@@ -227,30 +228,116 @@ let
     in
     pkgs.writeText "shuku-${name}-settings.json" (builtins.toJSON groups);
 
-  # IPv6 地址要加方括号才能和端口拼在一起。
+  normalizePath =
+    raw:
+    let
+      parts = lib.filter (p: p != "") (lib.splitString "/" raw);
+    in
+    if parts == [ ] then "/" else "/" + lib.concatStringsSep "/" parts;
+
+  validAbsPath =
+    raw:
+    lib.hasPrefix "/" raw
+    && builtins.match ".*[\r\n].*" raw == null
+    && !(lib.any (seg: seg == "." || seg == "..") (lib.splitString "/" raw));
+
+  validDataDir =
+    raw:
+    validAbsPath raw
+    && builtins.match ".*[ \t\r\n].*" raw == null
+    && (
+      let
+        norm = normalizePath raw;
+      in
+      norm != "/" && norm != "/var/lib"
+    );
+
+  pathsOverlap =
+    a: b:
+    a == b || a == "/" || b == "/" || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
+
+  escapeTmpfilesPath = p: ''"${lib.escape [ "\\" "\"" ] p}"'';
+
+  varLibAncestors =
+    normDir:
+    if !(lib.hasPrefix "/var/lib/" normDir) then
+      [ ]
+    else
+      let
+        relParts = lib.filter (p: p != "") (lib.splitString "/" (lib.removePrefix "/var/lib/" normDir));
+        parentCount = builtins.length relParts - 1;
+      in
+      if parentCount <= 0 then
+        [ ]
+      else
+        builtins.genList (
+          idx: "/var/lib/" + lib.concatStringsSep "/" (lib.take (idx + 1) relParts)
+        ) parentCount;
+
+  # 多个不同 user:group 的实例共享 /var/lib/shuku/* 时，不能都用嵌套 StateDirectory（0750 属主会冲突）；
+  # 改为 tmpfiles 以 0755 root:root 创建共享父目录，再各自建 0750 数据目录并配 ReadWritePaths。
+  multiUserVarLibParents =
+    let
+      entries = lib.concatLists (
+        lib.mapAttrsToList (
+          _: inst:
+          let
+            norm = normalizePath inst.dataDir;
+            owner = "${inst.user}:${inst.group}";
+          in
+          map (parent: { inherit parent owner; }) (varLibAncestors norm)
+        ) enabled
+      );
+      allParents = lib.unique (map (e: e.parent) entries);
+      isSharedByMultipleOwners =
+        parent:
+        let
+          owners = lib.unique (map (e: e.owner) (lib.filter (e: e.parent == parent) entries));
+        in
+        builtins.length owners > 1;
+    in
+    lib.sort (a: b: builtins.stringLength a < builtins.stringLength b) (
+      lib.filter isSharedByMultipleOwners allParents
+    );
+
+  usesStateDirectory =
+    instance:
+    let
+      norm = normalizePath instance.dataDir;
+      ancestors = varLibAncestors norm;
+    in
+    lib.hasPrefix "/var/lib/" norm
+    && norm != "/var/lib"
+    && !(lib.any (p: builtins.elem p multiUserVarLibParents) ancestors);
+
+  # IPv6 地址要加方括号才能和端口拼在一起；已带方括号的不再重复包裹。
   listen =
     instance:
-    if lib.hasInfix ":" instance.listenAddress then
-      "[${instance.listenAddress}]:${toString instance.port}"
+    let
+      addr = instance.listenAddress;
+      alreadyBracketed = lib.hasPrefix "[" addr && lib.hasSuffix "]" addr;
+    in
+    if alreadyBracketed then
+      "${addr}:${toString instance.port}"
+    else if lib.hasInfix ":" addr then
+      "[${addr}]:${toString instance.port}"
     else
-      "${instance.listenAddress}:${toString instance.port}";
+      "${addr}:${toString instance.port}";
 
   service =
     name: instance:
     let
-      stateDirectory = lib.removePrefix "/var/lib/" instance.dataDir;
-      managedState = lib.hasPrefix "/var/lib/" instance.dataDir;
+      normLibraryDir = normalizePath instance.libraryDir;
+      normDataDir = normalizePath instance.dataDir;
+      managedState = usesStateDirectory instance;
+      stateDirectory = lib.removePrefix "/var/lib/" normDataDir;
       privilegedPort = instance.port < 1024;
       inherit (instance) upscale;
       useGpu = upscale.enable && upscale.gpuEnable;
       useCpu = upscale.enable && upscale.cpuEnable;
-      effectiveModelsDir =
-        if upscale.modelsDir != null then
-          toString upscale.modelsDir
-        else if useCpu then
-          "${upscale.package}/share/models"
-        else
-          null;
+      # modelsDir 留空时不额外引用 upscale.package：CPU 伴生程序自带 $out/share/models，
+      # shuku-server 会从可执行文件旁自动发现，避免纯 CPU 部署拉入 Vulkan 与 GPU 包闭包。
+      effectiveModelsDir = if upscale.modelsDir != null then toString upscale.modelsDir else null;
       upscaleArgs =
         lib.optionals useGpu [
           "--upscale-bin"
@@ -285,12 +372,12 @@ let
       wantedBy = [ "multi-user.target" ];
       # 内容目录在网络盘上时等它挂载好。
       unitConfig.RequiresMountsFor = [
-        instance.libraryDir
-        instance.dataDir
+        normLibraryDir
+        normDataDir
       ];
       environment =
         lib.optionalAttrs useGpu {
-          MESA_SHADER_CACHE_DIR = "${instance.dataDir}/cache/mesa";
+          MESA_SHADER_CACHE_DIR = "${normDataDir}/cache/mesa";
         }
         // instance.environment;
       serviceConfig = {
@@ -298,9 +385,9 @@ let
           [
             (lib.getExe instance.package)
             "--content-dir"
-            instance.libraryDir
+            normLibraryDir
             "--data-dir"
-            instance.dataDir
+            normDataDir
             "--listen"
             (listen instance)
             "--settings"
@@ -319,8 +406,8 @@ let
         StateDirectory = lib.mkIf managedState stateDirectory;
         StateDirectoryMode = "0750";
         ReadWritePaths =
-          lib.optional (!managedState) instance.dataDir
-          ++ lib.optional instance.allowFileDeletion instance.libraryDir;
+          lib.optional (!managedState) normDataDir
+          ++ lib.optional instance.allowFileDeletion normLibraryDir;
         UMask = "0027";
 
         # 除了数据目录（和打开 allowFileDeletion 时的内容目录）全部只读。内容目录或数据目录在
@@ -389,8 +476,57 @@ in
     assertions =
       let
         duplicates = values: lib.unique (lib.filter (v: lib.count (x: x == v) values > 1) values);
+        enabledList = lib.mapAttrsToList (
+          name: i: {
+            inherit name;
+            instance = i;
+            normDataDir = normalizePath i.dataDir;
+            normLibraryDir = normalizePath i.libraryDir;
+          }
+        ) enabled;
+        validInstanceName =
+          name:
+          builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" name != null && !(lib.hasInfix ".." name);
+        invalidInstanceNames = lib.filter (n: !(validInstanceName n)) (lib.attrNames enabled);
+        invalidLibraryDirs = lib.mapAttrsToList (n: i: "${n}=${i.libraryDir}") (
+          lib.filterAttrs (_: i: !(validAbsPath i.libraryDir)) enabled
+        );
+        invalidDataDirs = lib.mapAttrsToList (n: i: "${n}=${i.dataDir}") (
+          lib.filterAttrs (_: i: !(validDataDir i.dataDir)) enabled
+        );
+        invalidEnvFiles = lib.mapAttrsToList (n: i: "${n}=${i.environmentFile}") (
+          lib.filterAttrs (
+            _: i: i.environmentFile != null && !(validAbsPath i.environmentFile)
+          ) enabled
+        );
         ports = duplicates (lib.mapAttrsToList (_: i: i.port) enabled);
-        dataDirs = duplicates (lib.mapAttrsToList (_: i: toString i.dataDir) enabled);
+        dataDirs = duplicates (map (e: e.normDataDir) enabledList);
+        overlappingDataDirs = lib.unique (
+          lib.concatLists (
+            map (
+              a:
+              lib.concatMap (
+                b:
+                lib.optional (
+                  a.name < b.name && a.normDataDir != b.normDataDir && pathsOverlap a.normDataDir b.normDataDir
+                ) "${a.name}(${a.normDataDir}) <-> ${b.name}(${b.normDataDir})"
+              ) enabledList
+            ) enabledList
+          )
+        );
+        overlappingDataAndLibrary = lib.unique (
+          lib.concatLists (
+            map (
+              a:
+              lib.concatMap (
+                b:
+                lib.optional (
+                  pathsOverlap a.normDataDir b.normLibraryDir
+                ) "${a.name}.dataDir(${a.normDataDir}) <-> ${b.name}.libraryDir(${b.normLibraryDir})"
+              ) enabledList
+            ) enabledList
+          )
+        );
         upscaledInstances = lib.filterAttrs (_: i: i.upscale.enable) enabled;
         gpuUpscaledInstances = lib.filterAttrs (_: i: i.upscale.gpuEnable) upscaledInstances;
         noBackendUpscaled = lib.attrNames (
@@ -424,12 +560,36 @@ in
       in
       [
         {
+          assertion = invalidInstanceNames == [ ];
+          message = "services.shuku.instances 的实例名无效（仅允许以字母或数字开头且不含空白、路径分隔符或 ..）：${lib.concatStringsSep ", " invalidInstanceNames}";
+        }
+        {
+          assertion = invalidLibraryDirs == [ ];
+          message = "services.shuku.instances.<name>.libraryDir 必须是不含 . 或 .. 段的绝对路径：${lib.concatStringsSep ", " invalidLibraryDirs}";
+        }
+        {
+          assertion = invalidDataDirs == [ ];
+          message = "services.shuku.instances.<name>.dataDir 必须是不含空白、. 或 .. 段的非根绝对路径（且不能为 /var/lib）：${lib.concatStringsSep ", " invalidDataDirs}";
+        }
+        {
+          assertion = invalidEnvFiles == [ ];
+          message = "services.shuku.instances.<name>.environmentFile 必须是不含 . 或 .. 段的绝对路径：${lib.concatStringsSep ", " invalidEnvFiles}";
+        }
+        {
           assertion = ports == [ ];
           message = "services.shuku.instances 的端口重复：${lib.concatMapStringsSep ", " toString ports}";
         }
         {
           assertion = dataDirs == [ ];
           message = "services.shuku.instances 的数据目录重复：${lib.concatStringsSep ", " dataDirs}";
+        }
+        {
+          assertion = overlappingDataDirs == [ ];
+          message = "services.shuku.instances 的数据目录不能互相包含：${lib.concatStringsSep ", " overlappingDataDirs}";
+        }
+        {
+          assertion = overlappingDataAndLibrary == [ ];
+          message = "services.shuku.instances 的数据目录不能与内容目录相同或互相包含：${lib.concatStringsSep ", " overlappingDataAndLibrary}";
         }
         {
           assertion = noBackendUpscaled == [ ];
@@ -460,15 +620,21 @@ in
     # 新建设备令牌等命令要在命令行运行 shuku。
     environment.systemPackages = [ cfg.package ];
 
-    # 数据目录不在 /var/lib 下时 StateDirectory 管不了，由 tmpfiles 建好并交给服务的用户。
-    systemd.tmpfiles.rules = lib.concatLists (
-      lib.mapAttrsToList (
-        _: instance:
-        lib.optional (
-          !lib.hasPrefix "/var/lib/" instance.dataDir
-        ) "d ${instance.dataDir} 0750 ${instance.user} ${instance.group} - -"
-      ) enabled
-    );
+    # 数据目录不由 StateDirectory 管理时（非 /var/lib 下或跨用户共享 /var/lib/shuku/*），
+    # 由 tmpfiles 先建好共享父目录（0755 root:root），再建各自的数据目录并交给服务的用户。
+    systemd.tmpfiles.rules =
+      map (parent: "d ${escapeTmpfilesPath parent} 0755 root root - -") multiUserVarLibParents
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          _: instance:
+          let
+            normDataDir = normalizePath instance.dataDir;
+          in
+          lib.optional (
+            !(usesStateDirectory instance)
+          ) "d ${escapeTmpfilesPath normDataDir} 0750 ${instance.user} ${instance.group} - -"
+        ) enabled
+      );
 
     systemd.services = lib.mapAttrs' (
       name: instance: lib.nameValuePair "shuku-${name}" (service name instance)

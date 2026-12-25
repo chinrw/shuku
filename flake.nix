@@ -25,8 +25,10 @@
       };
 
       # 虚拟机测试要 KVM：`nix build .#checks.x86_64-linux.nixos-module`。
+      # 纯模块断言与纯 CPU 闭包检查无需 KVM：`nix build .#checks.x86_64-linux.module-eval`。
       checks = forAllSystems (pkgs: {
         nixos-module = import ./nix/test.nix { inherit self pkgs; };
+        module-eval = import ./nix/module-eval.nix { inherit self nixpkgs pkgs; };
         reading = pkgs.runCommand "shuku-reading" {
           nativeBuildInputs = [ pkgs.nodejs self.packages.${pkgs.stdenv.hostPlatform.system}.shuku ];
           # 构建沙箱没有宿主机的字体配置，Chromium 绘制书库首页时需要中文字体。
@@ -72,6 +74,7 @@
             rustfmt
             cargo-tauri
             nodejs
+            python3
             pkg-config
             webkitgtk_4_1
             libsoup_3
