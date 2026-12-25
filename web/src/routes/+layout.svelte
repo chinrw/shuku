@@ -5,6 +5,11 @@
 	import { afterNavigate } from '$app/navigation';
 	import { navigating, page } from '$app/state';
 	import { navHistory, readHistoryMeta } from '#lib/navHistory.ts';
+	import { subscribeCrossTab } from '#lib/crossTab.ts';
+	import { forgetFinished } from '#lib/finished.svelte.ts';
+	import { clearLibraryCache } from '#lib/libraryCache.ts';
+	import { forgetMembers } from '#lib/membership.svelte.ts';
+	import { savedTagStore } from '#lib/savedTags.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { activeThemes, applyTheme } from '#lib/themes.ts';
 	import { warmUp } from '#lib/warmup.ts';
@@ -58,17 +63,31 @@
 	// 浏览器只在 HTTPS 和 localhost 下提供 Service Worker，局域网 HTTP 下这里什么都不做。
 	// 开发时不注册：开发服务器没有构建出的文件清单，缓存的接口结果还会让改动看起来没生效。
 	onMount(() => {
-		if (dev || !('serviceWorker' in navigator)) return;
-		// 第一次打开时取过的接口没进 Service Worker 的缓存，接管时补取（见 warmup.ts）。不用 refreshAll
-		// 或 invalidateAll 重跑 load：它们会改写 page.state，开着的阅读器面板、书库详情抽屉会自己关上。
-		if (!navigator.serviceWorker.controller) {
-			navigator.serviceWorker.addEventListener('controllerchange', () => warmUp(location.origin), {
-				once: true
-			});
+		const stopSync = subscribeCrossTab((payload) => {
+			if (payload.type === 'settings') {
+				prefs.applyRemote(payload.raw);
+			} else if (payload.type === 'saved-tags') {
+				savedTagStore().applyRemote(payload.tags);
+			} else if (payload.type === 'logout') {
+				clearLibraryCache();
+				forgetMembers();
+				forgetFinished();
+				savedTagStore().clear();
+			}
+		});
+		if (!dev && 'serviceWorker' in navigator) {
+			// 第一次打开时取过的接口没进 Service Worker 的缓存，接管时补取（见 warmup.ts）。不用 refreshAll
+			// 或 invalidateAll 重跑 load：它们会改写 page.state，开着的阅读器面板、书库详情抽屉会自己关上。
+			if (!navigator.serviceWorker.controller) {
+				navigator.serviceWorker.addEventListener('controllerchange', () => warmUp(location.origin), {
+					once: true
+				});
+			}
+			navigator.serviceWorker
+				.register('/service-worker.js', { type: 'module' })
+				.catch((error) => console.warn('Service Worker 注册失败', error));
 		}
-		navigator.serviceWorker
-			.register('/service-worker.js', { type: 'module' })
-			.catch((error) => console.warn('Service Worker 注册失败', error));
+		return stopSync;
 	});
 </script>
 
