@@ -7,9 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# 同一分支上新的推送取消还在跑的旧运行，旧提交的结果已经没人看。
+# 同一分支上新的推送（含 Dependabot 补交提交触发的 workflow_dispatch）取消还在跑的旧运行，
+# 外部 Fork PR 仍按 PR ref 隔离，避免与本仓库同名分支冲突。
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && format('refs/heads/{0}', github.head_ref) || github.ref) || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -28,6 +29,7 @@ jobs:
       query: ${{ steps.paths.outputs.query }}
       package: ${{ steps.paths.outputs.package }}
       docker: ${{ steps.paths.outputs.docker }}
+      clients: ${{ steps.paths.outputs.clients }}
       client_base: ${{ steps.paths.outputs.client_base }}
     steps:
       - uses: actions/checkout@v7
@@ -38,9 +40,10 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          # 机器人补交哈希或版本号后的检查直接跑在分支上，没有 PR 事件的 base.sha。
+          # 机器人补交哈希或版本号后的检查直接跑在分支上，没有 PR 事件的 base.sha；
+          # 用 merge-base 只比较该分支自己的改动，避免 main 推进导致无关 PR 误报或触发客户端版本校验。
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_NAME" == dependabot/* ]]; then
-            BASE=origin/main
+            BASE=$(git merge-base origin/main HEAD || true)
           fi
           rust=false web=false query=false package=false docker=false clients=false
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
@@ -59,15 +62,20 @@ jobs:
                 crates/shuku-index/tests/tag-terms.tsv) rust=true web=true package=true docker=true ;;
                 web/*) web=true package=true docker=true ;;
                 crates/*|Cargo.*) rust=true package=true docker=true ;;
-                nix/package.nix|nix/*.mjs|nix/upscale-cpu.nix|nix/module.nix|tools/*) package=true ;;
+                nix/*|tools/*) package=true ;;
                 *) rust=true web=true package=true docker=true ;;
               esac
             done < "$RUNNER_TEMP/paths"
           fi
-          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\ndocker=%s\n' "$rust" "$web" "$query" "$package" "$docker" >> "$GITHUB_OUTPUT"
-          if [[ "$clients" == true && "$GITHUB_EVENT_NAME" != push && -n "$BASE" ]]; then
-            echo "client_base=$BASE" >> "$GITHUB_OUTPUT"
+          run_clients=false
+          if [[ "$clients" == true && "$GITHUB_EVENT_NAME" != push ]]; then
+            run_clients=true
+            if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+              echo "client_base=$BASE" >> "$GITHUB_OUTPUT"
+            fi
           fi
+          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\ndocker=%s\nclients=%s\n' \
+            "$rust" "$web" "$query" "$package" "$docker" "$run_clients" >> "$GITHUB_OUTPUT"
 
   docs:
     runs-on: ubuntu-latest
@@ -217,10 +225,11 @@ jobs:
 
   clients:
     needs: changes
-    if: needs.changes.outputs.client_base != ''
+    if: needs.changes.outputs.clients == 'true'
     uses: ./.github/workflows/clients.yml
     with:
       base: ${{ needs.changes.outputs.client_base }}
+      verify_only: true
 
   # main 要求每个 PR 都有 ready。纯文档改动只跑文档链接校验，但失败或取消的作业不能算通过。
   ready:

@@ -22,6 +22,10 @@ on:
         description: "Release tag (vX.Y.Z); omit to publish nightly"
         type: string
         default: ""
+      mode:
+        description: "Execution mode: all (default), build (push by digest only), or merge (publish manifest tags)"
+        type: string
+        default: "all"
 
 concurrency:
   group: docker-${{ inputs.tag || github.ref }}
@@ -31,6 +35,7 @@ permissions: {}
 
 jobs:
   build:
+    if: inputs.mode != 'merge'
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +73,12 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          if [ -n "$RELEASE_TAG" ] && ! [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::tag $RELEASE_TAG is not strict SemVer vX.Y.Z"
+            exit 1
+          fi
           image=$(printf 'ghcr.io/%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
           docker buildx create --name shuku --driver docker-container --use
           cache_from=()
@@ -100,6 +110,10 @@ jobs:
 
   merge:
     needs: build
+    if: >-
+      !cancelled() &&
+      inputs.mode != 'build' &&
+      ((inputs.mode == 'merge' && needs.build.result == 'skipped') || needs.build.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -127,8 +141,8 @@ jobs:
           test -n "$amd64" && test -n "$arm64"
           tags=()
           if [ -n "$RELEASE_TAG" ]; then
-            if ! [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
-              echo "::error::tag $RELEASE_TAG is not vX.Y.Z"
+            if ! [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::tag $RELEASE_TAG is not strict SemVer vX.Y.Z"
               exit 1
             fi
             minor="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
