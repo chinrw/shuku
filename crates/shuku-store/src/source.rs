@@ -9,7 +9,10 @@ use std::{
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{Reader, Result, Tag, exec, query_opt, query_vec, reader::ReadTx};
+use crate::{
+    Reader, Result, SQL_IN_CHUNK, Tag, exec, query_chunks, query_opt, query_vec, reader::ReadTx,
+    sql_placeholders,
+};
 
 pub const PLACEHOLDER_NO_EH: &str = "nogalleryinehentai";
 
@@ -63,7 +66,6 @@ const FILE_EXT_TLDS: &[&str] = &[
     "zip", "cbz", "cbr", "rar", "7z", "tar", "gz", "pdf", "epub", "jpg", "jpeg", "jfif", "png",
     "gif", "webp", "avif", "jxl", "bmp", "txt", "xml", "json", "toml", "yaml", "yml", "md",
 ];
-const SQL_CHUNK: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2513,21 +2515,23 @@ pub(crate) fn load_archive_sources_batch(
     let mut source_ids = Vec::new();
     let mut source_loc: HashMap<i64, (i64, usize)> = HashMap::new();
 
-    for chunk in archive_ids.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT id, archive_id, site, kind, canonical_key, url, external_id, raw_value,
-                    role, status, is_primary, linked_image_revision, note,
-                    created_at, updated_at, reviewed_at
-             FROM archive_source
-             WHERE archive_id IN ({placeholders})
-             ORDER BY archive_id, is_primary DESC,
-                      CASE status WHEN 'confirmed' THEN 0 WHEN 'unverified' THEN 1 ELSE 2 END,
-                      site, canonical_key, id"
-        );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        conn,
+        archive_ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT id, archive_id, site, kind, canonical_key, url, external_id, raw_value,
+                        role, status, is_primary, linked_image_revision, note,
+                        created_at, updated_at, reviewed_at
+                 FROM archive_source
+                 WHERE archive_id IN ({placeholders})
+                 ORDER BY archive_id, is_primary DESC,
+                          CASE status WHEN 'confirmed' THEN 0 WHEN 'unverified' THEN 1 ELSE 2 END,
+                          site, canonical_key, id"
+            )
+        },
+        |r| {
             let id: i64 = r.get(0)?;
             let aid: i64 = r.get(1)?;
             let site_s: String = r.get(2)?;
@@ -2540,7 +2544,7 @@ pub(crate) fn load_archive_sources_batch(
                 SourceRole::from_db(&role_s),
                 SourceStatus::from_db(&status_s),
             ) else {
-                continue;
+                return Ok(());
             };
             let linked_image_revision: Option<i64> = r.get(11)?;
             let cur_rev = revisions.get(&aid).copied().unwrap_or(0);
@@ -2574,25 +2578,28 @@ pub(crate) fn load_archive_sources_batch(
             });
             source_ids.push(id);
             source_loc.insert(id, (aid, pos));
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    for chunk in source_ids.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let ev_sql = format!(
-            "SELECT id, source_id, kind, created_at, image_revision, related_archive_id,
-                    ref_label, summary
-             FROM archive_source_evidence
-             WHERE source_id IN ({placeholders})
-             ORDER BY source_id, created_at, id"
-        );
-        let mut stmt = conn.prepare_cached(&ev_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        conn,
+        &source_ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT id, source_id, kind, created_at, image_revision, related_archive_id,
+                        ref_label, summary
+                 FROM archive_source_evidence
+                 WHERE source_id IN ({placeholders})
+                 ORDER BY source_id, created_at, id"
+            )
+        },
+        |r| {
             let sid: i64 = r.get(1)?;
             let kind_s: String = r.get(2)?;
             let Some(kind) = SourceEvidenceKind::from_db(&kind_s) else {
-                continue;
+                return Ok(());
             };
             if let Some(&(aid, pos)) = source_loc.get(&sid)
                 && let Some(list) = by_archive.get_mut(&aid)
@@ -2608,8 +2615,9 @@ pub(crate) fn load_archive_sources_batch(
                     summary: r.get(7)?,
                 });
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     Ok(by_archive)
 }
@@ -2634,14 +2642,16 @@ impl Reader {
             let mut path_to_id: HashMap<String, i64> = HashMap::new();
             let mut by_archive: HashMap<i64, LrrArchiveSourceState> = HashMap::new();
 
-            for chunk in unique_paths.chunks(SQL_CHUNK) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
-                let primary_sql = format!(
-                    "SELECT path, id, source_url FROM archive WHERE path IN ({placeholders})"
-                );
-                let mut stmt = tx.prepare(&primary_sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-                while let Some(r) = rows.next()? {
+            query_chunks(
+                tx,
+                &unique_paths,
+                SQL_IN_CHUNK,
+                |placeholders| {
+                    format!(
+                        "SELECT path, id, source_url FROM archive WHERE path IN ({placeholders})"
+                    )
+                },
+                |r| {
                     let path: String = r.get(0)?;
                     let id: i64 = r.get(1)?;
                     let source_url: Option<String> = r.get(2)?;
@@ -2652,17 +2662,22 @@ impl Reader {
                             source_url,
                             sources: Vec::new(),
                         });
-                }
-
-                let copy_sql = format!(
-                    "SELECT c.path, a.id, a.source_url
-                     FROM archive_copy c
-                     JOIN archive a ON a.id = c.archive_id
-                     WHERE c.path IN ({placeholders})"
-                );
-                let mut stmt = tx.prepare(&copy_sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-                while let Some(r) = rows.next()? {
+                    Ok(())
+                },
+            )?;
+            query_chunks(
+                tx,
+                &unique_paths,
+                SQL_IN_CHUNK,
+                |placeholders| {
+                    format!(
+                        "SELECT c.path, a.id, a.source_url
+                         FROM archive_copy c
+                         JOIN archive a ON a.id = c.archive_id
+                         WHERE c.path IN ({placeholders})"
+                    )
+                },
+                |r| {
                     let path: String = r.get(0)?;
                     let id: i64 = r.get(1)?;
                     let source_url: Option<String> = r.get(2)?;
@@ -2673,20 +2688,23 @@ impl Reader {
                             source_url,
                             sources: Vec::new(),
                         });
-                }
-            }
+                    Ok(())
+                },
+            )?;
 
             let archive_ids: Vec<i64> = by_archive.keys().copied().collect();
-            for chunk in archive_ids.chunks(SQL_CHUNK) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
-                let src_sql = format!(
-                    "SELECT archive_id, site, kind, canonical_key, external_id, status, is_primary
-                     FROM archive_source
-                     WHERE archive_id IN ({placeholders})"
-                );
-                let mut stmt = tx.prepare(&src_sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-                while let Some(r) = rows.next()? {
+            query_chunks(
+                tx,
+                &archive_ids,
+                SQL_IN_CHUNK,
+                |placeholders| {
+                    format!(
+                        "SELECT archive_id, site, kind, canonical_key, external_id, status, is_primary
+                         FROM archive_source
+                         WHERE archive_id IN ({placeholders})"
+                    )
+                },
+                |r| {
                     let aid: i64 = r.get(0)?;
                     let site_s: String = r.get(1)?;
                     let kind_s: String = r.get(2)?;
@@ -2696,7 +2714,7 @@ impl Reader {
                         SourceKind::from_db(&kind_s),
                         SourceStatus::from_db(&status_s),
                     ) else {
-                        continue;
+                        return Ok(());
                     };
                     if let Some(state) = by_archive.get_mut(&aid) {
                         state.sources.push(LrrExistingSource {
@@ -2708,8 +2726,9 @@ impl Reader {
                             is_primary: r.get::<_, i64>(6)? != 0,
                         });
                     }
-                }
-            }
+                    Ok(())
+                },
+            )?;
 
             let mut out = HashMap::with_capacity(path_to_id.len());
             for (path, aid) in path_to_id {
@@ -2794,13 +2813,13 @@ fn query_source_keys(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    for chunk in unique.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
+    for chunk in unique.chunks(SQL_IN_CHUNK) {
+        let placeholders = sql_placeholders(chunk.len());
         let sql = format!(
             "SELECT key, archive_id, origin FROM archive_source_index
              WHERE kind = ?1 AND key IN ({placeholders})"
         );
-        let mut stmt = tx.prepare_cached(&sql)?;
+        let mut stmt = tx.prepare(&sql)?;
         let kind_str = kind.as_str();
         let params = std::iter::once(&kind_str as &dyn rusqlite::ToSql)
             .chain(chunk.iter().map(|s| s as &dyn rusqlite::ToSql));
@@ -2834,29 +2853,34 @@ fn query_paths(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    for chunk in unique.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let primary_sql = format!("SELECT path, id FROM archive WHERE path IN ({placeholders})");
-        let mut stmt = tx.prepare_cached(&primary_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        tx,
+        &unique,
+        SQL_IN_CHUNK,
+        |placeholders| format!("SELECT path, id FROM archive WHERE path IN ({placeholders})"),
+        |r| {
             let path: String = r.get(0)?;
             let id: i64 = r.get(1)?;
             matched_ids.insert(id);
             out.insert(path, (id, PathMatchKind::Primary));
-        }
-
-        let copy_sql =
-            format!("SELECT path, archive_id FROM archive_copy WHERE path IN ({placeholders})");
-        let mut stmt = tx.prepare_cached(&copy_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+            Ok(())
+        },
+    )?;
+    query_chunks(
+        tx,
+        &unique,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!("SELECT path, archive_id FROM archive_copy WHERE path IN ({placeholders})")
+        },
+        |r| {
             let path: String = r.get(0)?;
             let id: i64 = r.get(1)?;
             matched_ids.insert(id);
             out.insert(path, (id, PathMatchKind::Copy));
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -2865,16 +2889,18 @@ fn load_lookup_archives(tx: &Connection, ids: &[i64]) -> Result<HashMap<i64, Loo
     let mut raw_urls: HashMap<i64, Option<String>> = HashMap::with_capacity(ids.len());
     let mut revisions: HashMap<i64, i64> = HashMap::with_capacity(ids.len());
 
-    for chunk in ids.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT id, title, path, missing, rescan_required, page_count, file_size,
-                    image_revision, source_version, source_url
-             FROM archive WHERE id IN ({placeholders})"
-        );
-        let mut stmt = tx.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        tx,
+        ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT id, title, path, missing, rescan_required, page_count, file_size,
+                        image_revision, source_version, source_url
+                 FROM archive WHERE id IN ({placeholders})"
+            )
+        },
+        |r| {
             let id: i64 = r.get(0)?;
             let image_revision: i64 = r.get(7)?;
             let raw_source: Option<String> = r.get(9)?;
@@ -2902,29 +2928,41 @@ fn load_lookup_archives(tx: &Connection, ids: &[i64]) -> Result<HashMap<i64, Loo
                     conflict_reasons: Vec::new(),
                 },
             );
-        }
+            Ok(())
+        },
+    )?;
 
-        let copy_sql = format!(
-            "SELECT archive_id, path FROM archive_copy
-             WHERE archive_id IN ({placeholders}) ORDER BY archive_id, path"
-        );
-        let mut stmt = tx.prepare_cached(&copy_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        tx,
+        ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT archive_id, path FROM archive_copy
+                 WHERE archive_id IN ({placeholders}) ORDER BY archive_id, path"
+            )
+        },
+        |r| {
             let id: i64 = r.get(0)?;
             let path: String = r.get(1)?;
             if let Some(book) = map.get_mut(&id) {
                 book.copies.push(path);
             }
-        }
+            Ok(())
+        },
+    )?;
 
-        let src_sql = format!(
-            "SELECT archive_id, kind, key, origin FROM archive_source_index
-             WHERE archive_id IN ({placeholders}) ORDER BY archive_id, kind, key, origin"
-        );
-        let mut stmt = tx.prepare_cached(&src_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        tx,
+        ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT archive_id, kind, key, origin FROM archive_source_index
+                 WHERE archive_id IN ({placeholders}) ORDER BY archive_id, kind, key, origin"
+            )
+        },
+        |r| {
             let id: i64 = r.get(0)?;
             let kind_str: String = r.get(1)?;
             let key: String = r.get(2)?;
@@ -2936,8 +2974,9 @@ fn load_lookup_archives(tx: &Connection, ids: &[i64]) -> Result<HashMap<i64, Loo
             ) {
                 book.sources.push(SourceEvidence { kind, key, origin });
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     let mut records_by_archive = load_archive_sources_batch(tx, ids, &revisions)?;
     for (id, book) in &mut map {

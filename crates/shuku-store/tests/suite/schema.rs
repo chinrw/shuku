@@ -1457,3 +1457,132 @@ fn migration_023_to_024_prevents_edition_group_id_reuse_and_protects_unrelated_g
         fresh.group_id
     );
 }
+
+#[test]
+fn hot_path_queries_avoid_inverted_outer_scans_without_analyze() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("explain.sqlite");
+    let conn = open_connection(&path).unwrap();
+
+    let explain = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+
+    // 1. read_visible_edition_groups: outer table must be edition_groups, zero archive scan or temp B-tree.
+    let ed_plan = explain(
+        "SELECT g.id, g.primary_archive_id, m.archive_id
+         FROM edition_groups g
+         CROSS JOIN edition_group_member m ON m.group_id = g.id
+         CROSS JOIN archive a ON a.id = m.archive_id
+         WHERE a.missing = 0
+         ORDER BY g.id ASC, m.sort_order ASC, m.archive_id ASC",
+    );
+    assert!(ed_plan[0].contains("SCAN g"), "{ed_plan:?}");
+    assert!(
+        !ed_plan
+            .iter()
+            .any(|p| p.contains("SCAN a") || p.contains("TEMP B-TREE")),
+        "{ed_plan:?}"
+    );
+
+    // 2. read_series_names: outer table must be series, zero archive scan or temp B-tree.
+    let series_plan = explain(
+        "SELECT series.id, series.name
+         FROM series
+         CROSS JOIN archive ON archive.series_id = series.id AND archive.missing = 0
+         GROUP BY series.id HAVING count(*) >= 2",
+    );
+    assert!(series_plan[0].contains("SCAN series"), "{series_plan:?}");
+    assert!(
+        !series_plan
+            .iter()
+            .any(|p| p.contains("SCAN archive") || p.contains("TEMP B-TREE")),
+        "{series_plan:?}"
+    );
+
+    // 3. load_edition_candidate_keys (all 3 queries): outer table must be edition_group_member.
+    for sql in [
+        "SELECT DISTINCT a.content_hash
+         FROM edition_group_member m
+         CROSS JOIN archive a ON a.id = m.archive_id
+         WHERE a.content_hash IS NOT NULL",
+        "SELECT DISTINCT a.page_fingerprint
+         FROM edition_group_member m
+         CROSS JOIN archive a ON a.id = m.archive_id
+         WHERE a.missing = 0 AND a.page_fingerprint IS NOT NULL",
+        "SELECT DISTINCT s.kind, s.key
+         FROM edition_group_member m
+         CROSS JOIN archive_source_index s ON s.archive_id = m.archive_id",
+    ] {
+        let plan = explain(sql);
+        assert!(
+            plan[0].contains("SCAN m USING COVERING INDEX idx_edition_group_member_group"),
+            "{sql} => {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|p| p.contains("SCAN a") || p.contains("SCAN s")),
+            "{sql} => {plan:?}"
+        );
+    }
+
+    // 4. duplicates_page copy branch: outer table must be archive_copy, never scanning archive.
+    let dup_copy_plan = explain(
+        "SELECT a.content_hash FROM archive_copy c
+         CROSS JOIN archive a ON a.id = c.archive_id
+         WHERE a.content_hash IS NOT NULL",
+    );
+    assert!(
+        dup_copy_plan[0].contains("SCAN c USING COVERING INDEX archive_copy_by_book"),
+        "{dup_copy_plan:?}"
+    );
+    assert!(
+        !dup_copy_plan.iter().any(|p| p.contains("SCAN a")),
+        "{dup_copy_plan:?}"
+    );
+
+    // 5. Covering archive_source indexes for compute_review_counts and site-filtered queues.
+    let cnt1 =
+        explain("SELECT count(DISTINCT archive_id) FROM archive_source WHERE status != 'rejected'");
+    assert!(
+        cnt1.iter()
+            .any(|p| p.contains("COVERING INDEX archive_source_by_archive")),
+        "{cnt1:?}"
+    );
+    let cnt2 = explain(
+        "SELECT count(*) FROM (
+             SELECT archive_id FROM archive_source
+             WHERE status != 'rejected'
+             GROUP BY archive_id HAVING count(*) > 1
+         )",
+    );
+    assert!(
+        cnt2.iter()
+            .any(|p| p.contains("COVERING INDEX archive_source_by_archive")),
+        "{cnt2:?}"
+    );
+    let site_q = explain(
+        "SELECT DISTINCT s.archive_id FROM archive_source s
+         WHERE s.site = 'bangumi' AND s.status = 'confirmed' AND s.archive_id > 0
+           AND EXISTS (
+               SELECT 1 FROM archive_source o
+               WHERE o.archive_id = s.archive_id AND o.status = 'unverified'
+           )
+         ORDER BY s.archive_id LIMIT 64",
+    );
+    assert!(
+        site_q
+            .iter()
+            .any(|p| p.contains("COVERING INDEX archive_source_by_site_status_archive")),
+        "{site_q:?}"
+    );
+    assert!(
+        !site_q.iter().any(|p| p.contains("TEMP B-TREE")),
+        "{site_q:?}"
+    );
+}

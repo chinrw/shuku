@@ -262,6 +262,43 @@ pub(crate) fn query_opt<T>(
     Ok(conn.prepare_cached(sql)?.query_row(p, f).optional()?)
 }
 
+pub(crate) const SQL_IN_CHUNK: usize = 400;
+
+/// Build a comma-separated placeholder list (`"?,?,..."`) of length `n`.
+pub(crate) fn sql_placeholders(n: usize) -> String {
+    debug_assert!(n > 0);
+    let mut s = String::with_capacity(n * 2 - 1);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+/// Execute a variable-length `IN (...)` query in bounded `chunk_size` batches using `prepare`
+/// instead of `prepare_cached` so varying slice lengths never evict fixed hot statements from
+/// the 64-slot statement cache.
+pub(crate) fn query_chunks<T: rusqlite::ToSql>(
+    conn: &Connection,
+    items: &[T],
+    chunk_size: usize,
+    build_sql: impl Fn(&str) -> String,
+    mut on_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> Result<()> {
+    for chunk in items.chunks(chunk_size.max(1)) {
+        let placeholders = sql_placeholders(chunk.len());
+        let sql = build_sql(&placeholders);
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            on_row(r)?;
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn query_vec<T>(
     conn: &Connection,
