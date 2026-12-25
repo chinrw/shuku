@@ -2,9 +2,17 @@
 
 English | [简体中文](zh-CN/api.md)
 
-The server, web client, apps, and external tools share this interface. Every endpoint lives under `/api` and uses JSON for requests and responses, apart from image and file download endpoints. Errors return an HTTP status code and `{"error": "message"}`. Authentication is off by default; see [Authentication](#authentication). Any request whose `Host` header is not an IP address, `localhost`, `*.localhost`, a dotless hostname, or an entry in `allowed_hosts` returns `421` to block DNS rebinding.
+The server, web client, apps, and external tools share this interface. Every endpoint lives under `/api` and uses JSON for requests and responses, apart from image and file download endpoints. Errors return an HTTP status code and `{"error": "message"}`. Human-readable `error`, metadata `paused`, and source-review `diff.changes` strings are currently Simplified Chinese-only; programmatic callers should branch on HTTP status codes and structured enum fields (`status`, `conflict_reasons`, `classification`, etc.). Authentication is off by default; see [Authentication](#authentication). Any request whose `Host` header is not an IP address, `localhost`, `*.localhost`, a dotless hostname, or an entry in `allowed_hosts` returns `421` to block DNS rebinding.
 
-All IDs are SQLite archive primary keys encoded as JSON numbers. Timestamps are Unix milliseconds, except `date_added`, which is Unix seconds (kept from LRR).
+All IDs are SQLite archive primary keys encoded as JSON numbers. Timestamps are Unix milliseconds, except `date_added`, which is Unix seconds (kept from LRR). Most JSON write and lookup endpoints enforce strict schema parsing (`deny_unknown_fields`, returning `400` on unknown keys: `PATCH /api/archives/{id}`, `PUT /api/archives/{id}/finished`, `POST /api/batch`, `POST`/`PATCH /api/editions`, `POST /api/archives/{id}/sources/review`, `POST /api/archives/sources/batch`, `POST /api/archives/lookup`, `POST /api/archives/check-duplicate`, `POST /api/archives/version-preview`, `POST`/`DELETE /api/admin/near-versions/review`, `PUT /api/admin/settings/*`, auth/token writes, and metadata writes); older legacy endpoints (`POST`/`PATCH /api/categories`, `PUT /api/archives/{id}/progress`, `PUT`/`DELETE /api/saved-tags`, `POST /api/admin/missing/delete`, `POST /api/admin/tags/rename`, and `POST /api/admin/duplicates/merge`) ignore unknown fields.
+
+## Contents
+
+- **Core & Auth**: [Authentication](#authentication) · [Common objects](#common-objects) · [Static files](#static-files)
+- **Library & Search**: [Search](#search) ([query syntax](#search-query-syntax)) · [Categories](#categories) · [Saved tags](#saved-tags) · [Tag facets and autocomplete](#tag-facets-and-autocomplete) · [Archive detail](#archive-detail) · [Series](#series) · [Edition groups](#edition-groups) · [Similar archives](#similar-archives)
+- **Reader & Sync**: [Page list](#page-list) · [Images](#images) · [Downloading the original file](#downloading-the-original-file) · [Reading progress](#reading-progress) ([live subscription](#subscribing-to-reading-progress))
+- **Editing, Metadata & Admin**: [Editing and deleting](#editing-and-deleting) · [Batch editing](#batch-editing) · [Metadata](#metadata) · [Console](#console)
+- **Provenance & Read-Only Maintenance**: [Pre-ingest duplicate check](#pre-ingest-duplicate-check) · [Multi-source provenance and review](#multi-source-provenance-and-review) · [Read-only maintenance and lookup](#read-only-maintenance-and-lookup)
 
 ## Authentication
 
@@ -22,7 +30,7 @@ Non-safe requests (`PUT`, `POST`, `DELETE`) on authentication endpoints undergo 
 ```json
 {
   "name": "Books",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "archives": 12804,
   "require_token": true,
   "upscale": { "enabled": false, "scale": 2, "max_edge": 1600, "mode": "gpu", "concurrency": 0, "gpu_available": false, "cpu_available": false }
@@ -285,6 +293,7 @@ All three statuses return HTTP `200`. `pending_archives` counts registered non-m
     { "path": "Series Name/Series Name Vol. 1.cbz", "missing": false, "deletable": true }
   ],
   "missing": false,
+  "rescan_required": false,
   "deletable": true,
   "progress": null,
   "tags": [
@@ -302,7 +311,7 @@ All three statuses return HTTP `200`. `pending_archives` counts registered non-m
 
 `tags` is grouped by namespace and sorted by namespace name; unnamespaced tags sit in the group with `namespace: ""`.
 
-`path` is relative to the content directory. `missing` is `true` if a scan marked the archive missing or the path no longer exists when reading detail. When an archive has multiple copies, `path` prefers a readable copy, and `files` lists every registered relative path with its own `missing` and `deletable` flags. Record deletion re-verifies all paths. `deletable` is `true` when the server can write to the file's parent directory (or the folder itself for a loose-image folder), allowing `DELETE ?file=true`; it is `false` on a read-only mount.
+`path` is relative to the content directory. `missing` is `true` if a scan marked the archive missing or the path no longer exists when reading detail; `rescan_required` is `true` when an image read detected a disk mismatch awaiting rescan. When an archive has multiple copies, `path` prefers a readable copy, and `files` lists every registered relative path with its own `missing` and `deletable` flags. Record deletion re-verifies all paths. `deletable` is `true` when the server can write to the file's parent directory (or the folder itself for a loose-image folder), allowing `DELETE ?file=true`; it is `false` on a read-only mount.
 
 `categories` lists static category IDs in ascending order; dynamic categories are omitted.
 
@@ -497,11 +506,11 @@ Category and `finished` updates take effect immediately; tag changes refresh the
 
 Returns page `n` (0-based). Without `w` or `upscale`, returns the original bytes with the image's `Content-Type`. With `w`, returns a JPEG scaled down to that width and cached in the data directory, or the original bytes if the image is no wider than `w` or is animated (GIF, APNG, animated WebP). `w` must be `720`, `1080`, `1440`, or `2160` (`400` otherwise) to bound cache variants. Images over 64,000,000 pixels are not resized; requesting `w` or a thumbnail returns `422`. Unreadable broken pages also return `422`.
 
-Optional `upscale` accepts `1`/`true` or `0`/`false` (case-insensitive, default `false`; other values return `400`). When `upscale` is enabled:
+Optional `upscale` accepts `1`/`true` or `0`/`false` (case-insensitive, default `false`; other values return `400`). See [design.md](design.md#on-demand-local-2x-upscaling) for encoder, color/grayscale, and worker-pool internals and [server.md](server.md#on-demand-local-2x-upscaling) for CLI setup. When `upscale` is enabled:
 
-- If server upscaling is disabled (neither `--upscale-bin` nor `--upscale-cpu-bin` is set), the page is animated (all `GIF8*` headers, APNG with `acTL` before `IDAT`, or animated WebP with the `VP8X` animation flag — read from `page_list.animated` or detected via a header probe before acquiring any worker permit on legacy pre-`023` archives, which asynchronously self-heals `page_list.animated` without bumping `image_revision`), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips the upscaler immediately without waiting on active upscale workers and serves the normal page with `X-Shuku-Upscaled: skipped` and `Server-Timing: shuku-upscaled;desc=skipped`. Unreadable `0x0` broken pages still return `422`.
-- Otherwise, the server runs the local 2x upscaler via the active worker pool (`gpu`, `cpu`, or parallel GPU+CPU `hybrid` with singleflight deduplication; jobs that have acquired a worker permit finish in a detached task so page turns do not discard in-progress work), validates output dimensions and pixel variance, preserves embedded ICC profiles on color pages and locks auto-detected grayscale/B&W pages to `L8` grayscale JPEG (quality 92) cached under `<data_dir>/cache/upscale/` (applying `w` downscaling if `w` is smaller than the upscaled width), and responds with `X-Shuku-Upscaled: 1`, `Server-Timing: shuku-upscaled;desc=1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`. Cache hits refresh file modification times (throttled to >60s) for LRU eviction when `upscale_cache_max_mb` is non-zero.
-- On transient upscaler failure (timeout, non-zero exit, Vulkan submit/context-lost error after `-t 256` retry, wrong dimensions, or silent constant/all-black frame), the server logs a warning, discards the bad output without caching, and falls back to the normal page with `Cache-Control: no-store`, no `ETag`, `X-Shuku-Upscaled: fallback`, and `Server-Timing: shuku-upscaled;desc=fallback`.
+- If server upscaling is disabled (neither `--upscale-bin` nor `--upscale-cpu-bin` is set), the page is animated (read from `page_list.animated` or header-probed pre-permit on legacy pre-`023` archives, which asynchronously self-heals `page_list.animated` without bumping `image_revision`), or `max(width, height) > max_edge` (or 2x output would exceed 64,000,000 pixels), the server skips upscaling without waiting on active workers and serves the normal page with `X-Shuku-Upscaled: skipped` and `Server-Timing: shuku-upscaled;desc=skipped`. Unreadable `0x0` broken pages still return `422`.
+- Otherwise, the server runs the local 2x upscaler (with singleflight deduplication and optional `w` downscaling), caches the verified JPEG under `<data_dir>/cache/upscale/`, and responds with `X-Shuku-Upscaled: 1`, `Server-Timing: shuku-upscaled;desc=1`, `ETag`, and `Cache-Control: private, max-age=31536000, immutable`.
+- On transient upscaler failure (timeout, process/Vulkan error, wrong dimensions, or constant/all-black output), the server logs a warning without caching and falls back to the normal page with `Cache-Control: no-store`, no `ETag`, `X-Shuku-Upscaled: fallback`, and `Server-Timing: shuku-upscaled;desc=fallback`.
 
 `GET /api/archives/{id}/thumbnail?v=<image-version>`
 
@@ -513,7 +522,7 @@ Returns page `n` resized to 500 px wide as JPEG under the same rules. Page 0 sha
 
 All three image endpoints require `v` (missing `v` returns `400`, mismatched `v` returns `404`, and a file modified since the last scan returns `409`). Responses include `ETag` and `Cache-Control: public, max-age=31536000, immutable` (`public` becomes `private` when `require_token` is enabled). After verifying the source file, a matching `If-None-Match` returns `304`.
 
-When preparing an image response takes at least 1 second, the server logs the archive ID, request type (0-based page), `queue_ms`, `lookup_verify_ms`, and `image_ms`. These timings exclude network transfer and client decoding.
+When preparing a standard, resized, or thumbnail image response takes at least 1 second (excluding `?upscale=1`, which runs through the separate async upscaler path), the server logs the archive ID, request type (0-based page), `queue_ms`, `lookup_verify_ms`, and `image_ms`. These timings exclude network transfer and client decoding.
 
 ## Downloading the original file
 
@@ -605,7 +614,7 @@ Manually runs one provider against an archive. Body: `{"provider": "filename"}` 
 
 If the `Web` field in ComicInfo.xml matches a rejected source or a confirmed non-current version, both preview and apply omit that URL (`source_url: null`). Other metadata fields still apply.
 
-Authoritative direct paths (`url`, a confirmed `current_version`/`repacked_same_pages` source record, or a non-conflicting non-placeholder `source_url`) are preferred over unverified legacy `source:`/`gid:` tags and inferred multi-candidate searches. Non-explicit online lookups force `needs_review: true` (routing queue finishes to `metadata_candidate` and rejecting silent `apply: true` writes with `422`) when the archive carries a legacy placeholder or unresolved source conflict, when the fetched `source_url` matches a `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source, or when inferred candidate evidence is ambiguous. When an inferred multi-candidate lookup fails as uncertain (tie, volume/page/language conflict, or insufficient corroboration), the `422` JSON body includes both `"error"` and `"candidates"` (the ranked evaluated candidate list) so callers can inspect options and retry with an explicit `"url"`. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL, `url` on a local provider, or invalid `save_candidate` combination; `429` when a provider's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty/unauthorized upstream response, upstream error, or network error; `500` when tag translation is enabled and the local dictionary cannot be loaded or parsed.
+Authoritative direct paths (`url`, a confirmed `current_version`/`repacked_same_pages` source record, or a non-conflicting non-placeholder `source_url`) are preferred over unverified legacy `source:`/`gid:` tags and inferred multi-candidate searches. Non-explicit online lookups force `needs_review: true` (routing queue finishes to `metadata_candidate` and rejecting silent `apply: true` writes with `422`) when the archive carries a legacy placeholder or unresolved source conflict, when the fetched `source_url` matches a `rejected` or confirmed non-current (`other_translation`/`revision_or_historical`) source, or when inferred candidate evidence is ambiguous. When an inferred multi-candidate lookup fails as uncertain (tie, volume/page/language conflict, or insufficient corroboration), the `422` JSON body includes both `"error"` and `"candidates"` (the ranked evaluated candidate list) so callers can inspect options and retry with an explicit `"url"`. Errors: `422` when filename regex does not match, `ComicInfo.xml` is missing or fails XML parsing, an online provider finds no match, or inferred candidates conflict, tie, lack corroboration, or require review under `apply: true`; `400` for an invalid URL, `url` on a local provider, or invalid `save_candidate` combination; `429` when a provider's rolling-window book quota is full; `503` when IP-banned or throttled; `502` on an empty/unauthorized upstream response, upstream error, or network error; `500` on online `ehentai` lookups when tag translation is enabled and the local dictionary cannot be loaded or parsed (local `filename`/`comicinfo` providers log a warning and degrade to untranslated tags with `200`, while `bangumi` and `anilist` do not use local tag translation).
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -645,13 +654,20 @@ Lists pending candidates with the same ordering and pagination as the queue. Eac
 
 `GET /api/admin/settings/metadata` and `PUT /api/admin/settings/metadata`
 
-Reads or updates metadata settings. `PUT` takes a partial patch merged recursively into nested objects; unknown keys, invalid regexes, out-of-range numeric limits (`anilist.min_tag_rank` or `bangumi.tag_limit` outside `0..=100`, provider rate/quota settings outside their valid ranges), and newlines or control characters in credentials or tokens return `400`. Both return the full merged settings:
+Reads or updates metadata settings. `PUT` takes a partial patch merged recursively into nested objects; unknown keys, invalid regexes, out-of-range numeric limits (`anilist.min_tag_rank` or `bangumi.tag_limit` outside `0..=100`, `ehentai.request_interval_secs` outside `2..=300`, `ehentai.quota_window_minutes` outside `1..=10080`, `ehentai.quota_max_books` outside `0..=10000`), and invalid header characters (control characters, non-ASCII characters, or `;` inside individual cookie values) return `400`. Both return the full merged settings:
 
 ```json
 {
   "replace_title": true,
   "filename": { "auto": false, "trailing_tags": false, "keep_all_captures": false, "regex": "" },
   "comicinfo": { "auto": false },
+  "ehentai": {
+    "auto": false, "review": false, "exhentai": false, "language": "",
+    "use_thumbnail": true, "search_gid": false, "japanese_title": false,
+    "extra_tags": false, "expunged": false,
+    "request_interval_secs": 10, "quota_window_minutes": 60, "quota_max_books": 30,
+    "cookies_set": { "ipb_member_id": false, "ipb_pass_hash": false, "star": false, "igneous": false }
+  },
   "translation": {
     "enabled": false,
     "url": "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
@@ -663,15 +679,19 @@ Reads or updates metadata settings. `PUT` takes a partial patch merged recursive
 }
 ```
 
-Provider credentials and the Bangumi token are write-only: `GET` reports booleans (`token_set` / `cookies_set`), while `PUT` accepts credentials such as `{"bangumi": {"token": "..."}}` (empty string clears a value). Bangumi works without a token for general catalog entries; an API token enables access to restricted entries. An empty `filename.regex` uses the default doujinshi pattern `(event) [artist] title (parody) [language]` in Rust regex syntax (escape `[` inside character classes); named capture groups map to tag namespaces, `title` sets the title, `tag` adds unnamespaced tags, and numeric suffixes such as `artist2` fold into `artist`. `anilist.title` picks the title variant for `series:` (`native`, `romaji`, or `english`). Saving settings resumes any paused providers (without clearing an active throttle backoff if a provider was not paused).
+Provider credentials and the Bangumi token are write-only: `GET` omits `bangumi.token` and `ehentai.cookies`, reporting boolean `bangumi.token_set` and the 4-key boolean object `ehentai.cookies_set` (`ipb_member_id`, `ipb_pass_hash`, `star`, `igneous`). `PUT` accepts writes such as `{"bangumi": {"token": "..."}}` or `{"ehentai": {"cookies": {"ipb_member_id": "...", "ipb_pass_hash": "..."}}}` (empty string clears a key). Bangumi works without a token for general catalog entries; an API token enables access to restricted entries. An empty `filename.regex` uses the default doujinshi pattern `(event) [artist] title (parody) [language]` in Rust regex syntax (escape `[` inside character classes); named capture groups map to tag namespaces, `title` sets the title, `tag` adds unnamespaced tags, and numeric suffixes such as `artist2` fold into `artist`. `anilist.title` picks the title variant for `series:` (`native`, `romaji`, or `english`). Saving settings resumes any paused providers (without clearing an active throttle backoff if a provider was not paused).
 
 `GET /api/admin/metadata`
 
-Returns per-provider queue and worker state plus optional local tag translation status. `queued` and `candidates` are current database counts; `done`, `failed`, and `last_error` count since server startup; non-null `paused` gives the reason a provider paused (IP ban, consecutive throttle warnings, invalid credentials/token, upstream or network error, or unreadable translation database), leaving the failed archive in the queue while other providers continue. Providers with rolling-window quotas also report `cooldown_until` (Unix ms when the next HTTP request is allowed, or `null`) and `quota` (`used`, `limit`, `window_minutes`, and `reset_at` in Unix ms). `translation.entries` is the count of loaded translations.
+Returns per-provider queue and worker state (`ehentai`, `bangumi`, `anilist`) plus local tag translation status and top-level boolean `cookies` (true when both required `ehentai` login cookies `ipb_member_id` and `ipb_pass_hash` are set). `queued` and `candidates` are current database counts; `done`, `failed`, and `last_error` count since server startup; non-null `paused` gives the reason a provider paused (IP ban, consecutive throttle warnings, invalid credentials/token, upstream or network error, or unreadable translation database), leaving the failed archive in the queue while other providers continue. `providers.ehentai` also reports `cooldown_until` (Unix ms when the next HTTP request is allowed, or `null`) and `quota` (`used`, `limit`, `window_minutes`, and `reset_at` in Unix ms). `translation.entries` is the count of loaded translations.
 
 ```json
 {
   "providers": {
+    "ehentai": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
+                 "done": 0, "failed": 0, "last_error": null, "paused": null,
+                 "cooldown_until": null,
+                 "quota": { "used": 0, "limit": 30, "window_minutes": 60, "reset_at": null } },
     "bangumi": { "auto": false, "review": true, "queued": 0, "candidates": 5, "current": null,
                  "done": 5, "failed": 0, "last_error": null, "paused": null },
     "anilist": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
@@ -707,7 +727,7 @@ Polled by the console every 5 seconds. Reads SQLite counts and the in-memory sna
 
 ```json
 {
-  "server": { "version": "0.1.0", "started_at": 1761800000000, "content_dir": "/srv/comics",
+  "server": { "version": "0.2.1", "started_at": 1761800000000, "content_dir": "/srv/comics",
               "data_dir": "/var/lib/shuku", "web_dir": "web/build", "listen": "0.0.0.0:3002" },
   "library": { "archives": 58756, "pages": 1912340, "bytes": 2001000000000, "hashed": 31020,
                "lrr_imported": 58548, "lrr_pending": 76403, "with_progress": 767,
@@ -820,11 +840,12 @@ Removes cached image files under `<data_dir>/cache/images` and `<data_dir>/cache
 
 Each archive may track zero, one, or multiple external source records across sites (`bangumi`, `anilist`, `url`, and other catalog site keys), separating source identity (`site`, `kind`, `key`, `url`, `external_id`), relationship `role` (`current_version`, `repacked_same_pages`, `other_translation`, `revision_or_historical`, `unverified_lead`), confirmation `status` (`unverified`, `confirmed`, `rejected`), single primary projection (`is_primary`), linked file revision (`linked_image_revision`, `stale_revision`), and sanitized provenance `evidence` (`legacy_source_url`, `tag_source`, `tag_gid`, `lrr_import`, `metadata_fetch`, `copy_merge`, `human_review`, `external_report`, etc.). At most one record per archive may have `is_primary: true` (requiring `status != "rejected"` and `role` in `current_version` or `repacked_same_pages`), and `archive.source_url` is strictly projected from that record (or kept as a legacy placeholder / `null` when no primary is designated). All endpoints in this section share the server's token auth and same-origin CSRF middleware (`POST` returns `403` on cross-site browser requests).
 
-Conflict detection (`source_conflict` and `conflict_reasons`) is role- and status-aware: once all active (`status != "rejected"`) records on an archive are `confirmed` with coherent roles (for example a confirmed `current_version` primary alongside a confirmed `other_translation` or `revision_or_historical` record, or confirmed multi-site links), `source_conflict` becomes `false` and `conflict_reasons` is empty. Active conflict codes cover:
+Conflict detection (`source_conflict` and `conflict_reasons`) is role- and status-aware: once all active (`status != "rejected"`) records on an archive are `confirmed` with coherent roles (for example a confirmed `current_version` primary alongside a confirmed `other_translation` or `revision_or_historical` record, or confirmed multi-site links), `source_conflict` becomes `false` and `conflict_reasons` is empty. The nine exact machine-readable `conflict_reasons` codes are:
 
-- multiple distinct active gallery IDs (while unverified or with multiple confirmed `current_version` records) or conflicting tokens for the same external ID;
+- `multiple_eh_gids`: multiple distinct active gallery IDs (while at least one is `unverified`, or with multiple confirmed `current_version` records);
+- `conflicting_eh_tokens`: conflicting gallery URL tokens for the same external gallery ID;
 - `multiple_urls`: multiple distinct URLs while at least one active source is `unverified`;
-- mixed URL and bare gallery ID while at least one active source is `unverified`;
+- `mixed_url_and_eh_gid`: mixed gallery URL and bare gallery ID while at least one active source is `unverified`;
 - `multiple_current_same_site`: multiple confirmed `current_version` records on the same site;
 - `placeholder_source_url`: `archive.source_url` holds a legacy placeholder while active source leads exist;
 - `unparseable_source_url`: `archive.source_url` is non-empty, not a placeholder, and cannot parse as a valid HTTP(S) URL while active source records exist;
@@ -929,7 +950,7 @@ Returns the archive's `ArchiveSourceSnapshot` in a single WAL snapshot, ordered 
 
 `GET /api/archives/{id}/sources/audit?include_embedded=`
 
-Read-only single-request context bundle for auditing an archive's sources. Loads all SQLite state inside one WAL snapshot (`read_only: true`, `data_version`, full `snapshot` as in `GET /api/archives/{id}/sources`, `archive` context with `summary`, `date_added`, `is_new`, `broken_pages`, `copies`, `quick_hash`, `content_hash`, `has_page_fingerprint`, `image_version`, `cover_url`, `languages`, grouped `tags`, `categories`, and `series`, pending `metadata_candidates`, and up to 24 index-backed `related_archives` linked by `same_content_hash`, `same_page_fingerprint`, `shared_source`, or `evidence_related`).
+Read-only single-request context bundle for auditing an archive's sources. Loads all SQLite state inside one WAL snapshot (`read_only: true`, `data_version`, full `snapshot` as in `GET /api/archives/{id}/sources`, `archive` context with `summary`, `date_added`, `is_new`, `broken_pages`, `copies`, `quick_hash`, `content_hash`, `has_page_fingerprint`, `image_version`, `cover_url`, `languages`, grouped `tags`, `categories`, and `series` (`id`, `name`, `volume`, `previous`, `next`, `unit`), pending `metadata_candidates`, and up to 24 index-backed `related_archives` linked by `same_content_hash`, `same_page_fingerprint`, `shared_source`, or `evidence_related`).
 
 When `include_embedded` is `true` (default; pass `false` to skip filesystem reads), the response also includes `embedded`, reading local clues read-only without mutating disk or database and without stripping fields already set on the archive:
 
@@ -1002,6 +1023,8 @@ Performs a read-only diff preview (`"apply": false`, the default) or commits an 
 }
 ```
 
+Human-readable `diff.changes` strings are emitted in Simplified Chinese; programmatic callers should inspect the structured `before`, `after`, and `diff` fields.
+
 Supported `action.type` values:
 
 - `add_source`: `url_or_gid` (required HTTP(S) URL or positive gallery ID such as `"12345"` or `"gid:12345"`; rejects legacy placeholders), optional `role` (default `"unverified_lead"`), `status` (default `"unverified"`), `set_primary` (default `false`), `demote_existing_primary_role`, `demote_existing_primary_status`, `note`, `evidence_kind` (`"human_review"` default or `"external_report"` only), `evidence_summary`, `evidence_ref` (default `"review:manual"`), and `related_archive_id`. In preview (`apply: false`), the planned new record uses temporary ID `-1`; on `apply: true`, the response carries the committed SQLite ID.
@@ -1013,7 +1036,7 @@ When `"apply": true`, all updates (demoting any existing primary before promotin
 
 Error semantics:
 
-- `400 Bad Request`: invalid or placeholder `url_or_gid`, unknown fields, disallowed `evidence_kind`, setting `is_primary: true` on a `rejected` record or a role outside `current_version`/`repacked_same_pages`, confirming a record with `role: "unverified_lead"`, confirming two conflicting tokens for the same external ID, no-op update, nonexistent `source_id` on this archive, clearing primary when none exists, clearing placeholder when `source_url` is not a legacy placeholder, or unsanitized `note`/`evidence_summary`/`evidence_ref` (exceeding 500/500/256 characters or containing newlines/control characters, cookies/tokens/auth headers, `file://`, userinfo URLs, or absolute filesystem paths).
+- `400 Bad Request`: invalid or placeholder `url_or_gid`, unknown fields, disallowed `evidence_kind`, setting `is_primary: true` on a `rejected` record or a role outside `current_version`/`repacked_same_pages`, confirming a record with `role: "unverified_lead"`, confirming two conflicting tokens for the same external ID, no-op update, nonexistent `source_id` on this archive, clearing primary when none exists, calling `clear_placeholder` when `source_url` is not a legacy placeholder, or unsanitized `note`/`evidence_summary`/`evidence_ref` (exceeding 500/500/256 characters or containing newlines/control characters, cookies/tokens/auth headers, `file://`, userinfo URLs, or absolute filesystem paths).
 - `403 Forbidden`: cross-site browser request rejected by same-origin CSRF middleware.
 - `404 Not Found`: archive ID does not exist (and has no redirect).
 - `409 Conflict`: `expected_image_revision` mismatch (archive replaced or rescanned during review), `expected_source_version` mismatch (concurrent source edit), `rescan_required` is `true`, archive ID was merged and redirected to another ID, or `add_source` duplicates an existing `(kind, canonical_key)` on that archive.
@@ -1026,7 +1049,7 @@ Keyset-paginates archives matching a review filter in a single WAL snapshot.
 
 - `filter`: `needs_review` (default — conflicts, placeholders, or unverified non-primary/lead records), `conflicts`, `placeholders`, `multi_source`, `unverified` (any archive with at least one `unverified` source record, including single-source unverified primaries), `stale` (confirmed `current_version`/`repacked_same_pages` record whose `linked_image_revision != archive.image_revision`), `confirmed`, or `rejected` (`400` otherwise).
 - `site`: optional site filter (`ehentai`, `18comic`, `bangumi`, `anilist`, `nhentai`, or `url`; echoed in the response when set; invalid values return `400`).
-- `conflict_reason`: optional exact conflict code filter (such as `multiple_urls`, `multiple_current_same_site`, `placeholder_source_url`, `unparseable_source_url`, `primary_revision_stale`, `unverified_sources_pending`, or gallery-ID/token conflict codes; echoed in the response when set; invalid values return `400`).
+- `conflict_reason`: optional exact conflict code filter — one of `multiple_eh_gids`, `conflicting_eh_tokens`, `multiple_urls`, `mixed_url_and_eh_gid`, `multiple_current_same_site`, `placeholder_source_url`, `unparseable_source_url`, `primary_revision_stale`, or `unverified_sources_pending` (echoed in the response when set; any other value returns `400`).
 - `after`: archive ID cursor (default `0`; negative values return `400`).
 - `limit`: default `50`, range `1` to `200` (`400` otherwise).
 
@@ -1220,9 +1243,9 @@ Keyset-paginates archives by primary key (`after` defaults to `0`, `limit` defau
 
 ### Single-page raw-byte digests (`SHA-256` and `SHA-1`)
 
-`GET /api/archives/{id}/pages/{n}/sha256?v=`
+`GET /api/archives/{id}/pages/{n}/sha256[?v=<image-version>]`
 
-Streams the uncompressed bytes of 0-based page `n` once (with ZIP CRC32 verification and pre/post disk-identity checks, never returning raw image bytes or absolute paths) and returns both `sha256` (64 lowercase hex chars) and `sha1` (40 lowercase hex chars, useful for external cover/page hash lookups):
+Streams the uncompressed bytes of 0-based page `n` once (with ZIP CRC32 verification and pre/post disk-identity checks, never returning raw image bytes or absolute paths) and returns both `sha256` (64 lowercase hex chars) and `sha1` (40 lowercase hex chars, useful for external cover/page hash lookups). Query parameter `v` is optional on active archives (`200` when omitted); passing `?v=` enables stale-version `409` detection on active archives and `307` redirects on merged old IDs:
 
 ```json
 { "id": 42, "page": 0, "page_count": 76, "version": "<image-version>",
@@ -1236,7 +1259,7 @@ Errors: `404` on unknown archive ID, out-of-bounds page, or merged old ID with m
 
 `GET /api/archives/{id}/metadata/18comic-preview`
 
-Strictly read-only preview of an embedded `18comic_metadata.json` member inside a ZIP archive (capped at 1 MiB, never modifying the ZIP or SQLite). Reports `read_only: true`, `trusted_download_receipt: false`, `status` (`"ready"`, `"conflict"`, `"invalid"`, `"not_found"`, `"not_zip"`, or `"file_unavailable"`), parsed `album_id`, `members`, `existing`, `to_add` (preserving user titles and existing differing `source_url`), `invalid_tags`, `conflicts`, and `missing_evidence`. Merged old archive IDs return `307 Temporary Redirect`; unknown IDs return `404`.
+Strictly read-only preview of an embedded `18comic_metadata.json` member inside a ZIP archive (capped at 1 MiB, never modifying the ZIP or SQLite). Reports `read_only: true`, `trusted_download_receipt: false`, `user_title_preserved: true`, `archive_id`, `status` (`"preview_ready"`, `"conflict"`, `"invalid"`, `"not_found"`, `"not_zip"`, or `"file_unavailable"`), `members`, `declared_size`, `oversized`, parsed `album_id`, `embedded_title`, `embedded_url`, `existing`, `to_add` (preserving user titles and existing differing `source_url`), `invalid_tags`, `conflicts`, and `missing_evidence`. Merged old archive IDs return `307 Temporary Redirect`; unknown IDs return `404`.
 
 ### Safe version-link and reading-progress preview
 

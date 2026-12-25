@@ -1,12 +1,25 @@
 # Shuku invariants and regression checks
 
-The original 77-item audit and the historical summary at the end use commit `9ff2e41` as a baseline; the invariant entries also incorporate later changes on `main` (including `FolderProbes`, series-grouped recent reads, migration 018, and migration 019/020 multi-source provenance and review). The proofs are code-review arguments rather than machine-checked proofs. Later audits have caught missed upgrade states, alternate call paths, and browser scheduling subtleties, so each proof remains tied to the code paths it inspects.
+This document tracks cross-subsystem invariants and regression proofs through **migration `024`** (`001`–`024`, including multi-source provenance/review, near-version reviews, parallel edition groups with `AUTOINCREMENT`, local 2x upscaling + animated-page self-heal, remote tag-translation updates, web reader scrubber/prefetch, and Android in-app APK updates). The proofs are code-review arguments backed by targeted unit, property, and browser tests rather than machine-checked proofs; update the matching section whenever migrations, locks, or caching contracts change.
 
 How to re-run the checks:
 
 - Storage, archive reading, search index, and HTTP API: `nix develop -c cargo test --workspace --locked`. Property tests in `shuku-index` and `shuku-server` accept `SHUKU_PROP_SEED` to vary generated inputs.
 - Frontend algorithms, response interleaving, and cache model: `nix develop -c pnpm test` inside `web/`.
 - Production web bundle, Chromium, and live server: [browser regression tests](web.md#browser-regression-tests). This suite exercises real response-body consumption timing and cannot be replaced by stubs that wait for background writes first.
+- Desktop and Android client checks: `nix develop .#app` (`cargo test --manifest-path app/src-tauri/Cargo.toml --locked`, `node --test 'app/test/*.test.js'`, `python3 -B app/test/release_manifest.py`, plus Android `:app:testArm64DebugUnitTest`).
+
+## Invariant index
+
+| Subsystem | IDs | Scope |
+| --- | --- | --- |
+| Core storage (`shuku-store`) | `INV-S1`–`INV-S13` | Path disjointness, savepoint rollback, orphan-tag pruning, single WAL snapshots, progress bounds, `ReaderPool` locks, fingerprints, multi-source projection/review/merge, near-version reviews (`m021`), edition groups (`m022`/`m024`) |
+| Search index (`shuku-index`) | `INV-I1`–`INV-I7` | Natural sort keys, n-gram title search, sparse/dense facets, `u32::MAX` cap, series representatives, tag searchability, `limit == 0` cursor |
+| Archive reading (`shuku-archive`) | `INV-A1`–`INV-A6` | `page_order`, read-only/traversal/symlink guards, `MAX_PAGE_SIZE`, broken-page dimensions, CRC32 fingerprints, pre-1970 timestamps |
+| Server core (`shuku-server`) | `INV-V1`–`INV-V16` | Acyclic lock DAG, bounded write queue, `HashQueue`, `lrr_pending`, missing/series/ZIP parity, scan/hash state, `same_origin`/`Host`/tokens, image cache/`FolderProbes`, downloads, `ArcSwap` snapshots + editions, watcher reload, file deletion, 2x upscaling + animated self-heal (`m023`) |
+| Metadata & queue (`shuku-metadata`, `server/metadata`) | `INV-M1`–`INV-M6`, `INV-Q1`–`INV-Q6`, `INV-P1`–`INV-P6` | Add-only tags, empty-only fill, TOCTOU settings, candidates, sanitization, legacy-source guard, queue resume/wake/versions/rate-limit/pause/pagination, parsing/SSRF, dictionary reload & remote updater |
+| LANraragi migration (`shuku-migrate-lrr`) | `INV-L1`–`INV-L6` | LRR/auto-job isolation, path normalization & pending parity, progress overflow, Redis `SCAN`, tag/source rules, idempotency |
+| Web, SW & clients (`web/`, `app/`) | `INV-SW-1`–`6`, `INV-OFF-1`–`4`, `INV-WEB-1`–`7`, `INV-UPD-1`–`4` | Bounded SW cache, logout/401 purge, progress interleaving, route allowlist, 404/410 & `warmUp`, Android offline shelf/routing, web redirects/tokens/progress/state/scrubber/prefetch, desktop & Android APK updaters |
 
 ## Core storage (`crates/shuku-store`)
 
@@ -28,14 +41,14 @@ Inside a `Store::write` transaction $T$ running a sequence $\text{savepoint}(w_1
 As specified in the tag-pruning rule in [design.md](design.md#authentication-write-endpoints-and-settings), every tag row must be referenced by at least one archive or Tankoubon: $\forall t \in \text{tag}.\ (\exists a.(t,a) \in \text{archive\_tag}) \lor (\exists k.(k,t) \in \text{tankoubon\_tag})$.
 
 1. `Writer::import_lrr_tankoubon` and `Writer::set_archive_tags` (`crates/shuku-store/src/store.rs`) both delegate to `replace_entity_tags`, which records the previous tag IDs, replaces the join rows, computes the removed difference, and passes those IDs to `prune_tags`.
-2. Every other write path that drops tag references calls `prune_tags` or removes the superseded tag directly: `remove_tags`, `delete_archive` (collects tag IDs before deleting the archive), `rename_tag` (migrates both `archive_tag` and `tankoubon_tag` before deleting the old tag row), and `merge_copy` in `crates/shuku-store/src/copies.rs` (migrates tags before calling `delete_archive`). No query in `shuku-store` executes `DELETE FROM tankoubon` directly. `prune_tags` deletes a row from `tag` only when `NOT EXISTS` holds on both `archive_tag` and `tankoubon_tag`.
+2. Every other write path that drops tag references calls `prune_tags` or removes the superseded tag directly: `remove_tags`, `delete_archive` (collects tag IDs before deleting the archive), `rename_tag` (migrates both `archive_tag` and `tankoubon_tag` before deleting the old tag row), `batch_rewrite_tags_on_conn` (merges/rewrites tags in `crates/shuku-store/src/store.rs`, explicitly executes `DELETE FROM tag WHERE id = ?1` when merging into an existing target tag, and synchronizes `archive_source_index` via `sync_after_tag_change`), and `merge_copy` in `crates/shuku-store/src/copies.rs` (migrates tags before calling `delete_archive`). No query in `shuku-store` executes `DELETE FROM tankoubon` directly. `prune_tags` deletes a row from `tag` only when `NOT EXISTS` holds on both `archive_tag` and `tankoubon_tag`.
 3. Those operations preserve the invariant from a valid state. Older databases could still contain orphaned tags left by earlier Tankoubon tag replacements, so migration 018 sweeps `tag` against both join tables to establish the invariant on upgrade.
 
 ### `INV-S4` Single WAL snapshot across multi-statement read methods
 
 All SQL statements executed inside any public `Reader` method observe the same committed WAL snapshot $\sigma$, preventing cross-statement read skew.
 
-`ReadTx::run` (`crates/shuku-store/src/reader.rs`) executes `BEGIN`, pairs it with a `Drop` guard that issues `ROLLBACK` on error or unwind, and runs `COMMIT` on normal completion. Every multi-statement public `Reader` method runs inside `ReadTx::run`: `archive`, `archive_with_pages`, `library`, `library_with_series`, `archive_series`, `categories`, `missing_archives`, `broken_archives`, `duplicates` (all in `reader.rs`), `lookup_page_fingerprint` (`crates/shuku-store/src/page_fingerprint.rs`), `archive_sources` and `lookup_sources` (`crates/shuku-store/src/source.rs`), and `archive_source_snapshot`, `archive_with_source_snapshot`, `archive_source_snapshots_batch`, `archive_source_audit_data`, `preview_source_review`, `source_review_page`, `source_review_page_filtered`, and `source_migration_preview` (`crates/shuku-store/src/source_review.rs`). `Reader::stats` uses a single aggregate SQL statement. All remaining `Reader` methods (`data_version` and the helpers in `copies.rs`, `metadata.rs`, and `page_fingerprint.rs`) execute a single SQL statement each.
+`ReadTx::run` (`crates/shuku-store/src/reader.rs`) executes `BEGIN`, pairs it with a `Drop` guard that issues `ROLLBACK` on error or unwind, and runs `COMMIT` on normal completion. Every multi-statement public `Reader` method runs inside `ReadTx::run`: `archive`, `archive_detail` (consolidating archive metadata, categories, source snapshot, edition group, and series for `detail_json` in one snapshot), `archive_with_pages`, `archive_files_page`, `archive_preview_pair`, `library`, `library_with_series`, `archive_series`, `categories`, `missing_archives`, `broken_archives`, `duplicates`, `duplicates_page`, `preview_rewrite_tags` (all in `reader.rs`), `lookup_page_fingerprint` (`crates/shuku-store/src/page_fingerprint.rs`), `archive_sources` and `lookup_sources` (`crates/shuku-store/src/source.rs`), `archive_source_snapshot`, `archive_with_source_snapshot`, `archive_source_snapshots_batch`, `archive_source_audit_data`, `preview_source_review`, `source_review_page`, `source_review_page_filtered`, and `source_migration_preview` (`crates/shuku-store/src/source_review.rs`), `near_version_bucket_members` and `near_version_page` (`crates/shuku-store/src/near_versions.rs`), and `visible_edition_groups`, `edition_group`, and `archive_edition_group` (`crates/shuku-store/src/editions.rs`). `Reader::stats` uses a single aggregate SQL statement. All remaining `Reader` methods execute a single SQL statement each. Handlers returning a `data_version` field alongside a `ReadTx` result intentionally read `Database::monotonic_version()` (`app.db_version()`) because SQLite's `PRAGMA data_version` is per-connection and varies across `ReaderPool` slots.
 
 ### `INV-S5` Duplicate grouping excludes null hashes and matches total count
 
@@ -93,6 +106,20 @@ When exact byte-identical ZIP copies are merged (`Writer::merge_copy`), all `arc
 1. **In-transaction transfer**: `Writer::merge_copy` (`crates/shuku-store/src/copies.rs`) delegates `keep.source_url` inheritance strictly to `transfer_sources_on_copy_merge(self.connection, keep, other)` before deleting `other` (`ON DELETE CASCADE`), copying every source row (inheriting `is_primary` only when `keep` has neither a primary row nor any non-empty `source_url`, including placeholders; when `other`'s URL already exists as a rejected or non-primary row on `keep`, `keep.source_url` stays untouched and only evidence is attached; a non-primary placeholder or unparseable `source_url` on `other` is carried over only when `other` had no primary record and `keep` has neither `source_url` nor any `archive_source` rows), preserving all original evidence items under merge-scoped dedup keys, appending a `copy_merge` evidence row referencing `other`, bumping `keep`'s `source_version`, and re-syncing `archive_source_index`.
 2. **Redirect semantics**: after merge, `GET /api/archives/{other}/sources` and `GET /api/archives/{other}/sources/audit` return `404` from the handler so `redirect_old_link` emits `307 Temporary Redirect` to `keep`, whereas `POST /api/archives/{other}/sources/review` sees `ArchiveSourceState::Redirected(keep)` and fails closed with `409 Conflict`.
 3. **Distinct-version boundary**: `merge_copy` requires matching full-file `content_hash` (`409` otherwise), and `POST /api/archives/version-preview` returns `exact_copy_merge_eligible: false` for distinct versions; `lrr_id` is never used as a file-identity or merge key.
+
+### `INV-S12` Revision-bound near-version reviews and staleness (`m021`)
+
+A persisted decision in `near_version_reviews` (`crates/shuku-store/src/migrations/021_near_version_reviews.sql`) hides a near-version bucket under `include_reviewed=false` if and only if the live indexed bucket's sorted `(archive_id, image_revision)` member set equals the reviewed `members_json` snapshot; any file replacement or membership change immediately surfaces the group as `stale: true`.
+
+1. **Atomic live-bucket verification**: `Writer::save_near_version_review` (`crates/shuku-store/src/near_versions.rs`) re-resolves the live indexed bucket (`content_hash`, `page_fingerprint`, or `source:<kind>`) inside the `BEGIN IMMEDIATE` write transaction, rejects missing or `< 2`-member buckets with `404`, and fails closed with `409 Conflict` (returning `live_members`) whenever the canonical sorted `(id, image_revision)` vector disagrees with `expected_members`.
+2. **Automatic staleness and edition-group resolution**: `Reader::near_version_page` evaluates `stale = review.members != live_members` inside `ReadTx::run`, re-surfacing stale reviews under `include_reviewed=false`. Buckets whose live members all share one `edition_group_id` automatically hide under `include_reviewed=false` while exposing `edition_group_id` under `include_reviewed=true`.
+
+### `INV-S13` Edition-group cardinality, `AUTOINCREMENT` non-reuse, and FK-safe deletion/merge (`m022` / `m024`)
+
+Every committed row in `edition_groups` has at least 2 and at most `MAX_EDITION_GROUP_MEMBERS` (`100`) rows in `edition_group_member`, every archive belongs to at most one group, `primary_archive_id` is a member of that group, dissolved group IDs are never reused, and deleting or copy-merging an archive never fails with a foreign-key violation.
+
+1. **Schema & `AUTOINCREMENT` guarantees**: `022_edition_groups.sql` enforces `archive_id PRIMARY KEY` on `edition_group_member` (`ON DELETE CASCADE`) and `FOREIGN KEY (primary_archive_id) REFERENCES archive(id) ON DELETE RESTRICT` on `edition_groups`. Migration `024` rebuilds `edition_groups` with `INTEGER PRIMARY KEY AUTOINCREMENT` so dissolved group IDs are never reused by future groups, and adds covering indexes on `archive_source`.
+2. **In-transaction reconciliation**: `Writer::create_or_merge_edition_group` and `Writer::update_edition_group` (`crates/shuku-store/src/editions.rs`) enforce `2 <= members <= MAX_EDITION_GROUP_MEMBERS`, optional atomic `expected_revisions` verification (`409` on mismatch), and automatic primary promotion (`sort_order ASC, archive_id ASC`) or `< 2`-member dissolution. `Writer::delete_archive` calls `cleanup_edition_group_on_archive_delete` and `Writer::merge_copy` calls `reconcile_edition_groups_on_copy_merge` in the same SQLite transaction *before* deleting the `archive` row, preventing `ON DELETE RESTRICT` errors.
 
 ## Search index (`crates/shuku-index`)
 
@@ -222,10 +249,13 @@ The complete lock-nesting edge set is:
 - `database.store` -> `{database.wal, ReaderPool.slots, LIFECYCLE}`
 - `snapshots.refresh` -> `{database.store, database.observer, ReaderPool.slots, LIFECYCLE}`
 - Async mutex `metadata.network.next` (`metadata/network.rs`) acquires only `metadata.settings` while held; `save_metadata_settings` never acquires `metadata.network.next`.
+- Async mutex `metadata.network.eh_pacer.in_flight` (`tokio::sync::Mutex<()>`, `metadata/network.rs`) -> `{metadata.network.eh_pacer.state, metadata.settings, metadata.network.eh_quota.history, database.store}` (via `persist_quota`); `save_metadata_settings` drops `metadata.settings` before calling `eh_interval_updated`, and `database.store` never calls back into `metadata`.
+- Async mutex `metadata.network.translation_update_lock` (`tokio::sync::Mutex<()>`, `metadata/network.rs`) -> `{metadata.settings, metadata.network.translation_state, metadata.network.translation_fetcher, metadata.network.translations, database.store}` (via `save_translation_meta`); `save_metadata_settings` drops `metadata.settings` before calling `on_translation_url_changed`.
+- Async semaphores `upscaler.gpu_gate: Arc<Semaphore>` and `upscaler.cpu_gate: Arc<Semaphore>` (`crates/shuku-server/src/upscale.rs`, capacity 1 each) are never nested with each other and never held across `database.store` or `snapshots.refresh` (source verification and DB reads complete before acquiring a permit; post-permit work runs detached).
 
 Progress writes take `snapshots.refresh` before opening the SQLite write transaction; all other writes exit the write transaction before refreshing the snapshot. Background reconciliation never holds a read connection while waiting for `snapshots.refresh`, and long-polling never holds `snapshots.refresh`, a read connection, or an old snapshot.
 
-Leaf locks (no other lock acquired while held): `database.observer` (`db.rs`, only executes `PRAGMA data_version`), `image_cache.folders` (`FolderProbes.entries: Mutex<hashlink::LruCache<FileStamp, bool>>` in `crates/shuku-archive/src/folder.rs`, acquired under `scan_lock` via `scan::classify` -> `probes.scan_zip_magic` and with no outer lock in `images::verify_source`, and always released before reading disk headers), `tasks`, `cache_usage`, `stats_cache`, `auth.touched`, `logs::BUFFER`, `metadata.network.status`, `metadata.network.translations`, `image_cache.flights`, `Flight.done` (never nested with `flights` in `images.rs`), `watch.new_dirs`, `watch.watcher_inner`, `HashQueue.state`, `Index.by_namespace`, `ReaderPool.slots`, and `LIFECYCLE`.
+Leaf locks (no other lock acquired while held): `database.observer` (`db.rs`, only executes `PRAGMA data_version`), `image_cache.folders` (`FolderProbes.entries: Mutex<hashlink::LruCache<FileStamp, bool>>` in `crates/shuku-archive/src/folder.rs`, acquired under `scan_lock` via `scan::classify` -> `probes.scan_zip_magic` and with no outer lock in `images::verify_source`, and always released before reading disk headers), `image_cache.flights`, `image_cache.animated_heals` (`Mutex<AnimatedHealDedup>`, `images.rs`), `Flight.done` (never nested with `flights` in `images.rs`), `upscaler.flights` (`Mutex<HashMap<String, FlightRx>>`, `upscale.rs`), `tasks`, `cache_usage`, `stats_cache`, `auth.touched`, `logs::BUFFER`, `metadata.network.status`, `metadata.network.translations`, `metadata.network.eh_pacer.state`, `metadata.network.eh_quota.history`, `metadata.network.translation_state`, `metadata.network.translation_fetcher`, `watch.new_dirs`, the local `Arc<Mutex<RecommendedWatcher>>` handle passed into `watch_loop`/`add_watches` (`watch.rs`), `HashQueue.state`, `Index.by_namespace`, `ReaderPool.slots`, and `LIFECYCLE`.
 
 This graph is a strict DAG, so deadlock is impossible.
 
@@ -233,7 +263,7 @@ This graph is a strict DAG, so deadlock is impossible.
 
 The number of accepted but uncommitted write requests held in memory is bounded by `2 * QUEUE_CAPACITY = 2048` (at most 1024 buffered in `sync_channel(1024)` plus at most 1024 in the writer thread's active `pending`/commit batch, excluding callers blocked in `SyncSender::send`).
 
-In `crates/shuku-server/src/db.rs` (`spawn_writer` and `run_writer`), `QUEUE_CAPACITY` is `1024`. The writer thread drains `while pending.len() < QUEUE_CAPACITY` and flushes `commit` as soon as `pending.len() >= QUEUE_CAPACITY`, emptying `pending`. Backpressure blocks senders on `SyncSender::send` once the channel fills, preventing unbounded growth.
+In `crates/shuku-server/src/db.rs` (`spawn_writer` and `run_writer`), `QUEUE_CAPACITY` is `1024`. The writer thread drains `while pending.len() < QUEUE_CAPACITY` and flushes `commit` as soon as `pending.len() >= QUEUE_CAPACITY`, emptying `pending`. Progress updates and hash backfills block senders on `SyncSender::send` once the channel fills, preventing unbounded growth. Legacy animated-page self-heal writes (`Request::MarkPageAnimated`) instead use non-blocking `writes.try_send(req)` (`crates/shuku-server/src/images.rs`) behind the 4,096-entry FIFO deduplicator `ImageCache.animated_heals`, removing the dedup key on `try_send` failure so a subsequent request can retry without ever blocking or failing HTTP image serving.
 
 ### `INV-V3` Lost-wakeup freedom in `HashQueue`
 
@@ -281,6 +311,8 @@ Three security guards hold together: (1) non-safe requests with `Sec-Fetch-Site 
 2. `strip_port` (`crates/shuku-server/src/hosts.rs`) requires bracketed `[...]` literals to parse as a valid `Ipv6Addr` followed only by empty text or `:<digits>`, rejecting inputs such as `[notdot].evil.com`. `settings.rs` rejects control characters, whitespace, `/`, `:`, `*`, `[`, and `]` in `allowed_hosts` and deduplicates using `trim_end_matches('.').eq_ignore_ascii_case`.
 3. `App::set_auth_settings` (`crates/shuku-server/src/auth.rs`) runs inside `self.write(...)` (`BEGIN IMMEDIATE`) and re-checks the caller's token via `self.reader()?.device_token_by_hash(hash)?`. Because `BEGIN IMMEDIATE` serializes even against cross-process `shuku token revoke`, concurrent revocation fails the check and rolls back without setting `require_token = true`.
 
+**Unwrapped-route CORS/preflight assumption**: `PUT /api/archives/{id}/progress`, `PUT /api/archives/{id}/finished`, and read-only JSON `POST` routes (`check-duplicate`, `lookup`, `sources/batch`, `version-preview`) intentionally sit outside `same_origin` (`crates/shuku-server/src/api.rs`). Cross-site browser requests remain blocked under `require_token = false` because `PUT` and `Content-Type: application/json` `POST` require CORS preflight, the server emits `Access-Control-Allow-Origin` only on `GET /api/info`, and `Host` validation blocks DNS rebinding. Future changes must never add permissive CORS headers or accept non-JSON content types on those routes without moving them inside `same_origin`.
+
 ### `INV-V10` Image resize bounds, JPEG height clamp, disk cache safety, and folder probe cache
 
 Three guarantees hold: (1) disk cache reads/writes never race with `DELETE /api/admin/cache`; (2) every valid image within `MAX_PIXELS` (`64_000_000`) resizes and encodes with HTTP 200 (never 500), while oversized images return 422; (3) broken pages and modified source files never return a premature 304.
@@ -304,25 +336,25 @@ Copy validation opens and verifies a single file descriptor and streams directly
 
 **Known compatibility boundary**: the HTTP-date branch of `same_version` (`download.rs`) compares `If-Range: <Last-Modified>` at 1-second resolution to preserve compatibility with existing HTTP-date range clients and `crates/shuku-server/tests/suite/images.rs`; clients resuming with the returned strong `ETag` avoid same-second splicing completely.
 
-### `INV-V12` Linearizable `ArcSwap` snapshots, SQLite lock safety, and series-grouped recent reads
+### `INV-V12` Linearizable `ArcSwap` snapshots, SQLite lock safety, and series/edition-grouped recent reads
 
-Three properties hold together: (1) snapshot refreshes from SQLite commits (including scans triggered after external writes) are monotonic, lose no updates, and never open/close database files raw in a way that breaks POSIX locks; (2) missing archives never appear in search, category counts, recent reads (flat or series-grouped), 7-day read stats, series listings, or recommendations; (3) `ArchiveItem` and `Archive` details agree on `categories` order, non-ASCII tag case folding, and saved-tag normalization.
+Three properties hold together: (1) snapshot refreshes from SQLite commits (including scans triggered after external writes and fast edition-only refreshes) are monotonic, lose no updates, and never open/close database files raw in a way that breaks POSIX locks; (2) missing archives never appear in search, category counts, recent reads (flat, series-grouped, edition-grouped, or combined), 7-day read stats, series listings, edition groups, or recommendations; (3) `ArchiveItem` and `Archive` details agree on `categories` order, non-ASCII tag case folding, and saved-tag normalization.
 
-1. **Snapshot publication and lock safety**: `Snapshots::write_progress` (`crates/shuku-server/src/snapshot.rs`) serializes SQLite progress commits and snapshot swaps under `snapshots.refresh`. Failed transactions never swap the snapshot; successful commits retain the last committed row per archive ID, publish the immutable snapshot first, and notify waiting readers and callers afterward. Background reconciliation (`refresh_pending`) recomputes progress outside `snapshots.refresh`, re-acquires the lock, and publishes only if the base `Arc<Snapshot>` pointer still matches (otherwise rescheduling). Scans detect external writes via `DbStamp`'s write generation and the persistent read-only observer's `PRAGMA data_version`. `storage_bytes()` (`crates/shuku-server/src/db.rs`) uses `stat(2)` only, never opening/closing the main database or `-shm` raw (covered by cross-connection lock tests in `db.rs`).
+1. **Snapshot publication, edition refresh, and lock safety**: `Snapshots::write_progress` (`crates/shuku-server/src/snapshot.rs`) serializes SQLite progress commits and snapshot swaps under `snapshots.refresh`. Failed transactions never swap the snapshot; successful commits retain the last committed row per archive ID, publish the immutable snapshot first, and notify waiting readers and callers afterward. `App::refresh_editions` swaps `EditionIndex` via `Index::with_editions` while sharing immutable `Arc<IndexCore>`, publishing edition-group edits immediately without rebuilding title/tag bitmaps. Background reconciliation (`refresh_pending`) recomputes progress outside `snapshots.refresh`, re-acquires the lock, and publishes only if the base `Arc<Snapshot>` pointer still matches (otherwise rescheduling). Scans detect external writes via `DbStamp`'s write generation and the persistent read-only observer's `PRAGMA data_version`. `storage_bytes()` (`crates/shuku-server/src/db.rs`) uses `stat(2)` only, never opening/closing the main database or `-shm` raw (covered by cross-connection lock tests in `db.rs`).
 2. **Missing exclusion, series units, and tag/category parity**: `ProgressSets::build` and incremental `apply_progress` admit only visible archives present in `listing.archives` (`missing = 0`), and `Snapshot::read_since` iterates visible progress only. `Snapshot::load` folds `Listing.series_units` via `reader.library_with_series` and `SeriesUnitFold` in lockstep with `listing.series` so `series_with_unit` resolves units in $O(\log |S|)$. `list_item` (`crates/shuku-server/src/api.rs`) sorts `categories` ascending to match `detail_json`. `Tag::write_full_name` (`crates/shuku-store/src/models.rs`) and `crates/shuku-server/src/saved_tags.rs` lowercase the full `"ns:val"` string at once to keep Greek final sigma folding consistent; `apply_change` matches and deduplicates legacy tag formats by normalized key while preserving order, and `valid_tag` checks non-empty values via `split_tag` (allowing tags such as `"title:Re:"`).
-3. **Flat and series-grouped recent reads and `new_count`**: let $V$ be visible archives, $N$ visible archives marked `is_new`, and $P \subseteq V$ visible archives with progress, ordered descending by key $k(a) = (p_a.\text{client\_time}, a.\text{id})$. Each visible archive decrements `new_count` at most once, so `new_count` $= |V \cap N| - |V \cap N \cap P|$.
-   - For flat `recent`, a `LIST_LIMIT`-bounded min-heap (`push_top`, `LIST_LIMIT = 100`) inserts until full and then replaces its minimum only when a strictly larger key arrives. By induction over processed rows, `recent` holds the exact top $\min(100, |P|)$ entries.
-   - For `recent_grouped`, `ProgressSets::build` collapses every series member across all of $P$ into `series_latest: HashMap<i64, (i64, i64)>`, retaining $\max_{a \in P,\, \text{series}(a) = s} k(a)$ per series $s$, pushes standalone books directly into the bounded heap, and pushes each collapsed `(max_key, Some(s))` into the same `LIST_LIMIT`-bounded heap afterward. Collapsing before truncating ensures reading many chapters of one series cannot crowd out distinct works, so `recent_grouped` holds the exact top $\min(100, \text{distinct read works})$ entries as `(client_time, archive_id, Option<series_id>)`.
+3. **Four bounded recent-read lists and `new_count`**: let $V$ be visible archives, $N$ visible archives marked `is_new`, and $P \subseteq V$ visible archives with progress, ordered descending by key $k(a) = (p_a.\text{client\_time}, a.\text{id})$. Each visible archive decrements `new_count` at most once, so `new_count` $= |V \cap N| - |V \cap N \cap P|$. `ProgressSets` maintains four `LIST_LIMIT = 100`-bounded lists backed by 64-shard `series_latest` and `edition_latest` maps:
+   - Flat `recent`: bounded min-heap (`push_top`), holding the exact top $\min(100, |P|)$ entries.
+   - Series-grouped `recent_grouped` and edition-grouped `recent_editions`: collapse every series or edition member across all of $P$ into `series_latest` / `edition_latest` before truncating to `LIST_LIMIT`, so reading many chapters or editions of one work never crowds out distinct works.
+   - Combined `recent_both`: collapses by both series and edition group before truncating.
 4. **Incremental equivalence and resume targets**: first progress on a book decrements `new_count` once. Page turns require strictly larger `client_time` and manual `set_finished` never lowers an existing `client_time`.
-   - In `promote_recent`, removing the book's old key (if present) and inserting its new key at the descending `partition_point` with truncation to `LIST_LIMIT` preserves the relative order of all other entries.
-   - In `promote_grouped`, scanning only the bounded `recent_grouped` vector ($\le 100$ entries) stays algebraically identical to a fresh build: if series $s$ (or standalone book $a$) is already in `recent_grouped` at `at`, that entry already holds the series maximum across all of $P$, so a smaller or equal key leaves the maximum unchanged and returns immediately while a larger key replaces `at` at its new descending `partition_point`; if $s$ is not in `recent_grouped`, every earlier member of $s$ had key at most the tail of `recent_grouped`, so any new key placing at `at < LIST_LIMIT` is strictly greater than every earlier member of $s$ and is the true new series maximum, while `at >= LIST_LIMIT` leaves `recent_grouped` unchanged.
+   - `promote_recent`, `promote_grouped`, `promote_editions`, and `promote_both` update the four bounded lists incrementally; when a combined update displaces more than one entry in `recent_both`, `promote_both` falls back to `rebuild_recent_both` to guarantee exact parity with a fresh build.
    - Dynamic categories with `read:` conditions update counts only for archives whose read predicate flipped from false to true or true to false, intersected with the category's remaining terms.
-   - `Item::series_resume_id` returns the next volume ID in `series.volumes` only when the archive belongs to a series, `progress.finished` is true, and `progress.page.saturating_add(1) >= page_count`; otherwise it returns `None` (matching `INV-WEB-6`). `Snapshot::patch_to` emits a single-book `ReadingPatch` only when `new_count`, `category_counts`, the ID order of `recent`, the ID order of `recent_grouped`, and `series_resume_id` for that archive are all unchanged; `refresh_pending` compares `recent_grouped` alongside `recent`, `new_count`, `category_counts`, and shard maps.
-   - Verified by `incremental_read_sets_match_a_fresh_snapshot_after_each_batch` (`crates/shuku-server/tests/suite/search_api.rs`, testing `/api/recent?limit=100&group=series` after randomized batches) and `home_and_page_turn_do_not_walk_all_progress` (`crates/shuku-server/src/snapshot.rs`).
+   - `Item::series_resume_id` returns the next volume ID in `series.volumes` only when the archive belongs to a series, `progress.finished` is true, and `progress.page.saturating_add(1) >= page_count`; otherwise it returns `None` (matching `INV-WEB-6`). `Snapshot::patch_to` emits a single-book `ReadingPatch` only when `new_count`, `category_counts`, the ID orders of all four recent lists (`recent`, `recent_grouped`, `recent_editions`, `recent_both`), `series_resume_id`, and `edition_resume` for that archive are all unchanged; `refresh_pending` compares all four lists alongside `new_count`, `category_counts`, and shard maps.
+   - Verified by `incremental_read_sets_match_a_fresh_snapshot_after_each_batch` (`crates/shuku-server/tests/suite/search_api.rs`) and `home_and_page_turn_do_not_walk_all_progress` (`crates/shuku-server/src/snapshot.rs`).
 
 ### `INV-V13` (Retired) Legacy `/mcp` transport boundary
 
-The `/mcp` JSON-RPC endpoint (`crates/shuku-server/src/mcp.rs`) has been removed; external clients and agents call the standard `/api` HTTP endpoints directly with the same authentication and same-origin guardrails (`INV-V9`). This section ID is retained only to preserve historical numbering from the `9ff2e41` baseline summary below.
+The `/mcp` JSON-RPC endpoint (`crates/shuku-server/src/mcp.rs`) has been removed; external clients and agents call the standard `/api` HTTP endpoints directly with the same authentication and same-origin guardrails (`INV-V9`). This section ID is retained only to preserve historical numbering.
 
 ### `INV-V14` Immediate watcher reload on `scan_hidden` changes
 
@@ -339,6 +371,14 @@ Toggling `scan_hidden` in console settings immediately includes or excludes hidd
 `edit.rs` acquires `scan_lock` with `try_lock` before invoking `files::remove_book` (`crates/shuku-server/src/files.rs`). `remove_book` canonicalizes `parent`, checks `parent.starts_with(content.canonicalize()?)`, validates each `page_name` as a single path component, moves pages into `.shuku-deleting`, calls `restore` on any move error, and removes the staging directory only after all pages have been moved.
 
 **Surviving hard links**: unlinking one hard link updates the `ctime` of sibling links. Only surviving paths sharing the same `(dev, ino)` are re-verified for full content; updates qualify by archive ID, path, and prior stamp so deleted paths are never reinserted. Independent copies require no extra read.
+
+### `INV-V16` Local 2x upscaling pool isolation, animated-page skip/self-heal, and fallback cache safety (`m023`)
+
+Upscaling never modifies source archives, never queues animated pages behind static upscales, never caches corrupted or fallback outputs immutably, and never loses an in-progress GPU/CPU job to a mid-prefetch client disconnect.
+
+1. **Singleflight, bounded pools, and detached post-permit execution**: `Upscaler` (`crates/shuku-server/src/upscale.rs`) deduplicates concurrent requests via `flights` keyed by `(archive_id, version, page_index, scale, model)` and guards GPU and CPU backends with separate `Semaphore(1)` gates (`gpu_gate`, `cpu_gate`). In `hybrid` mode, idle single-page requests prefer whichever backend has the lower EMA latency once both `gpu_ema_ms` and `cpu_ema_ms` are populated (defaulting to GPU initially or on ties). Waiters queued for a permit cancel immediately on client disconnect, whereas a leader that has acquired a permit runs in a detached task and persists to `cache/upscale/` on completion.
+2. **Pre-permit animated skip and conditional self-heal (`m023`)**: `serve_upscaled` (`crates/shuku-server/src/images.rs`) skips upscaling before acquiring any worker permit whenever `page.animated` is set or a header probe detects GIF/APNG/animated WebP on legacy pre-`023` archives. Legacy detections enqueue `Request::MarkPageAnimated` via non-blocking `try_send` (`INV-V2`); `Writer::mark_page_animated` updates `page_list.animated` only when `(quick_hash, image_revision, content_hash)` still match, without bumping `image_revision`.
+3. **Output verification, fallback headers, and LRU cleanup**: outputs must match `2×` dimensions within `±2 px` and pass non-constant/non-black pixel variance checks before atomic persistence; temporary PNGs live under `cache/upscale/.tmp/` behind an RAII `TempDir` guard, and background LRU eviction touches only `.jpg` files outside `.tmp/`. Transient failures return the normal page with `Cache-Control: no-store`, no `ETag`, `X-Shuku-Upscaled: fallback`, and `Server-Timing: shuku-upscaled;desc=fallback`; runtime-config/animated skips emit `X-Shuku-Upscaled: skipped` and `Server-Timing: shuku-upscaled;desc=skipped` (never cached by the Service Worker under `?upscale=1`).
 
 ## Metadata providers and queue (`crates/shuku-metadata` and `crates/shuku-server/src/metadata`)
 
@@ -427,7 +467,7 @@ Under a fixed table state, iterating by `(after, after_provider)` visits rows in
 
 **Known cross-query boundary**: because `shuku_store::ReadTx` is crate-private, `list_queue` and `list_candidates` execute `counts`, the page query, and per-item `reader.archive` as adjacent reads, so `counts` and `items` can momentarily skew under concurrent writes.
 
-### Parsing safety, SSRF isolation, credentials, and translation reloads (`INV-P1`–`INV-P5`)
+### Parsing safety, SSRF isolation, credentials, and translation updates (`INV-P1`–`INV-P6`)
 
 #### `INV-P1` Panic-free UTF-8 slicing, XXE prevention, and SSRF isolation
 
@@ -461,6 +501,14 @@ In `crates/shuku-metadata/src/series.rs`, `series_query` skips blank `series:` t
 Replacing the local tag translation JSON file in `data_dir` (including NixOS symlink generation switches and same-second overwrites) causes the next lookup to load the new file.
 
 `translations` (`crates/shuku-server/src/metadata/network.rs`) resolves symlinks first with `std::fs::canonicalize(&path)` and keys the cached `Arc<Translations>` by `TranslationKey { canonical, len, modified, stamp, dev, ino }` (where `stamp` captures `ctime` nanoseconds). NixOS generation switches change `canonical` and `ino`, while in-place overwrites or `cp -p` change `stamp`, `len`, or `ino`, forcing a cache miss and immediate reload.
+
+#### `INV-P6` Remote tag-translation SSRF validation, atomic replacement, and idempotent batch tag rewrite
+
+Updating `db.text.json` over the network never accesses non-HTTPS or private/loopback endpoints, never corrupts an existing working dictionary on network or parse failure, and applying translations to SQLite tags is idempotent without creating orphan tags or stale `archive_source_index` rows.
+
+1. **SSRF & redirect validation**: `validate_remote_url` (`crates/shuku-metadata/src/translate.rs`) allows only public `https://` hosts and is re-checked on both the initial request URL and every HTTP redirect hop.
+2. **Parse-before-persist atomicity**: `MetadataNetwork::update_translations` (`crates/shuku-server/src/metadata/network.rs`, serialized by `translation_update_lock`) parses and validates the downloaded JSON completely before writing to a same-directory `NamedTempFile`, calling `sync_all()`, and atomically replacing `db.text.json` via `persist()`, leaving the prior working dictionary untouched on any error.
+3. **Idempotent transactional tag rewrite**: `batch_rewrite_tags_on_conn` (`crates/shuku-store/src/store.rs`) runs inside a single SQLite write transaction (or read-only `ReadTx::run` for `dry_run: true`), merges colliding target tags while deleting superseded source tag rows (`INV-S3`), and updates `archive_source_index` via `sync_after_tag_change`.
 
 ## LANraragi migration (`crates/shuku-migrate-lrr`)
 
@@ -592,7 +640,7 @@ In `app/ui/servers.js`, `app/ui/app.js`, `app/src-tauri/src/lib.rs`, and `web/sr
 
 **Known same-origin boundary**: hard reloads without `history.state` fall back to origin-scoped `sessionStorage['shuku.serverId']` (normally used right after `/login` redirects), and multiple token entries sharing one origin still share origin-scoped session cookies within a single WebView.
 
-### Web routing, authentication, progress, and client state (`INV-WEB-1`–`INV-WEB-6`)
+### Web routing, authentication, progress, client state, and reader scrubbing/prefetch (`INV-WEB-1`–`INV-WEB-7`)
 
 #### `INV-WEB-1` Same-origin safety for login `next` redirects
 
@@ -634,7 +682,15 @@ Five client-state properties hold: (1) repeated finished toggles converge to ser
 - **Cross-device progress**: the client reads `reading_revision` alongside each snapshot, refetches if revisions diverge across queries, subscribes before comparing when long-polling, and aborts waits on page close or navigation. A `ReadingPatch` applies in place only for an adjacent single-archive change that leaves recent lists and counts unchanged; queries whose filters could alter membership still refetch. Reopening the same book uses a newer in-flight page only for initial positioning without treating it as confirmed or triggering a write.
 - **Categories and saved tags**: edits to a single archive or category serialize against each other, global category counts keep at most one refresh in flight (re-running if a write occurred mid-refresh), and membership flags distinguish pre-commit from post-commit GETs via version counters. Only the active navigation generation can populate `libraryCache` and `savedTags`, and partial failures never cache degraded state. Verified in `web/src/lib/libraryState.test.ts`, `web/src/lib/finished.test.ts`, and `web/src/lib/invariants.test.ts`.
 
-### Client update verification and release pipeline (`INV-UPD-1`–`INV-UPD-3`)
+#### `INV-WEB-7` Reader scrubber coordinate projection, cross-chapter prefetch survival, and skipped-upscale isolation
+
+Scrubber pointer/keyboard navigation maps accurately across RTL/LTR and 90° rotated layouts without blocking toolbar buttons; cross-chapter upscale prefetches survive `{#key data.archive.id}` reader remounts without duplicate work; and skipped `?upscale=1` responses never poison Service Worker `pages-v1`.
+
+1. **Coordinate projection**: `scrubPageFromPoint`, `scrubVisualPercent`, and `scrubKeyTarget` (`web/src/lib/readerScrub.ts`) project screen X (or screen Y when `rotated === true`) onto `[0, pageCount - 1]` honoring `rtl` (`翻页方向`), clamped cleanly on single-page or zero-span bounds, while `.top-scrubber`'s pointer hit-zone extends downward over `.stage` rather than upward over `.top` buttons.
+2. **Cross-chapter prefetch survival**: `ReaderPrefetchStore` (`web/src/lib/readerPrefetch.svelte.ts`) is module-scoped so in-flight and completed next-chapter `?upscale=1` prefetches survive `{#key data.archive.id}` component remounts on chapter switches; the newly mounted reader prunes irrelevant URLs and disconnects `#resourceObserver` once no reader instance remains active.
+3. **Plain-HTTP `Server-Timing` and SW cache safety**: when `PerformanceResourceTiming.serverTiming` is unavailable on plain-HTTP LAN origins, `ReaderPrefetchStore` falls back conservatively without permanently misclassifying transient static fallbacks as skipped, while the Service Worker `storable()` check rejects `X-Shuku-Upscaled: skipped` responses so skipped `?upscale=1` requests never poison `pages-v1`.
+
+### Client update verification and release pipeline (`INV-UPD-1`–`INV-UPD-4`)
 
 #### `INV-UPD-1` Overflow-free order-preserving map from SemVer to Android `versionCode`
 
@@ -657,86 +713,10 @@ Every valid Stable manifest produced by `app/release.py` is accepted by `app/src
 
 **Known theoretical edge cases**: `release.py` does not explicitly cap Stable tag segments at $2^{64} - 1$ (a manually passed tag above `u64::MAX` would be rejected by `semver::Version::parse`), and `updates.rs`'s `number()` uses `.parse::<u32>()`, which accepts leading-zero build metadata such as `+001004` (which `release.py` never emits).
 
-## Historical baseline summary (`9ff2e41`)
+#### `INV-UPD-4` Android in-app APK updater isolation, integrity checks, and cleanup
 
-These outcomes record the initial audit at commit `9ff2e41` for provenance, not a live pass rate. Later reviews found additional counterexamples or missing preconditions for `INV-S6`, `INV-I5`, `INV-M3`, `INV-L1`, `INV-SW-1`, and `INV-SW-3`, and later commits updated `INV-V1`, `INV-V10`, and `INV-V12`; the per-invariant entries take precedence.
+Remote web pages cannot trigger APK installs; every downloaded APK is verified over HTTPS before handing off to Android's `PackageInstaller`; temporary APKs are cleaned up on terminal outcomes or next startup; and backgrounded downloads cannot permanently wedge the installer lock.
 
-| ID | Summary | Initial finding | Severity | Baseline status (`9ff2e41`) |
-| --- | --- | --- | --- | --- |
-| `INV-S1` | `archive.path ∩ archive_copy.path = ∅` | Verified | — | Verified |
-| `INV-S2` | Savepoint batch atomicity under SQLite implicit rollback | Verified | — | Verified |
-| `INV-S3` | `import_lrr_tankoubon` prunes orphaned tags | Counterexample | P2 | Fixed and verified |
-| `INV-S4` | Single WAL snapshot across multi-statement `Reader` methods | Boundary violation | P1 | Fixed and verified |
-| `INV-S5` | `duplicates` excludes `content_hash IS NULL` in both queries | Boundary violation | P2 | Fixed and verified |
-| `INV-S6` | Zero-page progress rejection, clamping, and v17 repair | Counterexample | P1 | Fixed and verified |
-| `INV-S7` | 16-slot `ReaderPool` and `LIFECYCLE` deadlock freedom | Verified | — | Verified |
-| `INV-S8` | Page-fingerprint invalidation trigger and conditional write | Verified | — | Verified |
-| `INV-I1` | `natural_key` leading-zero stripping and arbitrary-precision order | Counterexample | P1 | Fixed and verified |
-| `INV-I2` | Contiguous title buffer and n-gram/unique-pivot equivalence | Verified | — | Verified |
-| `INV-I3` | Sparse and dense `facets` equivalence | Verified | — | Verified |
-| `INV-I4` | `u32::MAX` index capacity ceiling | Counterexample | P2 | Fixed and verified |
-| `INV-I5` | Series representative selection and title tie-breaking | Counterexample | P1 | Fixed and verified |
-| `INV-I6` | Searchability of all valid namespaced tags | Counterexample | P0 | Fixed and verified |
-| `INV-I7` | `Query::limit == 0` count-only cursor contract | Counterexample | P2 | Fixed and verified |
-| `INV-A1` | Strict total order in `page_order` | Verified | — | Verified |
-| `INV-A2` | Read-only archive access and folder traversal/symlink guards | Verified | — | Verified |
-| `INV-A3` | `MAX_PAGE_SIZE` bound and $O(1)$ `DeflateHeaderReader` fallback | Verified | — | Verified |
-| `INV-A4` | `valid_size` and `FullBufReader` broken-page consistency | Counterexample | P1 | Fixed and verified |
-| `INV-A5` | Single-pass CRC32 verification and `TrackIo` error mapping | Counterexample | P0 | Design tradeoff verified |
-| `INV-A6` | Cross-crate `unix_seconds`, pre-1970 downloads, and stream length check | Counterexample | P1 | Fixed and verified |
-| `INV-V1` | Acyclic server lock DAG (later extended with `FolderProbes.entries`) | Verified | — | Verified |
-| `INV-V2` | Bounded write queue (`1024` channel + `1024` batch = `2048`) | Counterexample | P1 | Fixed and verified |
-| `INV-V3` | Single-mutex `HashQueue` eliminating lost wakeups | Counterexample | P0 | Fixed and verified |
-| `INV-V4` | Only `id.is_none()` new archives claim `lrr_pending` | Counterexample | P0 | Fixed and verified |
-| `INV-V5` | Missing-archive parity across scan, detail, and deletion | Counterexample | P0 | Fixed and verified |
-| `INV-V6` | `series::detect` rejects blank stripped series names | Counterexample | P2 | Fixed and verified |
-| `INV-V7` | Zero-page ZIP vs folder book classification | Counterexample | P2 | Fixed and verified |
-| `INV-V8` | Unified scan/hash `claim` and `pending` counter | Counterexample | P1 | Fixed and verified |
-| `INV-V9` | `same_origin`, `strip_port`, `allowed_hosts`, and token re-check | Counterexample | P1 | Fixed and verified |
-| `INV-V10` | Long-strip JPEG clamp, 304 order, and source checks (later `FolderProbes`) | Boundary violation | P0 | Fixed; upstream AVIF boundary |
-| `INV-V11` | Single-FD download, strong `ETag` `If-Range`, and 416 handling | Counterexample | P1 | Fixed; HTTP-date compatibility boundary |
-| `INV-V12` | Linearizable snapshots, WAL lock safety, and recent reads (later `recent_grouped`) | Boundary violation | P1 | Fixed and verified |
-| `INV-V13` | MCP routing safety, empty `provider` `-32602`, and `MAX_BATCH = 64` | Boundary violation | P2 | Retired (endpoint removed) |
-| `INV-V14` | Immediate watcher rebuild on `scan_hidden` change | Counterexample | P1 | Fixed and verified |
-| `INV-V15` | Canonicalized `delete_with_file` and atomic folder staging | Verified | — | Verified |
-| `INV-M1` | Metadata writes only add tags | Verified | — | Verified |
-| `INV-M2` | Blank `summary`/`source_url` treated as empty; deduplicate before validate | Boundary violation | P2 | Fixed and verified |
-| `INV-M3` | Transaction-time `replace_title` and `review` checks | Counterexample | P1 | Fixed and verified |
-| `INV-M4` | Candidate uniqueness and atomic single approval | Verified | — | Verified |
-| `INV-M5` | `proposal` sanitization guarantees `ArchiveEdit::validate` | Counterexample | P1 | Fixed and verified |
-| `INV-Q1` | `QueueStatus.generation` prevents stale errors overwriting resume | Counterexample | P0 | Fixed and verified |
-| `INV-Q2` | Post-commit wakeup on `add_to_queue` | Verified | — | Verified |
-| `INV-Q3` | Atomic result/candidate write with version-checked dequeue | Boundary violation | P1 | Fixed and verified |
-| `INV-Q4` | `CooldownGuard` against cancel bypass | Counterexample | P1 | Fixed; per-lookup rate-limit boundary |
-| `INV-Q5` | Online API error handling and translation read-error pause | Counterexample | P0 | Fixed; HTML heuristic boundary |
-| `INV-Q6` | Empty `after_provider` normalization against pagination loops | Boundary violation | P1 | Fixed; cross-query count skew boundary |
-| `INV-P1` | UTF-8 slicing, XXE, SSRF, 8 MiB body cap, and credential checks | Verified | — | Verified |
-| `INV-P2` | ComicInfo `<Web>` and `filename` parsing validation | Counterexample | P1 | Fixed; standalone-crate boundary |
-| `INV-P3` | HTML unescape-before-trim and AniList/Bangumi `null` tolerance | Counterexample | P1 | Fixed and verified |
-| `INV-P4` | Linear-time bracket stripping and trailing-volume cleanup | Counterexample | P1 | Fixed and verified |
-| `INV-P5` | Translation dictionary canonical path and `(dev, ino, len, mtime, stamp)` reload | Counterexample | P0 | Fixed and verified |
-| `INV-L1` | Single-transaction migration and LRR/automatic job isolation | Counterexample | P0 | Fixed; pre-import merge boundary |
-| `INV-L2` | Path normalization, traversal guard, and `lrr_pending` equivalence | Counterexample | P1 | Fixed and verified |
-| `INV-L3` | Overflow-free `progress` and `lastreadtime` parsing | Counterexample | P0 | Fixed and verified |
-| `INV-L4` | `SCAN` dedup, `WRONGTYPE`, deleted keys, and `SET_*`/`TANK_*` | Boundary violation | P1 | Fixed; `redis_decode` boundary |
-| `INV-L5` | `parse_tag` trimming/limits and `source_url` whitespace rejection | Counterexample | P0 | Fixed and verified |
-| `INV-L6` | Idempotent re-migration on unchanged paths | Boundary violation | P1 | Fixed; `shuku-store` public API boundary |
-| `INV-SW-1` | Bounded pre-eviction, quota cap, decoded sizing, and index sync | Boundary violation | P1 | Fixed and verified |
-| `INV-SW-2` | Persistent purge marker and exclusive active-SW purge | Counterexample | P0 | Fixed; private-network HTTP cache boundary |
-| `INV-SW-3` | Single-client progress/read interleaving and fresh detail rules | Counterexample | P0 | Fixed; cross-device same-ms boundary |
-| `INV-SW-4` | Service worker cache route allowlist | Verified | — | Verified |
-| `INV-SW-5` | No resurrection after 404/410 and `manualWrites` generation check | Verified | — | Verified |
-| `INV-SW-6` | `warmUp` route filter and 30 s / `stop()` observer cleanup | Boundary violation | P2 | Fixed and verified |
-| `INV-OFF-1` | Atomic staged publishing on Android offline shelf | Verified | — | Verified |
-| `INV-OFF-2` | Path/token isolation, 2-hop safe redirect, and `trashAlias` | Boundary violation | P2 | Fixed; direct new-ID download and progress boundaries |
-| `INV-OFF-3` | Offline reader bounds, subsampling, and live-process progress cleanup | Boundary violation | P2 | Fixed; crash-atomicity boundary |
-| `INV-OFF-4` | `#_shuku_server`, `history.state`, and strict same-origin binding | Counterexample | P1 | Fixed; same-origin fallback boundary |
-| `INV-WEB-1` | Double WHATWG URL same-origin validation in `safeNext` | Counterexample | P0 | Fixed and verified |
-| `INV-WEB-2` | Fragment-only token handoff and `http`/`https` link allowlist | Verified | — | Verified |
-| `INV-WEB-3` | Monotonic timestamps and `accepted`-gated confirmation in `ProgressReporter` | Counterexample | P1 | Fixed and verified |
-| `INV-WEB-4` | Pure frontend algorithms, `parseId`, and `settings.save` safety | Verified | — | Verified |
-| `INV-WEB-5` | Character-wise `hasUnescapedQuote`, trailing backslash, and `tagLine` order | Counterexample | P1 | Fixed and verified |
-| `INV-WEB-6` | `finished`, membership, `savedTags`, `libraryCache`, and `nextVolume` | Counterexample | P1 | Fixed; `nextVolume` protocol boundary |
-| `INV-UPD-1` | `release.py` SemVer-to-Android `versionCode` monotonic injection | Verified | — | Verified |
-| `INV-UPD-2` | Anti-downgrade channel switches and desktop signature binding | Verified | — | Verified |
-| `INV-UPD-3` | Stable tag format, signature comment dedup, `Channel::asset`, and `expected_build` | Counterexample | P1 | Fixed; extreme-value edge cases |
+1. **Capability isolation**: `UpdateInstallerPlugin` (`app/src-tauri/gen/android/app/src/main/java/io/github/chinrw/shuku/UpdateInstallerPlugin.kt`) is intentionally omitted from all Tauri webview capability ACLs (`app/src-tauri/capabilities/*.json`, verified by `app/src-tauri/src/lib.rs`) and can be invoked only internally from Rust's `install_client_update` command over JNI.
+2. **Download & package verification**: `app/src-tauri/src/updates.rs` enforces HTTPS-only URLs across up to 10 redirects (`MAX_REDIRECTS`), a 256 MiB cap (`MAX_APK_BYTES`), ZIP magic header (`PK\x03\x04`), SHA-256 verification against the manifest's `android_sha256`, Android `packageName` equality (`io.github.chinrw.shuku`), and monotonic `versionCode` checks before committing to `PackageInstaller`.
+3. **Temp cleanup & lifecycle safety**: `TempFileGuard` removes incomplete `.apk.part` files on any failure; SHA-256-verified temp APKs may be retained across retryable `Aborted`/`PermissionRequired` outcomes so immediate retries reuse the verified cache, and are always deleted on `Installed`, `Failed`, or next app startup. `UpdateInstallerPlugin` (`UpdateInstallCoordinator`) defers confirmation intents while backgrounded (avoiding Android 10–17 BAL drops) and bounds timeouts with deterministic cleanup so `UPDATE_LOCK` is always released.
