@@ -34,6 +34,8 @@ export function formatUpdateProgress(progress) {
 			return '正在校验安装包…';
 		case 'installing':
 			return '正在准备安装更新…';
+		case 'waiting_foreground':
+			return '请返回 Shuku 以确认安装更新。';
 		case 'confirming':
 			return '请在系统弹窗中确认更新。';
 		default:
@@ -185,7 +187,11 @@ export async function setupUpdates(stayOnList) {
 				message('更新已安装。');
 			}
 		} catch (error) {
-			message('没有安装更新：' + (error instanceof Error ? error.message : String(error)));
+			const detail = error instanceof Error ? error.message : String(error);
+			if (detail.includes('版本已变化')) {
+				completed = true;
+			}
+			message('没有安装更新：' + detail);
 		} finally {
 			active = false;
 			if (onProgress) onProgress.onmessage = () => {};

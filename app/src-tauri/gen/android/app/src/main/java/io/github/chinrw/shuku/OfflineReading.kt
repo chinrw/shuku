@@ -115,3 +115,48 @@ internal fun stepOfflinePage(
     if (next !in 0 until pageCount) return null
     return OfflinePagePosition(next, delta < 0 && portrait && splitEnabled)
 }
+
+internal const val OFFLINE_BITMAP_MAX_PIXELS = 4_194_304L
+private const val MAX_SAMPLE_FACTOR = 1L shl 30
+
+/**
+ * Computes a power-of-two subsampling factor keeping decoded bitmaps within ~16 MiB and 2x the
+ * viewport's long edge while guaranteeing termination without Int overflow for all inputs.
+ */
+internal fun offlineBitmapSampleSize(
+    width: Int,
+    height: Int,
+    screenWidth: Int,
+    screenHeight: Int,
+): Int {
+    if (width <= 0 || height <= 0) return 1
+    val longScreen = maxOf(screenWidth.toLong(), screenHeight.toLong()).coerceAtLeast(1L)
+    val target = longScreen * 2L
+    val longEdge = maxOf(width.toLong(), height.toLong())
+    var factor = 1L
+    while (factor < MAX_SAMPLE_FACTOR && (
+            longEdge / factor > target ||
+                (width.toLong() / factor) * (height.toLong() / factor) > OFFLINE_BITMAP_MAX_PIXELS
+            )
+    ) {
+        factor *= 2L
+    }
+    return factor.toInt()
+}
+
+internal enum class OfflineScreen {
+    SHELF,
+    DOWNLOAD,
+    READER,
+}
+
+internal enum class OfflineBackAction {
+    FINISH_ACTIVITY,
+    SHOW_SHELF,
+}
+
+internal fun offlineBackAction(screen: OfflineScreen): OfflineBackAction = when (screen) {
+    OfflineScreen.SHELF,
+    OfflineScreen.DOWNLOAD -> OfflineBackAction.FINISH_ACTIVITY
+    OfflineScreen.READER -> OfflineBackAction.SHOW_SHELF
+}

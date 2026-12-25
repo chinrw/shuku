@@ -46,6 +46,7 @@ test('formatUpdateProgress 格式化各阶段文案与下载进度', () => {
 	assert.equal(formatUpdateProgress({ stage: 'downloading', downloaded: 0, total: null }), '正在下载更新…');
 	assert.equal(formatUpdateProgress({ stage: 'verifying' }), '正在校验安装包…');
 	assert.equal(formatUpdateProgress({ stage: 'installing' }), '正在准备安装更新…');
+	assert.equal(formatUpdateProgress({ stage: 'waiting_foreground' }), '请返回 Shuku 以确认安装更新。');
 	assert.equal(formatUpdateProgress({ stage: 'confirming' }), '请在系统弹窗中确认更新。');
 	assert.equal(formatUpdateProgress({ stage: 'unknown' }), '');
 });
@@ -529,4 +530,20 @@ test('已保存渠道偏好时静默启动检查可同渠道升级，且升级�
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.equal(el('check-update').disabled, false);
 	assert.equal(el('update-status').textContent, '没有可用的新版本。');
+});
+
+test('版本已变化错误会收起过期的安装按钮，避免重复点击旧版本', async () => {
+	const el = page(async (cmd) => {
+		if (cmd === 'client_info') return { channel: 'nightly', version: '0.2.6', managed: false };
+		if (cmd === 'check_client_update') return { status: 'available', version: '0.2.7+2008' };
+		if (cmd === 'install_client_update') throw '版本已变化，请重新检查更新';
+		assert.fail(cmd);
+	});
+	await setupUpdates(() => {});
+	assert.equal(el('install-update').hidden, false);
+
+	await el('install-update').listeners.click();
+	assert.equal(el('update-status').textContent, '没有安装更新：版本已变化，请重新检查更新');
+	assert.equal(el('install-update').hidden, true);
+	assert.equal(el('check-update').disabled, false);
 });

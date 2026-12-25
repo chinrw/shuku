@@ -1,6 +1,5 @@
 package io.github.chinrw.shuku
 
-import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,13 +11,12 @@ class MainActivity : TauriActivity() {
   private var activeWebView: WebView? = null
   private var backCallbackRegistered = false
   private val mainHandler = Handler(Looper.getMainLooper())
-  private var pendingClearOrigin: String? = null
-  private var clearProbeGeneration = 0
+  private val historyClear = HistoryClearController()
   private var pendingClearProbe: Runnable? = null
 
   companion object {
-    private const val LAUNCHER_ORIGIN = "http://tauri.localhost"
-    private val CLEAR_PROBE_DELAYS_MS = longArrayOf(0L, 120L, 300L, 700L, 1500L, 3000L)
+    // Covers both fast LAN loads and slower cold Tailscale/SvelteKit hydration (~18.6s total).
+    private val CLEAR_PROBE_DELAYS_MS = longArrayOf(0L, 120L, 300L, 700L, 1500L, 3000L, 5000L, 8000L)
     private const val SHUKU_READY_JS =
       "(function(){var r=document.documentElement;if(r&&r.dataset&&r.dataset.shukuReady==='1')return true;return Boolean(document.querySelector('a[href^=\"http://tauri.localhost/index.html\"]'));})()"
   }
@@ -64,10 +62,22 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
-    activeWebView?.let(::updateBackNavigation)
+    UpdateInstallerPlugin.onActivityResumed(this)
+    activeWebView?.let { webView ->
+      updateBackNavigation(webView)
+      if (historyClear.armedOrigin != null && pendingClearProbe == null) {
+        checkPendingHistoryClear(webView)
+      }
+    }
+  }
+
+  override fun onPause() {
+    UpdateInstallerPlugin.onActivityPaused(this)
+    super.onPause()
   }
 
   override fun onDestroy() {
+    UpdateInstallerPlugin.onActivityDestroyed(this)
     disarmHistoryClear()
     webBackCallback.isEnabled = false
     activeWebView = null
@@ -77,71 +87,100 @@ class MainActivity : TauriActivity() {
   fun armHistoryClear(origin: String, onDone: () -> Unit) {
     runOnUiThread {
       cancelClearProbe()
-      pendingClearOrigin = originOf(origin)
+      historyClear.arm(origin)
       onDone()
     }
   }
 
-  private fun checkPendingHistoryClear(webView: WebView) {
-    val targetOrigin = pendingClearOrigin ?: return
-    val currentOrigin = originOf(webView.url)
-    if (currentOrigin == null || currentOrigin == LAUNCHER_ORIGIN || currentOrigin != targetOrigin) {
-      disarmHistoryClear()
-      return
-    }
-    if (!canClearEntryOnTargetOrigin(webView, targetOrigin)) {
-      disarmHistoryClear()
-      return
-    }
-    cancelClearProbe()
-    val generation = clearProbeGeneration
-    scheduleClearProbe(webView, targetOrigin, generation, 0)
-  }
+  private data class HistorySnapshot(
+    val currentUrl: String?,
+    val previousUrl: String?,
+    val currentIndex: Int,
+  )
 
-  private fun canClearEntryOnTargetOrigin(webView: WebView, targetOrigin: String): Boolean {
+  private fun historySnapshot(webView: WebView): HistorySnapshot {
     val list = webView.copyBackForwardList()
     val idx = list.currentIndex
-    if (idx <= 0) return false
-    val currentUrl = list.getItemAtIndex(idx)?.url ?: webView.url
-    if (originOf(currentUrl) != targetOrigin) return false
-    val prevUrl = list.getItemAtIndex(idx - 1)?.url
-    return originOf(prevUrl) != targetOrigin
+    val currentUrl = if (idx >= 0) list.getItemAtIndex(idx)?.url ?: webView.url else webView.url
+    val previousUrl = if (idx > 0) list.getItemAtIndex(idx - 1)?.url else null
+    return HistorySnapshot(currentUrl = currentUrl, previousUrl = previousUrl, currentIndex = idx)
+  }
+
+  private fun checkPendingHistoryClear(webView: WebView) {
+    val snapshot = historySnapshot(webView)
+    when (
+      val action = historyClear.onHistoryChanged(
+        currentUrl = snapshot.currentUrl,
+        previousUrl = snapshot.previousUrl,
+        currentIndex = snapshot.currentIndex,
+      )
+    ) {
+      HistoryClearAction.None,
+      HistoryClearAction.KeepArmed -> Unit
+      HistoryClearAction.Disarm -> cancelClearProbe()
+      is HistoryClearAction.StartProbing -> {
+        cancelClearProbe()
+        scheduleClearProbe(webView, action.token, 0)
+      }
+    }
   }
 
   private fun scheduleClearProbe(
     webView: WebView,
-    targetOrigin: String,
-    generation: Int,
+    token: Long,
     attempt: Int,
   ) {
     if (attempt >= CLEAR_PROBE_DELAYS_MS.size) {
-      if (generation == clearProbeGeneration) pendingClearProbe = null
+      pendingClearProbe = null
+      historyClear.onProbeExhausted(token)
       return
     }
     val probe = Runnable {
-      if (generation != clearProbeGeneration || isFinishing || isDestroyed || activeWebView !== webView) {
+      if (isFinishing || isDestroyed || activeWebView !== webView) {
         return@Runnable
       }
-      if (pendingClearOrigin != targetOrigin || !canClearEntryOnTargetOrigin(webView, targetOrigin)) {
-        disarmHistoryClear()
-        return@Runnable
+      val before = historySnapshot(webView)
+      when (
+        historyClear.onProbeResult(
+          token = token,
+          ready = false,
+          currentUrl = before.currentUrl,
+          previousUrl = before.previousUrl,
+          currentIndex = before.currentIndex,
+        )
+      ) {
+        ProbeDecision.IGNORE -> return@Runnable
+        ProbeDecision.DISARM -> {
+          cancelClearProbe()
+          return@Runnable
+        }
+        ProbeDecision.CONTINUE,
+        ProbeDecision.CLEAR_HISTORY -> Unit
       }
       webView.evaluateJavascript(SHUKU_READY_JS) { raw ->
-        if (generation != clearProbeGeneration || isFinishing || isDestroyed || activeWebView !== webView) {
+        if (isFinishing || isDestroyed || activeWebView !== webView) {
           return@evaluateJavascript
         }
-        if (pendingClearOrigin != targetOrigin || !canClearEntryOnTargetOrigin(webView, targetOrigin)) {
-          disarmHistoryClear()
-          return@evaluateJavascript
-        }
-        if (raw == "true") {
-          disarmHistoryClear()
-          webView.clearHistory()
-          // clearHistory() does not always emit doUpdateVisitedHistory; notify both this Activity
-          // and Tauri's AppPlugin so canGoBack() and predictive back stay in sync.
-          onWebViewHistoryChanged(webView)
-        } else {
-          scheduleClearProbe(webView, targetOrigin, generation, attempt + 1)
+        val after = historySnapshot(webView)
+        when (
+          historyClear.onProbeResult(
+            token = token,
+            ready = raw == "true",
+            currentUrl = after.currentUrl,
+            previousUrl = after.previousUrl,
+            currentIndex = after.currentIndex,
+          )
+        ) {
+          ProbeDecision.IGNORE -> Unit
+          ProbeDecision.DISARM -> cancelClearProbe()
+          ProbeDecision.CLEAR_HISTORY -> {
+            cancelClearProbe()
+            webView.clearHistory()
+            // clearHistory() does not always emit doUpdateVisitedHistory; notify both this Activity
+            // and Tauri's AppPlugin so canGoBack() and predictive back stay in sync.
+            onWebViewHistoryChanged(webView)
+          }
+          ProbeDecision.CONTINUE -> scheduleClearProbe(webView, token, attempt + 1)
         }
       }
     }
@@ -151,25 +190,13 @@ class MainActivity : TauriActivity() {
   }
 
   private fun cancelClearProbe() {
-    clearProbeGeneration += 1
     pendingClearProbe?.let(mainHandler::removeCallbacks)
     pendingClearProbe = null
   }
 
   private fun disarmHistoryClear() {
-    pendingClearOrigin = null
+    historyClear.disarm()
     cancelClearProbe()
-  }
-
-  private fun originOf(url: String?): String? {
-    if (url.isNullOrEmpty()) return null
-    val uri = Uri.parse(url)
-    val scheme = uri.scheme?.lowercase() ?: return null
-    if (scheme != "http" && scheme != "https") return null
-    val host = uri.host?.lowercase() ?: return null
-    val port = uri.port
-    val defaultPort = if (scheme == "https") 443 else 80
-    return if (port == -1 || port == defaultPort) "$scheme://$host" else "$scheme://$host:$port"
   }
 
   private fun updateBackNavigation(webView: WebView) {

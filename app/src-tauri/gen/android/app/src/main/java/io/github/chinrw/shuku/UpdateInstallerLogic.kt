@@ -100,37 +100,151 @@ internal fun mapInstallOutcome(status: PackageInstallStatusCode, detail: String?
         }
     }
 
+internal enum class UpdateInstallPhase {
+    COMMITTED,
+    DEFERRED_BACKGROUND,
+    CONFIRMING,
+    CONFIRMING_RESUMED,
+}
+
+internal sealed class PendingUserActionDecision<out T : Any, out I : Any> {
+    data object Ignore : PendingUserActionDecision<Nothing, Nothing>()
+    data class LaunchNow<T : Any, I : Any>(val token: T, val confirmIntent: I) :
+        PendingUserActionDecision<T, I>()
+    data class Deferred<T : Any>(val token: T) : PendingUserActionDecision<T, Nothing>()
+}
+
+internal sealed class ForegroundResumeDecision<out T : Any, out I : Any> {
+    data object None : ForegroundResumeDecision<Nothing, Nothing>()
+    data class LaunchDeferred<T : Any, I : Any>(
+        val sessionId: Int,
+        val token: T,
+        val confirmIntent: I,
+    ) : ForegroundResumeDecision<T, I>()
+    data class SchedulePostResumeCheck<T : Any>(
+        val sessionId: Int,
+        val token: T,
+    ) : ForegroundResumeDecision<T, Nothing>()
+}
+
+internal data class HostDestroyCleanup<T : Any>(
+    val sessionId: Int,
+    val token: T,
+    val abandonSession: Boolean,
+)
+
 /**
- * Tracks the single active PackageInstaller session so broadcast callbacks only act on the
- * current session and complete each pending invoke at most once.
+ * Coordinates the single active PackageInstaller session across background/foreground transitions,
+ * deferred confirmation launches (avoiding Android 10+ BAL drops), host Activity destruction, and
+ * bounded timeouts so each pending invoke settles at most once and never wedges `UPDATE_LOCK`.
  */
-internal class PendingInstallRegistry<T : Any> {
-    private var activeSessionId: Int? = null
-    private var activeToken: T? = null
+internal class UpdateInstallCoordinator<T : Any, I : Any>(
+    initiallyForeground: Boolean = false,
+) {
+    private data class ActiveSession<T : Any, I : Any>(
+        val sessionId: Int,
+        val token: T,
+        var phase: UpdateInstallPhase,
+        var deferredConfirmIntent: I? = null,
+    )
+
+    private var foreground: Boolean = initiallyForeground
+    private var active: ActiveSession<T, I>? = null
 
     @Synchronized
     fun register(sessionId: Int, token: T): Pair<Int, T>? {
-        val previous = activeSessionId?.let { prevId ->
-            activeToken?.let { prevToken -> prevId to prevToken }
-        }
-        activeSessionId = sessionId
-        activeToken = token
+        val previous = active?.let { it.sessionId to it.token }
+        active = ActiveSession(
+            sessionId = sessionId,
+            token = token,
+            phase = UpdateInstallPhase.COMMITTED,
+        )
         return previous
     }
 
     @Synchronized
     fun peek(sessionId: Int): T? =
-        if (activeSessionId == sessionId) activeToken else null
+        active?.takeIf { it.sessionId == sessionId }?.token
+
+    @Synchronized
+    fun phaseOf(sessionId: Int): UpdateInstallPhase? =
+        active?.takeIf { it.sessionId == sessionId }?.phase
+
+    @Synchronized
+    fun onPendingUserAction(
+        sessionId: Int,
+        confirmIntent: I,
+        hostForeground: Boolean = foreground,
+    ): PendingUserActionDecision<T, I> {
+        val current = active ?: return PendingUserActionDecision.Ignore
+        if (current.sessionId != sessionId) return PendingUserActionDecision.Ignore
+        return if (foreground && hostForeground) {
+            current.phase = UpdateInstallPhase.CONFIRMING
+            current.deferredConfirmIntent = null
+            PendingUserActionDecision.LaunchNow(current.token, confirmIntent)
+        } else {
+            current.phase = UpdateInstallPhase.DEFERRED_BACKGROUND
+            current.deferredConfirmIntent = confirmIntent
+            PendingUserActionDecision.Deferred(current.token)
+        }
+    }
+
+    @Synchronized
+    fun onForegroundResumed(): ForegroundResumeDecision<T, I> {
+        foreground = true
+        val current = active ?: return ForegroundResumeDecision.None
+        return when (current.phase) {
+            UpdateInstallPhase.DEFERRED_BACKGROUND -> {
+                val intent = current.deferredConfirmIntent ?: return ForegroundResumeDecision.None
+                current.deferredConfirmIntent = null
+                current.phase = UpdateInstallPhase.CONFIRMING
+                ForegroundResumeDecision.LaunchDeferred(current.sessionId, current.token, intent)
+            }
+            UpdateInstallPhase.CONFIRMING -> {
+                current.phase = UpdateInstallPhase.CONFIRMING_RESUMED
+                ForegroundResumeDecision.SchedulePostResumeCheck(current.sessionId, current.token)
+            }
+            UpdateInstallPhase.COMMITTED,
+            UpdateInstallPhase.CONFIRMING_RESUMED -> ForegroundResumeDecision.None
+        }
+    }
+
+    @Synchronized
+    fun onForegroundPaused() {
+        foreground = false
+    }
 
     @Synchronized
     fun complete(sessionId: Int): T? {
-        if (activeSessionId != sessionId) return null
-        val token = activeToken
-        activeSessionId = null
-        activeToken = null
-        return token
+        val current = active ?: return null
+        if (current.sessionId != sessionId) return null
+        active = null
+        return current.token
     }
 
     @Synchronized
     fun clearIfMatches(sessionId: Int): T? = complete(sessionId)
+
+    @Synchronized
+    fun onTimeout(sessionId: Int, expectedPhase: UpdateInstallPhase? = null): T? {
+        val current = active ?: return null
+        if (current.sessionId != sessionId) return null
+        if (expectedPhase != null && current.phase != expectedPhase) return null
+        active = null
+        return current.token
+    }
+
+    @Synchronized
+    fun onHostDestroyed(): HostDestroyCleanup<T>? {
+        foreground = false
+        val current = active ?: return null
+        active = null
+        val abandon = current.phase == UpdateInstallPhase.COMMITTED ||
+            current.phase == UpdateInstallPhase.DEFERRED_BACKGROUND
+        return HostDestroyCleanup(
+            sessionId = current.sessionId,
+            token = current.token,
+            abandonSession = abandon,
+        )
+    }
 }

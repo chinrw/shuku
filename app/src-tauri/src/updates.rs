@@ -25,6 +25,10 @@ const MAX_APK_BYTES: u64 = 256 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const PERMISSION_PLUGIN_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const INSTALL_PLUGIN_TIMEOUT: Duration = Duration::from_secs(360);
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_MIN_BYTES: u64 = 128 * 1024;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -138,6 +142,7 @@ struct PermissionResult {
 struct InstallApkArgs<'a> {
     path: String,
     expected_version_code: u32,
+    retain_on_retry: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     on_progress: Option<&'a IpcChannel<UpdateProgress>>,
 }
@@ -502,6 +507,32 @@ where
     Ok(target_path)
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+async fn await_with_timeout<T: Send + 'static>(
+    fut: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+    timeout: Duration,
+    timeout_msg: &'static str,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = tauri::async_runtime::spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    match tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(timeout)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) => {
+            handle.abort();
+            Err(timeout_msg.into())
+        }
+        Ok(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => {
+            Err("安装更新状态异常中断，请重试".into())
+        }
+        Err(_) => {
+            handle.abort();
+            Err("安装更新状态异常中断，请重试".into())
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 pub(crate) async fn cleanup_stale_updates_on_startup(app: AppHandle) {
     use tauri::Manager;
@@ -659,16 +690,26 @@ pub(crate) async fn install_client_update(
         let _ = (target, raw);
         let installer = app.state::<UpdateInstaller>().0.clone();
         send_progress(&progress, UpdateProgress::CheckingPermission);
-        let permission: PermissionResult = installer
-            .run_mobile_plugin_with_webview_async(
-                &webview,
-                "ensureInstallPermission",
-                EnsureInstallPermissionArgs {
-                    on_progress: progress.as_ref(),
-                },
-            )
-            .await
-            .map_err(format_plugin_error)?;
+        let perm_installer = installer.clone();
+        let perm_webview = webview.clone();
+        let perm_progress = progress.clone();
+        let permission: PermissionResult = await_with_timeout(
+            async move {
+                perm_installer
+                    .run_mobile_plugin_with_webview_async(
+                        &perm_webview,
+                        "ensureInstallPermission",
+                        EnsureInstallPermissionArgs {
+                            on_progress: perm_progress.as_ref(),
+                        },
+                    )
+                    .await
+                    .map_err(format_plugin_error)
+            },
+            PERMISSION_PLUGIN_TIMEOUT,
+            "等待安装权限授权已超时，请重试",
+        )
+        .await?;
         if !permission.granted {
             return Ok(InstallOutcome::PermissionRequired);
         }
@@ -693,25 +734,45 @@ pub(crate) async fn install_client_update(
             |event| send_progress(progress_ref, event),
         )
         .await?;
-        let _apk_cleanup = TempFileGuard::new(apk_path.clone());
+        let mut apk_cleanup = TempFileGuard::new(apk_path.clone());
         let path = apk_path
             .to_str()
             .ok_or_else(|| "更新包路径包含无效字符".to_string())?
             .to_string();
+        let retain_on_retry = manifest.android_sha256.is_some();
 
         send_progress(&progress, UpdateProgress::Installing);
-        let result: AndroidInstallResult = installer
-            .run_mobile_plugin_with_webview_async(
-                &webview,
-                "installApk",
-                InstallApkArgs {
-                    path,
-                    expected_version_code: manifest.build,
-                    on_progress: progress.as_ref(),
-                },
+        let install_webview = webview.clone();
+        let install_progress = progress.clone();
+        let expected_version_code = manifest.build;
+        let result: AndroidInstallResult = await_with_timeout(
+            async move {
+                installer
+                    .run_mobile_plugin_with_webview_async(
+                        &install_webview,
+                        "installApk",
+                        InstallApkArgs {
+                            path,
+                            expected_version_code,
+                            retain_on_retry,
+                            on_progress: install_progress.as_ref(),
+                        },
+                    )
+                    .await
+                    .map_err(format_plugin_error)
+            },
+            INSTALL_PLUGIN_TIMEOUT,
+            "安装确认已超时，请重试",
+        )
+        .await?;
+        if retain_on_retry
+            && matches!(
+                result,
+                AndroidInstallResult::Aborted | AndroidInstallResult::PermissionRequired
             )
-            .await
-            .map_err(format_plugin_error)?;
+        {
+            apk_cleanup.disarm();
+        }
         Ok(match result {
             AndroidInstallResult::Installed => InstallOutcome::Installed,
             AndroidInstallResult::Aborted => InstallOutcome::Aborted,
@@ -1117,6 +1178,34 @@ mod tests {
         assert!(err.contains("体积超出限制"), "{err}");
         assert_eq!(fs::read_dir(&dir3).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn await_with_timeout_releases_update_lock_when_install_call_hangs() {
+        let lock = Mutex::new(());
+        let err = tauri::async_runtime::block_on(async {
+            let _guard = lock.try_lock().unwrap();
+            await_with_timeout(
+                async { std::future::pending::<Result<(), String>>().await },
+                Duration::from_millis(30),
+                "安装确认已超时，请重试",
+            )
+            .await
+        })
+        .unwrap_err();
+        assert_eq!(err, "安装确认已超时，请重试");
+        assert!(
+            lock.try_lock().is_ok(),
+            "UPDATE_LOCK must be released after timeout"
+        );
+
+        let ok = tauri::async_runtime::block_on(await_with_timeout(
+            async { Ok::<_, String>(InstallOutcome::Aborted) },
+            Duration::from_secs(1),
+            "should not time out",
+        ))
+        .unwrap();
+        assert_eq!(ok, InstallOutcome::Aborted);
     }
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BADGE_TONE_COUNT, bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, isReaderPath, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, serverBadgeTone, upsert } from '../ui/servers.js';
+import { BADGE_TONE_COUNT, bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, isReaderPath, normalizeUrl, openTarget, openUrlTarget, parseStoredServers, rememberPage, sanitizeLastUrl, serverBadgeTone, upsert } from '../ui/servers.js';
 import { forall } from './prop.js';
 
 const server = (fields) => ({ id: 'a', name: '本子', url: 'http://nas:3002', token: null, lastUrl: null, ...fields });
@@ -101,6 +101,28 @@ test('upsert replaces by id or appends', () => {
 	assert.deepEqual(upsert(list, server({ name: '新' })), [server({ name: '新' })]);
 	assert.equal(upsert(list, server({ id: 'b' })).length, 2);
 	assert.equal(list[0].name, '本子');
+});
+
+test('parseStoredServers recovers from corrupt JSON, non-arrays, and malformed entries', () => {
+	assert.deepEqual(parseStoredServers(null), []);
+	assert.deepEqual(parseStoredServers(''), []);
+	assert.deepEqual(parseStoredServers('{not-json'), []);
+	assert.deepEqual(parseStoredServers('null'), []);
+	assert.deepEqual(parseStoredServers('{"id":"a"}'), []);
+	assert.deepEqual(
+		parseStoredServers(JSON.stringify([
+			null,
+			42,
+			{ id: '', url: 'http://nas:3002' },
+			{ id: 'bad-url', url: '' },
+			{ id: 'ok', name: '  ', url: 'http://nas:3002', token: 123, lastUrl: 'http://nas:3002/a/1/read?page=2' },
+			{ id: 'good', name: '主库', url: 'http://nas:3003', token: 'tok', lastUrl: 'http://nas:3003/s/5?_shuku_open=9' }
+		])),
+		[
+			{ id: 'ok', name: 'http://nas:3002', url: 'http://nas:3002', token: null, lastUrl: null },
+			{ id: 'good', name: '主库', url: 'http://nas:3003', token: 'tok', lastUrl: 'http://nas:3003/s/5' }
+		]
+	);
 });
 
 test('serverBadgeTone returns a deterministic in-range tone bucket', () => {

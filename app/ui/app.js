@@ -1,6 +1,6 @@
 // 服务器列表页：添加、编辑、删除服务器，选中后跳到那个服务器的网页端。服务器和令牌只存在
 // 这台设备上（这个页面的 localStorage），服务器的页面是别的源，读不到。
-import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, openUrlTarget, rememberPage, sanitizeLastUrl, serverBadgeTone, upsert } from './servers.js';
+import { bindServerContext, extractServerContext, fetchInfo, findServerByOrigin, normalizeUrl, openTarget, openUrlTarget, parseStoredServers, rememberPage, sanitizeLastUrl, serverBadgeTone, upsert } from './servers.js';
 
 import { setupUpdates } from './updates.js';
 
@@ -15,8 +15,9 @@ const OFFLINE_RETURN_TTL_MS = 30 * 60 * 1000;
 const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const field = (id) => /** @type {HTMLInputElement} */ ($(id));
 
+const rawStoredServers = localStorage.getItem(SERVERS_KEY);
 /** @type {import('./servers.js').Server[]} */
-let servers = JSON.parse(localStorage.getItem(SERVERS_KEY) ?? '[]');
+let servers = parseStoredServers(rawStoredServers);
 let current = localStorage.getItem(CURRENT_KEY);
 let editing = false;
 /** 表单正在改的服务器，添加时为 `null`。 */
@@ -304,7 +305,7 @@ async function save(event) {
 		if (!result || formServer !== target || $('form').hidden || generation !== navGeneration) return;
 		const token = field('token').value.trim() || null;
 		if (result.info.require_token && !token) {
-			setStatus(true, '这个服务器要求令牌', '在控制台的“设置 › 设备令牌”里新建一个，填到上面。');
+			setStatus(true, '这个服务器要求令牌', '在控制台的“设置 › 网络与安全 › 设备令牌”里新建一个，填到上面。');
 			$('token').focus();
 			return;
 		}
@@ -319,6 +320,8 @@ async function save(event) {
 			lastUrl: formServer?.url === result.origin ? sanitizeLastUrl(formServer.lastUrl, result.origin) : null
 		};
 		servers = upsert(servers, server);
+		current = server.id;
+		persist();
 		await open(server, { generation });
 	} finally {
 		button.disabled = false;
@@ -353,17 +356,10 @@ function remove() {
 }
 
 function start() {
-	// Clean up any persisted reader lastUrl left by older client versions.
-	let sanitized = false;
-	servers = servers.map((server) => {
-		const clean = sanitizeLastUrl(server.lastUrl, server.url);
-		if (clean !== (server.lastUrl ?? null)) {
-			sanitized = true;
-			return { ...server, lastUrl: clean };
-		}
-		return server;
-	});
-	if (sanitized) persist();
+	// Clean up corrupt JSON, malformed entries, or persisted reader lastUrl from older clients.
+	if (rawStoredServers !== null && JSON.stringify(servers) !== rawStoredServers) {
+		persist();
+	}
 
 	const params = new URLSearchParams(location.search);
 	const from = params.get('from');

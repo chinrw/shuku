@@ -3,6 +3,7 @@ package io.github.chinrw.shuku
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
@@ -27,6 +28,7 @@ class OfflineLibrary(filesDir: File) {
         private val initialized = mutableSetOf<File>()
         private val publication = Any()
         private val ARCHIVE_DETAIL_PATH = Regex("^/api/archives/[1-9][0-9]*$")
+        private val SERVER_KEY_PATTERN = Regex("^[0-9a-f]{64}$")
     }
 
     init {
@@ -46,7 +48,7 @@ class OfflineLibrary(filesDir: File) {
     }
 
     private fun directory(key: String, archiveId: Long): File {
-        require(key.matches(Regex("[0-9a-f]{64}"))) { "离线书库标识无效" }
+        require(SERVER_KEY_PATTERN.matches(key)) { "离线书库标识无效" }
         return File(root, "$key-$archiveId")
     }
 
@@ -54,15 +56,28 @@ class OfflineLibrary(filesDir: File) {
 
     private fun readBook(dir: File): OfflineBook {
         val json = manifest(dir)
-        return OfflineBook(
-            json.getString("serverId"), json.getLong("archiveId"), json.getString("title"),
-            json.getJSONArray("pages").length(), json.getString("serverName"),
-        )
+        val serverId = json.getString("serverId")
+        val archiveId = json.getLong("archiveId")
+        val title = json.getString("title")
+        val pageCount = json.getJSONArray("pages").length()
+        val serverName = json.getString("serverName")
+        if (!SERVER_KEY_PATTERN.matches(serverId) || archiveId <= 0 || pageCount <= 0) {
+            throw IOException("离线卷清单无效")
+        }
+        return OfflineBook(serverId, archiveId, title, pageCount, serverName)
     }
 
     fun books(): List<OfflineBook> = synchronized(publication) {
         root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
-            ?.map(::readBook)?.sortedWith(compareBy({ it.serverName }, { it.title })) ?: emptyList()
+            ?.mapNotNull { dir ->
+                try {
+                    readBook(dir)
+                } catch (e: Exception) {
+                    System.err.println("OfflineLibrary: skipping unreadable book ${dir.name}: ${e.message}")
+                    null
+                }
+            }
+            ?.sortedWith(compareBy({ it.serverName }, { it.title })) ?: emptyList()
     }
 
     fun page(book: OfflineBook, index: Int): File {
@@ -134,13 +149,16 @@ class OfflineLibrary(filesDir: File) {
                 onProgress(index + 1, total)
             }
             val book = OfflineBook(key, canonicalId, detail.getString("title"), total, serverName)
-            File(stage, "book.json").writeText(JSONObject().apply {
-                put("serverId", key)
-                put("archiveId", canonicalId)
-                put("serverName", serverName)
-                put("title", book.title)
-                put("pages", extensions)
-            }.toString())
+            writeTextDurable(
+                File(stage, "book.json"),
+                JSONObject().apply {
+                    put("serverId", key)
+                    put("archiveId", canonicalId)
+                    put("serverName", serverName)
+                    put("title", book.title)
+                    put("pages", extensions)
+                }.toString(),
+            )
             return synchronized(publication) {
                 checkCancelled()
                 // 同一卷的两个下载先完成的获胜，任何时刻书架都不会指向半本书。
@@ -220,9 +238,18 @@ class OfflineLibrary(filesDir: File) {
         return "jpg"
     }
 
+    private fun writeTextDurable(file: File, content: String) {
+        FileOutputStream(file).use { raw ->
+            raw.write(content.toByteArray(Charsets.UTF_8))
+            raw.flush()
+            raw.fd.sync()
+        }
+    }
+
     private fun copyPage(connection: HttpURLConnection, file: File, expected: Long, index: Int) {
         connection.inputStream.use { input ->
-            file.outputStream().buffered().use { output ->
+            FileOutputStream(file).use { raw ->
+                val output = raw.buffered()
                 val buffer = ByteArray(32 * 1024)
                 var written = 0L
                 while (true) {
@@ -234,6 +261,8 @@ class OfflineLibrary(filesDir: File) {
                     output.write(buffer, 0, count)
                 }
                 if (written == 0L || (expected >= 0 && written != expected)) throw IOException("第 ${index + 1} 页没有下完整")
+                output.flush()
+                raw.fd.sync()
             }
         }
     }

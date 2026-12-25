@@ -35,7 +35,7 @@ class OfflineActivity : ComponentActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private var job: Future<*>? = null
     private var generation = 0
-    private var atShelf = true
+    private var screen = OfflineScreen.SHELF
     private var downloading: Download? = null
 
     private var currentBook: OfflineBook? = null
@@ -61,7 +61,14 @@ class OfflineActivity : ComponentActivity() {
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
-        onBackPressedDispatcher.addCallback(this) { if (atShelf) finish() else showShelf() }
+        onBackPressedDispatcher.addCallback(this) {
+            when (offlineBackAction(screen)) {
+                OfflineBackAction.FINISH_ACTIVITY -> {
+                    cancelDownloadAndFinish()
+                }
+                OfflineBackAction.SHOW_SHELF -> showShelf()
+            }
+        }
 
         val server = intent.getStringExtra("serverId")
         val name = intent.getStringExtra("serverName")
@@ -107,6 +114,12 @@ class OfflineActivity : ComponentActivity() {
         job = null
     }
 
+    private fun cancelDownloadAndFinish() {
+        downloading = null
+        cancelJob()
+        finish()
+    }
+
     private fun <T> runJob(work: () -> T, failed: (String) -> Unit, done: (T) -> Unit) {
         cancelJob()
         val ticket = generation
@@ -116,6 +129,8 @@ class OfflineActivity : ComponentActivity() {
                 runOnUiThread { if (generation == ticket) done(result) }
             } catch (e: Exception) {
                 runOnUiThread { if (generation == ticket) failed(e.localizedMessage ?: "操作未完成") }
+            } catch (_: OutOfMemoryError) {
+                runOnUiThread { if (generation == ticket) failed("内存不足，无法解码此页") }
             }
         }
     }
@@ -148,7 +163,7 @@ class OfflineActivity : ComponentActivity() {
     private fun showShelf(restoreServer: String? = null, restoreArchive: Long? = null) {
         settingsDialog?.dismiss()
         settingsDialog = null
-        atShelf = true
+        screen = OfflineScreen.SHELF
         currentBook = null
         downloading = null
         if (::picture.isInitialized) picture.bitmap = null
@@ -183,7 +198,7 @@ class OfflineActivity : ComponentActivity() {
     }
 
     private fun startDownload(request: Download) {
-        atShelf = false
+        screen = OfflineScreen.DOWNLOAD
         downloading = request
         root.removeAllViews()
         heading("下载到本机")
@@ -191,7 +206,7 @@ class OfflineActivity : ComponentActivity() {
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true }
         root.addView(status)
         root.addView(progress)
-        root.addView(button("取消下载") { showShelf() })
+        root.addView(button("取消下载") { cancelDownloadAndFinish() })
         runJob({
             library.download(request.server, request.name, request.origin, request.id, request.token) { completed, total ->
                 runOnUiThread {
@@ -405,8 +420,16 @@ class OfflineActivity : ComponentActivity() {
     }
 
     private fun openBook(book: OfflineBook) {
+        if (book.pageCount <= 0) {
+            showShelf()
+            AlertDialog.Builder(this)
+                .setMessage("《${book.title}》没有可显示的页面。")
+                .setPositiveButton("关闭", null)
+                .show()
+            return
+        }
         currentBook = book
-        atShelf = false
+        screen = OfflineScreen.READER
         val key = key(book)
         pageIndex = prefs.getInt("$key:page", 0).coerceIn(0, book.pageCount - 1)
         val resolved = resolveOfflineSettings(readDeviceDefaults(), readBookOverrides(book))
@@ -466,17 +489,24 @@ class OfflineActivity : ComponentActivity() {
         val h = picture.height
         loadingPage = true
         picture.bitmap = null
+        pageStatus.setOnClickListener(null)
+        pageStatus.isClickable = false
         pageStatus.visibility = View.VISIBLE
         pageStatus.text = "正在读取第 ${index + 1} 页…"
         updateControls()
         runJob({ readOfflineBitmap(library.page(book, index), w, h) }, { message ->
             loadingPage = false
-            pageStatus.text = "第 ${index + 1} 页无法显示：$message"
+            pageStatus.text = "第 ${index + 1} 页无法显示：$message\n点此重试"
+            pageStatus.setOnClickListener {
+                if (!loadingPage && currentBook == book) loadPage(book)
+            }
             updateControls()
         }) { bitmap ->
             picture.bitmap = bitmap
             if (!picture.split) picture.secondHalf = false
             loadingPage = false
+            pageStatus.setOnClickListener(null)
+            pageStatus.isClickable = false
             pageStatus.visibility = View.GONE
             savePosition(book)
             updateControls()
@@ -556,7 +586,7 @@ class OfflineActivity : ComponentActivity() {
             .setMessage("只移除本机文件和本机阅读记录，服务器上的书不受影响。")
             .setNegativeButton("取消", null)
             .setPositiveButton("移除") { _, _ ->
-                atShelf = true
+                screen = OfflineScreen.SHELF
                 currentBook = null
                 root.removeAllViews()
                 heading("正在移除本机副本…")
