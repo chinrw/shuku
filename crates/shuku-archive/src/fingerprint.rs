@@ -9,8 +9,8 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CompressionMethod, Error, Page, Result, corrupt, folder, folder_quick_hash, identity, is_image,
-    read_up_to, validate_zip_entry,
+    CompressionMethod, Error, Page, Result, TrackIo, corrupt, folder, folder_quick_hash, identity,
+    is_image, read_up_to, validate_zip_entry,
 };
 
 pub(crate) const QUICK_SAMPLE_LEN: usize = 64 * 1024;
@@ -142,21 +142,86 @@ pub(crate) fn hash_stream_sink(
     Ok(())
 }
 
-struct TrackIo<R> {
+struct TeeBlake3<'a, R> {
     r: R,
-    io_err: bool,
+    b3: &'a mut blake3::Hasher,
+    fed: u64,
 }
 
-impl<R: Read> Read for TrackIo<R> {
+impl<R: Read> Read for TeeBlake3<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.r.read(buf) {
-            Err(e) if e.kind() != io::ErrorKind::Interrupted => {
-                self.io_err = true;
-                Err(e)
-            }
-            res => res,
+        let n = self.r.read(buf)?;
+        if n > 0 {
+            self.b3.update(&buf[..n]);
+            self.fed += n as u64;
         }
+        Ok(n)
     }
+}
+
+fn feed_exact_blake3(
+    file: &mut File,
+    mut remaining: u64,
+    buf: &mut [u8],
+    b3: &mut blake3::Hasher,
+) -> Result<bool> {
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = read_up_to(file, &mut buf[..want])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        b3.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(true)
+}
+
+/// Hash every page and the entire ZIP file in a single sequential pass when entries are
+/// non-overlapping (the 100% normal ZIP case). Returns `None` if entries overlap or file size
+/// shrank unexpectedly so the caller falls back to separate reads.
+fn hash_zip_single_pass(
+    file: &mut File,
+    size: u64,
+    pages: &[(Page, u32)],
+) -> Result<Option<(String, Vec<[u8; 32]>)>> {
+    if pages
+        .windows(2)
+        .any(|w| w[0].0.data_offset.saturating_add(w[0].0.compressed_size) > w[1].0.data_offset)
+    {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut b3 = blake3::Hasher::new();
+    let mut gap_buf = vec![0_u8; QUICK_SAMPLE_LEN];
+    let mut page_buf = vec![0_u8; QUICK_SAMPLE_LEN];
+    let mut digests = Vec::with_capacity(pages.len());
+    let mut pos = 0_u64;
+
+    for (p, crc) in pages {
+        if p.data_offset < pos {
+            return Ok(None);
+        }
+        if !feed_exact_blake3(file, p.data_offset - pos, &mut gap_buf, &mut b3)? {
+            return Ok(None);
+        }
+        pos = p.data_offset;
+        let mut tee = TeeBlake3 {
+            r: file.by_ref().take(p.compressed_size),
+            b3: &mut b3,
+            fed: 0,
+        };
+        let digest = hash_page(&mut tee, p, *crc, &mut page_buf)?;
+        pos += tee.fed;
+        digests.push(digest);
+    }
+    if pos > size {
+        return Ok(None);
+    }
+    if !feed_exact_blake3(file, size - pos, &mut gap_buf, &mut b3)? {
+        return Ok(None);
+    }
+    Ok(Some((b3.finalize().to_hex().to_string(), digests)))
 }
 
 pub(crate) fn hash_page(
@@ -181,7 +246,7 @@ fn hash_page_sink(
             hash_stream_sink(r, n, s, buf, None, Some(&mut sha), Some(&mut crc), sink)?
         }
         CompressionMethod::Deflate => {
-            let mut d = flate2::read::DeflateDecoder::new(TrackIo { r, io_err: false });
+            let mut d = flate2::read::DeflateDecoder::new(TrackIo::new(r));
             match hash_stream_sink(
                 &mut d,
                 n,
@@ -193,7 +258,7 @@ fn hash_page_sink(
                 sink,
             ) {
                 Ok(()) => {}
-                Err(Error::Io(_)) if !d.get_ref().io_err => {
+                Err(Error::Io(_)) if !d.get_ref().io_err() => {
                     return Err(corrupt(n, "压缩数据流损坏"));
                 }
                 Err(e) => return Err(e),
@@ -250,7 +315,7 @@ fn hash_zip_verified(
             continue;
         };
         let raw = raw?;
-        if raw.ends_with('/') || !is_image(&raw) {
+        if raw.ends_with('/') || raw.ends_with('\\') || !is_image(&raw) {
             continue;
         }
         let name = raw.into_owned();
@@ -272,28 +337,31 @@ fn hash_zip_verified(
         } else {
             1
         };
-        if !parallel || (w <= 1 && known.is_some()) {
-            let content = known.map_or_else(|| hash_blake3(SliceAt(f, 0, size)), Ok)?;
-            (content, hash_chunk(f, &pages)?)
+        if w <= 1 {
+            match known {
+                Some(content) => (content, hash_chunk(f, &pages)?),
+                None => match hash_zip_single_pass(file, size, &pages)? {
+                    Some(res) => res,
+                    None => (
+                        hash_blake3(SliceAt(file, 0, size))?,
+                        hash_chunk(file, &pages)?,
+                    ),
+                },
+            }
         } else {
             std::thread::scope(|s| -> Result<_> {
                 let b3 = known
                     .is_none()
                     .then(|| s.spawn(|| hash_blake3(SliceAt(f, 0, size))));
-                let digests = if w <= 1 {
-                    hash_chunk(f, &pages)?
-                } else {
-                    let step = pages.len().div_ceil(w);
-                    let hs: Vec<_> = pages
-                        .chunks(step)
-                        .map(|c| s.spawn(move || hash_chunk(f, c)))
-                        .collect();
-                    let mut out = Vec::with_capacity(pages.len());
-                    for h in hs {
-                        out.extend(h.join().unwrap()?);
-                    }
-                    out
-                };
+                let step = pages.len().div_ceil(w);
+                let hs: Vec<_> = pages
+                    .chunks(step)
+                    .map(|c| s.spawn(move || hash_chunk(f, c)))
+                    .collect();
+                let mut digests = Vec::with_capacity(pages.len());
+                for h in hs {
+                    digests.extend(h.join().unwrap()?);
+                }
                 let content = known.map_or_else(|| b3.unwrap().join().unwrap(), Ok)?;
                 Ok((content, digests))
             })?
@@ -302,21 +370,44 @@ fn hash_zip_verified(
     #[cfg(not(unix))]
     let (content, mut digests) = {
         let _ = parallel;
-        let content = known.map_or_else(|| content_hash_file(file), Ok)?;
-        let (mut buf, mut ds) = (
-            vec![0_u8; QUICK_SAMPLE_LEN],
-            Vec::with_capacity(pages.len()),
-        );
-        for (p, crc) in &pages {
-            file.seek(SeekFrom::Start(p.data_offset))?;
-            ds.push(hash_page(
-                file.by_ref().take(p.compressed_size),
-                p,
-                *crc,
-                &mut buf,
-            )?);
+        match known {
+            None => match hash_zip_single_pass(file, size, &pages)? {
+                Some(res) => res,
+                None => {
+                    let content = content_hash_file(file)?;
+                    let (mut buf, mut ds) = (
+                        vec![0_u8; QUICK_SAMPLE_LEN],
+                        Vec::with_capacity(pages.len()),
+                    );
+                    for (p, crc) in &pages {
+                        file.seek(SeekFrom::Start(p.data_offset))?;
+                        ds.push(hash_page(
+                            file.by_ref().take(p.compressed_size),
+                            p,
+                            *crc,
+                            &mut buf,
+                        )?);
+                    }
+                    (content, ds)
+                }
+            },
+            Some(content) => {
+                let (mut buf, mut ds) = (
+                    vec![0_u8; QUICK_SAMPLE_LEN],
+                    Vec::with_capacity(pages.len()),
+                );
+                for (p, crc) in &pages {
+                    file.seek(SeekFrom::Start(p.data_offset))?;
+                    ds.push(hash_page(
+                        file.by_ref().take(p.compressed_size),
+                        p,
+                        *crc,
+                        &mut buf,
+                    )?);
+                }
+                (content, ds)
+            }
         }
-        (content, ds)
     };
     let after = file.metadata()?;
     if before.modified()? != after.modified()? || size != after.len() {
@@ -339,11 +430,22 @@ fn verified_page_set_inner(
     }
     let mut file = File::open(path)?;
     let before = file.metadata()?;
-    let ch = content_hash_file(&mut file)?;
-    if ch != expected {
-        return Ok(None);
+    match hash_zip_verified(&mut file, &before, None, parallel) {
+        Ok(res) => Ok(res
+            .filter(|(c, _, _)| c == expected)
+            .map(|(_, n, sig)| (n, sig))),
+        Err(e) if e.is_format_error() => {
+            let after = file.metadata()?;
+            if before.modified()? != after.modified()?
+                || before.len() != after.len()
+                || content_hash_file(&mut file)? != expected
+            {
+                return Ok(None);
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
     }
-    Ok(hash_zip_verified(&mut file, &before, Some(ch), parallel)?.map(|(_, n, sig)| (n, sig)))
 }
 
 pub fn verified_page_set(path: &Path, expected: &str) -> Result<Option<(usize, [u8; 32])>> {
@@ -415,7 +517,7 @@ pub fn ordered_page_sha256(path: impl AsRef<Path>) -> Result<Vec<(String, [u8; 3
             continue;
         };
         let raw = raw?;
-        if raw.ends_with('/') || !is_image(&raw) {
+        if raw.ends_with('/') || raw.ends_with('\\') || !is_image(&raw) {
             continue;
         }
         let name = raw.into_owned();

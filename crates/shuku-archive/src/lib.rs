@@ -98,6 +98,33 @@ pub(crate) fn corrupt(name: impl Into<String>, reason: &'static str) -> Error {
     }
 }
 
+pub(crate) struct TrackIo<R> {
+    r: R,
+    io_err: bool,
+}
+
+impl<R> TrackIo<R> {
+    pub(crate) fn new(r: R) -> Self {
+        Self { r, io_err: false }
+    }
+
+    pub(crate) fn io_err(&self) -> bool {
+        self.io_err
+    }
+}
+
+impl<R: Read> Read for TrackIo<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.r.read(buf) {
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                self.io_err = true;
+                Err(e)
+            }
+            res => res,
+        }
+    }
+}
+
 pub(crate) fn is_zip_magic(bytes: &[u8]) -> bool {
     matches!(bytes, b"PK\x03\x04" | b"PK\x05\x06")
 }
@@ -306,13 +333,16 @@ pub fn list_pages_with_broken(path: impl AsRef<Path>) -> Result<(Vec<Page>, Vec<
 }
 
 fn pick_named(best: &mut Option<(usize, usize)>, name: &str, wanted: &str, i: usize) {
-    let base = name.rsplit('/').next().unwrap_or(name);
+    if name.ends_with('/') || name.ends_with('\\') {
+        return;
+    }
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let eq = if wanted.is_ascii() && base.is_ascii() {
         base.eq_ignore_ascii_case(wanted)
     } else {
         base.to_lowercase() == wanted
     };
-    if !name.ends_with('/') && eq {
+    if eq {
         let cand = (name.chars().count(), i);
         if best.is_none_or(|b| cand < b) {
             *best = Some(cand);
@@ -358,7 +388,7 @@ pub fn inspect_zip_file(
         if let Some(w) = wanted.as_deref() {
             pick_named(&mut best, &raw, w, i);
         }
-        if raw.ends_with('/') || !is_image(&raw) {
+        if raw.ends_with('/') || raw.ends_with('\\') || !is_image(&raw) {
             continue;
         }
         let name = raw.into_owned();
@@ -382,7 +412,7 @@ pub fn inspect_zip_file(
                     AnimProbe::Static | AnimProbe::NeedMoreHeader => false,
                     AnimProbe::NeedMorePng(off) => {
                         let mut r = header::FullBufReader::new(a.by_index_seek(i)?);
-                        probe_png_chunks(&mut r, 0, page.size, off).unwrap_or(false)
+                        probe_png_chunks(&mut r, 0, page.size, off)?
                     }
                 }
             } else {
@@ -459,9 +489,11 @@ pub fn probe_zip_page_animated(file: &mut File, page: &Page) -> Result<bool> {
                 }
             }
         }
-        CompressionMethod::Deflate => {
-            header::probe_deflate_stream_animated(file.take(page.compressed_size), page.size)
-        }
+        CompressionMethod::Deflate => header::probe_deflate_stream_animated(
+            file.take(page.compressed_size),
+            page.size,
+            &page.entry_name,
+        ),
     }
 }
 
@@ -481,15 +513,30 @@ pub fn read_zip_page(file: &mut File, page: &Page) -> Result<Vec<u8>> {
         return Err(corrupt(&page.entry_name, "图片大小超过上限或与清单不符"));
     }
     file.seek(SeekFrom::Start(page.data_offset))?;
-    let mut r = file.take(page.compressed_size);
+    read_zip_page_from(file.take(page.compressed_size), page)
+}
+
+fn read_zip_page_from(mut r: impl Read, page: &Page) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(page.size.min(4 * 1024 * 1024) as usize);
     match page.method {
-        CompressionMethod::Stored => r.read_to_end(&mut bytes)?,
-        CompressionMethod::Deflate => {
-            let mut d = flate2::read::DeflateDecoder::new(r).take(page.size.saturating_add(1));
-            d.read_to_end(&mut bytes)?
+        CompressionMethod::Stored => {
+            r.read_to_end(&mut bytes)?;
         }
-    };
+        CompressionMethod::Deflate => {
+            let mut d = flate2::read::DeflateDecoder::new(TrackIo::new(r));
+            match d
+                .by_ref()
+                .take(page.size.saturating_add(1))
+                .read_to_end(&mut bytes)
+            {
+                Ok(_) => {}
+                Err(_) if !d.get_ref().io_err() => {
+                    return Err(corrupt(&page.entry_name, "压缩数据流损坏"));
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+    }
     if bytes.len() as u64 != page.size {
         return Err(corrupt(&page.entry_name, "实际解压大小与中央目录不符"));
     }
@@ -501,12 +548,21 @@ pub fn read_named_entry(
     file_name: &str,
     limit: u64,
 ) -> Result<Option<Vec<u8>>> {
-    let mut a = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
+    let mut file = File::open(path)?;
+    let mut head = [0_u8; 4];
+    let n = read_up_to(&mut file, &mut head)?;
+    if !is_zip_magic(&head[..n]) {
+        return Err(Error::UnsupportedFormat);
+    }
+    file.rewind()?;
+    let mut a = zip::ZipArchive::new(BufReader::new(file))?;
     let (w, mut best) = (file_name.to_lowercase(), None);
     for i in 0..a.len() {
-        if let Some(Ok(n)) = a.name_for_index(i) {
-            pick_named(&mut best, &n, &w, i);
-        }
+        let Some(raw) = a.name_for_index(i) else {
+            continue;
+        };
+        let raw = raw?;
+        pick_named(&mut best, &raw, &w, i);
     }
     best.map_or(Ok(None), |(_, i)| {
         read_named_by_index(&mut a, i, limit).map(Some)
@@ -542,10 +598,10 @@ pub fn inspect_named_entries(
             continue;
         };
         let raw = raw?;
-        if raw.ends_with('/') {
+        if raw.ends_with('/') || raw.ends_with('\\') {
             continue;
         }
-        let base = raw.rsplit('/').next().unwrap_or(&raw);
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(&raw);
         let eq = if wanted.is_ascii() && base.is_ascii() {
             base.eq_ignore_ascii_case(&wanted)
         } else {
@@ -602,7 +658,7 @@ pub fn inspect_named_entries(
 
 pub fn is_image(name: &str) -> bool {
     let junk = name
-        .split('/')
+        .split(['/', '\\'])
         .any(|p| p.eq_ignore_ascii_case("__macosx") || p.starts_with("._"));
     !junk
         && name
@@ -756,5 +812,119 @@ mod tests {
         let r = fingerprint::hash_page(EintrThenCorrupt(false), &pg, 0, &mut buf);
         assert!(matches!(r, Err(Error::CorruptEntry { .. })));
         assert!(r.unwrap_err().is_format_error());
+
+        // `read_zip_page_from` must apply the exact same distinction between real I/O errors
+        // and corrupt Deflate streams.
+        for kind in [
+            io::ErrorKind::Other,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let r = read_zip_page_from(FailRead(kind), &pg);
+            assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == kind));
+        }
+        let r = read_zip_page_from(EintrThenCorrupt(false), &pg);
+        assert!(matches!(r, Err(Error::CorruptEntry { .. })));
+        assert!(r.unwrap_err().is_format_error());
+    }
+
+    #[test]
+    fn probe_png_chunks_propagates_io_errors() {
+        struct FailAfterHeader {
+            buf: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for FailAfterHeader {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.buf.len() {
+                    return Err(io::Error::other("simulated disk failure"));
+                }
+                let n = dst.len().min(self.buf.len() - self.pos);
+                dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl Seek for FailAfterHeader {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                let next = match from {
+                    SeekFrom::Start(p) => p as usize,
+                    _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+                };
+                self.pos = next;
+                Ok(next as u64)
+            }
+        }
+
+        // Valid PNG signature + IHDR + tEXt header claiming 5000 bytes, followed by disk I/O error.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0, 0, 0, 16, 0, 0, 0, 16, 8, 2, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        png.extend_from_slice(&5000u32.to_be_bytes());
+        png.extend_from_slice(b"tEXt");
+        let declared_size = 6000u64;
+        let mut reader = FailAfterHeader { buf: png, pos: 0 };
+        let err = probe_png_chunks(&mut reader, 0, declared_size, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        // Deflate probe also propagates genuine underlying I/O errors instead of returning Ok(false).
+        struct FailDeflate {
+            comp: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for FailDeflate {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.comp.len() {
+                    return Err(io::Error::other("simulated deflate disk failure"));
+                }
+                let n = dst.len().min(self.comp.len() - self.pos);
+                dst[..n].copy_from_slice(&self.comp[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        // Build a deflated PNG whose IHDR fits in the first 4 KiB, followed by a 6 KiB tEXt chunk,
+        // then truncate the compressed stream and inject an I/O error on subsequent reads.
+        let mut raw_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        raw_png.extend_from_slice(&13u32.to_be_bytes());
+        raw_png.extend_from_slice(b"IHDR");
+        raw_png.extend_from_slice(&[0, 0, 0, 16, 0, 0, 0, 16, 8, 2, 0, 0, 0]);
+        raw_png.extend_from_slice(&[0; 4]);
+        raw_png.extend_from_slice(&6000u32.to_be_bytes());
+        raw_png.extend_from_slice(b"tEXt");
+        for i in 0..6000usize {
+            raw_png.push((i.wrapping_mul(31) ^ (i >> 3)) as u8);
+        }
+        raw_png.extend_from_slice(&[0; 4]);
+        raw_png.extend_from_slice(&0u32.to_be_bytes());
+        raw_png.extend_from_slice(b"IEND");
+        raw_png.extend_from_slice(&[0; 4]);
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut enc, &raw_png).unwrap();
+        let full_comp = enc.finish().unwrap();
+        // Keep only the first half of the compressed bytes so IHDR decodes, then `probe_png_chunks`
+        // triggers a read into the failing tail.
+        let cut = full_comp.len() / 2;
+        let res = header::probe_deflate(
+            FailDeflate {
+                comp: full_comp[..cut].to_vec(),
+                pos: 0,
+            },
+            raw_png.len() as u64,
+        );
+        assert!(matches!(res, Err(Error::Io(_))), "{res:?}");
+
+        // Disk I/O error during `imagesize::reader_size` itself also propagates as `Error::Io`.
+        let head_err = header::probe_deflate(
+            FailDeflate {
+                comp: Vec::new(),
+                pos: 0,
+            },
+            raw_png.len() as u64,
+        );
+        assert!(matches!(head_err, Err(Error::Io(_))), "{head_err:?}");
     }
 }
