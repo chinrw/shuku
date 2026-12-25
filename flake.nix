@@ -41,9 +41,17 @@
           };
         } ''
           export HOME="$TMPDIR"
+          export TMPDIR="$PWD/e2e-tmp"
+          mkdir -p "$TMPDIR"
           node ${./nix}/reading.mjs ${pkgs.playwright-driver}/index.mjs \
             ${pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.shuku-upscale-cpu} \
             ${pkgs.realesrgan-ncnn-vulkan.models}/models
+          leaked=$(find "$TMPDIR" -maxdepth 1 \( -name 'reading-*' -o -name 'shuku-*' \))
+          if [ -n "$leaked" ]; then
+            echo "Leaked E2E temporary directories:" >&2
+            printf '%s\n' "$leaked" >&2
+            exit 1
+          fi
           touch "$out"
         '';
       });
