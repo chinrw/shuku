@@ -24,6 +24,12 @@
 		settledImage,
 		type LoadedNextChapter
 	} from '#lib/readerPrefetch.svelte.ts';
+	import {
+		scrubKeyTarget,
+		scrubPageFromPoint,
+		scrubProgressPercent,
+		scrubVisualPercent
+	} from '#lib/readerScrub.ts';
 	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
 	import {
 		finishedSeriesEntryLabel,
@@ -405,7 +411,6 @@
 			? `${visible[0] + 1}-${visible[1] + 1}`
 			: `${current + 1}${half === 'right' ? '·右' : half === 'left' ? '·左' : ''}`
 	);
-	let readingPct = $derived(pages.length > 0 ? Math.min(100, ((current + 1) / pages.length) * 100) : 0);
 
 	// iPhone 的 Safari 不支持网页元素全屏，这时只收起工具栏。
 	const canFullscreen = typeof document.documentElement.requestFullscreen === 'function';
@@ -1259,7 +1264,7 @@
 		if (panel || event.defaultPrevented) return;
 		// 焦点在按钮、滑块这些控件上时，空格和方向键是它们自己的操作。
 		const target = event.target as Element | null;
-		if (target?.closest('button, a, input, select, textarea, [contenteditable]')) return;
+		if (target?.closest('button, a, input, select, textarea, [contenteditable], [role="slider"]')) return;
 		if (mode === 'scroll') {
 			// 滚动视图没有焦点，方向键和空格不会自己滚它。
 			const keys: Record<string, () => void> = {
@@ -1581,6 +1586,9 @@
 
 	let scrubPage = $state<number | null>(null);
 	let scrubThumbPage = $state<number | null>(null);
+	let topScrubPointerId = $state<number | null>(null);
+	let barScrubPointerId = $state<number | null>(null);
+	let topScrubbing = $derived(topScrubPointerId !== null);
 	let dismissedScrollNext = $state(false);
 	$effect(() => {
 		const target = scrubPage;
@@ -1594,14 +1602,146 @@
 		}, 150);
 		return () => clearTimeout(timer);
 	});
-	let scrubPercent = $derived.by(() => {
-		if (scrubPage === null || pages.length <= 1) return 50;
-		const ratio = scrubPage / (pages.length - 1);
-		return (turnRtl ? 1 - ratio : ratio) * 100;
-	});
-	let scrubberPct = $derived(
-		pages.length <= 1 ? 100 : ((scrubPage ?? current) / (pages.length - 1)) * 100
-	);
+	let activePage = $derived(scrubPage ?? current);
+	let scrubberPct = $derived(scrubProgressPercent(activePage, pages.length));
+	let thumbPercent = $derived(scrubVisualPercent(activePage, pages.length, turnRtl));
+	let scrubPercent = $derived(scrubPage === null ? 50 : thumbPercent);
+
+	function pointerTargetPage(event: PointerEvent, el: HTMLElement): number {
+		return scrubPageFromPoint(event.clientX, event.clientY, el.getBoundingClientRect(), {
+			rotated,
+			rtl: turnRtl,
+			pageCount: pages.length
+		});
+	}
+
+	function capturePointer(el: HTMLElement, pointerId: number) {
+		try {
+			el.setPointerCapture(pointerId);
+		} catch {
+			// Synthetic PointerEvents without an active browser pointer cannot be captured.
+		}
+	}
+
+	function releasePointer(el: HTMLElement, pointerId: number) {
+		try {
+			if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
+		} catch {
+			// Ignore if capture was already released.
+		}
+	}
+
+	function topScrubDown(event: PointerEvent) {
+		if (pages.length <= 1) return;
+		if (event.pointerType === 'mouse' && event.button !== 0) return;
+		if (topScrubPointerId !== null) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const el = event.currentTarget as HTMLElement;
+		topScrubPointerId = event.pointerId;
+		capturePointer(el, event.pointerId);
+		scrubPage = pointerTargetPage(event, el);
+	}
+
+	function topScrubMove(event: PointerEvent) {
+		if (topScrubPointerId === null || event.pointerId !== topScrubPointerId) return;
+		event.preventDefault();
+		scrubPage = pointerTargetPage(event, event.currentTarget as HTMLElement);
+	}
+
+	function topScrubUp(event: PointerEvent) {
+		if (topScrubPointerId === null || event.pointerId !== topScrubPointerId) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const el = event.currentTarget as HTMLElement;
+		const target = scrubPage ?? pointerTargetPage(event, el);
+		topScrubPointerId = null;
+		scrubPage = null;
+		releasePointer(el, event.pointerId);
+		if (target !== current) jump(target);
+	}
+
+	function topScrubCancel(event: PointerEvent) {
+		if (topScrubPointerId === null || event.pointerId !== topScrubPointerId) return;
+		topScrubPointerId = null;
+		scrubPage = null;
+		releasePointer(event.currentTarget as HTMLElement, event.pointerId);
+	}
+
+	function topScrubKey(event: KeyboardEvent) {
+		if (pages.length <= 1) return;
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			topScrubPointerId = null;
+			scrubPage = null;
+			(event.currentTarget as HTMLElement).blur();
+			return;
+		}
+		const target = scrubKeyTarget(event.key, scrubPage ?? current, pages.length, turnRtl);
+		if (target === null) return;
+		event.preventDefault();
+		event.stopPropagation();
+		topScrubPointerId = null;
+		scrubPage = null;
+		if (target !== current) jump(target);
+	}
+
+	// Native <input type="range"> handles non-rotated dragging directly; in 90°-rotated mode,
+	// capture pointer coordinates explicitly along screen Y to stay accurate across WebView engines.
+	function barScrubDown(event: PointerEvent) {
+		if (!rotated || pages.length <= 1) return;
+		if (event.pointerType === 'mouse' && event.button !== 0) return;
+		if (barScrubPointerId !== null) return;
+		event.preventDefault();
+		const el = event.currentTarget as HTMLInputElement;
+		barScrubPointerId = event.pointerId;
+		capturePointer(el, event.pointerId);
+		const target = pointerTargetPage(event, el);
+		scrubPage = target;
+		el.value = String(target);
+	}
+
+	function barScrubMove(event: PointerEvent) {
+		if (barScrubPointerId === null || event.pointerId !== barScrubPointerId) return;
+		event.preventDefault();
+		const el = event.currentTarget as HTMLInputElement;
+		const target = pointerTargetPage(event, el);
+		scrubPage = target;
+		el.value = String(target);
+	}
+
+	function barScrubUp(event: PointerEvent) {
+		const el = event.currentTarget as HTMLInputElement;
+		if (barScrubPointerId !== null && event.pointerId === barScrubPointerId) {
+			event.preventDefault();
+			const target = scrubPage ?? pointerTargetPage(event, el);
+			barScrubPointerId = null;
+			scrubPage = null;
+			releasePointer(el, event.pointerId);
+			if (target !== current) jump(target);
+			else el.value = String(current);
+			return;
+		}
+		if (Number(el.value) === current) scrubPage = null;
+	}
+
+	function barScrubCancel(event: PointerEvent) {
+		const el = event.currentTarget as HTMLInputElement;
+		if (barScrubPointerId !== null && event.pointerId === barScrubPointerId) {
+			barScrubPointerId = null;
+			releasePointer(el, event.pointerId);
+		}
+		scrubPage = null;
+		el.value = String(current);
+	}
+
+	function barScrubLostCapture(event: PointerEvent) {
+		if (barScrubPointerId === null || event.pointerId !== barScrubPointerId) return;
+		barScrubPointerId = null;
+		scrubPage = null;
+		(event.currentTarget as HTMLInputElement).value = String(current);
+	}
 	let prevVolumeTitle = $derived.by(() => {
 		if (previousVolume === null || !book.series) return null;
 		const entry = seriesToc?.items.find((item) => item.id === previousVolume);
@@ -1620,7 +1760,11 @@
 		void secondHalf;
 		void immersive;
 		void overlay;
+		void panel;
+		void rotated;
 		scrubPage = null;
+		topScrubPointerId = null;
+		barScrubPointerId = null;
 	});
 	$effect(() => {
 		if (current !== pages.length - 1) dismissedScrollNext = false;
@@ -1768,6 +1912,31 @@
 	</button>
 {/snippet}
 
+{#snippet scrubPreview(placement: 'above' | 'below')}
+	{#if scrubPage !== null}
+		<div
+			class="scrub-preview"
+			class:below={placement === 'below'}
+			style:left={placement === 'below'
+				? `clamp(56px, ${scrubPercent}%, calc(100% - 56px))`
+				: `clamp(46px, ${scrubPercent}%, calc(100% - 46px))`}
+			aria-hidden="true"
+		>
+			{#if scrubThumbPage !== null && pages[scrubThumbPage]}
+				{@const thumb = pages[scrubThumbPage]}
+				<img
+					class="scrub-thumb"
+					src={thumb.thumbnail_url}
+					width={thumb.width}
+					height={thumb.height}
+					alt=""
+				/>
+			{/if}
+			<span class="scrub-label tabular">第 {scrubPage + 1} 页</span>
+		</div>
+	{/if}
+{/snippet}
+
 <svelte:head>
 	<title>{book.title} · Shuku</title>
 </svelte:head>
@@ -1793,7 +1962,7 @@
 					<Icon name="chevron-left" />
 				</button>
 				<button class="counter tabular" onclick={() => openPanel('detail')} aria-label="详情和页面">
-					{pageLabel} / {pages.length}
+					{scrubPage !== null ? scrubPage + 1 : pageLabel} / {pages.length}
 				</button>
 				<button
 					class="bar-button step"
@@ -1842,7 +2011,35 @@
 				<button class="bar-button" onclick={enterFullscreen} aria-label="全屏" title="全屏">
 					<Icon name="maximize" />
 				</button>
-				<span class="top-progress" style:width="{readingPct}%" aria-hidden="true"></span>
+				{#if pages.length > 1}
+					<div
+						class="top-scrubber"
+						class:rtl={turnRtl}
+						class:active={topScrubbing}
+						role="slider"
+						tabindex="0"
+						aria-label="阅读进度"
+						aria-valuemin={1}
+						aria-valuemax={pages.length}
+						aria-valuenow={activePage + 1}
+						aria-valuetext={`第 ${scrubPage !== null ? scrubPage + 1 : pageLabel} 页，共 ${pages.length} 页`}
+						onpointerdown={topScrubDown}
+						onpointermove={topScrubMove}
+						onpointerup={topScrubUp}
+						onpointercancel={topScrubCancel}
+						onlostpointercapture={topScrubCancel}
+						onkeydown={topScrubKey}
+						onclick={(event) => event.stopPropagation()}
+					>
+						<span class="top-scrubber-track" aria-hidden="true">
+							<span class="top-scrubber-fill" style:width="{scrubberPct}%"></span>
+						</span>
+						<span class="top-scrubber-thumb" style:--thumb-pct="{thumbPercent}%" aria-hidden="true"></span>
+						{@render scrubPreview('below')}
+					</div>
+				{:else}
+					<span class="top-progress" aria-hidden="true"></span>
+				{/if}
 			{/if}
 		</header>
 	{/if}
@@ -2017,25 +2214,7 @@
 				</a>
 			{/if}
 			<div class="scrubber-wrap">
-				{#if scrubPage !== null}
-					<div
-						class="scrub-preview"
-						style:left="clamp(46px, {scrubPercent}%, calc(100% - 46px))"
-						aria-hidden="true"
-					>
-						{#if scrubThumbPage !== null && pages[scrubThumbPage]}
-							{@const thumb = pages[scrubThumbPage]}
-							<img
-								class="scrub-thumb"
-								src={thumb.thumbnail_url}
-								width={thumb.width}
-								height={thumb.height}
-								alt=""
-							/>
-						{/if}
-						<span class="scrub-label tabular">第 {scrubPage + 1} 页</span>
-					</div>
-				{/if}
+				{@render scrubPreview('above')}
 				<input
 					type="range"
 					min="0"
@@ -2049,14 +2228,13 @@
 						scrubPage = null;
 						jump(target);
 					}}
-					onpointerup={(event) => {
-						if (Number(event.currentTarget.value) === current) scrubPage = null;
-					}}
-					onpointercancel={(event) => {
-						scrubPage = null;
-						event.currentTarget.value = String(current);
-					}}
+					onpointerdown={barScrubDown}
+					onpointermove={barScrubMove}
+					onpointerup={barScrubUp}
+					onpointercancel={barScrubCancel}
+					onlostpointercapture={barScrubLostCapture}
 					onblur={(event) => {
+						barScrubPointerId = null;
 						scrubPage = null;
 						event.currentTarget.value = String(current);
 					}}
@@ -2522,6 +2700,7 @@
 
 	.top {
 		position: relative;
+		z-index: 4;
 		display: flex;
 		flex: none;
 		align-items: center;
@@ -2535,10 +2714,95 @@
 	.top-progress {
 		position: absolute;
 		left: 0;
+		right: 0;
 		bottom: -1px;
-		height: 2px;
+		height: 3px;
 		background: var(--accent);
 		pointer-events: none;
+	}
+
+	/*
+	 * Interactive hit-zone stays strictly below `.top` buttons (4px inside `.top`'s 0.3rem bottom
+	 * padding, extending 18px over the top seam of `.stage`) so buttons stay unhindered.
+	 */
+	.top-scrubber {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: -18px;
+		height: 22px;
+		z-index: 3;
+		cursor: pointer;
+		touch-action: none;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	.top-scrubber.active {
+		cursor: grabbing;
+	}
+
+	.top-scrubber:focus-visible {
+		outline: none;
+	}
+
+	.top-scrubber-track {
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: 3px;
+		height: 3px;
+		background: color-mix(in srgb, var(--fg) 18%, var(--sunken));
+		pointer-events: none;
+		transition: background-color 120ms ease;
+	}
+
+	.top-scrubber-fill {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		left: 0;
+		background: var(--accent);
+		pointer-events: none;
+	}
+
+	.top-scrubber.rtl .top-scrubber-fill {
+		left: auto;
+		right: 0;
+	}
+
+	.top-scrubber-thumb {
+		position: absolute;
+		top: 4.5px;
+		left: clamp(6px, var(--thumb-pct, 0%), calc(100% - 6px));
+		width: 10px;
+		height: 10px;
+		border: 1.5px solid var(--sunken);
+		border-radius: 50%;
+		background: var(--accent);
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.28);
+		transform: translate(-50%, -50%);
+		pointer-events: none;
+	}
+
+	.top-scrubber.active .top-scrubber-track,
+	.top-scrubber:focus-visible .top-scrubber-track {
+		top: 2px;
+		height: 5px;
+		background: color-mix(in srgb, var(--fg) 26%, var(--sunken));
+	}
+
+	.top-scrubber.active .top-scrubber-thumb,
+	.top-scrubber:focus-visible .top-scrubber-thumb {
+		left: clamp(9px, var(--thumb-pct, 0%), calc(100% - 9px));
+		width: 16px;
+		height: 16px;
+		border: 2px solid #fff;
+		box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+	}
+
+	.top-scrubber:focus-visible .top-scrubber-thumb {
+		outline: 2px solid var(--link);
+		outline-offset: 2px;
 	}
 
 	.title {
@@ -2936,6 +3200,7 @@
 		min-width: 0;
 		display: flex;
 		align-items: center;
+		touch-action: none;
 	}
 
 	.scrub-preview {
@@ -2956,6 +3221,14 @@
 		z-index: 4;
 	}
 
+	.scrub-preview.below {
+		top: calc(100% + 0.2rem);
+		bottom: auto;
+		border-color: var(--chip-border);
+		background: var(--raised);
+		color: var(--fg);
+	}
+
 	.scrub-thumb {
 		display: block;
 		width: 84px;
@@ -2964,6 +3237,10 @@
 		object-fit: contain;
 		border-radius: var(--r-xs);
 		background: rgb(255 255 255 / 0.08);
+	}
+
+	.scrub-preview.below .scrub-thumb {
+		background: var(--chip);
 	}
 
 	.scrub-label {
@@ -2980,6 +3257,7 @@
 		margin: 0;
 		background: transparent;
 		cursor: pointer;
+		touch-action: none;
 	}
 
 	.bar input[type='range']::-webkit-slider-runnable-track {

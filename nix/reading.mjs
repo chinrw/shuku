@@ -109,6 +109,9 @@ test('打包版书库', { timeout: 120_000 }, async (t) => {
 	await t.test('Round-2 UI 回归：旋转详情面板、手机批量应用、浅色页数角标与 320px 列表', async (t) => {
 		await checkRound2UiRegressions(browser, t);
 	});
+	await t.test('顶部进度条滑块：RTL/LTR 触摸拖动、90° 旋转、滚动条漫、键盘与全屏底栏加固', async (t) => {
+		await checkTopScrubber(browser, t);
+	});
 });
 
 async function checkUpscale(browser, t) {
@@ -1945,4 +1948,269 @@ async function checkRound2UiRegressions(browser, t) {
 	assert.equal(list320.readingChecked, 2, '两本单本行的 .reading 应均参与几何检查');
 	assert.ok(list320.pageOverflow <= 1, `320px 列表页面出现横向溢出: ${list320.pageOverflow}px`);
 	assert.deepEqual(list320.failures, [], '320px 列表视图列不应重叠或越出 .row');
+}
+
+async function checkTopScrubber(browser, t) {
+	const root = await mkdtemp(tmpdir() + '/shuku-top-scrub-');
+	const helper = await browser.newPage(mobile);
+	const makePagePng = (width, height, label, bg) =>
+		helper.evaluate(({ width, height, label, bg }) => {
+			const canvas = document.createElement('canvas');
+			canvas.width = width;
+			canvas.height = height;
+			const ctx = canvas.getContext('2d');
+			ctx.fillStyle = bg;
+			ctx.fillRect(0, 0, width, height);
+			ctx.fillStyle = '#111';
+			ctx.font = 'bold 48px sans-serif';
+			ctx.fillText(label, 30, 80);
+			return canvas.toDataURL().split(',')[1];
+		}, { width, height, label, bg });
+
+	const makeBook = async (name, count, width, height) => {
+		const dir = `${root}/books/${name}`;
+		await mkdir(dir, { recursive: true });
+		for (let i = 0; i < count; i++) {
+			const hue = (i * 42) % 360;
+			const png = await makePagePng(width, height, `P${i + 1}`, `hsl(${hue}, 40%, 82%)`);
+			await writeFile(`${dir}/${String(i).padStart(2, '0')}.png`, png, 'base64');
+		}
+	};
+	await makeBook('A_多页漫画', 8, 400, 600);
+	await makeBook('B_竖屏条漫', 6, 400, 1200);
+	await makeBook('C_单页图', 1, 400, 600);
+	await helper.close();
+
+	const origin = await startLibrary(t, ['--data-dir', `${root}/data`, '--content-dir', `${root}/books`]);
+	const api = async (path) => {
+		const response = await fetch(origin + path);
+		assert.ok(response.ok, `${path}: ${response.status}`);
+		return response.json();
+	};
+	const { items } = await api('/api/search?sort=title');
+	const manga = items.find((item) => item.title === 'A_多页漫画');
+	const webtoon = items.find((item) => item.title === 'B_竖屏条漫');
+	const single = items.find((item) => item.title === 'C_单页图');
+	assert.ok(manga && webtoon && single);
+
+	const touchCtx = await browser.newContext({
+		...mobile,
+		isMobile: true,
+		serviceWorkers: 'block',
+		reducedMotion: 'reduce'
+	});
+	t.after(() => touchCtx.close());
+	const page = await touchCtx.newPage();
+	const cdp = await touchCtx.newCDPSession(page);
+	let touchClock = Date.now() / 1000;
+	const touch = async (type, x, y, id = 1) => {
+		// Advance monotonic timestamps so instant move->end doesn't trigger a synthetic Blink fling
+		// whose fling-stop gesture swallows the following tap().
+		touchClock += type === 'touchEnd' ? 0.25 : 0.08;
+		await cdp.send('Input.dispatchTouchEvent', {
+			type,
+			timestamp: touchClock,
+			touchPoints: type === 'touchEnd' || type === 'touchCancel' ? [] : [{ x, y, id }]
+		});
+	};
+	const waitCounter = (expected) =>
+		page.waitForFunction(
+			(value) => document.querySelector('.top .counter')?.textContent?.trim() === value,
+			expected
+		);
+
+	// 1) 单页书保持静态 .top-progress，不渲染交互式滑块。
+	await page.goto(`${origin}/a/${single.id}/read`);
+	await page.locator('.paged').waitFor();
+	assert.equal(await page.locator('.top .top-progress').count(), 1);
+	assert.equal(await page.locator('.top .top-scrubber[role="slider"]').count(), 0);
+
+	// 2) 非全屏默认 RTL 翻页模式（390×844）：触摸拖动顶部滑块向左前进，验证实时页码、
+	//    .scrub-preview 位于顶栏下方且完全在视口内、150ms 后加载缩略图、pointerup 跳转、pointercancel 取消不跳页。
+	await page.goto(`${origin}/a/${manga.id}/read?page=0`);
+	await page.locator('.paged').waitFor();
+	await waitCounter('1 / 8');
+
+	const topMetrics = await page.evaluate(() => {
+		const scrubber = document.querySelector('.top .top-scrubber');
+		const header = document.querySelector('header.top');
+		const buttons = [...header.querySelectorAll('a.bar-button, button')].filter((el) =>
+			el.checkVisibility({ checkOpacity: true })
+		);
+		const sRect = scrubber.getBoundingClientRect();
+		const blocked = [];
+		for (const btn of buttons) {
+			const r = btn.getBoundingClientRect();
+			const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+			if (!btn.contains(hit) || sRect.top < r.bottom - 0.5) {
+				blocked.push({ label: btn.getAttribute('aria-label'), btnBottom: r.bottom, scrubTop: sRect.top });
+			}
+		}
+		return {
+			touchAction: getComputedStyle(scrubber).touchAction,
+			role: scrubber.getAttribute('role'),
+			valuemin: scrubber.getAttribute('aria-valuemin'),
+			valuemax: scrubber.getAttribute('aria-valuemax'),
+			valuenow: scrubber.getAttribute('aria-valuenow'),
+			sRect: { left: sRect.left, right: sRect.right, top: sRect.top, bottom: sRect.bottom, width: sRect.width, height: sRect.height },
+			hBottom: header.getBoundingClientRect().bottom,
+			blocked
+		};
+	});
+	assert.equal(topMetrics.touchAction, 'none');
+	assert.equal(topMetrics.role, 'slider');
+	assert.equal(topMetrics.valuemin, '1');
+	assert.equal(topMetrics.valuemax, '8');
+	assert.equal(topMetrics.valuenow, '1');
+	assert.deepEqual(topMetrics.blocked, [], '顶部滑块热区不得遮挡或覆盖 .top 内任何按钮');
+
+	const scrubY = topMetrics.sRect.top + topMetrics.sRect.height * 0.6;
+	const rtlStartX = topMetrics.sRect.left + topMetrics.sRect.width * 0.92;
+	// RTL：x ≈ 2/7 对应 progress = 5/7 -> page index 5（第 6 页）；故意向下偏移手指验证 pointer capture。
+	const rtlTargetX = topMetrics.sRect.left + topMetrics.sRect.width * (2 / 7);
+	await touch('touchStart', rtlStartX, scrubY);
+	await touch('touchMove', rtlTargetX, scrubY + 60);
+	await waitCounter('6 / 8');
+	assert.equal(new URL(page.url()).searchParams.get('page'), '0', '拖动松手前不得提前跳页');
+	await page.locator('.top-scrubber .scrub-preview .scrub-thumb').waitFor();
+	const rtlPreview = await page.evaluate(() => {
+		const header = document.querySelector('header.top').getBoundingClientRect();
+		const preview = document.querySelector('.top-scrubber .scrub-preview');
+		const rect = preview.getBoundingClientRect();
+		return {
+			text: preview.querySelector('.scrub-label')?.textContent?.trim(),
+			belowHeader: rect.top >= header.bottom - 1,
+			insideViewport:
+				rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
+			rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+		};
+	});
+	assert.equal(rtlPreview.text, '第 6 页');
+	assert.equal(rtlPreview.belowHeader, true, `顶部预览泡应在顶栏下方: ${JSON.stringify(rtlPreview.rect)}`);
+	assert.equal(rtlPreview.insideViewport, true, `顶部预览泡应完全在视口内: ${JSON.stringify(rtlPreview.rect)}`);
+	await touch('touchEnd', rtlTargetX, scrubY + 60);
+	await page.waitForURL('**?page=5');
+	await waitCounter('6 / 8');
+	assert.equal(await page.locator('.top-scrubber .scrub-preview').count(), 0);
+
+	// 2b) pointercancel：拖动到其他页后触发 touchCancel，须清除预览并恢复原页码而不跳转。
+	const cancelX = topMetrics.sRect.left + topMetrics.sRect.width * (6 / 7);
+	await touch('touchStart', rtlTargetX, scrubY);
+	await touch('touchMove', cancelX, scrubY + 30);
+	await waitCounter('2 / 8');
+	await touch('touchCancel', cancelX, scrubY + 30);
+	await waitCounter('6 / 8');
+	assert.equal(new URL(page.url()).searchParams.get('page'), '5');
+	assert.equal(await page.locator('.top-scrubber .scrub-preview').count(), 0);
+
+	// 2c) 键盘操作：聚焦滑块后按 ArrowLeft（RTL 下为前进 1 页）仅跳 1 页不双跳，Home 回首页，Escape 失焦。
+	const slider = page.locator('.top .top-scrubber');
+	await slider.focus();
+	await page.keyboard.press('ArrowLeft');
+	await page.waitForURL('**?page=6');
+	await waitCounter('7 / 8');
+	await page.keyboard.press('Home');
+	await page.waitForURL('**?page=0');
+	await waitCounter('1 / 8');
+	await page.keyboard.press('Escape');
+	assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('top-scrubber')), false);
+
+	// 3) 90° 旋转模式（.reader.rotated）：沿屏幕 Y 轴拖动顶部滑块（RTL 向上滑动前进），预览泡须完整留在视口内。
+	await page.locator('.top [aria-label="把页面转 90 度"]').tap();
+	await page.locator('.reader.rotated').waitFor();
+	const rotRect = await page.locator('.top .top-scrubber').evaluate((el) => {
+		const r = el.getBoundingClientRect();
+		return { left: r.left, top: r.top, width: r.width, height: r.height };
+	});
+	assert.ok(rotRect.height > rotRect.width * 5, `旋转后顶部滑块应沿屏幕纵轴排布: ${JSON.stringify(rotRect)}`);
+	const rotX = rotRect.left + rotRect.width / 2;
+	const rotStartY = rotRect.top + rotRect.height * 0.9;
+	// RTL 旋转模式（横屏双页 [0],[1,2],[3,4],[5,6],[7]）：screenY = top + height * (3/7) -> page 4（第 5 页），
+	// 松手跳转落到包含第 5 页的对页 [3, 4]（?page=3，显示 4-5 / 8）。
+	const rotTargetY = rotRect.top + rotRect.height * (3 / 7);
+	await touch('touchStart', rotX, rotStartY);
+	await touch('touchMove', rotX - 40, rotTargetY);
+	await waitCounter('5 / 8');
+	await page.locator('.top-scrubber .scrub-preview .scrub-thumb').waitFor();
+	const rotPreview = await page.evaluate(() => {
+		const r = document.querySelector('.top-scrubber .scrub-preview').getBoundingClientRect();
+		return {
+			inside: r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 1,
+			rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+		};
+	});
+	assert.equal(rotPreview.inside, true, `旋转模式下顶部预览泡溢出视口: ${JSON.stringify(rotPreview.rect)}`);
+	await touch('touchEnd', rotX - 40, rotTargetY);
+	await page.waitForURL('**?page=3');
+	await waitCounter('4-5 / 8');
+
+	// 3b) 旋转模式下的全屏底栏滑块：沿屏幕 Y 轴拖动并验证 touch-action: none。
+	await page.locator('.top [aria-label="全屏"]').tap();
+	await page.locator('.top').waitFor({ state: 'detached' });
+	await page.locator('.paged').tap();
+	const barRange = page.locator('footer.bar input[type="range"]');
+	await barRange.waitFor();
+	const barMetrics = await page.evaluate(() => {
+		const wrap = document.querySelector('footer.bar .scrubber-wrap');
+		const input = document.querySelector('footer.bar input[type="range"]');
+		const r = input.getBoundingClientRect();
+		return {
+			wrapTouch: getComputedStyle(wrap).touchAction,
+			inputTouch: getComputedStyle(input).touchAction,
+			rect: { left: r.left, top: r.top, width: r.width, height: r.height }
+		};
+	});
+	assert.equal(barMetrics.wrapTouch, 'none');
+	assert.equal(barMetrics.inputTouch, 'none');
+	const barX = barMetrics.rect.left + barMetrics.rect.width / 2;
+	// RTL 旋转全屏滑块：raw = 1/7 -> progress = 6/7 -> page 6（第 7 页），落到对页 [5, 6]（?page=5）。
+	const barTargetY = barMetrics.rect.top + barMetrics.rect.height * (1 / 7);
+	await touch('touchStart', barX, barMetrics.rect.top + barMetrics.rect.height * 0.5);
+	await touch('touchMove', barX, barTargetY);
+	await page.waitForFunction(() => document.querySelector('footer.bar .counter')?.textContent?.trim() === '7 / 8');
+	await touch('touchEnd', barX, barTargetY);
+	await page.waitForURL('**?page=5');
+	await page.waitForFunction(() => document.querySelector('footer.bar .counter')?.textContent?.trim() === '6-7 / 8');
+	await page.locator('footer.bar [aria-label="退出全屏"]').tap();
+	await page.locator('.top').waitFor();
+	await page.locator('.top [aria-label="把页面转 90 度"]').tap();
+	await page.locator('.reader.rotated').waitFor({ state: 'detached' });
+
+	// 4) 切换为 LTR 翻页方向：向右拖动前进，确认页面跳转方向翻转。
+	await page.locator('.top [aria-label="阅读设置"]').tap();
+	await page.getByRole('group', { name: '翻页方向' }).getByRole('button', { name: '点右侧 / 左滑', exact: true }).tap();
+	await page.locator('.panel-head [aria-label="关闭"]').tap();
+	await page.locator('.panel').waitFor({ state: 'detached' });
+	const ltrRect = await page.locator('.top .top-scrubber').evaluate((el) => {
+		const r = el.getBoundingClientRect();
+		return { left: r.left, top: r.top, width: r.width, height: r.height };
+	});
+	const ltrY = ltrRect.top + ltrRect.height * 0.6;
+	// LTR：raw = 2/7 -> page 2（第 3 页）
+	const ltrTargetX = ltrRect.left + ltrRect.width * (2 / 7);
+	await touch('touchStart', ltrRect.left + ltrRect.width * 0.9, ltrY);
+	await touch('touchMove', ltrTargetX, ltrY + 40);
+	await waitCounter('3 / 8');
+	await touch('touchEnd', ltrTargetX, ltrY + 40);
+	await page.waitForURL('**?page=2');
+	await waitCounter('3 / 8');
+
+	// 5) 滚动（条漫）模式：顶部滑块固定为 LTR，拖动并松手跳转到目标页。
+	await page.goto(`${origin}/a/${webtoon.id}/read?page=0`);
+	await page.locator('.scroll').waitFor();
+	await waitCounter('1 / 6');
+	const scrollRect = await page.locator('.top .top-scrubber').evaluate((el) => {
+		const r = el.getBoundingClientRect();
+		return { left: r.left, top: r.top, width: r.width, height: r.height };
+	});
+	assert.equal(await page.locator('.top .top-scrubber.rtl').count(), 0, '滚动模式顶部滑块应为 LTR');
+	const scrollY = scrollRect.top + scrollRect.height * 0.6;
+	// LTR 6 页：raw = 4/5 -> page 4（第 5 页）
+	const scrollTargetX = scrollRect.left + scrollRect.width * (4 / 5);
+	await touch('touchStart', scrollRect.left + 12, scrollY);
+	await touch('touchMove', scrollTargetX, scrollY + 35);
+	await waitCounter('5 / 6');
+	await touch('touchEnd', scrollTargetX, scrollY + 35);
+	await page.waitForURL('**?page=4');
+	await waitCounter('5 / 6');
 }
