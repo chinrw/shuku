@@ -31,13 +31,15 @@
 		fetchedAt,
 		categories = $bindable(),
 		onclose,
-		oneditionmutated
+		oneditionmutated,
+		onactivechange
 	}: {
 		item: ArchiveItem;
 		fetchedAt: number;
 		categories: Category[];
 		onclose: () => void;
 		oneditionmutated?: (event: EditionMutationEvent) => void | Promise<void>;
+		onactivechange?: (id: number) => void;
 	} = $props();
 
 	// 关掉抽屉时父页面先把 item 置空再销毁这个组件，分类勾选的回调晚到时还会读归档 ID，
@@ -60,6 +62,9 @@
 	});
 	let book = $derived(item ?? lastItem);
 	let activeId = $derived(preview?.id ?? book.id);
+	$effect(() => {
+		onactivechange?.(activeId);
+	});
 
 	// 文件是否缺失、当前分类和简介从详情接口读取。
 	let detail = $state.raw<ArchiveDetail | null>(null);
@@ -121,7 +126,13 @@
 				if (event.nextId !== null) {
 					const survivor =
 						editionsGroup?.members.find((member) => member.id === event.nextId) ?? null;
-					preview = survivor && survivor.id === book.id ? null : survivor;
+					if (!survivor) {
+						lastEditions = null;
+						await oneditionmutated?.(event);
+						onclose();
+						return;
+					}
+					preview = survivor.id === book.id ? null : survivor;
 					if (event.dissolved) lastEditions = null;
 					detail = null;
 					detailEpoch += 1;

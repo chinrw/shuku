@@ -1,22 +1,16 @@
 <script lang="ts">
 	import { offlineBookHref } from '#lib/nativeApp.ts';
-	import { navHistory, navigateBack, plainClick } from '#lib/navHistory.ts';
-	import { onDestroy, onMount, tick, untrack } from 'svelte';
-	import { beforeNavigate, goto, pushState, replaceState } from '$app/navigation';
+	import { navigateBack, plainClick } from '#lib/navHistory.ts';
+	import { onDestroy, onMount, untrack } from 'svelte';
+	import { beforeNavigate, goto } from '$app/navigation';
 	import { page as route } from '$app/state';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { downloadUrl, pageUrl, putProgress, series, type Series } from '#lib/api.ts';
+	import { pageUrl, putProgress, type Series } from '#lib/api.ts';
 	import BookmarkButton from '#lib/BookmarkButton.svelte';
-	import CategoryPicker from '#lib/CategoryPicker.svelte';
-	import ChapterPicker from '#lib/ChapterPicker.svelte';
-	import EditionSwitcher from '#lib/EditionSwitcher.svelte';
-	import FinishedButton from '#lib/FinishedButton.svelte';
 	import { effectiveProgress, markFinished, rememberProgress } from '#lib/finished.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { bytes } from '#lib/format.ts';
 	import { fade, panelEdge, slide, turn } from '#lib/motion.ts';
-	import PageGrid from '#lib/PageGrid.svelte';
-	import RelatedRow from '#lib/RelatedRow.svelte';
 	import { ProgressReporter, resumePage } from '#lib/progress.ts';
 	import {
 		loadNextChapterMetadata,
@@ -24,30 +18,16 @@
 		settledImage,
 		type LoadedNextChapter
 	} from '#lib/readerPrefetch.svelte.ts';
-	import {
-		scrubKeyTarget,
-		scrubPageFromPoint,
-		scrubProgressPercent,
-		scrubVisualPercent
-	} from '#lib/readerScrub.ts';
 	import { ScrollPosition, scrollWindow } from '#lib/scroll.ts';
 	import {
 		finishedSeriesEntryLabel,
 		firstSeriesEntryLabel,
 		nextSeriesEntryLabel,
 		previousSeriesEntryLabel,
-		seriesEntryLabel,
-		seriesUnitWord
+		seriesEntryLabel
 	} from '#lib/series.ts';
-	import {
-		MOTIONS,
-		resolveTurnDirection,
-		settings,
-		TURN_GESTURES,
-		WEBTOON_WIDTH,
-		type Direction,
-		type TurnDirection
-	} from '#lib/settings.svelte.ts';
+	import { resolveTurnDirection, settings, type Direction } from '#lib/settings.svelte.ts';
+	import { ShallowPanelController } from '#lib/shallowPanel.svelte.ts';
 	import {
 		buildSpreads,
 		isSplittableSpread,
@@ -57,9 +37,7 @@
 		withPageOrientation,
 		type PageDimensions
 	} from '#lib/spreads.ts';
-	import TagTable from '#lib/TagTable.svelte';
-	import { tagRows, titleLang } from '#lib/tags.ts';
-	import ThemePicker from '#lib/ThemePicker.svelte';
+	import { titleLang } from '#lib/tags.ts';
 	import {
 		hasPendingUpscale,
 		isUpscaleBadgeVisible,
@@ -78,11 +56,13 @@
 		shouldUpscalePage,
 		upscaleConcurrency,
 		upscaleScale,
-		type PageLayoutContext,
-		type UpscalePrefetch
+		type PageLayoutContext
 	} from '#lib/upscale.ts';
 	import { WheelTurner } from '#lib/wheelTurn.ts';
 	import { NO_ZOOM, panBy, zoomAt, type Zoom } from '#lib/zoom.ts';
+	import ReaderDetailPanel, { type DetailTab, type OverviewView } from './ReaderDetailPanel.svelte';
+	import ReaderScrubber from './ReaderScrubber.svelte';
+	import ReaderSettingsPanel from './ReaderSettingsPanel.svelte';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
@@ -99,8 +79,6 @@
 		clearTimeout(swipedTimer);
 		leaveReaderSession();
 	});
-	const bookTagRows = tagRows(book);
-	const bookTagCount = bookTagRows.reduce((sum, row) => sum + row.values.length, 0);
 	let similarOpen = $state(false);
 	let categoryList = $state(untrack(() => data.categories));
 	const members = untrack(() => data.archive.categories);
@@ -116,79 +94,26 @@
 	let overlay = $state(false);
 	// “详情”面板就是这本书的详情页：标签、分类、下载和全部页面的缩略图。
 	type Panel = 'detail' | 'settings';
-	let panel = $state<Panel | null>(null);
-	let detailPages = $state<HTMLElement>();
-	let panelPush: Promise<void> | null = null;
-	let closingPanel = false;
-	let panelOp = 0;
+	const panelCtrl = new ShallowPanelController<Panel>({
+		toState: (value) => (value ? { panel: value } : {})
+	});
+	let panel = $derived(panelCtrl.current);
 
 	// 打开面板时加一条历史记录，手机的返回手势和浏览器的后退只关面板，不离开阅读器。
 	function openPanel(kind: Panel) {
-		if (panel === kind) return;
-		const wasClosed = panel === null;
-		panelOp += 1;
-		closingPanel = false;
-		afterClose = null;
-		panel = kind;
-		const op = wasClosed ? pushState('', { panel: kind }) : replaceState('', { panel: kind });
-		let pending: Promise<void>;
-		pending = op
-			.catch(() => {})
-			.finally(() => {
-				if (panelPush === pending) panelPush = null;
-			});
-		panelPush = pending;
+		panelCtrl.open(kind, () => route.state.panel ?? null);
 	}
 
 	// 关面板时退掉那条历史记录；`then` 等退完再做，免得翻页或跳转写出的地址被后退冲掉。
-	let afterClose: (() => void) | null = null;
 	function closePanel(then?: () => void) {
-		if (closingPanel) {
-			if (then) afterClose = then;
-			return;
-		}
-		if (panel === null && !route.state.panel && !panelPush) {
-			then?.();
-			return;
-		}
-		const opId = ++panelOp;
-		panel = null;
-		closingPanel = true;
-		afterClose = then ?? null;
-		const finish = () => {
-			if (opId !== panelOp) return;
-			if (route.state.panel) {
-				history.back();
-			} else {
-				closingPanel = false;
-				const next = afterClose;
-				afterClose = null;
-				next?.();
-			}
-		};
-		if (panelPush) void panelPush.then(finish);
-		else finish();
+		panelCtrl.close(() => route.state.panel ?? null, then);
 	}
 
-	// 面板跟着历史记录走：后退弹掉面板那条记录（返回手势、浏览器后退，或者 closePanel
-	// 自己退的）时关上，前进回到那条记录时再打开。只在记录里的状态变了时同步，
-	// openPanel 自己先改了 panel 再压记录，不会被这里关掉。
-	let panelInHistory: Panel | undefined = undefined;
 	$effect(() => {
-		const state = route.state.panel;
-		if (state === panelInHistory) return;
-		panelInHistory = state;
+		const state = route.state.panel ?? null;
 		untrack(() => {
-			if ((route.shallow?.url ?? route.url).pathname !== `/a/${book.id}/read`) return;
-			if (state !== undefined) {
-				if (!closingPanel) panel = state;
-				return;
-			}
-			closingPanel = false;
-			panel = null;
-			const then = afterClose;
-			afterClose = null;
-			then?.();
+			const sameRoute = (route.shallow?.url ?? route.url).pathname === `/a/${book.id}/read`;
+			panelCtrl.syncFromHistory(state, sameRoute);
 		});
 	});
 
@@ -230,11 +155,6 @@
 				nextChapterStatus = 'idle';
 				nextChapterFetchEpoch += 1;
 			}
-			if (seriesTocStatus === 'error') {
-				seriesTocStatus = 'idle';
-				seriesTocError = null;
-				seriesTocEpoch += 1;
-			}
 		};
 		window.addEventListener('online', onOnline);
 		return () => {
@@ -242,57 +162,10 @@
 		};
 	});
 
-	// On phones the detail panel splits into tabs (adding 目录 for series books);
-	// on wide screens a segmented toggle switches the middle pane between 页面 and 目录.
-	type DetailTab = 'pages' | 'chapters' | 'info' | 'similar';
-	type OverviewView = 'pages' | 'chapters';
+	// Persist detail panel tab/view choice and lazy-loaded TOC across panel open/close within this chapter.
 	let detailTab = $state<DetailTab>('pages');
 	let overviewView = $state<OverviewView>('pages');
-	const DETAIL_TABS: readonly [DetailTab, string][] = book.series
-		? [
-				['pages', '页面'],
-				['chapters', '目录'],
-				['info', '信息'],
-				['similar', '相似']
-			]
-		: [
-				['pages', '页面'],
-				['info', '信息'],
-				['similar', '相似']
-			];
-
-	function selectDetailTab(tab: DetailTab) {
-		detailTab = tab;
-		if (tab === 'pages' || tab === 'chapters') overviewView = tab;
-	}
-
-	function selectOverviewView(view: OverviewView) {
-		overviewView = view;
-		if (detailTab === 'pages' || detailTab === 'chapters') detailTab = view;
-	}
-
 	let seriesToc = $state.raw<Series | null>(null);
-	let seriesTocStatus = $state<'idle' | 'loading' | 'loaded' | 'error'>('idle');
-	let seriesTocError = $state<string | null>(null);
-	let seriesTocEpoch = $state(0);
-
-	function retrySeriesToc() {
-		seriesTocStatus = 'idle';
-		seriesTocError = null;
-		seriesTocEpoch += 1;
-	}
-
-	// Keep the active page thumbnail or current chapter tile centered when opening or switching views.
-	$effect(() => {
-		void detailTab;
-		void overviewView;
-		void seriesTocStatus;
-		if (panel !== 'detail' || !detailPages) return;
-		const box = detailPages;
-		tick().then(() =>
-			box.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'center', inline: 'nearest' })
-		);
-	});
 	let progressError = $state<string | null>(null);
 	// 关闭了 SSR，这里一定在浏览器里运行。先取一次真实值，免得第一次渲染按宽度 0 请求图片。
 	let innerWidth = $state(window.innerWidth);
@@ -316,45 +189,6 @@
 	let readerWidth = $state(window.innerWidth);
 	let landscape = $derived(rotated ? innerHeight > innerWidth : innerWidth > innerHeight);
 	let phoneReader = $derived(readerWidth <= 599);
-	let showChapters = $derived(
-		book.series !== null && (phoneReader ? detailTab === 'chapters' : overviewView === 'chapters')
-	);
-
-	// Lazily load the full series directory only when the user opens the 目录 view.
-	$effect(() => {
-		void seriesTocEpoch;
-		const seriesId = book.series?.id;
-		if (!seriesId || panel !== 'detail' || !showChapters) return;
-		if (untrack(() => seriesTocStatus) !== 'idle') return;
-		seriesTocStatus = 'loading';
-		seriesTocError = null;
-		let cancelled = false;
-		series(fetch, seriesId).then(
-			(loaded) => {
-				if (cancelled) return;
-				seriesToc = loaded;
-				seriesTocStatus = 'loaded';
-			},
-			(error) => {
-				if (cancelled) return;
-				seriesTocError = errorText(error);
-				seriesTocStatus = 'error';
-			}
-		);
-		return () => {
-			cancelled = true;
-			if (untrack(() => seriesTocStatus) === 'loading') seriesTocStatus = 'idle';
-		};
-	});
-
-	let seriesItems = $derived(
-		(seriesToc?.items ?? []).map((item) => {
-			const progress = effectiveProgress(item.id, item.progress, item.page_count);
-			return progress === item.progress ? item : { ...item, progress };
-		})
-	);
-	let seriesFinished = $derived(seriesItems.filter((item) => item.progress?.finished).length);
-	let seriesUnit = $derived(seriesUnitWord(seriesToc?.unit ?? book.series?.unit));
 	// 滚动视图那一栏的最大宽度。条漫在电脑和 iPad 横屏上用设置里的宽度，两侧留黑；
 	// 竖屏（手机、iPad 竖放）占满宽度。
 	let columnWidth = $derived(
@@ -537,27 +371,6 @@
 		}
 		closePanel(() => {
 			void goto(`/a/${targetId}/read`, { replace: true });
-		});
-	}
-
-	function openSeriesToc(event: MouseEvent, seriesId: number) {
-		if (!plainClick(event)) return;
-		event.preventDefault();
-		const target = `/s/${seriesId}`;
-		if (navHistory.previousPathname() === target) {
-			closePanel(() => history.back());
-		} else {
-			closePanel(() => {
-				void goto(target);
-			});
-		}
-	}
-
-	function openOffline(event: MouseEvent, href: string) {
-		if (!plainClick(event)) return;
-		event.preventDefault();
-		closePanel(() => {
-			location.assign(href);
 		});
 	}
 
@@ -1601,35 +1414,12 @@
 		go(page);
 	}
 
-	function update(change: () => void) {
-		change();
-		prefs.save();
-	}
-
-	/** `undefined` 表示回到按宽高比自动判断。 */
-	function setWebtoon(value: boolean | undefined) {
-		update(() => {
-			const { [book.id]: _, ...others } = prefs.webtoon;
-			prefs.webtoon = value === undefined ? others : { ...others, [book.id]: value };
-		});
-	}
-
-	/** `undefined` 表示跟随设备默认的书本方向。 */
-	function setBookDirection(value: Direction | undefined) {
-		update(() => {
-			const { [book.id]: _, ...others } = prefs.bookDirection;
-			prefs.bookDirection = value === undefined ? others : { ...others, [book.id]: value };
-		});
+	function resetHalf() {
 		if (secondHalf) record(current, false);
 	}
 
-	/** `undefined` 表示跟随设备默认的竖屏拆跨页开关。 */
-	function setBookSplitWide(value: boolean | undefined) {
+	function handleSplitWideChange() {
 		wholePageFor = null;
-		update(() => {
-			const { [book.id]: _, ...others } = prefs.bookSplitWide;
-			prefs.bookSplitWide = value === undefined ? others : { ...others, [book.id]: value };
-		});
 		if (secondHalf && !splitPage(current)) record(current, false);
 	}
 
@@ -1640,163 +1430,7 @@
 	}
 
 	let scrubPage = $state<number | null>(null);
-	let scrubThumbPage = $state<number | null>(null);
-	let topScrubPointerId = $state<number | null>(null);
-	let barScrubPointerId = $state<number | null>(null);
-	let topScrubbing = $derived(topScrubPointerId !== null);
 	let dismissedScrollNext = $state(false);
-	$effect(() => {
-		const target = scrubPage;
-		if (target === null) {
-			scrubThumbPage = null;
-			return;
-		}
-		// Wait for a brief pause before fetching the preview thumbnail so scrubbing never bursts LAN HTTP requests.
-		const timer = setTimeout(() => {
-			scrubThumbPage = target;
-		}, 150);
-		return () => clearTimeout(timer);
-	});
-	let activePage = $derived(scrubPage ?? current);
-	let scrubberPct = $derived(scrubProgressPercent(activePage, pages.length));
-	let thumbPercent = $derived(scrubVisualPercent(activePage, pages.length, turnRtl));
-	let scrubPercent = $derived(scrubPage === null ? 50 : thumbPercent);
-
-	function pointerTargetPage(event: PointerEvent, el: HTMLElement): number {
-		return scrubPageFromPoint(event.clientX, event.clientY, el.getBoundingClientRect(), {
-			rotated,
-			rtl: turnRtl,
-			pageCount: pages.length
-		});
-	}
-
-	function capturePointer(el: HTMLElement, pointerId: number) {
-		try {
-			el.setPointerCapture(pointerId);
-		} catch {
-			// Synthetic PointerEvents without an active browser pointer cannot be captured.
-		}
-	}
-
-	function releasePointer(el: HTMLElement, pointerId: number) {
-		try {
-			if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
-		} catch {
-			// Ignore if capture was already released.
-		}
-	}
-
-	function topScrubDown(event: PointerEvent) {
-		if (pages.length <= 1) return;
-		if (event.pointerType === 'mouse' && event.button !== 0) return;
-		if (topScrubPointerId !== null) return;
-		event.preventDefault();
-		event.stopPropagation();
-		const el = event.currentTarget as HTMLElement;
-		topScrubPointerId = event.pointerId;
-		capturePointer(el, event.pointerId);
-		scrubPage = pointerTargetPage(event, el);
-	}
-
-	function topScrubMove(event: PointerEvent) {
-		if (topScrubPointerId === null || event.pointerId !== topScrubPointerId) return;
-		event.preventDefault();
-		scrubPage = pointerTargetPage(event, event.currentTarget as HTMLElement);
-	}
-
-	function topScrubUp(event: PointerEvent) {
-		if (topScrubPointerId === null || event.pointerId !== topScrubPointerId) return;
-		event.preventDefault();
-		event.stopPropagation();
-		const el = event.currentTarget as HTMLElement;
-		const target = scrubPage ?? pointerTargetPage(event, el);
-		topScrubPointerId = null;
-		scrubPage = null;
-		releasePointer(el, event.pointerId);
-		if (target !== current) jump(target);
-	}
-
-	function topScrubCancel(event: PointerEvent) {
-		if (topScrubPointerId === null || event.pointerId !== topScrubPointerId) return;
-		topScrubPointerId = null;
-		scrubPage = null;
-		releasePointer(event.currentTarget as HTMLElement, event.pointerId);
-	}
-
-	function topScrubKey(event: KeyboardEvent) {
-		if (pages.length <= 1) return;
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			event.stopPropagation();
-			topScrubPointerId = null;
-			scrubPage = null;
-			(event.currentTarget as HTMLElement).blur();
-			return;
-		}
-		const target = scrubKeyTarget(event.key, scrubPage ?? current, pages.length, turnRtl);
-		if (target === null) return;
-		event.preventDefault();
-		event.stopPropagation();
-		topScrubPointerId = null;
-		scrubPage = null;
-		if (target !== current) jump(target);
-	}
-
-	// Native <input type="range"> handles non-rotated dragging directly; in 90°-rotated mode,
-	// capture pointer coordinates explicitly along screen Y to stay accurate across WebView engines.
-	function barScrubDown(event: PointerEvent) {
-		if (!rotated || pages.length <= 1) return;
-		if (event.pointerType === 'mouse' && event.button !== 0) return;
-		if (barScrubPointerId !== null) return;
-		event.preventDefault();
-		const el = event.currentTarget as HTMLInputElement;
-		barScrubPointerId = event.pointerId;
-		capturePointer(el, event.pointerId);
-		const target = pointerTargetPage(event, el);
-		scrubPage = target;
-		el.value = String(target);
-	}
-
-	function barScrubMove(event: PointerEvent) {
-		if (barScrubPointerId === null || event.pointerId !== barScrubPointerId) return;
-		event.preventDefault();
-		const el = event.currentTarget as HTMLInputElement;
-		const target = pointerTargetPage(event, el);
-		scrubPage = target;
-		el.value = String(target);
-	}
-
-	function barScrubUp(event: PointerEvent) {
-		const el = event.currentTarget as HTMLInputElement;
-		if (barScrubPointerId !== null && event.pointerId === barScrubPointerId) {
-			event.preventDefault();
-			const target = scrubPage ?? pointerTargetPage(event, el);
-			barScrubPointerId = null;
-			scrubPage = null;
-			releasePointer(el, event.pointerId);
-			if (target !== current) jump(target);
-			else el.value = String(current);
-			return;
-		}
-		if (Number(el.value) === current) scrubPage = null;
-	}
-
-	function barScrubCancel(event: PointerEvent) {
-		const el = event.currentTarget as HTMLInputElement;
-		if (barScrubPointerId !== null && event.pointerId === barScrubPointerId) {
-			barScrubPointerId = null;
-			releasePointer(el, event.pointerId);
-		}
-		scrubPage = null;
-		el.value = String(current);
-	}
-
-	function barScrubLostCapture(event: PointerEvent) {
-		if (barScrubPointerId === null || event.pointerId !== barScrubPointerId) return;
-		barScrubPointerId = null;
-		scrubPage = null;
-		(event.currentTarget as HTMLInputElement).value = String(current);
-	}
 	let prevVolumeTitle = $derived.by(() => {
 		if (previousVolume === null || !book.series) return null;
 		const entry = seriesToc?.items.find((item) => item.id === previousVolume);
@@ -1811,15 +1445,11 @@
 		return rawTitle ? seriesEntryLabel(book.series.name, rawTitle) : null;
 	});
 	$effect(() => {
-		void current;
 		void secondHalf;
 		void immersive;
 		void overlay;
 		void panel;
-		void rotated;
 		scrubPage = null;
-		topScrubPointerId = null;
-		barScrubPointerId = null;
 	});
 	$effect(() => {
 		if (current !== pages.length - 1) dismissedScrollNext = false;
@@ -1830,166 +1460,21 @@
 			finishedVolume = false;
 		}
 	});
-
-	const yesNo: readonly [boolean, string][] = [
-		[true, '开'],
-		[false, '关']
-	];
-	const upscalePrefetchOptions: readonly [UpscalePrefetch, string][] = [
-		[0, '关'],
-		[1, '1'],
-		[2, '2'],
-		[3, '3'],
-		[5, '5']
-	];
-	let pagedSettings = $derived([
-		{
-			label: '书本方向',
-			options: [
-				['rtl', '右→左', '日漫等从右往左读的作品'],
-				['ltr', '左→右', '国漫、美漫等从左往右读的作品']
-			] as const,
-			current: prefs.direction,
-			hint: '日漫选“右→左”，国漫、美漫等选“左→右”；决定横屏双页排布和竖屏拆跨页顺序。',
-			compact: false,
-			pick: (v: Direction) => {
-				prefs.direction = v;
-				if (prefs.bookDirection[book.id] === undefined && secondHalf) record(current, false);
-			}
-		},
-		{
-			label: '翻页方向',
-			options: [['follow', '跟随', '跟随书本方向'], ...TURN_GESTURES] as const,
-			current: prefs.turnDirection,
-			hint: `选择如何翻到下一页；“跟随”按书本方向（当前${bookDirection === 'rtl' ? '点左侧 / 右滑' : '点右侧 / 左滑'}）。`,
-			compact: true,
-			pick: (v: TurnDirection) => (prefs.turnDirection = v)
-		},
-		{
-			label: '缩放',
-			options: [['screen', '整页'], ['width', '适应宽度']] as const,
-			current: prefs.fit,
-			hint: undefined,
-			compact: false,
-			pick: (v: 'screen' | 'width') => (prefs.fit = v)
-		},
-		{
-			label: '滚轮翻页',
-			options: yesNo,
-			current: prefs.wheelTurn,
-			hint: undefined,
-			compact: false,
-			pick: (v: boolean) => (prefs.wheelTurn = v)
-		},
-		{
-			label: '竖屏拆跨页',
-			options: [[true, '自动'], [false, '关']] as const,
-			current: prefs.splitWide,
-			hint: '仅拆分宽高比 ≥ 1.2 的跨页图，略宽单页保持整张',
-			compact: false,
-			pick: (v: boolean) => {
-				wholePageFor = null;
-				prefs.splitWide = v;
-				if (!v && prefs.bookSplitWide[book.id] === undefined && secondHalf) record(current, false);
-			}
-		},
-		{
-			label: '横屏双页',
-			options: yesNo,
-			current: prefs.spread,
-			hint: undefined,
-			compact: false,
-			pick: (v: boolean) => (prefs.spread = v)
-		}
-	]);
 </script>
 
-{#snippet segmented<T>(
-	label: string,
-	options: readonly (readonly [T, string, string?])[],
-	value: T,
-	pick: (next: T) => void,
-	compact = false,
-	hint?: string
-)}
-	{#if hint}
-		<span class="picker-label">{label}</span>
-		<div class="setting-stack">
-			<div class="segmented" class:compact role="group" aria-label={label}>
-				{#each options as [item, text, itemHint] (item)}
-					<button
-						class:on={value === item}
-						aria-pressed={value === item}
-						title={itemHint}
-						onclick={() => pick(item)}>{text}</button
-					>
-				{/each}
-			</div>
-			<p class="setting-hint">{hint}</p>
-		</div>
-	{:else}
-		<span>{label}</span>
-		<div class="segmented" class:compact role="group" aria-label={label}>
-			{#each options as [item, text, itemHint] (item)}
-				<button
-					class:on={value === item}
-					aria-pressed={value === item}
-					title={itemHint}
-					onclick={() => pick(item)}>{text}</button
-				>
-			{/each}
-		</div>
-	{/if}
-{/snippet}
-
-{#snippet edgeJump(
-	toEnd: boolean,
-	cls: string,
-	homeLabel: string,
-	withPanel = false,
-	withText = false,
-	homeText?: string,
-	endText?: string
-)}
+{#snippet edgeJump(toEnd: boolean, cls: string, homeLabel: string)}
 	{@const isLast = toEnd !== turnRtl}
 	{@const label = isLast ? '最后一页' : homeLabel}
-	{@const visibleText = isLast ? (endText ?? '最后一页') : (homeText ?? homeLabel)}
 	{@const target = isLast ? pages.length - 1 : 0}
 	<button
 		class={cls}
-		onclick={() => (withPanel ? closePanel(() => jump(target)) : jump(target))}
+		onclick={() => jump(target)}
 		aria-label={label}
-		title={withText ? undefined : label}
+		title={label}
 	>
-		{#if !toEnd}<Icon name="chevrons-left" size={withPanel ? 16 : undefined} />{/if}
-		{#if withText}<span>{visibleText}</span>{/if}
-		{#if toEnd}<Icon name="chevrons-right" size={withPanel ? 16 : undefined} />{/if}
+		{#if !toEnd}<Icon name="chevrons-left" />{/if}
+		{#if toEnd}<Icon name="chevrons-right" />{/if}
 	</button>
-{/snippet}
-
-{#snippet scrubPreview(placement: 'above' | 'below')}
-	{#if scrubPage !== null}
-		<div
-			class="scrub-preview"
-			class:below={placement === 'below'}
-			style:left={placement === 'below'
-				? `clamp(56px, ${scrubPercent}%, calc(100% - 56px))`
-				: `clamp(46px, ${scrubPercent}%, calc(100% - 46px))`}
-			aria-hidden="true"
-		>
-			{#if scrubThumbPage !== null && pages[scrubThumbPage]}
-				{@const thumb = pages[scrubThumbPage]}
-				<img
-					class="scrub-thumb"
-					src={thumb.thumbnail_url}
-					width={thumb.width}
-					height={thumb.height}
-					alt=""
-				/>
-			{/if}
-			<span class="scrub-label tabular">第 {scrubPage + 1} 页</span>
-		</div>
-	{/if}
 {/snippet}
 
 <svelte:head>
@@ -2066,35 +1551,16 @@
 				<button class="bar-button" onclick={enterFullscreen} aria-label="全屏" title="全屏">
 					<Icon name="maximize" />
 				</button>
-				{#if pages.length > 1}
-					<div
-						class="top-scrubber"
-						class:rtl={turnRtl}
-						class:active={topScrubbing}
-						role="slider"
-						tabindex="0"
-						aria-label="阅读进度"
-						aria-valuemin={1}
-						aria-valuemax={pages.length}
-						aria-valuenow={activePage + 1}
-						aria-valuetext={`第 ${scrubPage !== null ? scrubPage + 1 : pageLabel} 页，共 ${pages.length} 页`}
-						onpointerdown={topScrubDown}
-						onpointermove={topScrubMove}
-						onpointerup={topScrubUp}
-						onpointercancel={topScrubCancel}
-						onlostpointercapture={topScrubCancel}
-						onkeydown={topScrubKey}
-						onclick={(event) => event.stopPropagation()}
-					>
-						<span class="top-scrubber-track" aria-hidden="true">
-							<span class="top-scrubber-fill" style:width="{scrubberPct}%"></span>
-						</span>
-						<span class="top-scrubber-thumb" style:--thumb-pct="{thumbPercent}%" aria-hidden="true"></span>
-						{@render scrubPreview('below')}
-					</div>
-				{:else}
-					<span class="top-progress" aria-hidden="true"></span>
-				{/if}
+				<ReaderScrubber
+					variant="top"
+					{pages}
+					{current}
+					{pageLabel}
+					{turnRtl}
+					{rotated}
+					bind:scrubPage
+					onjump={jump}
+				/>
 			{/if}
 		</header>
 	{/if}
@@ -2284,34 +1750,16 @@
 					<Icon name="chevron-left" size={18} />
 				</a>
 			{/if}
-			<div class="scrubber-wrap">
-				{@render scrubPreview('above')}
-				<input
-					type="range"
-					min="0"
-					max={Math.max(pages.length - 1, 0)}
-					value={scrubPage ?? current}
-					dir={turnRtl ? 'rtl' : 'ltr'}
-					style:--pct="{scrubberPct}%"
-					oninput={(event) => (scrubPage = Number(event.currentTarget.value))}
-					onchange={(event) => {
-						const target = Number(event.currentTarget.value);
-						scrubPage = null;
-						jump(target);
-					}}
-					onpointerdown={barScrubDown}
-					onpointermove={barScrubMove}
-					onpointerup={barScrubUp}
-					onpointercancel={barScrubCancel}
-					onlostpointercapture={barScrubLostCapture}
-					onblur={(event) => {
-						barScrubPointerId = null;
-						scrubPage = null;
-						event.currentTarget.value = String(current);
-					}}
-					aria-label="跳到页"
-				/>
-			</div>
+			<ReaderScrubber
+				variant="bar"
+				{pages}
+				{current}
+				{pageLabel}
+				{turnRtl}
+				{rotated}
+				bind:scrubPage
+				onjump={jump}
+			/>
 			{#if nextVolume !== null}
 				<a
 					class="bar-button bar-chapter"
@@ -2354,329 +1802,40 @@
 				</button>
 			</div>
 			{#if panel === 'settings'}
-				<div class="settings">
-					<section class="settings-group" aria-label="这本书的阅读设置">
-						<h3>这本书</h3>
-						<div class="settings-fields">
-							{@render segmented(
-								'条漫',
-								[[undefined, `自动（${detectedWebtoon ? '是' : '否'}）`], ...yesNo],
-								prefs.webtoon[book.id],
-								setWebtoon,
-								true
-							)}
-							{#if mode === 'paged'}
-								{@render segmented(
-									'书本方向',
-									[
-										[undefined, '跟随', `跟随设备（${prefs.direction === 'rtl' ? '右→左' : '左→右'}）`],
-										['rtl', '右→左', '日漫等从右往左读的作品'],
-										['ltr', '左→右', '国漫、美漫等从左往右读的作品']
-									],
-									prefs.bookDirection[book.id],
-									setBookDirection,
-									true,
-									`日漫选“右→左”，国漫、美漫等选“左→右”；“跟随”当前为${prefs.direction === 'rtl' ? '右→左' : '左→右'}。`
-								)}
-								{@render segmented(
-									'竖屏拆跨页',
-									[
-										[undefined, '跟随', `跟随设备（${prefs.splitWide ? '自动' : '关'}）`],
-										[true, '自动'],
-										[false, '关']
-									],
-									prefs.bookSplitWide[book.id],
-									setBookSplitWide,
-									true,
-									`“跟随”当前为${prefs.splitWide ? '自动' : '关'}。`
-								)}
-							{/if}
-						</div>
-					</section>
-					<section class="settings-group" aria-label="这台设备的阅读设置">
-						<h3>这台设备</h3>
-						<div class="settings-fields">
-							{#if webtoon}
-								<span>条漫宽度</span>
-								<label class="width">
-									<input
-										type="range"
-										min={WEBTOON_WIDTH.min}
-										max={WEBTOON_WIDTH.max}
-										step={WEBTOON_WIDTH.step}
-										value={prefs.webtoonWidth}
-										oninput={(event) =>
-											update(() => (prefs.webtoonWidth = Number(event.currentTarget.value)))}
-										aria-label="条漫宽度"
-									/>
-									<span>{prefs.webtoonWidth}px</span>
-								</label>
-							{:else}
-								{@render segmented(
-									'阅读方式',
-									[['paged', '翻页'], ['scroll', '滚动']] as const,
-									prefs.mode,
-									(v) => update(() => (prefs.mode = v))
-								)}
-							{/if}
-							{#if mode === 'paged'}
-								{#each pagedSettings as item (item.label)}
-									{@render segmented(
-										item.label,
-										item.options,
-										item.current,
-										(v) => update(() => item.pick(v as never)),
-										item.compact,
-										item.hint
-									)}
-								{/each}
-							{/if}
-							{#if touchDevice}
-								{@render segmented(
-									'图片',
-									[['auto', '按屏幕', '按屏幕取缩小的图，放大时换原图'], ['original', '原图']] as const,
-									prefs.quality,
-									(q) => update(() => (prefs.quality = q))
-								)}
-							{/if}
-							{#if upscale?.enabled}
-								<span class="picker-label">超分 {upscaleFactor}x</span>
-								<div class="setting-stack">
-									<div class="segmented" role="group" aria-label="超分 {upscaleFactor}x">
-										{#each yesNo as [item, text] (item)}
-											<button
-												class:on={prefs.upscale === item}
-												aria-pressed={prefs.upscale === item}
-												onclick={() => update(() => (prefs.upscale = item))}>{text}</button
-											>
-										{/each}
-									</div>
-									<p class="setting-hint">仅对长边 ≤ {upscale.max_edge}px 的低清页生效</p>
-								</div>
-								{#if prefs.upscale}
-									<span class="picker-label">预超分页数</span>
-									<div class="setting-stack">
-										<div class="segmented compact" role="group" aria-label="预超分页数">
-											{#each upscalePrefetchOptions as [item, text] (item)}
-												<button
-													class:on={prefs.upscalePrefetch === item}
-													aria-pressed={prefs.upscalePrefetch === item}
-													onclick={() => update(() => (prefs.upscalePrefetch = item))}>{text}</button
-												>
-											{/each}
-										</div>
-										<p class="setting-hint">提前在后台超分后续页数，0 表示只超分屏幕内的页面</p>
-									</div>
-								{/if}
-							{/if}
-							<span class="picker-label">配色</span>
-							<ThemePicker />
-							{@render segmented('滑动动画', MOTIONS, prefs.motion, (key) =>
-								update(() => (prefs.motion = key))
-							)}
-						</div>
-					</section>
-				</div>
+				<ReaderSettingsPanel
+					bookId={book.id}
+					{detectedWebtoon}
+					{webtoon}
+					{mode}
+					{bookDirection}
+					{touchDevice}
+					{upscale}
+					{upscaleFactor}
+					onresetHalf={resetHalf}
+					onsplitwidechange={handleSplitWideChange}
+				/>
 			{:else}
-				<!-- 上面是标签和操作，下面是相似作品，都固定不动；中间的页面缩略图单独滚动。 -->
-				<div class="detail-tabs" role="tablist" aria-label="详情的内容">
-					{#each DETAIL_TABS as [key, label] (key)}
-						<button
-							role="tab"
-							aria-selected={detailTab === key}
-							onclick={() => selectDetailTab(key)}>{label}</button
-						>
-					{/each}
-				</div>
-				<div class="detail-top">
-					<div class="actions">
-						<div class="action-group">
-							<BookmarkButton archive={book.id} {members} bind:categories={categoryList} />
-							<FinishedButton
-								class="btn sm"
-								archive={book.id}
-								progress={latestProgress}
-								save={(id, finished) => reporter.mark(() => markFinished(id, finished))}
-							/>
-						</div>
-						{#if pages.length > 0}
-							<!-- 和工具栏两端的按钮一样按阅读方向：从右往左读时左边是最后一页。 -->
-							<div class="action-group">
-								{@render edgeJump(false, 'btn sm jump', '回到第一页', true, true, '首页', '尾页')}
-								{@render edgeJump(true, 'btn sm jump', '回到第一页', true, true, '首页', '尾页')}
-							</div>
-						{/if}
-						{#if book.series}
-							{@const seriesId = book.series.id}
-							<div class="action-group">
-								<a class="btn sm" href="/s/{seriesId}" onclick={(event) => openSeriesToc(event, seriesId)}>查看目录</a>
-								{#if !showChapters && previousVolume !== null}
-									<a
-										class="btn sm"
-										data-sveltekit-preload-data="off"
-										href="/a/{previousVolume}/read"
-										onclick={(event) => switchVolume(event, previousVolume)}>{previousSeriesEntryLabel(book.series?.unit)}</a
-									>
-								{/if}
-								{#if !showChapters && nextVolume !== null}
-									<a
-										class="btn sm"
-										data-sveltekit-preload-data="off"
-										href="/a/{nextVolume}/read"
-										onclick={(event) => switchVolume(event, nextVolume)}>{nextSeriesEntryLabel(book.series?.unit)}</a
-									>
-								{/if}
-							</div>
-						{/if}
-						<div class="action-group">
-							<a class="btn sm" href="/a/{book.id}">相关作品</a>
-							<a class="btn sm" href={downloadUrl(book.id)} download>下载</a>
-							{#if offline}
-								<a class="btn sm" href={offline} onclick={(event) => openOffline(event, offline)}>保存到离线书架</a>
-							{/if}
-							<a class="btn sm" href="/a/{book.id}?edit">编辑</a>
-						</div>
-					</div>
-					{#if book.editions && book.editions.members.length >= 2}
-						<EditionSwitcher
-							editions={book.editions}
-							currentId={book.id}
-							mode="reader"
-							onselect={(member, event) => switchEdition(event, member.id)}
-						/>
-					{/if}
-					{#if phoneReader}
-						<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
-						<TagTable rows={bookTagRows} saveable />
-						{#if book.summary}<p class="summary">{book.summary}</p>{/if}
-					{:else}
-						<div class="meta-bar">
-							<details class="meta-disclosure">
-								<summary>
-									{book.summary ? '标签与简介' : '标签'}（<span class="tabular">{bookTagCount}</span>）
-								</summary>
-								<div class="meta-disclosure-body">
-									<TagTable rows={bookTagRows} saveable />
-									{#if book.summary}<p class="summary">{book.summary}</p>{/if}
-								</div>
-							</details>
-							<CategoryPicker archive={book.id} bind:categories={categoryList} {members} />
-						</div>
-					{/if}
-				</div>
-				{#if pages.length > 0}
-					<div class="page-jumps">
-						{@render edgeJump(false, 'btn sm jump', '回到第一页', true, true)}
-						<span class="counter tabular">{pageLabel} / {pages.length}</span>
-						{@render edgeJump(true, 'btn sm jump', '回到第一页', true, true)}
-					</div>
-				{/if}
-				{#if book.series}
-					<div class="overview-switch">
-						<div class="segmented compact" role="group" aria-label="视图切换">
-							<button
-								type="button"
-								class:on={overviewView === 'pages'}
-								aria-pressed={overviewView === 'pages'}
-								onclick={() => selectOverviewView('pages')}>页面</button
-							>
-							<button
-								type="button"
-								class:on={overviewView === 'chapters'}
-								aria-pressed={overviewView === 'chapters'}
-								onclick={() => selectOverviewView('chapters')}>目录</button
-							>
-						</div>
-						{#if overviewView === 'chapters' && seriesTocStatus === 'loaded'}
-							<span class="muted-sm tabular">
-								共 {seriesItems.length} {seriesUnit}{#if seriesFinished}，读完 {seriesFinished} {seriesUnit}{/if}
-							</span>
-						{/if}
-					</div>
-				{/if}
-				<div class="overview-pages" class:has-chapters={showChapters && book.series !== null} bind:this={detailPages}>
-					{#if showChapters && book.series}
-						{#if previousVolume !== null || nextVolume !== null}
-							{@const navUnit = seriesToc?.unit ?? book.series.unit}
-							<nav class="chapter-quick-nav" aria-label="相邻{seriesUnit}">
-								{#if previousVolume !== null}
-									<a
-										class="btn sm quick-nav-btn"
-										data-sveltekit-preload-data="off"
-										href="/a/{previousVolume}/read"
-										onclick={(event) => switchVolume(event, previousVolume)}
-									>
-										<Icon name="chevron-left" size={16} />
-										<span>{previousSeriesEntryLabel(navUnit)}</span>
-									</a>
-								{:else}
-									<button type="button" class="btn sm quick-nav-btn" disabled>
-										<Icon name="chevron-left" size={16} />
-										<span>{previousSeriesEntryLabel(navUnit)}</span>
-									</button>
-								{/if}
-								{#if nextVolume !== null}
-									<a
-										class="btn sm quick-nav-btn"
-										data-sveltekit-preload-data="off"
-										href="/a/{nextVolume}/read"
-										onclick={(event) => switchVolume(event, nextVolume)}
-									>
-										<span>{nextSeriesEntryLabel(navUnit)}</span>
-										<Icon name="chevron-right" size={16} />
-									</a>
-								{:else}
-									<button type="button" class="btn sm quick-nav-btn" disabled>
-										<span>{nextSeriesEntryLabel(navUnit)}</span>
-										<Icon name="chevron-right" size={16} />
-									</button>
-								{/if}
-							</nav>
-						{/if}
-						{#if seriesTocStatus === 'loaded' && seriesToc}
-							<ChapterPicker
-								seriesId={seriesToc.id}
-								seriesName={seriesToc.name}
-								unit={seriesToc.unit ?? book.series.unit}
-								items={seriesItems}
-								activeId={book.id}
-								contained
-								onpick={(event, item) => switchVolume(event, item.id)}
-							/>
-						{:else if seriesTocStatus === 'error'}
-							<div class="toc-status" role="alert">
-								<p class="error">目录加载失败：{seriesTocError}</p>
-								<button type="button" class="btn sm" onclick={retrySeriesToc}>重试</button>
-							</div>
-						{:else}
-							<div class="toc-status">
-								<p class="muted-sm">正在加载目录…</p>
-							</div>
-						{/if}
-					{:else}
-						<PageGrid
-							archive={book.id}
-							{pages}
-							{current}
-							onpick={(page) => closePanel(() => jump(page))}
-						/>
-					{/if}
-				</div>
-				{#if !phoneReader}
-					<details class="detail-bottom" bind:open={similarOpen}>
-						<summary>相似作品</summary>
-						{#if similarOpen}
-							<div class="detail-bottom-body">
-								<RelatedRow label="相似作品" archive={book.id} compact hideHeading />
-							</div>
-						{/if}
-					</details>
-				{:else if detailTab === 'similar'}
-					<!-- 手机上“相似”那一页：同样的推荐排成网格，占满整页。 -->
-					<div class="detail-similar">
-						<RelatedRow label="相似作品" archive={book.id} grid />
-					</div>
-				{/if}
+				<ReaderDetailPanel
+					{book}
+					{pages}
+					{current}
+					{pageLabel}
+					{turnRtl}
+					{phoneReader}
+					{latestProgress}
+					{offline}
+					bind:categoryList
+					{members}
+					bind:detailTab
+					bind:overviewView
+					bind:similarOpen
+					bind:seriesToc
+					onclosepanel={closePanel}
+					onjump={jump}
+					onmarkfinished={(id, finished) => reporter.mark(() => markFinished(id, finished))}
+					onswitchvolume={switchVolume}
+					onswitchedition={switchEdition}
+				/>
 			{/if}
 		</aside>
 	{/if}
@@ -2780,100 +1939,6 @@
 		padding-top: max(0.3rem, env(safe-area-inset-top));
 		background: var(--sunken);
 		border-bottom: 1px solid var(--border);
-	}
-
-	.top-progress {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: -1px;
-		height: 3px;
-		background: var(--accent);
-		pointer-events: none;
-	}
-
-	/*
-	 * Interactive hit-zone stays strictly below `.top` buttons (4px inside `.top`'s 0.3rem bottom
-	 * padding, extending 18px over the top seam of `.stage`) so buttons stay unhindered.
-	 */
-	.top-scrubber {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: -18px;
-		height: 22px;
-		z-index: 3;
-		cursor: pointer;
-		touch-action: none;
-		-webkit-tap-highlight-color: transparent;
-	}
-
-	.top-scrubber.active {
-		cursor: grabbing;
-	}
-
-	.top-scrubber:focus-visible {
-		outline: none;
-	}
-
-	.top-scrubber-track {
-		position: absolute;
-		left: 0;
-		right: 0;
-		top: 3px;
-		height: 3px;
-		background: color-mix(in srgb, var(--fg) 18%, var(--sunken));
-		pointer-events: none;
-		transition: background-color 120ms ease;
-	}
-
-	.top-scrubber-fill {
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		left: 0;
-		background: var(--accent);
-		pointer-events: none;
-	}
-
-	.top-scrubber.rtl .top-scrubber-fill {
-		left: auto;
-		right: 0;
-	}
-
-	.top-scrubber-thumb {
-		position: absolute;
-		top: 4.5px;
-		left: clamp(6px, var(--thumb-pct, 0%), calc(100% - 6px));
-		width: 10px;
-		height: 10px;
-		border: 1.5px solid var(--sunken);
-		border-radius: 50%;
-		background: var(--accent);
-		box-shadow: 0 1px 2px rgb(0 0 0 / 0.28);
-		transform: translate(-50%, -50%);
-		pointer-events: none;
-	}
-
-	.top-scrubber.active .top-scrubber-track,
-	.top-scrubber:focus-visible .top-scrubber-track {
-		top: 2px;
-		height: 5px;
-		background: color-mix(in srgb, var(--fg) 26%, var(--sunken));
-	}
-
-	.top-scrubber.active .top-scrubber-thumb,
-	.top-scrubber:focus-visible .top-scrubber-thumb {
-		left: clamp(9px, var(--thumb-pct, 0%), calc(100% - 9px));
-		width: 16px;
-		height: 16px;
-		border: 2px solid #fff;
-		box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
-	}
-
-	.top-scrubber:focus-visible .top-scrubber-thumb {
-		outline: 2px solid var(--link);
-		outline-offset: 2px;
 	}
 
 	.title {
@@ -3293,123 +2358,6 @@
 		color: rgb(255 255 255 / 0.92);
 	}
 
-	.scrubber-wrap {
-		position: relative;
-		flex: 1;
-		min-width: 0;
-		display: flex;
-		align-items: center;
-		touch-action: none;
-	}
-
-	.scrub-preview {
-		position: absolute;
-		bottom: calc(100% + 0.65rem);
-		transform: translateX(-50%);
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 0.3rem;
-		padding: 0.35rem;
-		border: 1px solid rgb(255 255 255 / 0.2);
-		border-radius: var(--r-md);
-		background: rgb(18 18 22 / 0.94);
-		color: #fff;
-		box-shadow: var(--shadow-pop);
-		pointer-events: none;
-		z-index: 4;
-	}
-
-	.scrub-preview.below {
-		top: calc(100% + 0.2rem);
-		bottom: auto;
-		border-color: var(--chip-border);
-		background: var(--raised);
-		color: var(--fg);
-	}
-
-	.scrub-thumb {
-		display: block;
-		width: 84px;
-		height: auto;
-		max-height: 124px;
-		object-fit: contain;
-		border-radius: var(--r-xs);
-		background: rgb(255 255 255 / 0.08);
-	}
-
-	.scrub-preview.below .scrub-thumb {
-		background: var(--chip);
-	}
-
-	.scrub-label {
-		font-size: var(--fs-2xs);
-		line-height: 1.2;
-		white-space: nowrap;
-	}
-
-	.bar input[type='range'] {
-		appearance: none;
-		-webkit-appearance: none;
-		width: 100%;
-		min-height: 2.25rem;
-		margin: 0;
-		background: transparent;
-		cursor: pointer;
-		touch-action: none;
-	}
-
-	.bar input[type='range']::-webkit-slider-runnable-track {
-		height: 6px;
-		border-radius: var(--r-pill);
-		background: linear-gradient(
-			to right,
-			var(--accent) var(--pct, 0%),
-			rgb(255 255 255 / 0.24) var(--pct, 0%)
-		);
-	}
-
-	.bar input[type='range'][dir='rtl']::-webkit-slider-runnable-track {
-		background: linear-gradient(
-			to left,
-			var(--accent) var(--pct, 0%),
-			rgb(255 255 255 / 0.24) var(--pct, 0%)
-		);
-	}
-
-	.bar input[type='range']::-webkit-slider-thumb {
-		-webkit-appearance: none;
-		appearance: none;
-		width: 18px;
-		height: 18px;
-		margin-top: -6px;
-		border: 2px solid #fff;
-		border-radius: 50%;
-		background: var(--accent);
-		box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
-	}
-
-	.bar input[type='range']::-moz-range-track {
-		height: 6px;
-		border-radius: var(--r-pill);
-		background: rgb(255 255 255 / 0.24);
-	}
-
-	.bar input[type='range']::-moz-range-progress {
-		height: 6px;
-		border-radius: var(--r-pill);
-		background: var(--accent);
-	}
-
-	.bar input[type='range']::-moz-range-thumb {
-		width: 18px;
-		height: 18px;
-		border: 2px solid #fff;
-		border-radius: 50%;
-		background: var(--accent);
-		box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
-	}
-
 	.bar-button {
 		display: inline-flex;
 		flex: none;
@@ -3466,84 +2414,6 @@
 		}
 	}
 
-	input[type='range'] {
-		flex: 1;
-		min-width: 0;
-		accent-color: var(--accent);
-	}
-
-	.settings {
-		flex: 0 1 auto;
-		min-height: 0;
-		overflow-y: auto;
-		display: grid;
-		align-content: start;
-		gap: 1.4rem;
-		padding-bottom: 1.25rem;
-		font-size: var(--fs-sm);
-		color: var(--fg);
-	}
-
-	.settings-group + .settings-group {
-		border-top: 1px solid var(--chip-border);
-		padding-top: 1.25rem;
-	}
-
-	.settings-group h3 {
-		display: flex;
-		align-items: center;
-		gap: 0.45rem;
-		margin: 0 0 0.85rem;
-		color: var(--fg);
-		font-size: var(--fs-md);
-		font-weight: 600;
-		letter-spacing: 0.02em;
-	}
-
-	.settings-group h3::before {
-		content: '';
-		flex: none;
-		width: 3px;
-		height: 0.95em;
-		border-radius: var(--r-pill);
-		background: var(--accent);
-	}
-
-	.settings-fields {
-		display: grid;
-		grid-template-columns: max-content minmax(0, 1fr);
-		align-items: center;
-		gap: 0.8rem 1rem;
-	}
-
-	/* 跟随系统时配色下面还有两行，标签对齐第一行。 */
-	.picker-label {
-		align-self: start;
-		padding-top: 0.55rem;
-	}
-
-	.setting-stack {
-		display: flex;
-		flex-direction: column;
-		gap: 0.35rem;
-		min-width: 0;
-	}
-
-	.setting-hint {
-		margin: 0;
-		font-size: var(--fs-xs);
-		line-height: 1.45;
-		color: var(--muted);
-	}
-
-	/* 竖屏时条漫总是占满宽度，这个宽度只在横屏生效。 */
-	.width {
-		display: flex;
-		align-items: center;
-		gap: 0.6rem;
-		font-variant-numeric: tabular-nums;
-	}
-
 	.scrim {
 		position: absolute;
 	}
@@ -3576,318 +2446,6 @@
 		overflow-y: auto;
 	}
 
-	/* 宽屏合并视图中把头部控制在 32% 内，把垂直空间让给 PageGrid。 */
-	.detail-top {
-		flex: none;
-		max-height: 32%;
-		overflow-y: auto;
-	}
-
-	.detail-top :global(.picker) {
-		margin-bottom: 0.5rem;
-	}
-
-	.meta-bar {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: flex-start;
-		gap: 0.45rem 0.6rem;
-	}
-
-	.meta-bar > :global(.picker) {
-		margin-bottom: 0;
-	}
-
-	.meta-bar :global(.picker .toggle) {
-		padding: 0.35rem 0.7rem;
-		background: var(--surface);
-		color: var(--fg);
-		font-size: var(--fs-xs);
-	}
-
-	.meta-disclosure {
-		min-width: 0;
-		max-width: 100%;
-	}
-
-	.meta-disclosure[open] {
-		flex: 1 0 100%;
-		order: 3;
-	}
-
-	.meta-disclosure > summary {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.3rem;
-		padding: 0.35rem 0.7rem;
-		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--surface);
-		color: var(--fg);
-		font-size: var(--fs-xs);
-		cursor: pointer;
-		user-select: none;
-		transition: border-color 120ms ease;
-	}
-
-	@media (hover: hover) {
-		.meta-disclosure > summary:hover {
-			border-color: var(--chip-border);
-		}
-	}
-
-	.meta-disclosure[open] > summary {
-		border-color: var(--accent);
-	}
-
-	.meta-disclosure-body {
-		margin-top: 0.55rem;
-		padding: 0.65rem 0.75rem;
-		border: 1px solid var(--chip-border);
-		border-radius: var(--r-md);
-		background: var(--surface);
-	}
-
-	.detail-bottom {
-		flex: none;
-		margin-top: 0.55rem;
-		padding-top: 0.55rem;
-		border-top: 1px solid var(--chip-border);
-	}
-
-	.detail-bottom > summary {
-		color: var(--muted);
-		font-size: var(--fs-xs);
-		font-weight: 600;
-		cursor: pointer;
-		user-select: none;
-	}
-
-	@media (hover: hover) {
-		.detail-bottom > summary:hover {
-			color: var(--fg);
-		}
-	}
-
-	.detail-bottom-body {
-		margin-top: 0.5rem;
-	}
-
-	/* 宽屏上三块同时显示，没有分页标签，也不用窄屏页面页的首尾页栏。 */
-	.detail-tabs,
-	.page-jumps {
-		display: none;
-	}
-
-	.overview-switch {
-		flex: none;
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.4rem 0.75rem;
-		margin-top: 0.75rem;
-	}
-
-	.overview-pages {
-		flex: 1 1 0;
-		min-height: 5rem;
-		margin-top: 0.75rem;
-		overflow-y: auto;
-	}
-
-	.overview-pages.has-chapters {
-		display: flex;
-		flex-direction: column;
-		gap: 0.55rem;
-		min-height: 11rem;
-		overflow: hidden;
-	}
-
-	.overview-pages.has-chapters > :global(.chapter-picker.contained) {
-		flex: 1 1 0;
-		height: auto;
-		min-height: 0;
-	}
-
-	.chapter-quick-nav {
-		flex: none;
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 0.45rem;
-		width: 100%;
-		min-width: 0;
-	}
-
-	.btn.quick-nav-btn {
-		justify-content: center;
-		width: 100%;
-		min-width: 0;
-		min-height: 2.25rem;
-		padding: 0.35rem 0.6rem;
-		background: var(--surface);
-		color: var(--fg);
-		font-weight: 500;
-		white-space: nowrap;
-		transition:
-			background-color 120ms ease,
-			border-color 120ms ease,
-			color 120ms ease;
-	}
-
-	.btn.quick-nav-btn:disabled {
-		background: var(--chip);
-		border-color: var(--border);
-		color: var(--faint);
-		opacity: 1;
-		font-weight: 400;
-	}
-
-	@media (hover: hover) {
-		.btn.quick-nav-btn:not(:disabled):hover {
-			border-color: var(--chip-border);
-			color: var(--link);
-		}
-	}
-
-	@media (pointer: coarse) {
-		.btn.quick-nav-btn {
-			min-height: 2.6rem;
-		}
-	}
-
-	.overview-switch + .overview-pages {
-		margin-top: 0.6rem;
-	}
-
-	.toc-status {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		justify-content: center;
-		gap: 0.6rem;
-		padding: 1.5rem 0.5rem;
-		text-align: center;
-	}
-
-	.toc-status p {
-		margin: 0;
-	}
-
-	/* 手机上三块挤在一屏里每块都太小：改成多页标签，一次只显示一块，占满面板。 */
-	@container reader (max-width: 599px) {
-		.detail-tabs {
-			display: flex;
-			flex: none;
-			gap: 0.25rem;
-			margin-bottom: 0.75rem;
-			padding: 0.2rem;
-			border-radius: 8px;
-			background: var(--sunken);
-		}
-
-		.detail-tabs button {
-			flex: 1;
-			min-width: 0;
-			min-height: 2.25rem;
-			padding: 0.4rem 0.2rem;
-			border: none;
-			border-radius: 6px;
-			background: transparent;
-			color: color-mix(in srgb, var(--fg) 78%, var(--muted));
-			font: inherit;
-			font-size: 0.85rem;
-			white-space: nowrap;
-			cursor: pointer;
-			transition:
-				background-color 120ms ease,
-				color 120ms ease;
-		}
-
-		.detail-tabs button[aria-selected='true'] {
-			background: var(--accent);
-			color: var(--on-accent);
-			font-weight: 600;
-		}
-
-		.overview-switch {
-			display: none;
-		}
-
-		.page-jumps {
-			display: flex;
-			flex: none;
-			align-items: center;
-			justify-content: space-between;
-			gap: 0.5rem;
-			margin-bottom: 0.75rem;
-		}
-
-		.panel[data-tab='pages'] .detail-top,
-		.panel[data-tab='chapters'] .detail-top,
-		.panel[data-tab='chapters'] .page-jumps,
-		.panel[data-tab='info'] .page-jumps,
-		.panel[data-tab='info'] .overview-pages,
-		.panel[data-tab='similar'] .page-jumps,
-		.panel[data-tab='similar'] .detail-top,
-		.panel[data-tab='similar'] .overview-pages {
-			display: none;
-		}
-
-		.panel[data-tab='info'] .detail-top,
-		.detail-similar {
-			display: block;
-			flex: 1 1 0;
-			max-height: none;
-			min-height: 0;
-			overflow-y: auto;
-		}
-
-		.overview-pages,
-		.overview-switch + .overview-pages {
-			margin-top: 0;
-		}
-
-		.overview-pages.has-chapters {
-			min-height: 0;
-		}
-	}
-
-	.actions {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 0.45rem 0.5rem;
-		margin-bottom: 0.75rem;
-	}
-
-	.action-group {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 0.4rem;
-	}
-
-	.action-group + .action-group {
-		padding-left: 0.5rem;
-		border-left: 1px solid var(--chip-border);
-	}
-
-	@container reader (max-width: 420px) {
-		.action-group + .action-group {
-			padding-left: 0;
-			border-left: none;
-		}
-	}
-
-	.actions .jump {
-		padding: 0.4rem 0.6rem;
-	}
-
-	.page-jumps .jump {
-		padding: 0.4rem 0.65rem;
-	}
-
 	@media (max-width: 599px) {
 		.panel {
 			top: auto;
@@ -3908,10 +2466,6 @@
 			margin: 6px auto 4px;
 			border-radius: var(--r-pill);
 			background: var(--chip-border);
-		}
-
-		.panel .settings {
-			padding-bottom: max(1rem, env(safe-area-inset-bottom));
 		}
 
 		.panel.wide {
@@ -3944,12 +2498,6 @@
 		margin: 0.35rem 0 0;
 		font-size: var(--fs-md);
 		line-height: 1.4;
-	}
-
-	.summary {
-		margin: 0.75rem 0 0;
-		line-height: 1.7;
-		white-space: pre-wrap;
 	}
 
 	.volume-prompt {

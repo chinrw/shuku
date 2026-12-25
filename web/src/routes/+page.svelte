@@ -11,7 +11,7 @@
 		type Sort,
 		type TagCount
 	} from '#lib/api.ts';
-	import { afterNavigate, beforeNavigate, pushState, refreshAll, replaceState, snapshot } from '$app/navigation';
+	import { afterNavigate, beforeNavigate, refreshAll, snapshot } from '$app/navigation';
 	import { clearLibraryCache, updateCachedCategories } from '#lib/libraryCache.ts';
 	import { refreshCategories } from '#lib/categoryActions.ts';
 	import { navigating, page as route } from '$app/state';
@@ -32,6 +32,7 @@
 	import { formatSeriesCount } from '#lib/series.ts';
 	import SaveSearch from '#lib/SaveSearch.svelte';
 	import { settings } from '#lib/settings.svelte.ts';
+	import { ShallowPanelController } from '#lib/shallowPanel.svelte.ts';
 	import TagLine from '#lib/TagLine.svelte';
 	import TagPopover from '#lib/TagPopover.svelte';
 	import { defaultOrder, filterLabel, libraryHref, SORTS, type UrlFilter } from '#lib/libraryUrl.ts';
@@ -63,7 +64,8 @@
 				findBook(id) ||
 				items.some((item) => item.resume?.id === id || item.editions?.resume?.id === id) ||
 				data.recent.some((item) => item.resume?.id === id || item.editions?.resume?.id === id) ||
-				drawer?.id === id
+				drawer?.id === id ||
+				drawerActiveId === id
 			) {
 				rememberProgress(id, progress);
 			}
@@ -478,6 +480,23 @@
 		prefs.save();
 	}
 
+	// 标签弹窗与详情抽屉的浅层历史统一由 ShallowPanelController 协调，避免快速开关时
+	// 未等待 SvelteKit 3 异步 pushState 完成而留下孤立后退记录，或被 refreshAll 覆盖状态。
+	type LibrarySheet = { kind: 'drawer'; id: number } | { kind: 'tags'; id: number };
+	const sheetEquals = (a: LibrarySheet | null, b: LibrarySheet | null) =>
+		a === b || (a !== null && b !== null && a.kind === b.kind && a.id === b.id);
+	const readHistorySheet = (): LibrarySheet | null => {
+		if (route.state.drawer !== undefined) return { kind: 'drawer', id: route.state.drawer };
+		if (route.state.tags !== undefined) return { kind: 'tags', id: route.state.tags };
+		return null;
+	};
+	const sheetCtrl = new ShallowPanelController<LibrarySheet>({
+		equals: sheetEquals,
+		toState: (value) =>
+			!value ? {} : value.kind === 'drawer' ? { drawer: value.id } : { tags: value.id },
+		preserveAcrossRefresh: true
+	});
+
 	// 标签弹窗：鼠标悬停时打开，移开后稍等再关，让鼠标能移进弹窗里点标签；
 	// 触屏或键盘点底部标签行打开（窄屏是加进历史记录的底部面板，宽屏是贴着标签行的浮层）。
 	const HOVER_DELAY = 350;
@@ -488,11 +507,10 @@
 	function openTags(item: ArchiveItem, target: HTMLElement, sheet: boolean) {
 		clearTimeout(hoverTimer);
 		if (sheet) {
-			const hadHistory = route.state.drawer !== undefined || route.state.tags !== undefined;
 			drawer = null;
+			drawerActiveId = null;
 			tagView = { item, anchor: target.getBoundingClientRect(), sheet: true };
-			if (hadHistory) replaceState('', { tags: item.id });
-			else pushState('', { tags: item.id });
+			sheetCtrl.open({ kind: 'tags', id: item.id }, readHistorySheet);
 		} else {
 			tagView = { item, anchor: target.getBoundingClientRect(), sheet: false };
 		}
@@ -503,7 +521,7 @@
 		if (!tagView) return;
 		const wasSheet = tagView.sheet;
 		tagView = null;
-		if (wasSheet && route.state.tags !== undefined) history.back();
+		if (wasSheet) sheetCtrl.close(readHistorySheet);
 	}
 
 	function clickTags(event: MouseEvent, item: ArchiveItem) {
@@ -534,29 +552,45 @@
 
 	// 点标题打开详情抽屉；鼠标悬停或点底部标签行打开标签浮层或底部面板。
 	let drawer = $state.raw<ArchiveItem | null>(null);
+	/** BookDrawer 当前实际预览的版本 ID（版本组内原地切换时可能不同于 drawer.id），供 watchReading 实时同步。 */
+	let drawerActiveId = $state<number | null>(null);
+
+	function applySheetState(next: LibrarySheet | null) {
+		if (next?.kind === 'drawer') {
+			const found = findBook(next.id);
+			drawer = found;
+			drawerActiveId = found?.id ?? null;
+			tagView = null;
+		} else if (next?.kind === 'tags') {
+			drawer = null;
+			drawerActiveId = null;
+			const tagItem = findBook(next.id);
+			tagView = tagItem ? { item: tagItem, anchor: new DOMRect(), sheet: true } : null;
+		} else {
+			drawer = null;
+			drawerActiveId = null;
+			if (tagView?.sheet) tagView = null;
+		}
+	}
+
 	// 抽屉和标签面板里的标签链接会换一个搜索，留在原页面上的面板会挡住新结果；后退回到开着的
 	// 那条记录时再找回那本书。
 	afterNavigate(() => {
-		const drawerId = route.state.drawer;
-		const tagsId = route.state.tags;
-		drawerInHistory = drawerId;
-		tagsInHistory = tagsId;
-		movesSeen = moves;
+		const historySheet = readHistorySheet();
+		sheetCtrl.resetFromNavigation(historySheet);
 		clearTimeout(hoverTimer);
-		drawer = drawerId === undefined ? null : findBook(drawerId);
-		const tagItem = tagsId === undefined ? null : findBook(tagsId);
-		tagView = tagItem ? { item: tagItem, anchor: new DOMRect(), sheet: true } : null;
+		if (historySheet) {
+			applySheetState(historySheet);
+		} else {
+			drawer = null;
+			drawerActiveId = null;
+			tagView = null;
+		}
 	});
 
-	// refreshAll 在重新加载期间不管别的，加载完把 page.state 换回开始时的值，加载中打开或关上的
-	// 抽屉或底部标签面板会被它改回去。只有前进后退或换页以后 page.state 的变化才算数，其余的按眼下的写回去。
-	let moves = 0;
-	let movesSeen = 0;
-	beforeNavigate(() => {
-		moves += 1;
-	});
+	beforeNavigate(() => sheetCtrl.noteNavigation());
 	$effect(() => {
-		const onPopState = () => (moves += 1);
+		const onPopState = () => sheetCtrl.noteNavigation();
 		window.addEventListener('popstate', onPopState);
 		return () => window.removeEventListener('popstate', onPopState);
 	});
@@ -583,7 +617,6 @@
 	// 如果已经开着窄屏底部标签面板，直接替换那条历史记录，免得和 history.back() 竞争。
 	function openDrawer(item: ArchiveItem) {
 		clearTimeout(hoverTimer);
-		const hadHistory = route.state.drawer !== undefined || route.state.tags !== undefined;
 		if (tagView?.sheet) {
 			// 面板里的书名即将销毁，让抽屉记住原卡片的标签按钮，关闭后焦点才回得去。
 			document.querySelector<HTMLButtonElement>(`.card[data-id="${item.id}"] .tags`)
@@ -591,14 +624,15 @@
 		}
 		tagView = null;
 		drawer = item;
-		if (hadHistory) replaceState('', { drawer: item.id });
-		else pushState('', { drawer: item.id });
+		drawerActiveId = item.id;
+		sheetCtrl.open({ kind: 'drawer', id: item.id }, readHistorySheet);
 	}
 
 	function closeDrawer() {
 		if (drawer === null) return;
 		drawer = null;
-		if (route.state.drawer !== undefined) history.back();
+		drawerActiveId = null;
+		sheetCtrl.close(readHistorySheet);
 	}
 
 	async function handleDrawerEditionMutated(event: EditionMutationEvent) {
@@ -609,10 +643,13 @@
 				const replacement = findBook(event.nextId);
 				if (replacement) {
 					drawer = replacement;
-					if (route.state.drawer !== undefined) {
-						drawerInHistory = replacement.id;
-						replaceState('', { drawer: replacement.id });
-					}
+					drawerActiveId = replacement.id;
+					sheetCtrl.replace({ kind: 'drawer', id: replacement.id }, readHistorySheet);
+				} else {
+					// Surviving edition is outside the current page/filter: re-anchor shallow state so
+					// route.state.drawer never retains the deleted archive ID.
+					drawerActiveId = event.nextId;
+					sheetCtrl.replace({ kind: 'drawer', id: event.nextId }, readHistorySheet);
 				}
 			} else {
 				closeDrawer();
@@ -621,27 +658,20 @@
 	}
 
 	// 抽屉和窄屏底部标签面板跟着历史记录走：后退弹掉那条记录时关上，前进回来时在当前列表里找回那本再打开。
-	let drawerInHistory: number | undefined = undefined;
-	let tagsInHistory: number | undefined = undefined;
 	$effect(() => {
 		const drawerId = route.state.drawer;
 		const tagsId = route.state.tags;
-		if (drawerId === drawerInHistory && tagsId === tagsInHistory) return;
+		const historySheet: LibrarySheet | null =
+			drawerId !== undefined
+				? { kind: 'drawer', id: drawerId }
+				: tagsId !== undefined
+					? { kind: 'tags', id: tagsId }
+					: null;
 		untrack(() => {
-			const currentTags = tagView?.sheet ? tagView.item.id : undefined;
-			if (moves === movesSeen && (drawerId !== drawer?.id || tagsId !== currentTags)) {
-				replaceState(
-					'',
-					drawer ? { drawer: drawer.id } : currentTags !== undefined ? { tags: currentTags } : {}
-				);
-				return;
-			}
-			movesSeen = moves;
-			drawerInHistory = drawerId;
-			tagsInHistory = tagsId;
-			drawer = drawerId === undefined ? null : findBook(drawerId);
-			const tagItem = tagsId === undefined ? null : findBook(tagsId);
-			tagView = tagItem ? { item: tagItem, anchor: new DOMRect(), sheet: true } : null;
+			const before = sheetCtrl.current;
+			sheetCtrl.syncFromHistory(historySheet, route.url.pathname === '/');
+			const after = sheetCtrl.current;
+			if (!sheetEquals(before, after)) applySheetState(after);
 		});
 	});
 </script>
@@ -1129,6 +1159,7 @@
 		bind:categories={() => categoryList, setCategories}
 		onclose={closeDrawer}
 		oneditionmutated={handleDrawerEditionMutated}
+		onactivechange={(id) => (drawerActiveId = id)}
 	/>
 {/if}
 
