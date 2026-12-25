@@ -222,3 +222,56 @@ fn stats_duplicates_broken_and_settings() {
     store.write(|w| w.delete_setting("other")).unwrap();
     assert_eq!(store.setting::<String>("other").unwrap(), None);
 }
+
+#[test]
+fn archive_detail_loads_all_five_substructures_atomically() {
+    use shuku_store::CreateEditionGroupOutcome;
+    use std::collections::HashMap;
+
+    let mut store = Store::open(":memory:").unwrap();
+    let (a, b, c, cat) = store
+        .write(|w| {
+            let mut ma = metadata("detail_a.cbz");
+            ma.source_url = Some("https://e-hentai.org/g/12345/aaaaaaaaaa/".into());
+            let a = w.save_archive(None, &ma, &pages())?;
+            let b = w.save_archive(None, &metadata("detail_b.cbz"), &pages())?;
+            let c = w.save_archive(None, &metadata("detail_c.cbz"), &pages())?;
+
+            let cat = w.create_category("Favorites", "", false)?;
+            w.set_category_member(cat, a, true)?;
+            w.set_series(a, "detail-series", "Detail Series", 1.0)?;
+            w.set_series(b, "detail-series", "Detail Series", 2.0)?;
+            let CreateEditionGroupOutcome::Saved(_) = w.create_or_merge_edition_group(
+                &[a, c],
+                Some(a),
+                &HashMap::from([(a, "JP".into()), (c, "CN".into())]),
+                None,
+            )?
+            else {
+                panic!("expected Saved edition group");
+            };
+            Ok::<_, Error>((a, b, c, cat))
+        })
+        .unwrap();
+
+    let detail = store.archive_detail(a).unwrap().unwrap();
+    assert_eq!(detail.archive.id, a);
+    assert_eq!(detail.categories, vec![cat]);
+    assert_eq!(detail.source_snapshot.archive_id, a);
+    assert_eq!(detail.source_snapshot.sources.len(), 1);
+    assert_eq!(
+        detail.source_snapshot.source_url.as_deref(),
+        Some("https://e-hentai.org/g/12345/aaaaaaaaaa/")
+    );
+    let eg = detail.edition_group.as_ref().unwrap();
+    assert_eq!(eg.primary_id, a);
+    assert_eq!(
+        eg.members.iter().map(|m| m.archive.id).collect::<Vec<_>>(),
+        vec![a, c]
+    );
+    let series = detail.series.as_ref().unwrap();
+    assert_eq!(series.name, "Detail Series");
+    assert_eq!(series.volumes, vec![a, b]);
+
+    assert!(store.archive_detail(999_999).unwrap().is_none());
+}

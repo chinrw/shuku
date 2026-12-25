@@ -104,6 +104,16 @@ pub struct Archive {
     pub progress: Option<Progress>,
 }
 
+/// Complete single-archive detail payload loaded atomically from one WAL snapshot (INV-S4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveDetail {
+    pub archive: Archive,
+    pub categories: Vec<i64>,
+    pub source_snapshot: crate::ArchiveSourceSnapshot,
+    pub edition_group: Option<crate::EditionGroupRecord>,
+    pub series: Option<Series>,
+}
+
 /// 搜索快照的原料，见 [`crate::Reader::library`]。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Library {

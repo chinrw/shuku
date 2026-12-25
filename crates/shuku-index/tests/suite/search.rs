@@ -656,3 +656,70 @@ fn edition_folding_prefers_primary_or_best_ranked_and_supports_with_editions() {
     let cleared = switched.with_editions([]);
     assert_eq!(cleared.search(&q_all).unwrap().ids, vec![3, 2, 4, 1]);
 }
+
+#[test]
+fn namespace_sort_limit_zero_matches_nonzero_total_with_edition_and_series_collapse() {
+    // Edition group 10 has primary id=1 (excluded by tag filter), plus two non-primary editions:
+    // - id=2: title "ZZZ" (worse title rank), artist:alpha (best artist rank), in series 99 vol 1
+    // - id=3: title "AAA" (best title rank), artist:zeta (worse artist rank), standalone
+    // Volume id=4 is also in series 99 vol 2 and matches the tag filter.
+    // Under Sort::Namespace("artist") ascending:
+    // - collapse_editions picks id=2 (artist:alpha), then collapse_series merges {2, 4} -> total = 1.
+    // Under Sort::Namespace("artist") reversed:
+    // - collapse_editions picks id=3 (artist:zeta), then collapse_series keeps {3, 4} -> total = 2.
+    let index = Index::build(vec![
+        ArchiveRecord {
+            id: 1,
+            title: "Primary Excluded".into(),
+            tags: vec!["language:japanese".into(), "artist:mid".into()],
+            edition_group: Some((10, true)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 2,
+            title: "ZZZ".into(),
+            tags: vec!["language:chinese".into(), "artist:alpha".into()],
+            series: Some((99, 1)),
+            edition_group: Some((10, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 3,
+            title: "AAA".into(),
+            tags: vec!["language:chinese".into(), "artist:zeta".into()],
+            edition_group: Some((10, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 4,
+            title: "Series Vol 2".into(),
+            tags: vec!["language:chinese".into(), "artist:mid".into()],
+            series: Some((99, 2)),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+
+    for (reverse, expected_total) in [(false, 1u64), (true, 2u64)] {
+        let q = Query {
+            include: vec![Term::Tag("language:chinese".into())],
+            sort: Sort::Namespace("artist".into()),
+            reverse,
+            limit: 50,
+            collapse_editions: true,
+            collapse_series: true,
+            ..Query::default()
+        };
+        let full = index.search(&q).unwrap();
+        let count_only = index
+            .search(&Query {
+                limit: 0,
+                ..q.clone()
+            })
+            .unwrap();
+        assert_eq!(full.total, expected_total, "reverse={reverse}");
+        assert_eq!(count_only.total, full.total, "reverse={reverse}");
+        assert!(count_only.ids.is_empty());
+        assert_eq!(count_only.next_after, None);
+    }
+}

@@ -576,6 +576,32 @@ pub(crate) fn safe_raw_source_display(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Sanitize a raw `archive.source_url` value for persistence or API display:
+/// - Clean parseable URLs keep their original display form.
+/// - Parseable URLs containing userinfo, queries, or fragments project to their canonical URL.
+/// - Legacy placeholders and safe unparseable values without `@`, `?`, `#`, or control chars stay.
+/// - Empty strings or unparseable values containing `@`, `?`, `#`, or control chars become `None`.
+pub(crate) fn sanitize_archive_source_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_placeholder_source(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    if let Some(display) = safe_raw_source_display(trimmed) {
+        return Some(display);
+    }
+    if let Some(norm) = normalize_source_url(trimmed) {
+        return Some(norm.canonical);
+    }
+    (!trimmed.contains('@')
+        && !trimmed.contains('?')
+        && !trimmed.contains('#')
+        && !trimmed.chars().any(char::is_control))
+    .then(|| trimmed.to_owned())
+}
+
 /// Normalize an HTTP(S) source URL for exact matching while stripping credentials, query strings,
 /// and fragments so secret tokens/passwords are never indexed or echoed back.
 pub fn normalize_source_url(raw: &str) -> Option<NormalizedUrl> {
@@ -1715,41 +1741,56 @@ pub(crate) fn sync_after_tag_change(
     }
 
     let mut changed = false;
-    // Remove stale tag_* evidence rows for tags that were explicitly removed from archive_tag.
-    let existing_tag_ev: Vec<(i64, i64, String)> = query_vec(
+    // Remove stale tag_* evidence rows for tags that were explicitly removed from archive_tag,
+    // preserving historical copy-merge provenance (`dedup_key LIKE 'merged:%'`, INV-S11).
+    let existing_tag_ev: Vec<(i64, i64, String, String)> = query_vec(
         conn,
-        "SELECT e.id, e.source_id, e.dedup_key
+        "SELECT e.id, e.source_id, e.dedup_key, e.kind
          FROM archive_source_evidence e
          JOIN archive_source s ON s.id = e.source_id
-         WHERE s.archive_id = ?1 AND e.kind IN ('tag_source', 'tag_gid', 'tag_eh_gid')",
+         WHERE s.archive_id = ?1 AND e.kind IN ('tag_source', 'tag_gid', 'tag_eh_gid')
+           AND e.dedup_key NOT LIKE 'merged:%'",
         [archive_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let mut touched_sources = HashSet::new();
-    for (ev_id, source_id, dedup_key) in existing_tag_ev {
+    let mut touched_sources: HashMap<i64, bool> = HashMap::new();
+    for (ev_id, source_id, dedup_key, ev_kind) in existing_tag_ev {
         if !expected_tag_dedups.contains(&dedup_key) {
             exec(
                 conn,
                 "DELETE FROM archive_source_evidence WHERE id = ?1",
                 [ev_id],
             )?;
-            touched_sources.insert(source_id);
+            let lost_tag_source = touched_sources.entry(source_id).or_insert(false);
+            if ev_kind == SourceEvidenceKind::TagSource.as_str() {
+                *lost_tag_source = true;
+            }
             changed = true;
         }
     }
-    for source_id in touched_sources {
-        let info: Option<(String, bool, i64)> = query_opt(
+    for (source_id, lost_tag_source) in touched_sources {
+        let info: Option<(String, String, bool, i64, i64)> = query_opt(
             conn,
-            "SELECT s.status, s.is_primary,
-                    (SELECT count(*) FROM archive_source_evidence WHERE source_id = s.id)
+            "SELECT s.status, s.kind, s.is_primary,
+                    (SELECT count(*) FROM archive_source_evidence WHERE source_id = s.id),
+                    (SELECT count(*) FROM archive_source_evidence
+                     WHERE source_id = s.id
+                       AND (kind NOT IN ('tag_gid', 'tag_eh_gid') OR dedup_key LIKE 'merged:%'))
              FROM archive_source s WHERE s.id = ?1",
             [source_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        if let Some((status, is_primary, ev_count)) = info
+        // Delete unverified non-primary rows with no remaining evidence, or URL rows that lost
+        // their `tag_source` attestation leaving only bare `tag_gid`/`tag_eh_gid` evidence
+        // (so `ingest_source_tags` below cleanly recreates a bare `eh_gid` record without the
+        // deleted URL+token).
+        if let Some((status, kind, is_primary, ev_count, url_attesting_ev_count)) = info
             && status == SourceStatus::Unverified.as_str()
             && !is_primary
-            && ev_count == 0
+            && (ev_count == 0
+                || (lost_tag_source
+                    && kind == SourceKind::Url.as_str()
+                    && url_attesting_ev_count == 0))
         {
             exec(
                 conn,
@@ -1842,6 +1883,200 @@ pub(crate) fn sync_after_save_archive(
     sync_source_index_rows(conn, archive_id)
 }
 
+fn lrr_can_be_primary(
+    existing_url: Option<&str>,
+    existing_has_primary: bool,
+    has_reviewed: bool,
+) -> bool {
+    let existing_has_real_url =
+        existing_url.is_some_and(|u| !u.trim().is_empty() && !is_placeholder_source(u));
+    !existing_has_real_url && !existing_has_primary && !has_reviewed
+}
+
+/// Compact existing source record used by read-only LRR migration previews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LrrExistingSource {
+    pub site: SourceSite,
+    pub kind: SourceKind,
+    pub canonical_key: String,
+    pub external_id: Option<String>,
+    pub status: SourceStatus,
+    pub is_primary: bool,
+}
+
+/// Per-archive source snapshot loaded in bulk inside one WAL snapshot for LRR migration preview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LrrArchiveSourceState {
+    pub source_url: Option<String>,
+    pub sources: Vec<LrrExistingSource>,
+}
+
+/// Classification result matching [`apply_lrr_sources`] + [`ingest_source_tags`] for one archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LrrSourceImportPlan {
+    pub primary_sources_to_set: usize,
+    pub secondary_leads_to_add: usize,
+    pub source_conflicts: usize,
+    pub skipped_reasons: BTreeMap<String, usize>,
+}
+
+/// Pure read-only classifier sharing the exact promotion, preservation, and `source:`/`gid:`
+/// folding semantics of [`apply_lrr_sources`] and [`ingest_source_tags`].
+pub fn preview_lrr_source_import(
+    existing: &LrrArchiveSourceState,
+    lrr_source_url: Option<&str>,
+    lrr_tags: &[Tag],
+) -> LrrSourceImportPlan {
+    let mut plan = LrrSourceImportPlan::default();
+    let bump = |map: &mut BTreeMap<String, usize>, reason: &str| {
+        *map.entry(reason.to_owned()).or_insert(0) += 1;
+    };
+
+    let existing_has_primary = existing.sources.iter().any(|s| s.is_primary);
+    let has_reviewed = existing
+        .sources
+        .iter()
+        .any(|s| s.status != SourceStatus::Unverified);
+    let can_be_primary = lrr_can_be_primary(
+        existing.source_url.as_deref(),
+        existing_has_primary,
+        has_reviewed,
+    );
+
+    let mut tracked_urls: HashMap<String, (SourceStatus, bool)> = HashMap::new();
+    let mut tracked_bare_gids: HashMap<String, SourceStatus> = HashMap::new();
+    let mut eh_urls_by_gid: HashMap<String, Vec<SourceStatus>> = HashMap::new();
+
+    for src in &existing.sources {
+        match src.kind {
+            SourceKind::Url => {
+                tracked_urls.insert(src.canonical_key.clone(), (src.status, src.is_primary));
+                if src.site == SourceSite::Ehentai
+                    && let Some(gid) = src.external_id.as_deref()
+                {
+                    eh_urls_by_gid
+                        .entry(gid.to_owned())
+                        .or_default()
+                        .push(src.status);
+                }
+            }
+            SourceKind::EhGid => {
+                tracked_bare_gids.insert(src.canonical_key.clone(), src.status);
+            }
+        }
+    }
+
+    if let Some(raw_lrr) = lrr_source_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_placeholder_source(raw_lrr) {
+            bump(&mut plan.skipped_reasons, "placeholder_nogalleryinehentai");
+        } else if let Some(norm) = normalize_source_url(raw_lrr) {
+            if let Some(&(status, is_primary)) = tracked_urls.get(&norm.canonical) {
+                if !is_primary && status == SourceStatus::Unverified && can_be_primary {
+                    plan.primary_sources_to_set += 1;
+                    tracked_urls.insert(norm.canonical, (SourceStatus::Unverified, true));
+                } else if status != SourceStatus::Unverified {
+                    bump(&mut plan.skipped_reasons, "preserved_reviewed_decision");
+                } else {
+                    bump(&mut plan.skipped_reasons, "already_tracked");
+                }
+            } else {
+                if can_be_primary {
+                    plan.primary_sources_to_set += 1;
+                    tracked_urls.insert(norm.canonical.clone(), (SourceStatus::Unverified, true));
+                } else {
+                    plan.secondary_leads_to_add += 1;
+                    plan.source_conflicts += 1;
+                    bump(&mut plan.skipped_reasons, "preserved_existing_primary");
+                    tracked_urls.insert(norm.canonical.clone(), (SourceStatus::Unverified, false));
+                }
+                if norm.site == SourceSite::Ehentai
+                    && let Some(gid) = norm.external_id.as_deref()
+                {
+                    eh_urls_by_gid
+                        .entry(gid.to_owned())
+                        .or_default()
+                        .push(SourceStatus::Unverified);
+                }
+            }
+        } else {
+            bump(&mut plan.skipped_reasons, "invalid_source_url");
+        }
+    }
+
+    // Pass 1: `source:` tags first (matching `ingest_source_tags`).
+    for tag in lrr_tags {
+        if !tag.namespace.eq_ignore_ascii_case("source") {
+            continue;
+        }
+        if is_placeholder_source(&tag.value) {
+            bump(&mut plan.skipped_reasons, "placeholder_nogalleryinehentai");
+        } else if let Some(norm) = normalize_source_url(&tag.value) {
+            if let Some(&(status, _)) = tracked_urls.get(&norm.canonical) {
+                if status != SourceStatus::Unverified {
+                    bump(&mut plan.skipped_reasons, "preserved_reviewed_decision");
+                } else {
+                    bump(&mut plan.skipped_reasons, "already_tracked");
+                }
+            } else {
+                plan.secondary_leads_to_add += 1;
+                tracked_urls.insert(norm.canonical.clone(), (SourceStatus::Unverified, false));
+                if norm.site == SourceSite::Ehentai
+                    && let Some(gid) = norm.external_id.as_deref()
+                {
+                    eh_urls_by_gid
+                        .entry(gid.to_owned())
+                        .or_default()
+                        .push(SourceStatus::Unverified);
+                }
+            }
+        } else {
+            bump(&mut plan.skipped_reasons, "invalid_source_tag");
+        }
+    }
+
+    // Pass 2: `gid:` / `eh_gid:` tags fold onto an unambiguous matching EH URL row.
+    for tag in lrr_tags {
+        if !tag.namespace.eq_ignore_ascii_case("gid")
+            && !tag.namespace.eq_ignore_ascii_case("eh_gid")
+        {
+            continue;
+        }
+        let Some(gid) = parse_positive_gid(&tag.value) else {
+            bump(&mut plan.skipped_reasons, "invalid_source_tag");
+            continue;
+        };
+        let gid_str = gid.to_string();
+        if let Some(&status) = tracked_bare_gids.get(&gid_str) {
+            if status != SourceStatus::Unverified {
+                bump(&mut plan.skipped_reasons, "preserved_reviewed_decision");
+            } else {
+                bump(&mut plan.skipped_reasons, "already_tracked");
+            }
+            continue;
+        }
+        let mut matching_urls = eh_urls_by_gid.get(&gid_str).cloned().unwrap_or_default();
+        if matching_urls.len() > 1 {
+            matching_urls.retain(|&st| st != SourceStatus::Rejected);
+            if matching_urls.is_empty() {
+                bump(&mut plan.skipped_reasons, "preserved_reviewed_decision");
+                continue;
+            }
+        }
+        if let [status] = matching_urls.as_slice() {
+            if *status != SourceStatus::Unverified {
+                bump(&mut plan.skipped_reasons, "preserved_reviewed_decision");
+            } else {
+                bump(&mut plan.skipped_reasons, "already_tracked");
+            }
+        } else {
+            plan.secondary_leads_to_add += 1;
+            tracked_bare_gids.insert(gid_str, SourceStatus::Unverified);
+        }
+    }
+
+    plan
+}
+
 /// Safe LRR archive source import:
 /// - Never overwrites an existing real (non-placeholder) `archive.source_url` or confirmed primary.
 /// - Never revives an explicitly `rejected` source into primary.
@@ -1879,6 +2114,11 @@ pub(crate) fn apply_lrr_sources(
         |_| Ok(()),
     )?
     .is_some();
+    let can_be_primary = lrr_can_be_primary(
+        existing_url.as_deref(),
+        existing_primary_id.is_some(),
+        has_reviewed_primary_or_clear,
+    );
 
     if let Some(raw_lrr) = lrr_source_url.map(str::trim).filter(|s| !s.is_empty()) {
         if is_placeholder_source(raw_lrr) {
@@ -1894,6 +2134,8 @@ pub(crate) fn apply_lrr_sources(
                 changed = true;
             }
         } else if let Some(norm) = normalize_source_url(raw_lrr) {
+            let safe_display = safe_raw_source_display(raw_lrr);
+            let stored_url = safe_display.as_deref().unwrap_or(norm.canonical.as_str());
             let existing_row: Option<(i64, String, bool)> = query_opt(
                 conn,
                 "SELECT id, status, is_primary FROM archive_source
@@ -1904,32 +2146,25 @@ pub(crate) fn apply_lrr_sources(
             let source_id = match existing_row {
                 Some((id, status, is_primary)) => {
                     // Never overwrite reviewed decisions or demote/revive rejected records!
-                    if !is_primary
-                        && status == SourceStatus::Unverified.as_str()
-                        && !existing_has_real_url
-                        && existing_primary_id.is_none()
-                        && !has_reviewed_primary_or_clear
+                    if !is_primary && status == SourceStatus::Unverified.as_str() && can_be_primary
                     {
                         exec(
                             conn,
                             "UPDATE archive_source SET is_primary = 1, role = 'current_version',
                                  raw_value = COALESCE(?2, raw_value), updated_at = ?3
                              WHERE id = ?1",
-                            params![id, safe_raw_source_display(raw_lrr), now],
+                            params![id, safe_display, now],
                         )?;
                         exec(
                             conn,
                             "UPDATE archive SET source_url = ?2 WHERE id = ?1",
-                            params![archive_id, raw_lrr],
+                            params![archive_id, stored_url],
                         )?;
                         changed = true;
                     }
                     id
                 }
                 None => {
-                    let can_be_primary = !existing_has_real_url
-                        && existing_primary_id.is_none()
-                        && !has_reviewed_primary_or_clear;
                     let id = upsert_source_row(
                         conn,
                         archive_id,
@@ -1938,7 +2173,7 @@ pub(crate) fn apply_lrr_sources(
                         &norm.canonical,
                         Some(&norm.canonical),
                         norm.external_id.as_deref(),
-                        safe_raw_source_display(raw_lrr).as_deref(),
+                        safe_display.as_deref(),
                         if can_be_primary {
                             SourceRole::CurrentVersion
                         } else {
@@ -1952,7 +2187,7 @@ pub(crate) fn apply_lrr_sources(
                         exec(
                             conn,
                             "UPDATE archive SET source_url = ?2 WHERE id = ?1",
-                            params![archive_id, raw_lrr],
+                            params![archive_id, stored_url],
                         )?;
                     }
                     changed = true;
@@ -1971,12 +2206,15 @@ pub(crate) fn apply_lrr_sources(
                 None,
                 &dedup,
             )?;
-        } else if !existing_has_real_url && existing_primary_id.is_none() {
+        } else if !existing_has_real_url
+            && existing_primary_id.is_none()
+            && let Some(clean_unparseable) = sanitize_archive_source_url(raw_lrr)
+        {
             // Preserve legacy unparseable non-placeholder value only when archive has no real source.
             exec(
                 conn,
                 "UPDATE archive SET source_url = ?2 WHERE id = ?1",
-                params![archive_id, raw_lrr],
+                params![archive_id, clean_unparseable],
             )?;
             changed = true;
         }
@@ -2073,7 +2311,11 @@ pub(crate) fn transfer_sources_on_copy_merge(
                     src.role
                 };
                 let linked_rev = if src.status == SourceStatus::Confirmed {
-                    src.linked_image_revision.map(|_| keep_rev)
+                    match src.linked_image_revision {
+                        Some(rev) if rev == other_rev => Some(keep_rev),
+                        Some(_) => Some(keep_rev - 1),
+                        None => None,
+                    }
                 } else {
                     None
                 };
@@ -2108,7 +2350,7 @@ pub(crate) fn transfer_sources_on_copy_merge(
                     )?;
                 if inherit_primary {
                     keep_has_primary = true;
-                    let projected = src.projected_source_url();
+                    let projected = sanitize_archive_source_url(&src.projected_source_url());
                     exec(
                         conn,
                         "UPDATE archive SET source_url = ?2 WHERE id = ?1",
@@ -2165,11 +2407,12 @@ pub(crate) fn transfer_sources_on_copy_merge(
             .map(str::trim)
             .filter(|u| !u.is_empty())
         && normalize_source_url(raw_other).is_none()
+        && let Some(clean_other) = sanitize_archive_source_url(raw_other)
     {
         exec(
             conn,
             "UPDATE archive SET source_url = ?2 WHERE id = ?1",
-            params![keep, raw_other],
+            params![keep, clean_other],
         )?;
         transferred_any = true;
     }
@@ -2177,6 +2420,7 @@ pub(crate) fn transfer_sources_on_copy_merge(
     if transferred_any {
         bump_source_version(conn, keep)?;
     }
+    sync_source_index_rows(conn, keep)?;
     Ok(())
 }
 
@@ -2371,6 +2615,112 @@ pub(crate) fn load_archive_sources_batch(
 }
 
 impl Reader {
+    /// Load existing `source_url` and structured source records for a batch of library-relative
+    /// paths inside one WAL snapshot (INV-S4), used by read-only LRR migration previews.
+    pub fn lrr_preview_states(
+        &self,
+        paths: &[&str],
+    ) -> Result<HashMap<String, LrrArchiveSourceState>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        ReadTx::run(&self.connection, |tx| {
+            let unique_paths: Vec<&str> = paths
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let mut path_to_id: HashMap<String, i64> = HashMap::new();
+            let mut by_archive: HashMap<i64, LrrArchiveSourceState> = HashMap::new();
+
+            for chunk in unique_paths.chunks(SQL_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let primary_sql = format!(
+                    "SELECT path, id, source_url FROM archive WHERE path IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare(&primary_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let path: String = r.get(0)?;
+                    let id: i64 = r.get(1)?;
+                    let source_url: Option<String> = r.get(2)?;
+                    path_to_id.insert(path, id);
+                    by_archive
+                        .entry(id)
+                        .or_insert_with(|| LrrArchiveSourceState {
+                            source_url,
+                            sources: Vec::new(),
+                        });
+                }
+
+                let copy_sql = format!(
+                    "SELECT c.path, a.id, a.source_url
+                     FROM archive_copy c
+                     JOIN archive a ON a.id = c.archive_id
+                     WHERE c.path IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare(&copy_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let path: String = r.get(0)?;
+                    let id: i64 = r.get(1)?;
+                    let source_url: Option<String> = r.get(2)?;
+                    path_to_id.entry(path).or_insert(id);
+                    by_archive
+                        .entry(id)
+                        .or_insert_with(|| LrrArchiveSourceState {
+                            source_url,
+                            sources: Vec::new(),
+                        });
+                }
+            }
+
+            let archive_ids: Vec<i64> = by_archive.keys().copied().collect();
+            for chunk in archive_ids.chunks(SQL_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let src_sql = format!(
+                    "SELECT archive_id, site, kind, canonical_key, external_id, status, is_primary
+                     FROM archive_source
+                     WHERE archive_id IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare(&src_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let aid: i64 = r.get(0)?;
+                    let site_s: String = r.get(1)?;
+                    let kind_s: String = r.get(2)?;
+                    let status_s: String = r.get(5)?;
+                    let (Some(site), Some(kind), Some(status)) = (
+                        SourceSite::from_db(&site_s),
+                        SourceKind::from_db(&kind_s),
+                        SourceStatus::from_db(&status_s),
+                    ) else {
+                        continue;
+                    };
+                    if let Some(state) = by_archive.get_mut(&aid) {
+                        state.sources.push(LrrExistingSource {
+                            site,
+                            kind,
+                            canonical_key: r.get(3)?,
+                            external_id: r.get(4)?,
+                            status,
+                            is_primary: r.get::<_, i64>(6)? != 0,
+                        });
+                    }
+                }
+            }
+
+            let mut out = HashMap::with_capacity(path_to_id.len());
+            for (path, aid) in path_to_id {
+                if let Some(state) = by_archive.get(&aid) {
+                    out.insert(path, state.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Load structured multi-source records and evidence for one archive inside a WAL snapshot.
     pub fn archive_sources(&self, id: i64) -> Result<Vec<ArchiveSourceRecord>> {
         ReadTx::run(&self.connection, |tx| {

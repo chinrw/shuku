@@ -101,6 +101,21 @@ fn index_matches_a_brute_force_scan() {
         check_pages(&index, &query, &expected);
         check_offsets(&index, &query, &expected);
         check_cursor_before_match(&mut rng, &index, &naive, &query, &expected);
+        let count_only = index
+            .search(&Query {
+                limit: 0,
+                ..query.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            (
+                count_only.total,
+                count_only.ids.len(),
+                count_only.next_after
+            ),
+            (expected.len() as u64, 0, None),
+            "limit=0 mismatch for {query:?}"
+        );
         assert_eq!(
             dense.search(&query).unwrap(),
             index.search(&query).unwrap(),

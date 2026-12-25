@@ -6,11 +6,11 @@ use rusqlite::{Connection, OpenFlags, Row, params};
 
 use crate::models::{StoredPage, is_animated_bit};
 use crate::{
-    Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
-    BrokenArchive, Category, DeviceToken, DuplicateFile, DuplicateGroup, DuplicatesCursor,
-    DuplicatesPage, Error, FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag,
-    MIGRATIONS, MissingArchive, Page, PreviewTargetState, Progress, Result, ScanEntry, Series, Tag,
-    configure, exec, query_one, query_opt, query_vec,
+    Archive, ArchiveDetail, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord,
+    ArchiveSourceState, ArchiveTankoubonRef, BrokenArchive, Category, DeviceToken, DuplicateFile,
+    DuplicateGroup, DuplicatesCursor, DuplicatesPage, Error, FileSummary, Library, LibraryArchive,
+    LibraryStats, LibraryTag, MIGRATIONS, MissingArchive, Page, PreviewTargetState, Progress,
+    Result, ScanEntry, Series, Tag, configure, exec, query_one, query_opt, query_vec,
 };
 
 /// 只读连接。WAL 模式下读不挡写，写也不挡读；[`crate::Store`] 的写连接也包在这里面。
@@ -135,6 +135,31 @@ impl Reader {
 
     pub fn archive(&self, id: i64) -> Result<Option<Archive>> {
         ReadTx::run(&self.connection, |tx| read_archive(tx, id))
+    }
+
+    /// Read full single-archive detail (archive + categories + source snapshot + edition group +
+    /// series) atomically from one WAL snapshot (INV-S4).
+    pub fn archive_detail(&self, id: i64) -> Result<Option<ArchiveDetail>> {
+        ReadTx::run(&self.connection, |tx| {
+            let Some(archive) = read_archive(tx, id)? else {
+                return Ok(None);
+            };
+            let categories = read_archive_categories(tx, id)?;
+            let ArchiveSourceState::Found(source_snapshot) =
+                crate::source_review::read_source_snapshot(tx, id)?
+            else {
+                return Ok(None);
+            };
+            let edition_group = crate::editions::read_archive_edition_group(tx, id)?;
+            let series = read_archive_series(tx, id)?;
+            Ok(Some(ArchiveDetail {
+                archive,
+                categories,
+                source_snapshot: *source_snapshot,
+                edition_group,
+                series,
+            }))
+        })
     }
 
     /// Read one page in a single SQLite snapshot. Key by (ID, image revision)
@@ -348,6 +373,7 @@ impl Reader {
                 {
                     on_series_member(sid, name, &path, &title);
                 }
+                let raw_source_url: Option<String> = r.get(6)?;
                 Ok(LibraryArchive {
                     id: r.get(0)?,
                     title,
@@ -356,7 +382,9 @@ impl Reader {
                     image_revision: r.get(9)?,
                     is_new: r.get(4)?,
                     date_added: r.get(5)?,
-                    source_url: r.get(6)?,
+                    source_url: raw_source_url
+                        .as_deref()
+                        .and_then(crate::source::sanitize_archive_source_url),
                     tags: Vec::new(),
                     series: active.map(|(id, _)| (id, volume)),
                 })
@@ -412,24 +440,7 @@ impl Reader {
     }
 
     pub fn archive_series(&self, id: i64) -> Result<Option<Series>> {
-        ReadTx::run(&self.connection, |tx| {
-            let sql = "SELECT series_id FROM archive WHERE id = ?1 AND missing = 0";
-            let Some(series) = query_opt(tx, sql, [id], |r| r.get::<_, Option<i64>>(0))?.flatten()
-            else {
-                return Ok(None);
-            };
-            let name = query_one(tx, "SELECT name FROM series WHERE id = ?1", [series], |r| {
-                r.get(0)
-            })?;
-            let vsql =
-                "SELECT id FROM archive WHERE series_id = ?1 AND missing = 0 ORDER BY volume, id";
-            let volumes = query_vec(tx, vsql, [series], |r| r.get(0))?;
-            Ok((volumes.len() >= 2).then_some(Series {
-                id: series,
-                name,
-                volumes,
-            }))
-        })
+        ReadTx::run(&self.connection, |tx| read_archive_series(tx, id))
     }
 
     pub fn categories(&self) -> Result<Vec<Category>> {
@@ -437,9 +448,7 @@ impl Reader {
     }
 
     pub fn archive_categories(&self, id: i64) -> Result<Vec<i64>> {
-        let sql =
-            "SELECT category_id FROM category_archive WHERE archive_id = ?1 ORDER BY category_id";
-        query_vec(&self.connection, sql, [id], |r| r.get(0))
+        read_archive_categories(&self.connection, id)
     }
 
     pub fn progress(&self) -> Result<HashMap<i64, Progress>> {
@@ -909,6 +918,7 @@ pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>
             }),
             None => None,
         };
+        let raw_source_url: Option<String> = r.get(10)?;
         let metadata = ArchiveMetadata {
             path: r.get(1)?,
             title: r.get(2)?,
@@ -918,7 +928,9 @@ pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>
             quick_hash: r.get(6)?,
             content_hash: r.get(7)?,
             date_added: r.get(9)?,
-            source_url: r.get(10)?,
+            source_url: raw_source_url
+                .as_deref()
+                .and_then(crate::source::sanitize_archive_source_url),
             is_new: r.get(11)?,
             lrr_id: r.get(12)?,
         };
@@ -953,6 +965,31 @@ pub(crate) fn read_archive(conn: &Connection, id: i64) -> Result<Option<Archive>
         })
     })?;
     Ok(Some(archive))
+}
+
+fn read_archive_categories(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let sql = "SELECT category_id FROM category_archive WHERE archive_id = ?1 ORDER BY category_id";
+    query_vec(conn, sql, [id], |r| r.get(0))
+}
+
+fn read_archive_series(conn: &Connection, id: i64) -> Result<Option<Series>> {
+    let sql = "SELECT series_id FROM archive WHERE id = ?1 AND missing = 0";
+    let Some(series) = query_opt(conn, sql, [id], |r| r.get::<_, Option<i64>>(0))?.flatten() else {
+        return Ok(None);
+    };
+    let name = query_one(
+        conn,
+        "SELECT name FROM series WHERE id = ?1",
+        [series],
+        |r| r.get(0),
+    )?;
+    let vsql = "SELECT id FROM archive WHERE series_id = ?1 AND missing = 0 ORDER BY volume, id";
+    let volumes = query_vec(conn, vsql, [series], |r| r.get(0))?;
+    Ok((volumes.len() >= 2).then_some(Series {
+        id: series,
+        name,
+        volumes,
+    }))
 }
 
 pub(crate) fn find_by_path(conn: &Connection, path: &str) -> Result<Option<i64>> {

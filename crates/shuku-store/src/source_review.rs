@@ -321,7 +321,16 @@ struct ArchiveRow {
     raw_source_url: Option<String>,
 }
 
-fn read_source_snapshot(tx: &Connection, id: i64) -> Result<ArchiveSourceState> {
+enum InternalSourceState {
+    Found {
+        snapshot: Box<ArchiveSourceSnapshot>,
+        raw_source_url: Option<String>,
+    },
+    Redirected(i64),
+    NotFound,
+}
+
+fn read_source_snapshot_with_raw(tx: &Connection, id: i64) -> Result<InternalSourceState> {
     let row: Option<ArchiveRow> = query_opt(
         tx,
         "SELECT title, path, page_count, file_size, missing, rescan_required,
@@ -351,13 +360,25 @@ fn read_source_snapshot(tx: &Connection, id: i64) -> Result<ArchiveSourceState> 
             |r| r.get(0),
         )?;
         return Ok(match redirected {
-            Some(target) => ArchiveSourceState::Redirected(target),
-            None => ArchiveSourceState::NotFound,
+            Some(target) => InternalSourceState::Redirected(target),
+            None => InternalSourceState::NotFound,
         });
     };
+    let raw_source_url = row.raw_source_url.clone();
     let sources = load_archive_sources(tx, id, row.image_revision)?;
     let snapshot = build_snapshot(row, sources);
-    Ok(ArchiveSourceState::Found(Box::new(snapshot)))
+    Ok(InternalSourceState::Found {
+        snapshot: Box::new(snapshot),
+        raw_source_url,
+    })
+}
+
+pub(crate) fn read_source_snapshot(tx: &Connection, id: i64) -> Result<ArchiveSourceState> {
+    Ok(match read_source_snapshot_with_raw(tx, id)? {
+        InternalSourceState::Found { snapshot, .. } => ArchiveSourceState::Found(snapshot),
+        InternalSourceState::Redirected(target) => ArchiveSourceState::Redirected(target),
+        InternalSourceState::NotFound => ArchiveSourceState::NotFound,
+    })
 }
 
 fn build_snapshot(row: ArchiveRow, sources: Vec<ArchiveSourceRecord>) -> ArchiveSourceSnapshot {
@@ -368,8 +389,12 @@ fn build_snapshot(row: ArchiveRow, sources: Vec<ArchiveSourceRecord>) -> Archive
     let sanitized_url = row.raw_source_url.as_deref().and_then(|u| {
         crate::source::sanitize_source_url(u).or_else(|| {
             let t = u.trim();
-            (!t.is_empty() && !t.contains('@') && !t.contains('?') && !t.contains('#'))
-                .then(|| t.to_owned())
+            (!t.is_empty()
+                && !t.contains('@')
+                && !t.contains('?')
+                && !t.contains('#')
+                && !t.chars().any(char::is_control))
+            .then(|| t.to_owned())
         })
     });
     ArchiveSourceSnapshot {
@@ -392,19 +417,22 @@ fn build_snapshot(row: ArchiveRow, sources: Vec<ArchiveSourceRecord>) -> Archive
 }
 
 fn check_preconditions(
-    state: ArchiveSourceState,
+    state: InternalSourceState,
     id: i64,
     expected_image_revision: i64,
     expected_source_version: i64,
-) -> Result<ArchiveSourceSnapshot> {
-    let snapshot = match state {
-        ArchiveSourceState::Found(s) => *s,
-        ArchiveSourceState::Redirected(to) => {
+) -> Result<(ArchiveSourceSnapshot, Option<String>)> {
+    let (snapshot, raw_source_url) = match state {
+        InternalSourceState::Found {
+            snapshot,
+            raw_source_url,
+        } => (*snapshot, raw_source_url),
+        InternalSourceState::Redirected(to) => {
             return Err(Error::SourceConflict(format!(
                 "归档 {id} 已合并重定向到归档 {to}，请刷新后使用新归档 ID 操作"
             )));
         }
-        ArchiveSourceState::NotFound => return Err(Error::ArchiveNotFound(id)),
+        InternalSourceState::NotFound => return Err(Error::ArchiveNotFound(id)),
     };
     if snapshot.rescan_required {
         return Err(Error::SourceConflict(
@@ -423,7 +451,7 @@ fn check_preconditions(
             snapshot.source_version
         )));
     }
-    Ok(snapshot)
+    Ok((snapshot, raw_source_url))
 }
 
 fn validate_role_status_primary(
@@ -494,11 +522,12 @@ fn update_review_status(
 
 fn plan_review(
     before: &ArchiveSourceSnapshot,
+    before_raw_source_url: Option<&str>,
     action: &SourceReviewAction,
     now: i64,
 ) -> Result<ReviewPlan> {
     let mut next_sources = before.sources.clone();
-    let mut next_source_url = before.source_url.clone();
+    let mut next_source_url = before_raw_source_url.map(str::to_owned);
     let mut ops = Vec::new();
     let mut changes = Vec::new();
 
@@ -790,7 +819,9 @@ fn plan_review(
                 None => String::new(),
             };
             let had_primary = next_sources.iter().any(|s| s.is_primary);
-            let had_url = next_source_url.is_some();
+            let had_url = next_source_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
             if !had_primary && !had_url {
                 return Err(Error::InvalidSourceReview("当前没有主来源可取消".into()));
             }
@@ -851,6 +882,7 @@ fn plan_review(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let raw_url_changed = before_raw_source_url != next_source_url.as_deref();
     let after = build_snapshot(
         ArchiveRow {
             archive_id: before.archive_id,
@@ -866,7 +898,7 @@ fn plan_review(
         },
         next_sources,
     );
-    let source_url_changed = before.source_url != after.source_url;
+    let source_url_changed = before.source_url != after.source_url || raw_url_changed;
     let primary_source_changed = before.primary_source_id != after.primary_source_id;
     let diff = SourceReviewDiff {
         source_url_changed,
@@ -1066,11 +1098,12 @@ impl Reader {
                 page_fp: Option<Vec<u8>>,
                 series_id: Option<i64>,
                 volume: Option<f64>,
+                raw_source_url: Option<String>,
             }
             let extras = query_one(
                 tx,
                 "SELECT rescan_required, source_version, broken_pages, page_fingerprint,
-                        series_id, volume
+                        series_id, volume, source_url
                  FROM archive WHERE id = ?1",
                 [id],
                 |r| {
@@ -1081,6 +1114,7 @@ impl Reader {
                         page_fp: r.get(3)?,
                         series_id: r.get(4)?,
                         volume: r.get(5)?,
+                        raw_source_url: r.get(6)?,
                     })
                 },
             )?;
@@ -1091,6 +1125,7 @@ impl Reader {
                 page_fp,
                 series_id,
                 volume,
+                raw_source_url,
             } = extras;
             let sources = load_archive_sources(tx, id, archive.image_revision)?;
             let snapshot = build_snapshot(
@@ -1104,7 +1139,7 @@ impl Reader {
                     rescan_required,
                     image_revision: archive.image_revision,
                     source_version,
-                    raw_source_url: archive.metadata.source_url.clone(),
+                    raw_source_url,
                 },
                 sources,
             );
@@ -1208,10 +1243,10 @@ impl Reader {
         action: &SourceReviewAction,
     ) -> Result<SourceReviewResult> {
         ReadTx::run(&self.connection, |tx| {
-            let state = read_source_snapshot(tx, id)?;
-            let before =
+            let state = read_source_snapshot_with_raw(tx, id)?;
+            let (before, raw_source_url) =
                 check_preconditions(state, id, expected_image_revision, expected_source_version)?;
-            let plan = plan_review(&before, action, now_ms())?;
+            let plan = plan_review(&before, raw_source_url.as_deref(), action, now_ms())?;
             Ok(SourceReviewResult {
                 applied: false,
                 archive_id: id,
@@ -1480,56 +1515,7 @@ impl Reader {
             }
 
             // Evaluate conflicts strictly across the indexed suspect set.
-            let mut suspect_ids = BTreeSet::new();
-            for id in query_vec(
-                tx,
-                "SELECT DISTINCT archive_id FROM archive_source
-                 WHERE status = 'unverified' AND is_primary = 0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? {
-                suspect_ids.insert(id);
-            }
-            for id in query_vec(
-                tx,
-                "SELECT id FROM archive WHERE lower(trim(source_url)) = 'nogalleryinehentai'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? {
-                suspect_ids.insert(id);
-            }
-            for id in query_vec(
-                tx,
-                "SELECT DISTINCT s.archive_id
-                 FROM archive_source s JOIN archive a ON a.id = s.archive_id
-                 WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
-                   AND s.linked_image_revision != a.image_revision",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? {
-                suspect_ids.insert(id);
-            }
-            for id in query_vec(
-                tx,
-                "SELECT DISTINCT s.archive_id
-                 FROM archive_source s
-                 WHERE s.status != 'unverified' AND s.status = 'confirmed'
-                   AND EXISTS (
-                       SELECT 1 FROM archive_source o
-                       WHERE o.archive_id = s.archive_id
-                         AND o.id != s.id
-                         AND o.status != 'rejected'
-                         AND (
-                             o.status = 'unverified'
-                             OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
-                         )
-                   )",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? {
-                suspect_ids.insert(id);
-            }
-            let suspect_vec: Vec<i64> = suspect_ids.into_iter().collect();
+            let suspect_vec = collect_suspect_review_ids(tx, 0)?;
             let mut with_conflicts = 0u64;
             let mut conflict_samples = Vec::new();
             for chunk in suspect_vec.chunks(SQL_CHUNK) {
@@ -1580,11 +1566,11 @@ impl Writer<'_> {
         expected_source_version: i64,
         action: &SourceReviewAction,
     ) -> Result<(SourceReviewResult, bool)> {
-        let state = read_source_snapshot(self.connection, id)?;
-        let before =
+        let state = read_source_snapshot_with_raw(self.connection, id)?;
+        let (before, raw_source_url) =
             check_preconditions(state, id, expected_image_revision, expected_source_version)?;
         let now = now_ms();
-        let plan = plan_review(&before, action, now)?;
+        let plan = plan_review(&before, raw_source_url.as_deref(), action, now)?;
 
         // Execute all mutations in order (demotions run BEFORE promotions so the partial unique
         // index `archive_source_one_primary` is never violated even momentarily!).
@@ -1884,15 +1870,35 @@ fn collect_suspect_review_ids(tx: &Connection, after: i64) -> Result<Vec<i64>> {
          FROM archive_source s
          WHERE s.status != 'unverified' AND s.status = 'confirmed'
            AND s.archive_id > ?1
-           AND EXISTS (
-               SELECT 1 FROM archive_source o
-               WHERE o.archive_id = s.archive_id
-                 AND o.id != s.id
-                 AND o.status != 'rejected'
-                 AND (
-                     o.status = 'unverified'
-                     OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
-                 )
+           AND (
+               EXISTS (
+                   SELECT 1 FROM archive_source o
+                   WHERE o.archive_id = s.archive_id
+                     AND o.id != s.id
+                     AND o.status != 'rejected'
+                     AND (
+                         o.status = 'unverified'
+                         OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
+                         OR (
+                             s.site = 'ehentai' AND o.site = 'ehentai'
+                             AND s.kind = 'url' AND o.kind = 'url'
+                             AND s.external_id IS NOT NULL AND o.external_id = s.external_id
+                         )
+                     )
+               )
+               OR (
+                   s.is_primary = 0
+                   AND EXISTS (
+                       SELECT 1 FROM archive a
+                       WHERE a.id = s.archive_id
+                         AND a.source_url IS NOT NULL
+                         AND trim(a.source_url) <> ''
+                         AND NOT EXISTS (
+                             SELECT 1 FROM archive_source p
+                             WHERE p.archive_id = s.archive_id AND p.is_primary = 1
+                         )
+                   )
+               )
            )
          ORDER BY s.archive_id",
         [after],

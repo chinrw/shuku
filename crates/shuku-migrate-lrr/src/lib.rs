@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 
 pub use redis_source::RedisSource;
 use shuku_store::{
-    LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Reader, SourceStatus, Store, Tag,
-    is_placeholder_source, normalize_source_url,
+    LrrArchive, LrrCategory, LrrPending, LrrTankoubon, Reader, Store, Tag, is_placeholder_source,
+    normalize_source_url, preview_lrr_source_import,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +102,14 @@ struct Prepared {
     report: Report,
 }
 
+fn sources_differ(prev: &str, curr: &str) -> bool {
+    match (normalize_source_url(prev), normalize_source_url(curr)) {
+        (Some(a), Some(b)) => a.canonical != b.canonical,
+        (None, None) => prev.trim() != curr.trim(),
+        _ => true,
+    }
+}
+
 fn prepare_coalesced(source: &mut impl Source, lrr_content_dir: &str) -> Result<Prepared> {
     if lrr_content_dir.trim().is_empty() {
         return Err(invalid(
@@ -151,8 +159,7 @@ fn prepare_coalesced(source: &mut impl Source, lrr_content_dir: &str) -> Result<
                 (Some(prev), Some(curr))
                     if !is_placeholder_source(prev)
                         && !is_placeholder_source(curr)
-                        && normalize_source_url(prev).map(|n| n.canonical)
-                            != normalize_source_url(curr).map(|n| n.canonical) =>
+                        && sources_differ(prev, curr) =>
                 {
                     let extra = Tag {
                         namespace: "source".into(),
@@ -259,88 +266,25 @@ pub fn preview(
         missing_members: report.missing_members,
         ..MigrationPreview::default()
     };
-    let bump = |map: &mut BTreeMap<String, usize>, reason: &str| {
-        *map.entry(reason.to_owned()).or_insert(0) += 1;
-    };
+    let paths: Vec<&str> = merged.iter().map(|item| item.path.as_str()).collect();
+    let states = reader.lrr_preview_states(&paths)?;
 
     for item in &merged {
-        let Some(id) = reader.find_by_path(&item.path)? else {
+        let Some(existing) = states.get(&item.path) else {
             out.pending_archives += 1;
             continue;
         };
         out.matched_archives += 1;
-        let existing = reader.archive(id)?;
-        let existing_sources = reader.archive_sources(id)?;
-        let existing_url = existing
-            .as_ref()
-            .and_then(|a| a.metadata.source_url.as_deref());
-        let existing_has_real_url =
-            existing_url.is_some_and(|u| !u.trim().is_empty() && !is_placeholder_source(u));
-        let has_reviewed = existing_sources
-            .iter()
-            .any(|s| s.status != SourceStatus::Unverified);
-
-        if let Some(raw_lrr) = item.archive.source_url.as_deref() {
-            if is_placeholder_source(raw_lrr) {
-                bump(&mut out.skipped_reasons, "placeholder_nogalleryinehentai");
-            } else if let Some(norm) = normalize_source_url(raw_lrr) {
-                if let Some(found) = existing_sources
-                    .iter()
-                    .find(|s| s.url.as_deref() == Some(norm.canonical.as_str()))
-                {
-                    if found.status != SourceStatus::Unverified {
-                        bump(&mut out.skipped_reasons, "preserved_reviewed_decision");
-                    } else {
-                        bump(&mut out.skipped_reasons, "already_tracked");
-                    }
-                } else if existing_has_real_url || has_reviewed {
-                    out.secondary_leads_to_add += 1;
-                    out.source_conflicts += 1;
-                    bump(&mut out.skipped_reasons, "preserved_existing_primary");
-                } else {
-                    out.primary_sources_to_set += 1;
-                }
-            } else {
-                bump(&mut out.skipped_reasons, "invalid_source_url");
-            }
-        }
-        for tag in &item.archive.tags {
-            if tag.namespace.eq_ignore_ascii_case("source") {
-                if is_placeholder_source(&tag.value) {
-                    bump(&mut out.skipped_reasons, "placeholder_nogalleryinehentai");
-                } else if let Some(norm) = normalize_source_url(&tag.value) {
-                    if let Some(found) = existing_sources
-                        .iter()
-                        .find(|s| s.url.as_deref() == Some(norm.canonical.as_str()))
-                    {
-                        if found.status != SourceStatus::Unverified {
-                            bump(&mut out.skipped_reasons, "preserved_reviewed_decision");
-                        } else {
-                            bump(&mut out.skipped_reasons, "already_tracked");
-                        }
-                    } else {
-                        out.secondary_leads_to_add += 1;
-                    }
-                } else {
-                    bump(&mut out.skipped_reasons, "invalid_source_tag");
-                }
-            } else if tag.namespace.eq_ignore_ascii_case("gid")
-                || tag.namespace.eq_ignore_ascii_case("eh_gid")
-            {
-                if let Some(gid) = shuku_store::parse_positive_gid(&tag.value) {
-                    let g = gid.to_string();
-                    if existing_sources
-                        .iter()
-                        .any(|s| s.external_id.as_deref() == Some(g.as_str()))
-                    {
-                        bump(&mut out.skipped_reasons, "already_tracked");
-                    } else {
-                        out.secondary_leads_to_add += 1;
-                    }
-                } else {
-                    bump(&mut out.skipped_reasons, "invalid_source_tag");
-                }
-            }
+        let plan = preview_lrr_source_import(
+            existing,
+            item.archive.source_url.as_deref(),
+            &item.archive.tags,
+        );
+        out.primary_sources_to_set += plan.primary_sources_to_set;
+        out.secondary_leads_to_add += plan.secondary_leads_to_add;
+        out.source_conflicts += plan.source_conflicts;
+        for (reason, count) in plan.skipped_reasons {
+            *out.skipped_reasons.entry(reason).or_insert(0) += count;
         }
     }
     Ok(out)
@@ -552,12 +496,14 @@ fn archive(lrr_id: &str, fields: &HashMap<String, Vec<u8>>) -> Result<LrrArchive
     // LRR 把加入时间和来源存成标签。Shuku 把它们放进归档表的列，
     // 空值与空白被 parse_tag 过滤；重复出现的 source 标签保留为普通标签，不丢数据。
     for tag in split_tags(&text(fields, "tags")).filter_map(parse_tag) {
-        if tag.namespace.eq_ignore_ascii_case("date_added") && archive.date_added.is_none() {
-            let seconds = tag
-                .value
-                .parse()
-                .map_err(|_| invalid(lrr_id, "tags", tag.value))?;
-            archive.date_added = Some(seconds);
+        if tag.namespace.eq_ignore_ascii_case("date_added") {
+            if archive.date_added.is_none() {
+                let seconds = tag
+                    .value
+                    .parse()
+                    .map_err(|_| invalid(lrr_id, "tags", tag.value))?;
+                archive.date_added = Some(seconds);
+            }
         } else if tag.namespace.eq_ignore_ascii_case("source") && archive.source_url.is_none() {
             let valid_url =
                 !tag.value.chars().any(char::is_whitespace) && tag.value.chars().count() <= 2000;

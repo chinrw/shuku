@@ -398,6 +398,22 @@ pub(crate) fn reconcile_edition_groups_on_copy_merge(
     Ok(())
 }
 
+pub(crate) fn read_archive_edition_group(
+    conn: &Connection,
+    archive_id: i64,
+) -> Result<Option<EditionGroupRecord>> {
+    let Some(group_id) = query_opt(
+        conn,
+        "SELECT group_id FROM edition_group_member WHERE archive_id = ?1",
+        [archive_id],
+        |r| r.get::<_, i64>(0),
+    )?
+    else {
+        return Ok(None);
+    };
+    load_edition_group_record(conn, group_id)
+}
+
 impl Reader {
     /// Load all visible (`missing = 0`) edition groups with at least 2 visible members.
     pub fn visible_edition_groups(&self) -> Result<Vec<EditionGroup>> {
@@ -414,16 +430,7 @@ impl Reader {
     /// Fetch full edition group detail for the group containing `archive_id`, if any.
     pub fn archive_edition_group(&self, archive_id: i64) -> Result<Option<EditionGroupRecord>> {
         ReadTx::run(&self.connection, |tx| {
-            let Some(group_id) = query_opt(
-                tx,
-                "SELECT group_id FROM edition_group_member WHERE archive_id = ?1",
-                [archive_id],
-                |r| r.get::<_, i64>(0),
-            )?
-            else {
-                return Ok(None);
-            };
-            load_edition_group_record(tx, group_id)
+            read_archive_edition_group(tx, archive_id)
         })
     }
 }
@@ -705,20 +712,34 @@ impl Writer<'_> {
                 "edition group cannot exceed {MAX_EDITION_GROUP_MEMBERS} members"
             )));
         }
-        if projected.len() >= 2 {
-            if let Some(pid) = primary_id
-                && !projected.contains(&pid)
-            {
+        if projected.len() < 2 {
+            if !add_ids.is_empty() || primary_id.is_some() || !sanitized_labels.is_empty() {
                 return Err(Error::InvalidEditionGroup(
-                    "primary_id must be a member of the edition group".into(),
+                    "cannot dissolve an edition group while adding members or updating primary/labels".into(),
                 ));
             }
-            for &label_aid in sanitized_labels.keys() {
-                if !projected.contains(&label_aid) {
-                    return Err(Error::InvalidEditionGroup(format!(
-                        "label archive {label_aid} is not a member of the edition group"
-                    )));
-                }
+            exec(
+                self.connection,
+                "DELETE FROM edition_groups WHERE id = ?1",
+                [group_id],
+            )?;
+            return Ok(UpdateEditionGroupOutcome {
+                dissolved: true,
+                group: None,
+            });
+        }
+        if let Some(pid) = primary_id
+            && !projected.contains(&pid)
+        {
+            return Err(Error::InvalidEditionGroup(
+                "primary_id must be a member of the edition group".into(),
+            ));
+        }
+        for &label_aid in sanitized_labels.keys() {
+            if !projected.contains(&label_aid) {
+                return Err(Error::InvalidEditionGroup(format!(
+                    "label archive {label_aid} is not a member of the edition group"
+                )));
             }
         }
 

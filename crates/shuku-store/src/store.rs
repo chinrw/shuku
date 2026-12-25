@@ -318,6 +318,10 @@ impl Writer<'_> {
         buf.clear();
         self.page_buf = postcard::to_extend(&PageListWire(pages), buf)?;
         let animated = encode_animated_bitmap(pages);
+        let sanitized_source_url = m
+            .source_url
+            .as_deref()
+            .and_then(crate::source::sanitize_archive_source_url);
         let values = params![
             m.path,
             m.title,
@@ -328,11 +332,22 @@ impl Writer<'_> {
             m.content_hash,
             count,
             m.date_added,
-            m.source_url,
+            sanitized_source_url,
             m.is_new,
             m.lrr_id,
             broken,
         ];
+        let prev_source_url: Option<Option<String>> = match id {
+            Some(existing_id) => Some(
+                self.opt(
+                    "SELECT source_url FROM archive WHERE id = ?1",
+                    [existing_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )?
+                .ok_or(Error::ArchiveNotFound(existing_id))?,
+            ),
+            None => None,
+        };
         let saved = match id {
             None => {
                 let sql = "INSERT INTO archive (path, title, summary, file_size, mtime, quick_hash,
@@ -373,12 +388,32 @@ impl Writer<'_> {
                 self.exec(sql, params![saved, (pages.len() - 1) as u32])?;
             }
         }
-        if id.is_some() || m.source_url.is_some() {
+        if let Some(prev_raw) = prev_source_url {
+            let prev_sanitized = prev_raw
+                .as_deref()
+                .and_then(crate::source::sanitize_archive_source_url);
+            if prev_sanitized != sanitized_source_url {
+                crate::source::sync_after_set_source_url(
+                    self.connection,
+                    saved,
+                    sanitized_source_url.as_deref(),
+                    crate::source::SourceEvidenceKind::LegacySourceUrl,
+                    "source_url",
+                )?;
+            } else {
+                crate::source::sync_after_save_archive(
+                    self.connection,
+                    saved,
+                    false,
+                    sanitized_source_url.as_deref(),
+                )?;
+            }
+        } else if sanitized_source_url.is_some() {
             crate::source::sync_after_save_archive(
                 self.connection,
                 saved,
-                id.is_none(),
-                m.source_url.as_deref(),
+                true,
+                sanitized_source_url.as_deref(),
             )?;
         }
         Ok(saved)
@@ -419,14 +454,15 @@ impl Writer<'_> {
         evidence_kind: crate::source::SourceEvidenceKind,
         ref_label: &str,
     ) -> Result<()> {
+        let sanitized = source_url.and_then(crate::source::sanitize_archive_source_url);
         let sql = "UPDATE archive SET source_url = ?2 WHERE id = ?1";
-        if self.exec(sql, params![id, source_url])? == 0 {
+        if self.exec(sql, params![id, sanitized])? == 0 {
             return Err(Error::ArchiveNotFound(id));
         }
         crate::source::sync_after_set_source_url(
             self.connection,
             id,
-            source_url,
+            sanitized.as_deref(),
             evidence_kind,
             ref_label,
         )?;
@@ -1055,10 +1091,9 @@ pub(crate) fn batch_rewrite_tags_on_conn(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
 
-    let mut full_to_id: HashMap<String, i64> = HashMap::with_capacity(rows.len());
+    let mut untouched_full_to_id: HashMap<String, i64> = HashMap::with_capacity(rows.len());
     let mut rewrites = Vec::new();
     for (id, namespace, value, from_full) in rows {
-        full_to_id.insert(from_full.clone(), id);
         let from = Tag { namespace, value };
         let to = transform(&from);
         if to != from {
@@ -1071,6 +1106,8 @@ pub(crate) fn batch_rewrite_tags_on_conn(
                 to_full,
                 archive_count: 0,
             });
+        } else {
+            untouched_full_to_id.insert(from_full, id);
         }
     }
 
@@ -1109,26 +1146,44 @@ pub(crate) fn batch_rewrite_tags_on_conn(
         }
     }
 
-    let mut tags_merged = 0u64;
-    if dry_run {
-        for r in &rewrites {
-            if r.to_full == r.from_full {
-                continue;
+    // Group all rewrites simultaneously by final lowercase `to_full` so chains (`A->B, B->C`)
+    // and swaps (`A<->B`) are strictly independent of SQLite `tag.id` order.
+    let mut groups: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, r) in rewrites.iter().enumerate() {
+        groups.entry(r.to_full.as_str()).or_default().push(idx);
+    }
+
+    let mut merges: Vec<(i64, i64)> = Vec::new(); // (from_id, target_id)
+    let mut survivors: Vec<usize> = Vec::new();
+    for (to_full, group) in &groups {
+        if let Some(&untouched_id) = untouched_full_to_id.get(*to_full) {
+            for &idx in group {
+                merges.push((rewrites[idx].id, untouched_id));
             }
-            let existing_target = full_to_id
-                .get(&r.to_full)
-                .copied()
-                .filter(|&other| other != r.id);
-            full_to_id.remove(&r.from_full);
-            if existing_target.is_some() {
-                tags_merged += 1;
-            } else {
-                full_to_id.insert(r.to_full.clone(), r.id);
+        } else {
+            // Prefer a tag whose `full` is already `to_full` (case-only rename) as the survivor;
+            // otherwise keep the lowest-ID rewrite in the group.
+            let survivor_pos = group
+                .iter()
+                .position(|&idx| rewrites[idx].from_full == *to_full)
+                .unwrap_or(0);
+            let survivor_idx = group[survivor_pos];
+            let survivor_id = rewrites[survivor_idx].id;
+            survivors.push(survivor_idx);
+            for (pos, &idx) in group.iter().enumerate() {
+                if pos != survivor_pos {
+                    merges.push((rewrites[idx].id, survivor_id));
+                }
             }
         }
-    } else {
+    }
+
+    let tags_merged = merges.len() as u64;
+    if !dry_run {
         let mut update_tag = conn
             .prepare_cached("UPDATE tag SET namespace = ?2, value = ?3, full = ?4 WHERE id = ?1")?;
+        let mut park_tag = conn.prepare_cached("UPDATE tag SET full = ?2 WHERE id = ?1")?;
         let mut move_archive_tags = conn.prepare_cached(
             "INSERT INTO archive_tag (tag_id, archive_id)
              SELECT ?2, archive_id FROM archive_tag WHERE tag_id = ?1
@@ -1141,28 +1196,34 @@ pub(crate) fn batch_rewrite_tags_on_conn(
         )?;
         let mut delete_tag = conn.prepare_cached("DELETE FROM tag WHERE id = ?1")?;
 
-        for r in &rewrites {
-            if r.to_full == r.from_full {
-                update_tag.execute(params![r.id, r.to.namespace, r.to.value, r.to_full])?;
-                continue;
+        // Pass 1: merge all non-survivors into their final surviving/untouched target and delete
+        // them, freeing their old `full` keys.
+        for &(from_id, target_id) in &merges {
+            move_archive_tags.execute([from_id, target_id])?;
+            move_tankoubon_tags.execute([from_id, target_id])?;
+            delete_tag.execute([from_id])?;
+        }
+
+        // Pass 2a: park any survivor whose `from_full` collides with another survivor's `to_full`
+        // onto a NUL-prefixed sentinel key so chains and cycles never hit `UNIQUE(full)`.
+        let incoming_to_fulls: HashSet<&str> = survivors
+            .iter()
+            .map(|&idx| &rewrites[idx])
+            .filter(|r| r.from_full != r.to_full)
+            .map(|r| r.to_full.as_str())
+            .collect();
+        for &idx in &survivors {
+            let r = &rewrites[idx];
+            if r.from_full != r.to_full && incoming_to_fulls.contains(r.from_full.as_str()) {
+                let sentinel = format!("\0tmp:{}", r.id);
+                park_tag.execute(params![r.id, sentinel])?;
             }
-            let existing_target = full_to_id
-                .get(&r.to_full)
-                .copied()
-                .filter(|&other| other != r.id);
-            full_to_id.remove(&r.from_full);
-            match existing_target {
-                Some(target_id) => {
-                    tags_merged += 1;
-                    move_archive_tags.execute([r.id, target_id])?;
-                    move_tankoubon_tags.execute([r.id, target_id])?;
-                    delete_tag.execute([r.id])?;
-                }
-                None => {
-                    update_tag.execute(params![r.id, r.to.namespace, r.to.value, r.to_full])?;
-                    full_to_id.insert(r.to_full.clone(), r.id);
-                }
-            }
+        }
+
+        // Pass 2b: apply final `(namespace, value, full)` to all survivors.
+        for &idx in &survivors {
+            let r = &rewrites[idx];
+            update_tag.execute(params![r.id, r.to.namespace, r.to.value, r.to_full])?;
         }
     }
 
@@ -1548,5 +1609,110 @@ mod tests {
         assert!(second_dry.sample.is_empty());
         let second_live = store.write(|w| w.rewrite_tags(translate, 30)).unwrap();
         assert_eq!(second_live.tags_matched, 0);
+    }
+
+    #[test]
+    fn batch_rewrite_tags_handles_chains_swaps_and_dry_run_parity_regardless_of_tag_id_order() {
+        let mk_tag = |ns: &str, v: &str| Tag {
+            namespace: ns.into(),
+            value: v.into(),
+        };
+
+        // Test chain (`A -> B`, `B -> C`) in BOTH tag insertion orders (`id(A) < id(B)` and
+        // `id(B) < id(A)`), including a source-namespace boundary on the second hop (`B -> source:...`)
+        // to prove A's archive is never transitively dragged onto C or into `archive_source`.
+        for insert_a_first in [true, false] {
+            let mut store = Store::open(":memory:").unwrap();
+            let a1 = store.save_archive(None, &meta("chain1.cbz"), &[]).unwrap();
+            let a2 = store.save_archive(None, &meta("chain2.cbz"), &[]).unwrap();
+            let tag_a = mk_tag("artist", "alpha");
+            let tag_b = mk_tag("artist", "beta");
+            let tag_c = mk_tag("source", "https://e-hentai.org/g/555/aaaaaaaaaa/");
+            if insert_a_first {
+                store
+                    .replace_tags(a1, std::slice::from_ref(&tag_a))
+                    .unwrap();
+                store
+                    .replace_tags(a2, std::slice::from_ref(&tag_b))
+                    .unwrap();
+            } else {
+                store
+                    .replace_tags(a2, std::slice::from_ref(&tag_b))
+                    .unwrap();
+                store
+                    .replace_tags(a1, std::slice::from_ref(&tag_a))
+                    .unwrap();
+            }
+
+            let chain = |t: &Tag| {
+                if *t == tag_a {
+                    tag_b.clone()
+                } else if *t == tag_b {
+                    tag_c.clone()
+                } else {
+                    t.clone()
+                }
+            };
+            let dry = store.preview_rewrite_tags(chain, 10).unwrap();
+            assert_eq!(
+                (dry.tags_matched, dry.archives_affected, dry.tags_merged),
+                (2, 2, 0),
+                "insert_a_first={insert_a_first}"
+            );
+            let live = store.write(|w| w.rewrite_tags(chain, 10)).unwrap();
+            assert_eq!(
+                (live.tags_matched, live.archives_affected, live.tags_merged),
+                (dry.tags_matched, dry.archives_affected, dry.tags_merged)
+            );
+            assert_eq!(
+                store.archive(a1).unwrap().unwrap().tags,
+                vec![tag_b.clone()]
+            );
+            assert_eq!(
+                store.archive(a2).unwrap().unwrap().tags,
+                vec![tag_c.clone()]
+            );
+            assert!(store.archive_sources(a1).unwrap().is_empty());
+            assert_eq!(store.archive_sources(a2).unwrap().len(), 1);
+            assert_eq!(
+                store.archive_sources(a2).unwrap()[0].external_id.as_deref(),
+                Some("555")
+            );
+        }
+
+        // Test swap (`A <-> B`) plus fan-in (`D -> B`) simultaneously.
+        let mut store = Store::open(":memory:").unwrap();
+        let x = store.save_archive(None, &meta("swap_x.cbz"), &[]).unwrap();
+        let y = store.save_archive(None, &meta("swap_y.cbz"), &[]).unwrap();
+        let z = store.save_archive(None, &meta("swap_z.cbz"), &[]).unwrap();
+        let tag_a = mk_tag("theme", "a");
+        let tag_b = mk_tag("theme", "b");
+        let tag_d = mk_tag("theme", "d");
+        store.replace_tags(x, std::slice::from_ref(&tag_a)).unwrap();
+        store.replace_tags(y, std::slice::from_ref(&tag_b)).unwrap();
+        store.replace_tags(z, std::slice::from_ref(&tag_d)).unwrap();
+
+        let swap = |t: &Tag| {
+            if *t == tag_a || *t == tag_d {
+                tag_b.clone()
+            } else if *t == tag_b {
+                tag_a.clone()
+            } else {
+                t.clone()
+            }
+        };
+        let dry = store.preview_rewrite_tags(swap, 10).unwrap();
+        assert_eq!(
+            (dry.tags_matched, dry.archives_affected, dry.tags_merged),
+            (3, 3, 1) // A and D both map to B (1 merge); B maps cleanly to A
+        );
+        let live = store.write(|w| w.rewrite_tags(swap, 10)).unwrap();
+        assert_eq!(
+            (live.tags_matched, live.archives_affected, live.tags_merged),
+            (dry.tags_matched, dry.archives_affected, dry.tags_merged)
+        );
+        assert_eq!(store.archive(x).unwrap().unwrap().tags, vec![tag_b.clone()]);
+        assert_eq!(store.archive(y).unwrap().unwrap().tags, vec![tag_a.clone()]);
+        assert_eq!(store.archive(z).unwrap().unwrap().tags, vec![tag_b]);
     }
 }
