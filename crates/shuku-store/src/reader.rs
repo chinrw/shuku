@@ -10,7 +10,8 @@ use crate::{
     ArchiveSourceState, ArchiveTankoubonRef, BrokenArchive, Category, DeviceToken, DuplicateFile,
     DuplicateGroup, DuplicatesCursor, DuplicatesPage, Error, FileSummary, Library, LibraryArchive,
     LibraryStats, LibraryTag, MIGRATIONS, MissingArchive, Page, PreviewTargetState, Progress,
-    Result, ScanEntry, Series, Tag, configure, exec, query_one, query_opt, query_vec,
+    Result, SQL_IN_CHUNK, ScanEntry, Series, Tag, configure, exec, query_chunks, query_one,
+    query_opt, query_vec, sql_placeholders,
 };
 
 /// 只读连接。WAL 模式下读不挡写，写也不挡读；[`crate::Store`] 的写连接也包在这里面。
@@ -168,25 +169,34 @@ impl Reader {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let params = vec!["?"; ids.len()].join(",");
-        let sql = format!(
-            "SELECT a.id, a.image_revision, a.path, a.file_size, count(c.archive_id)
-             FROM archive a LEFT JOIN archive_copy c ON c.archive_id = a.id
-             WHERE a.id IN ({params}) AND a.missing = 0 AND a.rescan_required = 0
-             GROUP BY a.id"
-        );
-        let mut stmt = self.connection.prepare_cached(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(ids), |r| {
-            Ok((
-                (r.get(0)?, r.get(1)?),
-                FileSummary {
-                    path: r.get(2)?,
-                    file_size: r.get(3)?,
-                    copy_count: r.get(4)?,
+        ReadTx::run(&self.connection, |tx| {
+            let mut out = HashMap::with_capacity(ids.len());
+            query_chunks(
+                tx,
+                ids,
+                SQL_IN_CHUNK,
+                |params| {
+                    format!(
+                        "SELECT a.id, a.image_revision, a.path, a.file_size, count(c.archive_id)
+                         FROM archive a LEFT JOIN archive_copy c ON c.archive_id = a.id
+                         WHERE a.id IN ({params}) AND a.missing = 0 AND a.rescan_required = 0
+                         GROUP BY a.id"
+                    )
                 },
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+                |r| {
+                    out.insert(
+                        (r.get(0)?, r.get(1)?),
+                        FileSummary {
+                            path: r.get(2)?,
+                            file_size: r.get(3)?,
+                            copy_count: r.get(4)?,
+                        },
+                    );
+                    Ok(())
+                },
+            )?;
+            Ok(out)
+        })
     }
 
     /// Keyset-paginated listing of primary files and copies inside a single WAL snapshot (INV-S4).
@@ -248,20 +258,25 @@ impl Reader {
                 let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
                 let pos: HashMap<i64, usize> =
                     ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-                let placeholders = vec!["?"; ids.len()].join(",");
-                let copy_sql = format!(
-                    "SELECT archive_id, path FROM archive_copy
-                     WHERE archive_id IN ({placeholders}) ORDER BY archive_id, path"
-                );
-                let mut stmt = tx.prepare_cached(&copy_sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
-                while let Some(r) = rows.next()? {
-                    let id: i64 = r.get(0)?;
-                    let path: String = r.get(1)?;
-                    if let Some(&idx) = pos.get(&id) {
-                        items[idx].copies.push(path);
-                    }
-                }
+                query_chunks(
+                    tx,
+                    &ids,
+                    SQL_IN_CHUNK,
+                    |placeholders| {
+                        format!(
+                            "SELECT archive_id, path FROM archive_copy
+                             WHERE archive_id IN ({placeholders}) ORDER BY archive_id, path"
+                        )
+                    },
+                    |r| {
+                        let id: i64 = r.get(0)?;
+                        let path: String = r.get(1)?;
+                        if let Some(&idx) = pos.get(&id) {
+                            items[idx].copies.push(path);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Ok((data_version, total, items, next_after))
         })
@@ -597,7 +612,7 @@ impl Reader {
             GROUP BY content_hash HAVING count(*) > 1
             UNION
             SELECT a.content_hash FROM archive_copy c
-            JOIN archive a ON a.id = c.archive_id
+            CROSS JOIN archive a ON a.id = c.archive_id
             WHERE a.content_hash IS NOT NULL";
 
         ReadTx::run(&self.connection, |tx| {
@@ -605,8 +620,8 @@ impl Reader {
                 query_vec(tx, DUP_HASHES_SQL, [], |r| r.get::<_, String>(0))?;
             let mut by_hash_meta: HashMap<String, DupHeader> =
                 HashMap::with_capacity(cand_hashes.len());
-            for chunk in cand_hashes.chunks(400) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
+            for chunk in cand_hashes.chunks(SQL_IN_CHUNK) {
+                let placeholders = sql_placeholders(chunk.len());
                 let sql = format!(
                     "SELECT content_hash, 0 AS is_copy, id, path, mtime FROM archive
                      WHERE content_hash IN ({placeholders})
@@ -616,7 +631,7 @@ impl Reader {
                      WHERE a.content_hash IN ({placeholders})
                      ORDER BY 1, 2, 4, 3"
                 );
-                let mut stmt = tx.prepare_cached(&sql)?;
+                let mut stmt = tx.prepare(&sql)?;
                 let params = chunk.iter().chain(chunk.iter());
                 let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
                 while let Some(r) = rows.next()? {
@@ -680,21 +695,21 @@ impl Reader {
             }
 
             let hashes: Vec<&str> = slice.iter().map(|h| h.hash.as_str()).collect();
-            let placeholders = vec!["?"; hashes.len()].join(",");
-            let detail_sql = format!(
-                "SELECT content_hash, id, path, title, file_size FROM archive
-                 WHERE content_hash IN ({placeholders})
-                 UNION ALL
-                 SELECT a.content_hash, a.id, c.path, a.title, a.file_size
-                 FROM archive a JOIN archive_copy c ON c.archive_id = a.id
-                 WHERE a.content_hash IN ({placeholders})
-                 ORDER BY 1, 3, 2"
-            );
             let mut by_hash: HashMap<String, Vec<DuplicateFile>> =
                 HashMap::with_capacity(slice.len());
-            {
-                let mut stmt = tx.prepare_cached(&detail_sql)?;
-                let params = hashes.iter().chain(hashes.iter());
+            for chunk in hashes.chunks(SQL_IN_CHUNK) {
+                let placeholders = sql_placeholders(chunk.len());
+                let detail_sql = format!(
+                    "SELECT content_hash, id, path, title, file_size FROM archive
+                     WHERE content_hash IN ({placeholders})
+                     UNION ALL
+                     SELECT a.content_hash, a.id, c.path, a.title, a.file_size
+                     FROM archive a JOIN archive_copy c ON c.archive_id = a.id
+                     WHERE a.content_hash IN ({placeholders})
+                     ORDER BY 1, 3, 2"
+                );
+                let mut stmt = tx.prepare(&detail_sql)?;
+                let params = chunk.iter().chain(chunk.iter());
                 let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
                 while let Some(r) = rows.next()? {
                     let hash: String = r.get(0)?;
@@ -826,7 +841,7 @@ fn scan_entry(r: &Row<'_>) -> rusqlite::Result<ScanEntry> {
 
 fn read_series_names(conn: &Connection) -> Result<HashMap<i64, String>> {
     let sql = "SELECT series.id, series.name FROM series
-               JOIN archive ON archive.series_id = series.id AND archive.missing = 0
+               CROSS JOIN archive ON archive.series_id = series.id AND archive.missing = 0
                GROUP BY series.id HAVING count(*) >= 2";
     Ok(query_vec(conn, sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?
         .into_iter()

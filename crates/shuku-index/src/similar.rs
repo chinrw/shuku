@@ -36,26 +36,68 @@ impl Index {
         }
 
         let has_series = !self.core.series_docs.is_empty();
+        let has_editions = !self.editions.docs.is_empty();
         let own_series = has_series
             .then(|| self.core.doc_series.get(&doc).map(|&(s, _)| s))
             .flatten();
+        let own_edition = has_editions
+            .then(|| self.editions.doc_edition.get(&doc).map(|&(g, _)| g))
+            .flatten();
 
-        // 仅有一个有效标签：所有候选同分，无系列时大位图直接沿标题序取前 limit 本。
+        // 仅有一个有效标签：所有候选同分，大位图走按查询判定（而非全局禁用）的标题序快路径。
         if active.len() == 1 {
             let docs = &self.core.tag_docs[active[0].0];
-            if !has_series && docs.len() * DENSE_DIVISOR >= total {
-                return self
-                    .core
-                    .by_title
-                    .order
-                    .iter()
-                    .copied()
-                    .filter(|&other| other != doc && docs.contains(other))
-                    .take(limit)
-                    .map(|other| self.core.ids[other as usize])
-                    .collect();
+            if docs.len() * DENSE_DIVISOR >= total {
+                let no_series = !has_series || docs.is_disjoint(&self.core.series_docs);
+                let no_editions = !has_editions || docs.is_disjoint(&self.editions.docs);
+                if no_series && no_editions {
+                    return self
+                        .core
+                        .by_title
+                        .order
+                        .iter()
+                        .copied()
+                        .filter(|&other| other != doc && docs.contains(other))
+                        .take(limit)
+                        .map(|other| self.core.ids[other as usize])
+                        .collect();
+                }
+                let grouped = self.grouped_in(docs, !no_series, !no_editions);
+                if grouped.len().saturating_mul(2) < docs.len() {
+                    let mut acc = SimilarAcc::new(
+                        self,
+                        doc,
+                        own_series,
+                        own_edition,
+                        has_series,
+                        has_editions,
+                        limit,
+                    );
+                    for other in &grouped {
+                        acc.offer(other, active[0].1);
+                    }
+                    let mut taken = 0usize;
+                    for &other in &self.core.by_title.order {
+                        if other != doc && docs.contains(other) && !grouped.contains(other) {
+                            acc.offer(other, active[0].1);
+                            taken += 1;
+                            if taken >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    return acc.finish(limit);
+                }
             }
-            let mut acc = SimilarAcc::new(self, doc, own_series, has_series, limit);
+            let mut acc = SimilarAcc::new(
+                self,
+                doc,
+                own_series,
+                own_edition,
+                has_series,
+                has_editions,
+                limit,
+            );
             for other in docs {
                 acc.offer(other, active[0].1);
             }
@@ -82,7 +124,15 @@ impl Index {
         }
         drop(seen1);
 
-        let mut acc = SimilarAcc::new(self, doc, own_series, has_series, limit);
+        let mut acc = SimilarAcc::new(
+            self,
+            doc,
+            own_series,
+            own_edition,
+            has_series,
+            has_editions,
+            limit,
+        );
         if track3 && !seen3.is_empty() {
             score_subset(self, &seen3, &active, doc, &mut acc);
             if acc.has_limit_above(by_weight[0].1 + by_weight[1].1 + SCORE_EPS) {
@@ -108,26 +158,67 @@ impl Index {
                 break;
             }
             let bm = &self.core.tag_docs[tag];
-            if !has_series && bm.len() > 2_048 && bm.len() * DENSE_DIVISOR >= total {
-                let mut taken = 0usize;
-                for &other in &self.core.by_title.order {
-                    if other != doc && bm.contains(other) && !seen2.contains(other) {
-                        acc.offer(other, weight);
-                        taken += 1;
-                        if taken >= limit {
-                            break;
+            if bm.len() > 2_048 && bm.len() * DENSE_DIVISOR >= total {
+                let no_series = !has_series || bm.is_disjoint(&self.core.series_docs);
+                let no_editions = !has_editions || bm.is_disjoint(&self.editions.docs);
+                if no_series && no_editions {
+                    let mut taken = 0usize;
+                    for &other in &self.core.by_title.order {
+                        if other != doc && bm.contains(other) && !seen2.contains(other) {
+                            acc.offer(other, weight);
+                            taken += 1;
+                            if taken >= limit {
+                                break;
+                            }
                         }
                     }
+                    continue;
                 }
-            } else {
-                for other in bm {
-                    if other != doc && !seen2.contains(other) {
-                        acc.offer(other, weight);
+                let grouped = self.grouped_in(bm, !no_series, !no_editions);
+                if grouped.len().saturating_mul(2) < bm.len() {
+                    for other in &grouped {
+                        if other != doc && !seen2.contains(other) {
+                            acc.offer(other, weight);
+                        }
                     }
+                    let mut taken = 0usize;
+                    for &other in &self.core.by_title.order {
+                        if other != doc
+                            && bm.contains(other)
+                            && !seen2.contains(other)
+                            && !grouped.contains(other)
+                        {
+                            acc.offer(other, weight);
+                            taken += 1;
+                            if taken >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            for other in bm {
+                if other != doc && !seen2.contains(other) {
+                    acc.offer(other, weight);
                 }
             }
         }
         acc.finish(limit)
+    }
+
+    fn grouped_in(
+        &self,
+        bm: &RoaringBitmap,
+        overlap_series: bool,
+        overlap_editions: bool,
+    ) -> RoaringBitmap {
+        match (overlap_series, overlap_editions) {
+            (true, true) => (bm & &self.core.series_docs) | (bm & &self.editions.docs),
+            (true, false) => bm & &self.core.series_docs,
+            (false, true) => bm & &self.editions.docs,
+            (false, false) => RoaringBitmap::new(),
+        }
     }
 
     fn title_rank(&self, doc: u32) -> u32 {
@@ -179,11 +270,18 @@ struct SimilarAcc<'a> {
     index: &'a Index,
     doc: u32,
     own_series: Option<i64>,
+    own_edition: Option<i64>,
     has_series: bool,
+    has_editions: bool,
     limit: usize,
+    compact_at: usize,
     candidates: Vec<(f64, u32)>,
     best_volume: FastHashMap<i64, (f64, u32, u32)>,
-    /// 维护已见候选中得分最高的至多 `limit` 项 `(score.to_bits(), is_series, id)`，使剪枝阈值查询降为 O(1)。
+    best_edition: FastHashMap<i64, (f64, bool, u32, bool)>,
+    /// 维护已见、两两必不合并的候选中得分最高的至多 `limit` 项 `(score.to_bits(), kind, key)`：
+    /// `kind = 0`（独立归档）、`kind = 1`（纯系列卷）、`kind = 2`（整组均不属于任何系列的纯版本组）。
+    /// 含系列成员的版本组永不进入 `top_scores`，因此该集合及其最小阈值严格单调不降，
+    /// 供 O(1) 剪枝与独立候选早退安全使用。
     top_scores: BTreeSet<(u64, u8, u64)>,
 }
 
@@ -192,38 +290,56 @@ impl<'a> SimilarAcc<'a> {
         index: &'a Index,
         doc: u32,
         own_series: Option<i64>,
+        own_edition: Option<i64>,
         has_series: bool,
+        has_editions: bool,
         limit: usize,
     ) -> Self {
         Self {
             index,
             doc,
             own_series,
+            own_edition,
             has_series,
+            has_editions,
             limit,
+            compact_at: limit.saturating_mul(8).max(256),
             candidates: Vec::new(),
             best_volume: FastHashMap::default(),
+            best_edition: FastHashMap::default(),
             top_scores: BTreeSet::new(),
         }
     }
 
     #[inline]
-    fn track_score(&mut self, is_series: u8, key: u64, old_score: Option<f64>, new_score: f64) {
+    fn track_score(&mut self, kind: u8, key: u64, old_score: Option<f64>, new_score: f64) {
         let new_bits = new_score.to_bits();
         if let Some(old) = old_score {
             let old_bits = old.to_bits();
             if old_bits == new_bits {
                 return;
             }
-            self.top_scores.remove(&(old_bits, is_series, key));
+            self.top_scores.remove(&(old_bits, kind, key));
         }
         if self.top_scores.len() < self.limit {
-            self.top_scores.insert((new_bits, is_series, key));
+            self.top_scores.insert((new_bits, kind, key));
         } else if let Some(&(min_bits, ..)) = self.top_scores.first()
             && new_bits > min_bits
         {
             self.top_scores.pop_first();
-            self.top_scores.insert((new_bits, is_series, key));
+            self.top_scores.insert((new_bits, kind, key));
+        }
+    }
+
+    fn compact_candidates(&mut self) {
+        let index = self.index;
+        let order = |a: &(f64, u32), b: &(f64, u32)| {
+            b.0.total_cmp(&a.0)
+                .then(index.title_rank(a.1).cmp(&index.title_rank(b.1)))
+        };
+        if self.candidates.len() > self.limit {
+            self.candidates.select_nth_unstable_by(self.limit, order);
+            self.candidates.truncate(self.limit);
         }
     }
 
@@ -232,18 +348,50 @@ impl<'a> SimilarAcc<'a> {
         if other == self.doc {
             return;
         }
-        if !self.has_series {
-            self.candidates.push((score, other));
-            self.track_score(0, u64::from(other), None, score);
+        let other_series = if self.has_series {
+            self.index.core.doc_series.get(&other).copied()
+        } else {
+            None
+        };
+        if let Some((series, _)) = other_series
+            && Some(series) == self.own_series
+        {
             return;
         }
-        match self.index.core.doc_series.get(&other) {
-            None => {
-                self.candidates.push((score, other));
-                self.track_score(0, u64::from(other), None, score);
+        if self.has_editions
+            && let Some(&(gid, is_primary)) = self.index.editions.doc_edition.get(&other)
+        {
+            if Some(gid) == self.own_edition {
+                return;
             }
-            Some(&(series, _)) if Some(series) == self.own_series => {}
-            Some(&(series, volume)) => match self.best_volume.entry(series) {
+            let in_series = other_series.is_some();
+            let pure_edition = !self.index.editions.groups_with_series.contains(&gid);
+            match self.best_edition.entry(gid) {
+                Entry::Vacant(e) => {
+                    e.insert((score, is_primary, other, in_series));
+                    if pure_edition {
+                        self.track_score(2, gid as u64, None, score);
+                    }
+                }
+                Entry::Occupied(mut e) => {
+                    let (bs, bp, b, _) = *e.get();
+                    if bs
+                        .total_cmp(&score)
+                        .then((!is_primary).cmp(&(!bp)))
+                        .then(self.index.title_rank(other).cmp(&self.index.title_rank(b)))
+                        .is_lt()
+                    {
+                        e.insert((score, is_primary, other, in_series));
+                        if pure_edition {
+                            self.track_score(2, gid as u64, Some(bs), score);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some((series, volume)) = other_series {
+            match self.best_volume.entry(series) {
                 Entry::Vacant(e) => {
                     e.insert((score, volume, other));
                     self.track_score(1, series as u64, None, score);
@@ -260,7 +408,22 @@ impl<'a> SimilarAcc<'a> {
                         self.track_score(1, series as u64, Some(bs), score);
                     }
                 }
-            },
+            }
+            return;
+        }
+        // Standalone candidate: skip immediately if strictly below the guaranteed top-limit floor.
+        if self.top_scores.len() >= self.limit
+            && self
+                .top_scores
+                .first()
+                .is_some_and(|&(min_bits, ..)| score.to_bits() < min_bits)
+        {
+            return;
+        }
+        self.candidates.push((score, other));
+        self.track_score(0, u64::from(other), None, score);
+        if self.candidates.len() >= self.compact_at {
+            self.compact_candidates();
         }
     }
 
@@ -274,6 +437,30 @@ impl<'a> SimilarAcc<'a> {
     }
 
     fn finish(mut self, limit: usize) -> Vec<ArchiveId> {
+        // Fold winning edition representatives into `best_volume` (if they also belong to a series)
+        // or directly into `candidates`.
+        for (score, _, other, in_series) in self.best_edition.into_values() {
+            if in_series && let Some(&(series, volume)) = self.index.core.doc_series.get(&other) {
+                match self.best_volume.entry(series) {
+                    Entry::Vacant(e) => {
+                        e.insert((score, volume, other));
+                    }
+                    Entry::Occupied(mut e) => {
+                        let (bs, bv, b) = *e.get();
+                        if bs
+                            .total_cmp(&score)
+                            .then(volume.cmp(&bv))
+                            .then(self.index.title_rank(other).cmp(&self.index.title_rank(b)))
+                            .is_lt()
+                        {
+                            e.insert((score, volume, other));
+                        }
+                    }
+                }
+            } else {
+                self.candidates.push((score, other));
+            }
+        }
         self.candidates
             .extend(self.best_volume.into_values().map(|(s, _, o)| (s, o)));
         let order = |a: &(f64, u32), b: &(f64, u32)| {

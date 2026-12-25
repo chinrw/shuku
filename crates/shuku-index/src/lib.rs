@@ -9,7 +9,7 @@ pub use parser::{ParseError, ParsedQuery, ReadCondition, parse_query};
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -234,27 +234,39 @@ pub(crate) struct IndexCore {
     tag_bitmaps: AtomicUsize,
 }
 
-struct EditionIndex {
-    docs: RoaringBitmap,
-    doc_edition: FastHashMap<u32, (i64, bool)>,
+pub(crate) type FastHashSet<T> = HashSet<T, FastBuildHasher>;
+
+pub(crate) struct EditionIndex {
+    pub(crate) docs: RoaringBitmap,
+    pub(crate) doc_edition: FastHashMap<u32, (i64, bool)>,
+    pub(crate) groups_with_series: FastHashSet<i64>,
     all_have_primary: bool,
     collapsed_editions_all: OnceLock<RoaringBitmap>,
     collapsed_both_all: OnceLock<RoaringBitmap>,
 }
 
 impl EditionIndex {
-    fn from_parts(edition_docs: Vec<u32>, doc_edition: FastHashMap<u32, (i64, bool)>) -> Self {
+    fn from_parts(
+        edition_docs: Vec<u32>,
+        doc_edition: FastHashMap<u32, (i64, bool)>,
+        series_docs: &RoaringBitmap,
+    ) -> Self {
         let mut docs = RoaringBitmap::from_sorted_iter(edition_docs).unwrap();
         docs.optimize();
         let mut group_has_primary: FastHashMap<i64, bool> = FastHashMap::default();
-        for &(gid, is_primary) in doc_edition.values() {
+        let mut groups_with_series = FastHashSet::default();
+        for (&doc, &(gid, is_primary)) in &doc_edition {
             let entry = group_has_primary.entry(gid).or_insert(false);
             *entry |= is_primary;
+            if series_docs.contains(doc) {
+                groups_with_series.insert(gid);
+            }
         }
         let all_have_primary = group_has_primary.values().all(|&has| has);
         Self {
             docs,
             doc_edition,
+            groups_with_series,
             all_have_primary,
             collapsed_editions_all: OnceLock::new(),
             collapsed_both_all: OnceLock::new(),
@@ -264,7 +276,7 @@ impl EditionIndex {
 
 pub struct Index {
     pub(crate) core: Arc<IndexCore>,
-    editions: Arc<EditionIndex>,
+    pub(crate) editions: Arc<EditionIndex>,
 }
 
 impl Index {
@@ -500,7 +512,11 @@ impl Index {
         edition_docs.dedup();
         Self {
             core: self.core.clone(),
-            editions: Arc::new(EditionIndex::from_parts(edition_docs, doc_edition)),
+            editions: Arc::new(EditionIndex::from_parts(
+                edition_docs,
+                doc_edition,
+                &self.core.series_docs,
+            )),
         }
     }
 
@@ -708,6 +724,23 @@ impl Index {
     }
 
     fn top_tags_per_doc(&self, matches: &RoaringBitmap, limit: usize) -> TopTags {
+        let mut top = TopTags::new(limit);
+        let doc_count = matches.len() as usize;
+        if doc_count <= 256 && doc_count.saturating_mul(32) < self.core.tags.len() {
+            let mut counts: FastHashMap<u32, u32> = FastHashMap::with_capacity_and_hasher(
+                doc_count.saturating_mul(16),
+                FastBuildHasher,
+            );
+            for doc in matches {
+                for &tag in self.tags_of(doc) {
+                    *counts.entry(tag).or_insert(0) += 1;
+                }
+            }
+            for (tag, count) in counts {
+                top.offer(u64::from(count), tag);
+            }
+            return top;
+        }
         let mut counts = vec![0u32; self.core.tags.len()];
         let mut seen = Vec::new();
         for doc in matches {
@@ -718,7 +751,6 @@ impl Index {
                 counts[tag as usize] += 1;
             }
         }
-        let mut top = TopTags::new(limit);
         for tag in seen {
             top.offer(u64::from(counts[tag as usize]), tag);
         }
@@ -1289,6 +1321,11 @@ fn finish_index(
     let mut series_docs = RoaringBitmap::from_sorted_iter(meta.series_docs).unwrap();
     series_docs.optimize();
 
+    let editions = Arc::new(EditionIndex::from_parts(
+        meta.edition_docs,
+        meta.doc_edition,
+        &series_docs,
+    ));
     Index {
         core: Arc::new(IndexCore {
             ids: meta.ids,
@@ -1316,10 +1353,7 @@ fn finish_index(
             #[cfg(test)]
             tag_bitmaps: AtomicUsize::new(0),
         }),
-        editions: Arc::new(EditionIndex::from_parts(
-            meta.edition_docs,
-            meta.doc_edition,
-        )),
+        editions,
     }
 }
 

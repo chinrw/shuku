@@ -7,8 +7,8 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Archive, Error, MetadataCandidate, Page, Reader, Result, Writer, exec, query_one, query_opt,
-    query_vec,
+    Archive, Error, MetadataCandidate, Page, Reader, Result, SQL_IN_CHUNK, Writer, exec,
+    query_chunks, query_one, query_opt, query_vec,
     reader::{ReadTx, read_archive, read_pages},
     source::{
         ArchiveSourceRecord, SourceEvidenceItem, SourceEvidenceKind, SourceKind, SourceRole,
@@ -22,7 +22,6 @@ use crate::{
 
 const NOTE_LIMIT: usize = 500;
 const REF_LIMIT: usize = 256;
-const SQL_CHUNK: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArchiveSourceSnapshot {
@@ -1036,17 +1035,20 @@ impl Reader {
                 .filter(|id| !by_id.contains_key(id))
                 .collect();
             let mut redirects: HashMap<i64, i64> = HashMap::new();
-            for chunk in missing_ids.chunks(SQL_CHUNK) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
-                let sql = format!(
-                    "SELECT old_id, archive_id FROM archive_redirect WHERE old_id IN ({placeholders})"
-                );
-                let mut stmt = tx.prepare_cached(&sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-                while let Some(r) = rows.next()? {
+            query_chunks(
+                tx,
+                &missing_ids,
+                SQL_IN_CHUNK,
+                |placeholders| {
+                    format!(
+                        "SELECT old_id, archive_id FROM archive_redirect WHERE old_id IN ({placeholders})"
+                    )
+                },
+                |r| {
                     redirects.insert(r.get(0)?, r.get(1)?);
-                }
-            }
+                    Ok(())
+                },
+            )?;
             let mut items = Vec::with_capacity(by_id.len());
             let mut redirected = Vec::new();
             let mut not_found = Vec::new();
@@ -1288,9 +1290,38 @@ impl Reader {
                 filter,
                 SourceReviewFilter::NeedsReview | SourceReviewFilter::Conflicts
             ) {
-                let candidate_ids = collect_suspect_review_ids(tx, after)?;
-                for chunk in candidate_ids.chunks(limit.max(64)) {
-                    let snaps = load_snapshots_batch(tx, chunk)?;
+                let chunk_size = (limit + 1).max(64);
+                let mut merger = SuspectReviewMerger::new(after, site, chunk_size);
+                loop {
+                    let ids = merger.next_chunk(tx, chunk_size)?;
+                    if ids.is_empty() {
+                        break;
+                    }
+                    let snaps = load_snapshots_batch(tx, &ids)?;
+                    for snap in snaps {
+                        if snapshot_matches_review(&snap, filter, site, conflict_reason) {
+                            if items.len() == limit {
+                                more = true;
+                                break;
+                            }
+                            items.push(snap);
+                        }
+                    }
+                    if more {
+                        break;
+                    }
+                }
+            } else if let Some(st) = site
+                && !matches!(filter, SourceReviewFilter::Placeholders)
+            {
+                let chunk_size = (limit + 1).max(64);
+                let mut merger = SiteReviewMerger::new(after, filter, st, chunk_size);
+                loop {
+                    let ids = merger.next_chunk(tx, chunk_size)?;
+                    if ids.is_empty() {
+                        break;
+                    }
+                    let snaps = load_snapshots_batch(tx, &ids)?;
                     for snap in snaps {
                         if snapshot_matches_review(&snap, filter, site, conflict_reason) {
                             if items.len() == limit {
@@ -1315,7 +1346,7 @@ impl Reader {
                 };
                 let mut cursor = after;
                 loop {
-                    let ids = next_review_candidate_chunk(tx, filter, cursor, chunk_size)?;
+                    let ids = next_review_candidate_chunk(tx, filter, site, cursor, chunk_size)?;
                     if ids.is_empty() {
                         break;
                     }
@@ -1361,6 +1392,7 @@ impl Reader {
     pub fn source_migration_preview(&self, sample_limit: usize) -> Result<SourceMigrationPreview> {
         ReadTx::run(&self.connection, |tx| {
             let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            let counts = compute_review_counts(tx)?;
             let total_archives: u64 =
                 query_one(tx, "SELECT count(*) FROM archive", [], |r| r.get(0))?;
             let with_primary_source: u64 = query_one(
@@ -1369,44 +1401,11 @@ impl Reader {
                 [],
                 |r| r.get(0),
             )?;
-            let with_multiple_sources: u64 = query_one(
-                tx,
-                "SELECT count(*) FROM (
-                     SELECT archive_id FROM archive_source
-                     WHERE status != 'rejected'
-                     GROUP BY archive_id HAVING count(*) > 1
-                 )",
-                [],
-                |r| r.get(0),
-            )?;
-            let with_placeholder_source: u64 = query_one(
-                tx,
-                "SELECT count(*) FROM archive
-                 WHERE lower(trim(source_url)) = 'nogalleryinehentai'",
-                [],
-                |r| r.get(0),
-            )?;
-            let with_unverified_leads: u64 = query_one(
-                tx,
-                "SELECT count(DISTINCT archive_id) FROM archive_source
-                 WHERE status = 'unverified' AND is_primary = 0",
-                [],
-                |r| r.get(0),
-            )?;
-            let with_confirmed_sources: u64 = query_one(
-                tx,
-                "SELECT count(DISTINCT archive_id) FROM archive_source
-                 WHERE status != 'unverified' AND status = 'confirmed'",
-                [],
-                |r| r.get(0),
-            )?;
-            let with_rejected_sources: u64 = query_one(
-                tx,
-                "SELECT count(DISTINCT archive_id) FROM archive_source
-                 WHERE status != 'unverified' AND status = 'rejected'",
-                [],
-                |r| r.get(0),
-            )?;
+            let with_multiple_sources = counts.multi_source;
+            let with_placeholder_source = counts.placeholders;
+            let with_unverified_leads = counts.unverified_leads;
+            let with_confirmed_sources = counts.confirmed;
+            let with_rejected_sources = counts.rejected;
             let missing_primary_with_leads: u64 = query_one(
                 tx,
                 "SELECT count(DISTINCT s.archive_id)
@@ -1442,10 +1441,12 @@ impl Reader {
                 skipped_reasons.insert("preserved_reviewed_decision".into(), reviewed_rows);
             }
 
-            // Inspect any raw `source_url` or source tags that are invalid or not yet tracked.
+            // Inspect any raw `source_url` or source tags that are invalid or not yet tracked,
+            // batching existence checks via `query_chunks` to eliminate N+1 point queries.
             let mut would_create_sources = 0u64;
             let mut invalid_source_url = 0u64;
             let mut invalid_source_tag = 0u64;
+            let mut candidate_urls: Vec<(i64, String)> = Vec::new();
 
             let unindexed_urls: Vec<(i64, String)> = query_vec(
                 tx,
@@ -1458,18 +1459,7 @@ impl Reader {
             )?;
             for (aid, raw) in unindexed_urls {
                 match normalize_source_url(&raw) {
-                    Some(norm) => {
-                        let exists = query_opt(
-                            tx,
-                            "SELECT 1 FROM archive_source WHERE archive_id = ?1 AND kind = 'url' AND canonical_key = ?2",
-                            params![aid, norm.canonical],
-                            |_| Ok(()),
-                        )?
-                        .is_some();
-                        if !exists {
-                            would_create_sources += 1;
-                        }
-                    }
+                    Some(norm) => candidate_urls.push((aid, norm.canonical)),
                     None => invalid_source_url += 1,
                 }
             }
@@ -1490,21 +1480,38 @@ impl Reader {
                             .entry("placeholder_nogalleryinehentai".into())
                             .or_insert(0) += 1;
                     } else if let Some(norm) = normalize_source_url(&val) {
-                        let exists = query_opt(
-                            tx,
-                            "SELECT 1 FROM archive_source WHERE archive_id = ?1 AND kind = 'url' AND canonical_key = ?2",
-                            params![aid, norm.canonical],
-                            |_| Ok(()),
-                        )?
-                        .is_some();
-                        if !exists {
-                            would_create_sources += 1;
-                        }
+                        candidate_urls.push((aid, norm.canonical));
                     } else {
                         invalid_source_tag += 1;
                     }
                 } else if parse_positive_gid(&val).is_none() {
                     invalid_source_tag += 1;
+                }
+            }
+            if !candidate_urls.is_empty() {
+                let mut check_aids: Vec<i64> = candidate_urls.iter().map(|(aid, _)| *aid).collect();
+                check_aids.sort_unstable();
+                check_aids.dedup();
+                let mut existing_url_keys: HashSet<(i64, String)> = HashSet::new();
+                query_chunks(
+                    tx,
+                    &check_aids,
+                    SQL_IN_CHUNK,
+                    |placeholders| {
+                        format!(
+                            "SELECT archive_id, canonical_key FROM archive_source
+                             WHERE kind = 'url' AND archive_id IN ({placeholders})"
+                        )
+                    },
+                    |r| {
+                        existing_url_keys.insert((r.get(0)?, r.get(1)?));
+                        Ok(())
+                    },
+                )?;
+                for pair in candidate_urls {
+                    if !existing_url_keys.contains(&pair) {
+                        would_create_sources += 1;
+                    }
                 }
             }
             if invalid_source_url > 0 {
@@ -1514,12 +1521,16 @@ impl Reader {
                 skipped_reasons.insert("invalid_source_tag".into(), invalid_source_tag);
             }
 
-            // Evaluate conflicts strictly across the indexed suspect set.
-            let suspect_vec = collect_suspect_review_ids(tx, 0)?;
+            // Stream conflicts strictly across the indexed suspect set in bounded chunks.
             let mut with_conflicts = 0u64;
             let mut conflict_samples = Vec::new();
-            for chunk in suspect_vec.chunks(SQL_CHUNK) {
-                for snap in load_snapshots_batch(tx, chunk)? {
+            let mut merger = SuspectReviewMerger::new(0, None, SQL_IN_CHUNK);
+            loop {
+                let chunk = merger.next_chunk(tx, SQL_IN_CHUNK)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for snap in load_snapshots_batch(tx, &chunk)? {
                     if snap.source_conflict {
                         with_conflicts += 1;
                         if conflict_samples.len() < sample_limit {
@@ -1785,16 +1796,18 @@ fn load_snapshots_batch(tx: &Connection, ids: &[i64]) -> Result<Vec<ArchiveSourc
     }
     let mut meta: HashMap<i64, ArchiveRow> = HashMap::with_capacity(ids.len());
     let mut revisions: HashMap<i64, i64> = HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT id, title, path, page_count, file_size, missing, rescan_required,
-                    image_revision, source_version, source_url
-             FROM archive WHERE id IN ({placeholders})"
-        );
-        let mut stmt = tx.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        tx,
+        ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT id, title, path, page_count, file_size, missing, rescan_required,
+                        image_revision, source_version, source_url
+                 FROM archive WHERE id IN ({placeholders})"
+            )
+        },
+        |r| {
             let id: i64 = r.get(0)?;
             let rev: i64 = r.get(7)?;
             revisions.insert(id, rev);
@@ -1813,8 +1826,9 @@ fn load_snapshots_batch(tx: &Connection, ids: &[i64]) -> Result<Vec<ArchiveSourc
                     raw_source_url: r.get(9)?,
                 },
             );
-        }
-    }
+            Ok(())
+        },
+    )?;
     let mut sources_map = load_archive_sources_batch(tx, ids, &revisions)?;
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
@@ -1826,104 +1840,464 @@ fn load_snapshots_batch(tx: &Connection, ids: &[i64]) -> Result<Vec<ArchiveSourc
     Ok(out)
 }
 
-fn collect_suspect_review_ids(tx: &Connection, after: i64) -> Result<Vec<i64>> {
-    // Combine tiny partial-index scans (unverified leads/secondaries, placeholders,
-    // confirmed sources whose file image_revision bumped) without scanning clean books.
-    let mut set = BTreeSet::new();
-    for id in query_vec(
-        tx,
-        "SELECT DISTINCT archive_id FROM archive_source
-         WHERE status = 'unverified' AND is_primary = 0
-           AND archive_id > ?1
-         ORDER BY archive_id",
-        [after],
-        |r| r.get::<_, i64>(0),
-    )? {
-        set.insert(id);
+struct StreamState {
+    cursor: i64,
+    exhausted: bool,
+    buf: Vec<i64>,
+    pos: usize,
+}
+
+impl StreamState {
+    fn new(after: i64) -> Self {
+        Self {
+            cursor: after,
+            exhausted: false,
+            buf: Vec::new(),
+            pos: 0,
+        }
     }
-    for id in query_vec(
-        tx,
-        "SELECT id FROM archive
-         WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
-         ORDER BY id",
-        [after],
-        |r| r.get::<_, i64>(0),
-    )? {
-        set.insert(id);
+
+    fn peek(
+        &mut self,
+        batch_size: usize,
+        mut fetch: impl FnMut(i64, usize) -> Result<Vec<i64>>,
+    ) -> Result<Option<i64>> {
+        if self.pos < self.buf.len() {
+            return Ok(Some(self.buf[self.pos]));
+        }
+        if self.exhausted {
+            return Ok(None);
+        }
+        let rows = fetch(self.cursor, batch_size)?;
+        if rows.len() < batch_size {
+            self.exhausted = true;
+        }
+        if let Some(&last) = rows.last() {
+            self.cursor = last;
+        }
+        self.buf = rows;
+        self.pos = 0;
+        Ok(self.buf.first().copied())
     }
-    for id in query_vec(
-        tx,
-        "SELECT DISTINCT s.archive_id
-         FROM archive_source s JOIN archive a ON a.id = s.archive_id
-         WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
-           AND s.linked_image_revision != a.image_revision
-           AND s.archive_id > ?1
-         ORDER BY s.archive_id",
-        [after],
-        |r| r.get::<_, i64>(0),
-    )? {
-        set.insert(id);
+
+    fn consume_if(&mut self, value: i64) {
+        if self.buf.get(self.pos) == Some(&value) {
+            self.pos += 1;
+        }
     }
-    for id in query_vec(
-        tx,
-        "SELECT DISTINCT s.archive_id
-         FROM archive_source s
-         WHERE s.status != 'unverified' AND s.status = 'confirmed'
-           AND s.archive_id > ?1
-           AND (
-               EXISTS (
-                   SELECT 1 FROM archive_source o
-                   WHERE o.archive_id = s.archive_id
-                     AND o.id != s.id
-                     AND o.status != 'rejected'
-                     AND (
-                         o.status = 'unverified'
-                         OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
-                         OR (
-                             s.site = 'ehentai' AND o.site = 'ehentai'
-                             AND s.kind = 'url' AND o.kind = 'url'
-                             AND s.external_id IS NOT NULL AND o.external_id = s.external_id
-                         )
-                     )
+}
+
+/// Streaming 4-way keyset merger across the partial indexes backing `NeedsReview` / `Conflicts`
+/// so page turns materialize only `O(limit)` candidate IDs instead of every suspect in the DB.
+struct SuspectReviewMerger {
+    streams: [StreamState; 4],
+    site: Option<SourceSite>,
+    batch_size: usize,
+}
+
+impl SuspectReviewMerger {
+    fn new(after: i64, site: Option<SourceSite>, batch_size: usize) -> Self {
+        Self {
+            streams: [
+                StreamState::new(after),
+                StreamState::new(after),
+                StreamState::new(after),
+                StreamState::new(after),
+            ],
+            site,
+            batch_size: batch_size.max(1),
+        }
+    }
+
+    fn next_chunk(&mut self, tx: &Connection, limit: usize) -> Result<Vec<i64>> {
+        let mut out = Vec::with_capacity(limit);
+        while out.len() < limit {
+            let mut min_id: Option<i64> = None;
+            for idx in 0..4 {
+                let site = self.site;
+                if let Some(id) = self.streams[idx].peek(self.batch_size, |after, lim| {
+                    fetch_suspect_stream(tx, idx, site, after, lim)
+                })? {
+                    min_id = Some(min_id.map_or(id, |m| m.min(id)));
+                }
+            }
+            let Some(next) = min_id else {
+                break;
+            };
+            for s in &mut self.streams {
+                s.consume_if(next);
+            }
+            out.push(next);
+        }
+        Ok(out)
+    }
+}
+
+fn fetch_suspect_stream(
+    tx: &Connection,
+    stream_idx: usize,
+    site: Option<SourceSite>,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<i64>> {
+    let lim = limit as i64;
+    match (stream_idx, site) {
+        (0, None) => query_vec(
+            tx,
+            "SELECT DISTINCT archive_id FROM archive_source
+             WHERE status = 'unverified' AND is_primary = 0
+               AND archive_id > ?1
+             ORDER BY archive_id LIMIT ?2",
+            params![after, lim],
+            |r| r.get(0),
+        ),
+        (0, Some(st)) => query_vec(
+            tx,
+            "SELECT DISTINCT archive_id FROM archive_source
+             WHERE status = 'unverified' AND is_primary = 0
+               AND archive_id > ?1
+               AND EXISTS (
+                   SELECT 1 FROM archive_source sf
+                   WHERE sf.archive_id = archive_source.archive_id AND +sf.site = ?2
                )
-               OR (
-                   s.is_primary = 0
-                   AND EXISTS (
-                       SELECT 1 FROM archive a
-                       WHERE a.id = s.archive_id
-                         AND a.source_url IS NOT NULL
-                         AND trim(a.source_url) <> ''
-                         AND NOT EXISTS (
-                             SELECT 1 FROM archive_source p
-                             WHERE p.archive_id = s.archive_id AND p.is_primary = 1
+             ORDER BY archive_id LIMIT ?3",
+            params![after, st.as_str(), lim],
+            |r| r.get(0),
+        ),
+        (1, None) => query_vec(
+            tx,
+            "SELECT id FROM archive
+             WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
+             ORDER BY id LIMIT ?2",
+            params![after, lim],
+            |r| r.get(0),
+        ),
+        (1, Some(st)) => query_vec(
+            tx,
+            "SELECT id FROM archive
+             WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
+               AND EXISTS (
+                   SELECT 1 FROM archive_source sf
+                   WHERE sf.archive_id = archive.id AND +sf.site = ?2
+               )
+             ORDER BY id LIMIT ?3",
+            params![after, st.as_str(), lim],
+            |r| r.get(0),
+        ),
+        (2, None) => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id
+             FROM archive_source s JOIN archive a ON a.id = s.archive_id
+             WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
+               AND s.linked_image_revision != a.image_revision
+               AND s.archive_id > ?1
+             ORDER BY s.archive_id LIMIT ?2",
+            params![after, lim],
+            |r| r.get(0),
+        ),
+        (2, Some(st)) => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id
+             FROM archive_source s JOIN archive a ON a.id = s.archive_id
+             WHERE s.status = 'confirmed' AND s.linked_image_revision IS NOT NULL
+               AND s.linked_image_revision != a.image_revision
+               AND s.archive_id > ?1
+               AND EXISTS (
+                   SELECT 1 FROM archive_source sf
+                   WHERE sf.archive_id = s.archive_id AND +sf.site = ?2
+               )
+             ORDER BY s.archive_id LIMIT ?3",
+            params![after, st.as_str(), lim],
+            |r| r.get(0),
+        ),
+        (3, None) => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id
+             FROM archive_source s
+             WHERE s.status != 'unverified' AND s.status = 'confirmed'
+               AND s.archive_id > ?1
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM archive_source o
+                       WHERE o.archive_id = s.archive_id
+                         AND o.id != s.id
+                         AND o.status != 'rejected'
+                         AND (
+                             o.status = 'unverified'
+                             OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
+                             OR (
+                                 s.site = 'ehentai' AND o.site = 'ehentai'
+                                 AND s.kind = 'url' AND o.kind = 'url'
+                                 AND s.external_id IS NOT NULL AND o.external_id = s.external_id
+                             )
                          )
                    )
+                   OR (
+                       s.is_primary = 0
+                       AND EXISTS (
+                           SELECT 1 FROM archive a
+                           WHERE a.id = s.archive_id
+                             AND a.source_url IS NOT NULL
+                             AND trim(a.source_url) <> ''
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM archive_source p
+                                 WHERE p.archive_id = s.archive_id AND p.is_primary = 1
+                             )
+                       )
+                   )
                )
-           )
-         ORDER BY s.archive_id",
-        [after],
-        |r| r.get::<_, i64>(0),
-    )? {
-        set.insert(id);
+             ORDER BY s.archive_id LIMIT ?2",
+            params![after, lim],
+            |r| r.get(0),
+        ),
+        (3, Some(st)) => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id
+             FROM archive_source s
+             WHERE s.status != 'unverified' AND s.status = 'confirmed'
+               AND s.archive_id > ?1
+               AND EXISTS (
+                   SELECT 1 FROM archive_source sf
+                   WHERE sf.archive_id = s.archive_id AND +sf.site = ?2
+               )
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM archive_source o
+                       WHERE o.archive_id = s.archive_id
+                         AND o.id != s.id
+                         AND o.status != 'rejected'
+                         AND (
+                             o.status = 'unverified'
+                             OR (s.role = 'current_version' AND o.role = 'current_version' AND o.site = s.site)
+                             OR (
+                                 s.site = 'ehentai' AND o.site = 'ehentai'
+                                 AND s.kind = 'url' AND o.kind = 'url'
+                                 AND s.external_id IS NOT NULL AND o.external_id = s.external_id
+                             )
+                         )
+                   )
+                   OR (
+                       s.is_primary = 0
+                       AND EXISTS (
+                           SELECT 1 FROM archive a
+                           WHERE a.id = s.archive_id
+                             AND a.source_url IS NOT NULL
+                             AND trim(a.source_url) <> ''
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM archive_source p
+                                 WHERE p.archive_id = s.archive_id AND p.is_primary = 1
+                             )
+                       )
+                   )
+               )
+             ORDER BY s.archive_id LIMIT ?3",
+            params![after, st.as_str(), lim],
+            |r| r.get(0),
+        ),
+        _ => Ok(Vec::new()),
     }
-    Ok(set.into_iter().collect())
+}
+
+const SITE_STATUSES: [&str; 3] = ["unverified", "confirmed", "rejected"];
+
+/// Streaming 3-way keyset merger driven by covering index
+/// `archive_source_by_site_status_archive (site, status, archive_id)` so selective `site`
+/// filters never hydrate non-matching archives across 137k–500k libraries.
+struct SiteReviewMerger {
+    streams: [StreamState; 3],
+    filter: SourceReviewFilter,
+    site: SourceSite,
+    batch_size: usize,
+}
+
+impl SiteReviewMerger {
+    fn new(after: i64, filter: SourceReviewFilter, site: SourceSite, batch_size: usize) -> Self {
+        Self {
+            streams: [
+                StreamState::new(after),
+                StreamState::new(after),
+                StreamState::new(after),
+            ],
+            filter,
+            site,
+            batch_size: batch_size.max(1),
+        }
+    }
+
+    fn next_chunk(&mut self, tx: &Connection, limit: usize) -> Result<Vec<i64>> {
+        let mut out = Vec::with_capacity(limit);
+        while out.len() < limit {
+            let mut min_id: Option<i64> = None;
+            for (idx, &status) in SITE_STATUSES.iter().enumerate() {
+                let filter = self.filter;
+                let site = self.site;
+                if let Some(id) = self.streams[idx].peek(self.batch_size, |after, lim| {
+                    fetch_site_status_stream(tx, filter, site, status, after, lim)
+                })? {
+                    min_id = Some(min_id.map_or(id, |m| m.min(id)));
+                }
+            }
+            let Some(next) = min_id else {
+                break;
+            };
+            for s in &mut self.streams {
+                s.consume_if(next);
+            }
+            out.push(next);
+        }
+        Ok(out)
+    }
+}
+
+fn fetch_site_status_stream(
+    tx: &Connection,
+    filter: SourceReviewFilter,
+    site: SourceSite,
+    status: &str,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<i64>> {
+    let lim = limit as i64;
+    let site_str = site.as_str();
+    match filter {
+        SourceReviewFilter::Unverified => {
+            if status == "unverified" {
+                query_vec(
+                    tx,
+                    "SELECT DISTINCT archive_id FROM archive_source
+                     WHERE site = ?1 AND status = ?2 AND archive_id > ?3
+                     ORDER BY archive_id LIMIT ?4",
+                    params![site_str, status, after, lim],
+                    |r| r.get(0),
+                )
+            } else {
+                query_vec(
+                    tx,
+                    "SELECT DISTINCT s.archive_id FROM archive_source s
+                     WHERE s.site = ?1 AND s.status = ?2 AND s.archive_id > ?3
+                       AND EXISTS (
+                           SELECT 1 FROM archive_source o
+                           WHERE o.archive_id = s.archive_id AND o.status = 'unverified'
+                       )
+                     ORDER BY s.archive_id LIMIT ?4",
+                    params![site_str, status, after, lim],
+                    |r| r.get(0),
+                )
+            }
+        }
+        SourceReviewFilter::MultiSource => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id FROM archive_source s
+             WHERE s.site = ?1 AND s.status = ?2 AND s.archive_id > ?3
+               AND (
+                   SELECT count(*) FROM archive_source o
+                   WHERE o.archive_id = s.archive_id AND o.status != 'rejected'
+               ) > 1
+             ORDER BY s.archive_id LIMIT ?4",
+            params![site_str, status, after, lim],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::Confirmed => {
+            if status == "confirmed" {
+                query_vec(
+                    tx,
+                    "SELECT DISTINCT archive_id FROM archive_source
+                     WHERE site = ?1 AND status = ?2 AND archive_id > ?3
+                     ORDER BY archive_id LIMIT ?4",
+                    params![site_str, status, after, lim],
+                    |r| r.get(0),
+                )
+            } else {
+                query_vec(
+                    tx,
+                    "SELECT DISTINCT s.archive_id FROM archive_source s
+                     WHERE s.site = ?1 AND s.status = ?2 AND s.archive_id > ?3
+                       AND EXISTS (
+                           SELECT 1 FROM archive_source o
+                           WHERE o.archive_id = s.archive_id AND o.status = 'confirmed'
+                       )
+                     ORDER BY s.archive_id LIMIT ?4",
+                    params![site_str, status, after, lim],
+                    |r| r.get(0),
+                )
+            }
+        }
+        SourceReviewFilter::Rejected => {
+            if status == "rejected" {
+                query_vec(
+                    tx,
+                    "SELECT DISTINCT archive_id FROM archive_source
+                     WHERE site = ?1 AND status = ?2 AND archive_id > ?3
+                     ORDER BY archive_id LIMIT ?4",
+                    params![site_str, status, after, lim],
+                    |r| r.get(0),
+                )
+            } else {
+                query_vec(
+                    tx,
+                    "SELECT DISTINCT s.archive_id FROM archive_source s
+                     WHERE s.site = ?1 AND s.status = ?2 AND s.archive_id > ?3
+                       AND EXISTS (
+                           SELECT 1 FROM archive_source o
+                           WHERE o.archive_id = s.archive_id AND o.status = 'rejected'
+                       )
+                     ORDER BY s.archive_id LIMIT ?4",
+                    params![site_str, status, after, lim],
+                    |r| r.get(0),
+                )
+            }
+        }
+        SourceReviewFilter::Stale => query_vec(
+            tx,
+            "SELECT DISTINCT s.archive_id FROM archive_source s
+             WHERE s.site = ?1 AND s.status = ?2 AND s.archive_id > ?3
+               AND EXISTS (
+                   SELECT 1 FROM archive_source o JOIN archive a ON a.id = o.archive_id
+                   WHERE o.archive_id = s.archive_id
+                     AND o.status = 'confirmed'
+                     AND o.linked_image_revision IS NOT NULL
+                     AND o.linked_image_revision != a.image_revision
+               )
+             ORDER BY s.archive_id LIMIT ?4",
+            params![site_str, status, after, lim],
+            |r| r.get(0),
+        ),
+        SourceReviewFilter::Placeholders
+        | SourceReviewFilter::NeedsReview
+        | SourceReviewFilter::Conflicts => Ok(Vec::new()),
+    }
 }
 
 fn next_review_candidate_chunk(
     tx: &Connection,
     filter: SourceReviewFilter,
+    site: Option<SourceSite>,
     after: i64,
     limit: usize,
 ) -> Result<Vec<i64>> {
     match filter {
-        SourceReviewFilter::Placeholders => query_vec(
-            tx,
-            "SELECT id FROM archive
-             WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
-             ORDER BY id LIMIT ?2",
-            params![after, limit as i64],
-            |r| r.get(0),
-        ),
+        SourceReviewFilter::Placeholders => match site {
+            None => query_vec(
+                tx,
+                "SELECT id FROM archive
+                 WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
+                 ORDER BY id LIMIT ?2",
+                params![after, limit as i64],
+                |r| r.get(0),
+            ),
+            Some(st) => query_vec(
+                tx,
+                "SELECT id FROM archive
+                 WHERE lower(trim(source_url)) = 'nogalleryinehentai' AND id > ?1
+                   AND EXISTS (
+                       SELECT 1 FROM archive_source sf
+                       WHERE sf.archive_id = archive.id AND +sf.site = ?2
+                   )
+                 ORDER BY id LIMIT ?3",
+                params![after, st.as_str(), limit as i64],
+                |r| r.get(0),
+            ),
+        },
         SourceReviewFilter::MultiSource => query_vec(
             tx,
             "SELECT archive_id FROM archive_source
@@ -2119,18 +2493,20 @@ fn load_related_archives(
 
     let all_ids: Vec<i64> = map.keys().copied().collect();
     let mut summaries: Vec<(u8, RelatedArchiveSummary)> = Vec::new();
-    for chunk in all_ids.chunks(SQL_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT id, title, path, page_count, file_size, missing, source_url
-             FROM archive WHERE id IN ({placeholders})"
-        );
-        let mut stmt = tx.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
+    query_chunks(
+        tx,
+        &all_ids,
+        SQL_IN_CHUNK,
+        |placeholders| {
+            format!(
+                "SELECT id, title, path, page_count, file_size, missing, source_url
+                 FROM archive WHERE id IN ({placeholders})"
+            )
+        },
+        |r| {
             let other_id: i64 = r.get(0)?;
             let Some(sig) = map.get(&other_id) else {
-                continue;
+                return Ok(());
             };
             let raw_url: Option<String> = r.get(6)?;
             summaries.push((
@@ -2148,8 +2524,9 @@ fn load_related_archives(
                     shared_sources: sig.shared_sources.iter().cloned().collect(),
                 },
             ));
-        }
-    }
+            Ok(())
+        },
+    )?;
     summaries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
     summaries.truncate(max_related);
     Ok(summaries.into_iter().map(|(_, s)| s).collect())

@@ -1676,3 +1676,101 @@ fn save_archive_update_preserves_inv_s9_on_source_url_change_clear_and_rejected_
         "stale primary survived save_archive clear: {srcs_after:?}"
     );
 }
+
+#[test]
+fn streaming_review_pagination_and_cross_status_site_filters_across_chunks() {
+    use shuku_store::{
+        SourceReviewAction, SourceReviewFilter, SourceRole, SourceSite, SourceStatus, Tag,
+    };
+
+    let mut db = Store::open(":memory:").unwrap();
+    let (cross_id, all_suspect_ids) = db
+        .write(|w| {
+            // 75 suspect books interleaved across placeholders and unverified leads (exceeds 64-item stream batch).
+            let mut suspects = Vec::new();
+            for i in 0..75 {
+                let mut m = metadata(&format!("suspect_{i:03}.cbz"));
+                if i % 2 == 0 {
+                    m.source_url = Some("nogalleryinehentai".into());
+                }
+                let id = w.save_archive(None, &m, &[])?;
+                if i % 2 == 1 {
+                    w.add_tags(
+                        id,
+                        &[Tag {
+                            namespace: "gid".into(),
+                            value: format!("{}", 50_000 + i),
+                        }],
+                    )?;
+                }
+                suspects.push(id);
+            }
+
+            // Cross-status site test: confirmed Bangumi + unverified E-Hentai on the same book.
+            let mut mc = metadata("cross_site.cbz");
+            mc.source_url = Some("https://bgm.tv/subject/99999".into());
+            let cross_id = w.save_archive(None, &mc, &[])?;
+            let bgm_sid = w.archive_sources(cross_id)?[0].id;
+            w.apply_source_review(
+                cross_id,
+                0,
+                0,
+                &SourceReviewAction::UpdateSource {
+                    source_id: bgm_sid,
+                    role: Some(SourceRole::CurrentVersion),
+                    status: Some(SourceStatus::Confirmed),
+                    set_primary: Some(true),
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_summary: None,
+                },
+            )?;
+            w.add_tags(
+                cross_id,
+                &[Tag {
+                    namespace: "gid".into(),
+                    value: "88888".into(),
+                }],
+            )?;
+            suspects.push(cross_id);
+            suspects.sort_unstable();
+            Ok::<_, Error>((cross_id, suspects))
+        })
+        .unwrap();
+
+    // Paginate `NeedsReview` with limit = 13 and verify exact ascending coverage with zero skips/dups.
+    let mut after = 0;
+    let mut seen = Vec::new();
+    loop {
+        let page = db
+            .source_review_page_filtered(SourceReviewFilter::NeedsReview, None, None, after, 13)
+            .unwrap();
+        for item in &page.items {
+            seen.push(item.archive_id);
+        }
+        if !page.more {
+            assert!(page.next_after.is_none());
+            break;
+        }
+        after = page.next_after.unwrap();
+    }
+    assert_eq!(seen, all_suspect_ids);
+
+    // Cross-status `site = Bangumi` must match `cross_id` under `Unverified`, `MultiSource`,
+    // `Confirmed`, `NeedsReview`, and `Conflicts`.
+    for filter in [
+        SourceReviewFilter::Unverified,
+        SourceReviewFilter::MultiSource,
+        SourceReviewFilter::Confirmed,
+        SourceReviewFilter::NeedsReview,
+        SourceReviewFilter::Conflicts,
+    ] {
+        let page = db
+            .source_review_page_filtered(filter, Some(SourceSite::Bangumi), None, 0, 20)
+            .unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|s| s.archive_id).collect();
+        assert_eq!(ids, vec![cross_id], "filter={filter:?}");
+        assert!(!page.more);
+    }
+}

@@ -73,10 +73,12 @@ fn index_matches_a_brute_force_scan() {
             edition_group: None,
         })
         .collect();
-    // Assign some records to parallel edition groups (each with >= 2 members and 1 primary).
+    // Assign records to parallel edition groups (each with >= 2 members and 1 primary),
+    // explicitly including mixed groups where some members also belong to series while others
+    // are standalone so dual `(series, edition_group)` logic is stressed against `Naive`.
     let mut group_id = 1i64;
     let mut idx = 0usize;
-    while idx + 2 < records.len() && group_id <= 18 {
+    while idx + 2 < records.len() && group_id <= 60 {
         let size = if rng.random_bool(0.35) && idx + 3 <= records.len() {
             3
         } else {
@@ -85,6 +87,11 @@ fn index_matches_a_brute_force_scan() {
         let primary_offset = rng.random_range(0..size);
         for off in 0..size {
             records[idx + off].edition_group = Some((group_id, off == primary_offset));
+        }
+        // Force a slice of edition groups to mix a standalone member and a series member.
+        if group_id % 3 == 0 {
+            records[idx].series = None;
+            records[idx + 1].series = Some((rng.random_range(0..20), rng.random_range(0..5)));
         }
         group_id += 1;
         idx += size + rng.random_range(2..=5);
@@ -166,9 +173,13 @@ fn index_matches_a_brute_force_scan() {
         assert_eq!(index.suggest_tags(&prefix, limit), exp, "{prefix:?}");
         assert_eq!(dense.suggest_tags(&prefix, limit), exp, "{prefix:?}");
     }
-    for _ in 0..100 {
+    for step in 0..150 {
         let target = naive.records[rng.random_range(..naive.records.len())].id;
-        let limit = rng.random_range(0..=20);
+        let limit = if step < 50 {
+            rng.random_range(1..=4)
+        } else {
+            rng.random_range(0..=20)
+        };
         let exp = naive.similar(target, limit);
         assert_eq!(
             index.similar(target, limit),
@@ -668,12 +679,20 @@ impl Naive {
             })
             .collect();
         let own_s = target.series.map(|(s, _)| s);
-        let (mut best_vol, mut cands) = (
+        let own_e = target.edition_group.map(|(g, _)| g);
+        let (mut best_ed, mut best_vol, mut cands) = (
+            HashMap::<i64, (f64, bool, usize, Option<(i64, u32)>, ArchiveId)>::new(),
             HashMap::<i64, (f64, u32, usize, ArchiveId)>::new(),
             Vec::new(),
         );
         for other in &self.records {
             if other.id == id {
+                continue;
+            }
+            if other.series.is_some_and(|(s, _)| Some(s) == own_s) {
+                continue;
+            }
+            if other.edition_group.is_some_and(|(g, _)| Some(g) == own_e) {
                 continue;
             }
             let score: f64 = active
@@ -685,9 +704,24 @@ impl Naive {
                 continue;
             }
             let rank = self.title_rank[&other.id];
+            if let Some((g, is_primary)) = other.edition_group {
+                best_ed
+                    .entry(g)
+                    .and_modify(|b| {
+                        if b.0
+                            .total_cmp(&score)
+                            .then((!is_primary).cmp(&(!b.1)))
+                            .then(rank.cmp(&b.2))
+                            .is_lt()
+                        {
+                            *b = (score, is_primary, rank, other.series, other.id);
+                        }
+                    })
+                    .or_insert((score, is_primary, rank, other.series, other.id));
+                continue;
+            }
             match other.series {
                 None => cands.push((score, rank, other.id)),
-                Some((s, _)) if Some(s) == own_s => {}
                 Some((s, v)) => {
                     best_vol
                         .entry(s)
@@ -702,6 +736,26 @@ impl Naive {
                             }
                         })
                         .or_insert((score, v, rank, other.id));
+                }
+            }
+        }
+        for (score, _, rank, series, oid) in best_ed.into_values() {
+            match series {
+                None => cands.push((score, rank, oid)),
+                Some((s, v)) => {
+                    best_vol
+                        .entry(s)
+                        .and_modify(|b| {
+                            if b.0
+                                .total_cmp(&score)
+                                .then(v.cmp(&b.1))
+                                .then(rank.cmp(&b.2))
+                                .is_lt()
+                            {
+                                *b = (score, v, rank, oid);
+                            }
+                        })
+                        .or_insert((score, v, rank, oid));
                 }
             }
         }

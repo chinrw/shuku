@@ -7,7 +7,8 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Archive, Error, Reader, Result, Tag, Writer, exec, query_one, query_opt, query_vec,
+    Archive, Error, Reader, Result, SQL_IN_CHUNK, Tag, Writer, exec, query_chunks, query_one,
+    query_opt, query_vec,
     reader::{ReadTx, read_archive},
     source::now_ms,
 };
@@ -473,7 +474,7 @@ fn load_edition_candidate_keys(
             tx,
             "SELECT DISTINCT a.content_hash
              FROM edition_group_member m
-             JOIN archive a ON a.id = m.archive_id
+             CROSS JOIN archive a ON a.id = m.archive_id
              WHERE a.content_hash IS NOT NULL",
             [],
             |r| r.get::<_, String>(0),
@@ -487,7 +488,7 @@ fn load_edition_candidate_keys(
             tx,
             "SELECT DISTINCT a.page_fingerprint
              FROM edition_group_member m
-             JOIN archive a ON a.id = m.archive_id
+             CROSS JOIN archive a ON a.id = m.archive_id
              WHERE a.missing = 0 AND a.page_fingerprint IS NOT NULL",
             [],
             |r| r.get::<_, Vec<u8>>(0),
@@ -501,7 +502,7 @@ fn load_edition_candidate_keys(
             tx,
             "SELECT DISTINCT s.kind, s.key
              FROM edition_group_member m
-             JOIN archive_source_index s ON s.archive_id = m.archive_id",
+             CROSS JOIN archive_source_index s ON s.archive_id = m.archive_id",
             [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )?;
@@ -675,6 +676,8 @@ fn load_lite_archives(
     buckets: &[(String, String, Vec<i64>)],
     need_lang_and_pages: bool,
 ) -> Result<HashMap<i64, LiteArchive>> {
+    const ARCHIVE_TAG_SCAN_THRESHOLD: usize = 8_192;
+
     let mut unique_ids: Vec<i64> = Vec::new();
     for (_, _, ids) in buckets {
         unique_ids.extend_from_slice(ids);
@@ -683,26 +686,38 @@ fn load_lite_archives(
     unique_ids.dedup();
 
     let mut map = HashMap::with_capacity(unique_ids.len());
+    if unique_ids.is_empty() {
+        return Ok(map);
+    }
+
     if need_lang_and_pages {
-        let mut stmt = conn.prepare_cached(
-            "SELECT image_revision, content_hash, page_fingerprint, page_count, title
-             FROM archive WHERE id = ?1",
+        query_chunks(
+            conn,
+            &unique_ids,
+            SQL_IN_CHUNK,
+            |placeholders| {
+                format!(
+                    "SELECT id, image_revision, content_hash, page_fingerprint, page_count, title
+                     FROM archive WHERE id IN ({placeholders})"
+                )
+            },
+            |r| {
+                let id: i64 = r.get(0)?;
+                map.insert(
+                    id,
+                    LiteArchive {
+                        image_revision: r.get(1)?,
+                        content_hash: r.get(2)?,
+                        page_fingerprint: r.get(3)?,
+                        page_count: r.get(4)?,
+                        title: r.get(5)?,
+                        langs: BTreeSet::new(),
+                        has_translated_tag: false,
+                    },
+                );
+                Ok(())
+            },
         )?;
-        for id in unique_ids {
-            if let Some(item) = rusqlite::OptionalExtension::optional(stmt.query_row([id], |r| {
-                Ok(LiteArchive {
-                    image_revision: r.get(0)?,
-                    content_hash: r.get(1)?,
-                    page_fingerprint: r.get(2)?,
-                    page_count: r.get(3)?,
-                    title: r.get(4)?,
-                    langs: BTreeSet::new(),
-                    has_translated_tag: false,
-                })
-            }))? {
-                map.insert(id, item);
-            }
-        }
 
         // Indexed range scan on `tag.full` (UNIQUE) loads only `language:` and `语言:` tags.
         let lang_tags = query_vec(
@@ -719,8 +734,7 @@ fn load_lite_archives(
                 ))
             },
         )?;
-        let mut at_stmt =
-            conn.prepare_cached("SELECT archive_id FROM archive_tag WHERE tag_id = ?1")?;
+        let mut lang_by_tag_id: HashMap<i64, (bool, Option<String>)> = HashMap::new();
         for (tag_id, namespace, value) in lang_tags {
             if !is_language_namespace(&namespace) {
                 continue;
@@ -728,18 +742,56 @@ fn load_lite_archives(
             let lower = value.trim().to_ascii_lowercase();
             let translated = is_translated_marker(&lower);
             let lang = classify_language_tag_value(&lower);
-            if !translated && lang.is_none() {
-                continue;
+            if translated || lang.is_some() {
+                lang_by_tag_id.insert(tag_id, (translated, lang));
             }
-            let mut rows = at_stmt.query([tag_id])?;
-            while let Some(row) = rows.next()? {
-                let archive_id: i64 = row.get(0)?;
-                if let Some(entry) = map.get_mut(&archive_id) {
-                    if translated {
-                        entry.has_translated_tag = true;
-                    }
-                    if let Some(ref l) = lang {
-                        entry.langs.insert(l.clone());
+        }
+
+        if !lang_by_tag_id.is_empty() {
+            if unique_ids.len() <= ARCHIVE_TAG_SCAN_THRESHOLD {
+                // Targeted covering-index lookup (`archive_tag_by_archive`) for small/moderate
+                // bucket sets avoids scanning library-wide `language:japanese` postings.
+                query_chunks(
+                    conn,
+                    &unique_ids,
+                    SQL_IN_CHUNK,
+                    |placeholders| {
+                        format!(
+                            "SELECT archive_id, tag_id FROM archive_tag
+                             WHERE archive_id IN ({placeholders})"
+                        )
+                    },
+                    |r| {
+                        let archive_id: i64 = r.get(0)?;
+                        let tag_id: i64 = r.get(1)?;
+                        if let Some((translated, lang)) = lang_by_tag_id.get(&tag_id)
+                            && let Some(entry) = map.get_mut(&archive_id)
+                        {
+                            if *translated {
+                                entry.has_translated_tag = true;
+                            }
+                            if let Some(l) = lang {
+                                entry.langs.insert(l.clone());
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            } else {
+                let mut at_stmt =
+                    conn.prepare_cached("SELECT archive_id FROM archive_tag WHERE tag_id = ?1")?;
+                for (&tag_id, (translated, lang)) in &lang_by_tag_id {
+                    let mut rows = at_stmt.query([tag_id])?;
+                    while let Some(row) = rows.next()? {
+                        let archive_id: i64 = row.get(0)?;
+                        if let Some(entry) = map.get_mut(&archive_id) {
+                            if *translated {
+                                entry.has_translated_tag = true;
+                            }
+                            if let Some(l) = lang {
+                                entry.langs.insert(l.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -751,25 +803,33 @@ fn load_lite_archives(
             }
         }
     } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT image_revision, content_hash, page_fingerprint
-             FROM archive WHERE id = ?1",
+        query_chunks(
+            conn,
+            &unique_ids,
+            SQL_IN_CHUNK,
+            |placeholders| {
+                format!(
+                    "SELECT id, image_revision, content_hash, page_fingerprint
+                     FROM archive WHERE id IN ({placeholders})"
+                )
+            },
+            |r| {
+                let id: i64 = r.get(0)?;
+                map.insert(
+                    id,
+                    LiteArchive {
+                        image_revision: r.get(1)?,
+                        content_hash: r.get(2)?,
+                        page_fingerprint: r.get(3)?,
+                        page_count: 0,
+                        title: String::new(),
+                        langs: BTreeSet::new(),
+                        has_translated_tag: false,
+                    },
+                );
+                Ok(())
+            },
         )?;
-        for id in unique_ids {
-            if let Some(item) = rusqlite::OptionalExtension::optional(stmt.query_row([id], |r| {
-                Ok(LiteArchive {
-                    image_revision: r.get(0)?,
-                    content_hash: r.get(1)?,
-                    page_fingerprint: r.get(2)?,
-                    page_count: 0,
-                    title: String::new(),
-                    langs: BTreeSet::new(),
-                    has_translated_tag: false,
-                })
-            }))? {
-                map.insert(id, item);
-            }
-        }
     }
     Ok(map)
 }
@@ -902,27 +962,26 @@ impl Reader {
             }
 
             // 2. `page_fingerprint` buckets with >1 distinct `content_hash` (always `RepackedSamePages`).
+            // Materialize duplicate fingerprints via covering index `archive_by_pages` first, then
+            // filter distinct `content_hash` in one SQL query without N+1 round-trips.
             if include_pf {
                 let pf_candidates = query_vec(
                     tx,
-                    "SELECT page_fingerprint FROM archive
-                     WHERE missing = 0 AND page_fingerprint IS NOT NULL
-                     GROUP BY page_fingerprint HAVING count(*) > 1
-                     ORDER BY page_fingerprint",
+                    "WITH dup_pf AS MATERIALIZED (
+                         SELECT page_fingerprint FROM archive
+                         WHERE missing = 0 AND page_fingerprint IS NOT NULL
+                         GROUP BY page_fingerprint HAVING count(*) > 1
+                     )
+                     SELECT a.page_fingerprint
+                     FROM dup_pf
+                     CROSS JOIN archive a ON a.page_fingerprint = dup_pf.page_fingerprint AND a.missing = 0
+                     GROUP BY a.page_fingerprint
+                     HAVING count(DISTINCT coalesce(a.content_hash, '')) > 1
+                     ORDER BY a.page_fingerprint",
                     [],
                     |r| r.get::<_, Vec<u8>>(0),
                 )?;
                 for fp in pf_candidates {
-                    let distinct_ch: i64 = query_one(
-                        tx,
-                        "SELECT count(DISTINCT coalesce(content_hash, '')) FROM archive
-                         WHERE missing = 0 AND page_fingerprint = ?1",
-                        [&fp],
-                        |r| r.get(0),
-                    )?;
-                    if distinct_ch <= 1 {
-                        continue;
-                    }
                     let signal = "page_fingerprint".to_owned();
                     let key = bytes_hex(&fp);
                     if !include_reviewed {

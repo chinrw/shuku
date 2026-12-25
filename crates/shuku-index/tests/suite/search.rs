@@ -723,3 +723,204 @@ fn namespace_sort_limit_zero_matches_nonzero_total_with_edition_and_series_colla
         assert_eq!(count_only.next_after, None);
     }
 }
+
+#[test]
+fn similar_deduplicates_edition_groups_uses_per_query_fast_path_and_sparse_facets_match() {
+    // Edition group 10: id=1 (primary) and id=2 (non-primary) share identical rare tags ->
+    // similar(1) MUST NOT recommend its own parallel edition id=2!
+    // Edition group 20: id=3 (non-primary, title "AAA") and id=4 (primary, title "ZZZ") have equal
+    // score -> primary id=4 wins on tie; id=5 (higher score) beats primary when score differs.
+    let mut records = vec![
+        ArchiveRecord {
+            id: 1,
+            title: "Work [JP Raw]".into(),
+            tags: vec!["artist:rare".into(), "theme:x".into()],
+            edition_group: Some((10, true)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 2,
+            title: "Work [CN Trans]".into(),
+            tags: vec!["artist:rare".into(), "theme:x".into()],
+            edition_group: Some((10, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 3,
+            title: "AAA Peer [NonPrimary]".into(),
+            tags: vec!["artist:rare".into()],
+            edition_group: Some((20, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 4,
+            title: "ZZZ Peer [Primary]".into(),
+            tags: vec!["artist:rare".into()],
+            edition_group: Some((20, true)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 5,
+            title: "Other Group High Score".into(),
+            tags: vec!["artist:rare".into(), "theme:x".into()],
+            edition_group: Some((30, false)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 6,
+            title: "Other Group Primary Lower Score".into(),
+            tags: vec!["artist:rare".into()],
+            edition_group: Some((30, true)),
+            ..Default::default()
+        },
+        // One unrelated series elsewhere in the library to verify per-query fast path still works!
+        ArchiveRecord {
+            id: 7,
+            title: "Series Vol 1".into(),
+            tags: vec!["unrelated:series".into()],
+            series: Some((50, 1)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 8,
+            title: "Series Vol 2".into(),
+            tags: vec!["unrelated:series".into()],
+            series: Some((50, 2)),
+            ..Default::default()
+        },
+    ];
+    // Add 300 filler books with distinct tags so tag vocab > 32 * doc_count (exercises sparse
+    // `top_tags_per_doc`) and `artist:rare` is not common.
+    for i in 100..400 {
+        records.push(ArchiveRecord {
+            id: i,
+            title: format!("Filler {i:03}"),
+            tags: vec![format!("filler:tag{i}")],
+            ..Default::default()
+        });
+    }
+    let idx = Index::build(records).unwrap();
+    // id=5 (score for artist:rare + theme:x, beats primary id=6 in group 30) comes first;
+    // id=4 (primary in group 20, beats id=3 on equal score despite worse title) comes second;
+    // id=2 (same edition group 10 as id=1) is excluded!
+    assert_eq!(idx.similar(1, 10), vec![5, 4]);
+
+    // Sparse facet query (2 docs matching `theme:x`, >300 distinct tags -> hits FastHashMap path).
+    let facets = idx.facets(
+        &Query {
+            include: vec![Term::Tag("theme:x".into())],
+            ..Query::default()
+        },
+        10,
+    );
+    assert_eq!(facets, counts(&[("artist:rare", 3), ("theme:x", 3)]));
+}
+
+#[test]
+fn similar_dual_series_and_edition_group_never_drops_standalone_candidate() {
+    // Exact regression for dual `(series, edition_group)` top_scores monotonicity:
+    // total = 200, limit = 2, 6 active tags t0..t5:
+    // - t0, t1 on {target, E2} (df=2 -> w = ln(100) ~= 4.61; E2 score ~= 9.21, visited in only2)
+    // - t2, t3, t4 on {target, X, E1, + 12 fillers} (df=15 -> w = ln(200/15) ~= 2.59;
+    //   X and E1 score ~= 7.77, visited first in seen3)
+    // - t5 on {target, Y, + 16 fillers} (df=18 -> w = ln(200/18) ~= 2.41;
+    //   Y has {t3, t4, t5} -> score ~= 7.59, also in seen3 after X and E1!)
+    // X (id=2) is in series S; E1 (id=3) is in edition G (no series); Y (id=4) is standalone;
+    // E2 (id=5) is in BOTH edition G AND series S!
+    // In seen3, X and E1 must NOT evict/drop standalone Y via a revocable edition-group floor,
+    // because E2 later wins edition G and merges with X into series S, leaving [E2, Y]!
+    let mut records = vec![
+        ArchiveRecord {
+            id: 1,
+            title: "Target".into(),
+            tags: ["t0", "t1", "t2", "t3", "t4", "t5"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 2,
+            title: "X Series Vol 1".into(),
+            tags: ["t2", "t3", "t4"].into_iter().map(String::from).collect(),
+            series: Some((100, 1)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 3,
+            title: "E1 Edition NonSeries".into(),
+            tags: ["t2", "t3", "t4"].into_iter().map(String::from).collect(),
+            edition_group: Some((200, true)),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 4,
+            title: "Y Standalone".into(),
+            tags: ["t3", "t4", "t5"].into_iter().map(String::from).collect(),
+            ..Default::default()
+        },
+        ArchiveRecord {
+            id: 5,
+            title: "E2 Edition And Series Vol 2".into(),
+            tags: ["t0", "t1"].into_iter().map(String::from).collect(),
+            series: Some((100, 2)),
+            edition_group: Some((200, false)),
+            ..Default::default()
+        },
+    ];
+    // Pad tag frequencies to df(t2)=df(t3)=df(t4)=15 and df(t5)=18 across total=200 docs
+    // (each filler gets at most 1 active tag so none enters seen2/seen3).
+    let mut next_id = 6i64;
+    for tag in ["t2", "t3", "t4"] {
+        let already = records
+            .iter()
+            .filter(|r| r.tags.iter().any(|t| t == tag))
+            .count();
+        for _ in already..15 {
+            records.push(ArchiveRecord {
+                id: next_id,
+                title: format!("Filler {next_id:03}"),
+                tags: vec![tag.into()],
+                ..Default::default()
+            });
+            next_id += 1;
+        }
+    }
+    let already_t5 = records
+        .iter()
+        .filter(|r| r.tags.iter().any(|t| t == "t5"))
+        .count();
+    for _ in already_t5..18 {
+        records.push(ArchiveRecord {
+            id: next_id,
+            title: format!("Filler {next_id:03}"),
+            tags: vec!["t5".into()],
+            ..Default::default()
+        });
+        next_id += 1;
+    }
+    while records.len() < 200 {
+        records.push(ArchiveRecord {
+            id: next_id,
+            title: format!("Filler {next_id:03}"),
+            ..Default::default()
+        });
+        next_id += 1;
+    }
+
+    let idx = Index::build(records.clone()).unwrap();
+    assert_eq!(idx.similar(1, 2), vec![5, 4]);
+
+    // Also verify `Index::with_editions` recomputes `groups_with_series` cleanly.
+    let stripped: Vec<_> = records
+        .into_iter()
+        .map(|mut r| {
+            r.edition_group = None;
+            r
+        })
+        .collect();
+    let re_ed = Index::build(stripped)
+        .unwrap()
+        .with_editions([(3, 200, true), (5, 200, false)]);
+    assert_eq!(re_ed.similar(1, 2), vec![5, 4]);
+}

@@ -275,3 +275,23 @@ fn archive_detail_loads_all_five_substructures_atomically() {
 
     assert!(store.archive_detail(999_999).unwrap().is_none());
 }
+
+#[test]
+fn file_summaries_chunks_over_500_ids_cleanly() {
+    let mut store = Store::open(":memory:").unwrap();
+    let ids = store
+        .write(|w| {
+            let mut out = Vec::with_capacity(520);
+            for i in 0..520 {
+                out.push(w.save_archive(None, &metadata(&format!("chunk_{i:04}.cbz")), &[])?);
+            }
+            Ok::<_, Error>(out)
+        })
+        .unwrap();
+
+    let summaries = store.file_summaries(&ids).unwrap();
+    assert_eq!(summaries.len(), 520);
+    for &id in &ids {
+        assert!(summaries.contains_key(&(id, 0)));
+    }
+}

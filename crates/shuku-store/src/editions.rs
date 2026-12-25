@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, params};
 
 use crate::{
-    Archive, EditionGroup, Error, NearVersionMemberRev, Reader, Result, Writer, exec, query_one,
-    query_opt, query_vec,
+    Archive, EditionGroup, Error, NearVersionMemberRev, Reader, Result, SQL_IN_CHUNK, Writer, exec,
+    query_chunks, query_one, query_opt, query_vec,
     reader::{ReadTx, read_archive},
     source::{now_ms, validate_sanitized_text},
 };
@@ -58,8 +58,8 @@ pub(crate) fn read_visible_edition_groups(conn: &Connection) -> Result<Vec<Editi
     let mut stmt = conn.prepare_cached(
         "SELECT g.id, g.primary_archive_id, m.archive_id
          FROM edition_groups g
-         JOIN edition_group_member m ON m.group_id = g.id
-         JOIN archive a ON a.id = m.archive_id
+         CROSS JOIN edition_group_member m ON m.group_id = g.id
+         CROSS JOIN archive a ON a.id = m.archive_id
          WHERE a.missing = 0
          ORDER BY g.id ASC, m.sort_order ASC, m.archive_id ASC",
     )?;
@@ -494,17 +494,24 @@ impl Writer<'_> {
         }
 
         // Discover any existing edition groups touched by `ids`.
-        let placeholders = vec!["?"; ids.len()].join(",");
-        let existing_groups: Vec<i64> = {
-            let sql = format!(
-                "SELECT DISTINCT group_id FROM edition_group_member
-                 WHERE archive_id IN ({placeholders})
-                 ORDER BY group_id ASC"
-            );
-            let mut stmt = self.connection.prepare_cached(&sql)?;
-            stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
+        let mut existing_groups: Vec<i64> = Vec::new();
+        query_chunks(
+            self.connection,
+            &ids,
+            SQL_IN_CHUNK,
+            |placeholders| {
+                format!(
+                    "SELECT DISTINCT group_id FROM edition_group_member
+                     WHERE archive_id IN ({placeholders})"
+                )
+            },
+            |r| {
+                existing_groups.push(r.get(0)?);
+                Ok(())
+            },
+        )?;
+        existing_groups.sort_unstable();
+        existing_groups.dedup();
 
         // Compute the full merged member set before mutating so validation errors abort cleanly.
         let mut final_set: HashSet<i64> = ids.iter().copied().collect();
