@@ -817,18 +817,19 @@ pub(crate) async fn detail(
 }
 
 pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
-    let reader = app.reader()?;
-    let archive = require_archive(&reader, id)?;
-    let categories = reader.archive_categories(id)?;
-    let source_snapshot = match reader.archive_source_snapshot(id)? {
-        shuku_store::ArchiveSourceState::Found(s) => Some(*s),
-        _ => None,
-    };
+    let shuku_store::ArchiveDetail {
+        archive,
+        categories,
+        source_snapshot,
+        edition_group,
+        series,
+    } = app
+        .reader()?
+        .archive_detail(id)?
+        .ok_or_else(Error::not_found)?;
     let snap = app.snapshot();
-    let editions = reader
-        .archive_edition_group(id)?
-        .map(|g| crate::editions::hydrate_edition_group(app, g));
-    let series = reader.archive_series(id)?.map(|s| {
+    let editions = edition_group.map(|g| crate::editions::hydrate_edition_group(app, g));
+    let series = series.map(|s| {
         let pos = s.volumes.iter().position(|&v| v == id);
         let at = |d: isize| {
             pos.and_then(|p| p.checked_add_signed(d))
@@ -857,46 +858,18 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
             json!({"path": name, "missing": matches!(crate::files::path_missing(&p), Ok(true)), "deletable": crate::files::can_delete(&p)})
         })
         .collect();
-    let (
-        rescan_required,
-        source_version,
-        source_placeholder,
-        primary_source_id,
-        source_conflict,
-        conflict_reasons,
-        source_records,
-    ) = match source_snapshot {
-        Some(s) => (
-            s.rescan_required,
-            s.source_version,
-            s.source_placeholder,
-            s.primary_source_id,
-            s.source_conflict,
-            s.conflict_reasons,
-            s.sources,
-        ),
-        None => (
-            false,
-            0,
-            shuku_store::placeholder_source(archive.metadata.source_url.as_deref()),
-            None,
-            false,
-            Vec::new(),
-            Vec::new(),
-        ),
-    };
     Ok(json!({
         "id": archive.id, "title": archive.metadata.title, "summary": archive.metadata.summary,
         "page_count": archive.page_count, "is_new": archive.metadata.is_new,
         "date_added": archive.metadata.date_added, "source_url": archive.metadata.source_url,
         "image_revision": archive.image_revision,
-        "rescan_required": rescan_required,
-        "source_version": source_version,
-        "source_placeholder": source_placeholder,
-        "primary_source_id": primary_source_id,
-        "source_conflict": source_conflict,
-        "conflict_reasons": conflict_reasons,
-        "source_records": source_records,
+        "rescan_required": source_snapshot.rescan_required,
+        "source_version": source_snapshot.source_version,
+        "source_placeholder": source_snapshot.source_placeholder,
+        "primary_source_id": source_snapshot.primary_source_id,
+        "source_conflict": source_snapshot.source_conflict,
+        "conflict_reasons": source_snapshot.conflict_reasons,
+        "source_records": source_snapshot.sources,
         "file_size": archive.metadata.file_size, "path": source, "files": paths,
         "missing": missing, "deletable": crate::files::can_delete(&path),
         "progress": progress_view(archive.progress.as_ref()), "tags": tag_groups(&archive.tags),
