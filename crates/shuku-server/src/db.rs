@@ -569,4 +569,77 @@ mod tests {
         );
         drop(extra_clone);
     }
+
+    #[tokio::test]
+    async fn write_queue_saturation_flushes_at_capacity_without_dropping_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sat.sqlite");
+        let db = std::sync::Arc::new(Database::open(&path).unwrap());
+        shuku_store::open_connection(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+                 VALUES(1,'book.cbz','book','',1,1,'q',2000,1,1);",
+            )
+            .unwrap();
+        let first =
+            crate::snapshot::Snapshot::load(&db.reader().unwrap(), db.stamp().unwrap()).unwrap();
+        let snapshots = std::sync::Arc::new(super::Snapshots::new(first));
+        let (tx, handle) = super::spawn_writer(db.clone(), snapshots.clone()).unwrap();
+
+        // Trigger initial immediate commit so subsequent sends enter the 1s COMMIT_INTERVAL window.
+        let (r0, rx0) = tokio::sync::oneshot::channel();
+        tx.send(super::Request::Progress(super::ProgressRequest {
+            id: 1,
+            page: 0,
+            client_time: 1,
+            last_page_time: None,
+            reply: r0,
+        }))
+        .unwrap();
+        assert!(rx0.await.unwrap().unwrap().accepted);
+
+        // Push QUEUE_CAPACITY + 64 requests (> sync_channel capacity 1024) from a dedicated thread
+        // to exercise INV-V2 bounded backpressure and full-batch immediate flush.
+        let total = super::QUEUE_CAPACITY + 64;
+        let tx_bg = tx.clone();
+        let receivers = tokio::task::spawn_blocking(move || {
+            let mut rxs = Vec::with_capacity(total);
+            for i in 1..=total {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                tx_bg
+                    .send(super::Request::Progress(super::ProgressRequest {
+                        id: 1,
+                        page: i as u32,
+                        client_time: (i + 1) as i64,
+                        last_page_time: None,
+                        reply,
+                    }))
+                    .unwrap();
+                rxs.push(rx);
+            }
+            rxs
+        })
+        .await
+        .unwrap();
+
+        // Flush tail cleanly and verify every single request received an Ok reply.
+        tx.send(super::Request::FlushAndStop).unwrap();
+        tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+        for rx in receivers {
+            assert!(rx.await.unwrap().unwrap().accepted);
+        }
+        let persisted = db
+            .reader()
+            .unwrap()
+            .archive(1)
+            .unwrap()
+            .unwrap()
+            .progress
+            .unwrap();
+        assert_eq!(persisted.page, total as u32);
+        assert_eq!(persisted.client_time, (total + 1) as i64);
+    }
 }

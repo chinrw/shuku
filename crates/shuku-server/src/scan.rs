@@ -87,7 +87,7 @@ impl App {
             HashSet::new(),
         );
         let mut report = ScanReport::default();
-        let settings = self.settings().scan;
+        let settings = self.settings().scan.clone();
         let walk = walkdir::WalkDir::new(content)
             .into_iter()
             .filter_entry(|e| e.depth() == 0 || !skipped_entry(&settings, e));

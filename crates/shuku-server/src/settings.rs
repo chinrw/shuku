@@ -286,8 +286,8 @@ pub(crate) fn next_scan_delay(
 }
 
 impl App {
-    pub(crate) fn settings(&self) -> Settings {
-        lock(&self.0.settings).clone()
+    pub(crate) fn settings(&self) -> arc_swap::Guard<Arc<Settings>> {
+        self.0.settings.load()
     }
 
     pub(crate) fn update_settings<G: Group>(
@@ -295,9 +295,10 @@ impl App {
         patch: G::Patch,
         select: impl Fn(&mut Settings) -> &mut G,
     ) -> Result<G> {
-        let mut current = lock(&self.0.settings);
-        let updated = select(&mut current).apply(patch)?;
-        if updated == *select(&mut current) {
+        let _write_guard = lock(&self.0.settings_write);
+        let mut next = (**self.0.settings.load()).clone();
+        let updated = select(&mut next).apply(patch)?;
+        if updated == *select(&mut next) {
             return Ok(updated);
         }
         self.write(|w| Ok(w.set_setting(G::KEY, &updated)?))?;
@@ -306,8 +307,9 @@ impl App {
             value = %serde_json::to_string(&updated).unwrap_or_default(),
             "设置已更新"
         );
-        *select(&mut current) = updated.clone();
-        drop(current);
+        *select(&mut next) = updated.clone();
+        self.0.settings.store(Arc::new(next));
+        drop(_write_guard);
         self.0.settings_changed.notify_one();
         Ok(updated)
     }
@@ -334,17 +336,20 @@ impl App {
         let (app, changed) = (Arc::downgrade(&self.0), self.0.settings_changed.clone());
         tokio::spawn(async move {
             loop {
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let Some(inner) = app.upgrade() else { return };
                 if inner.stopping.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 let Some(delay) = App(inner).scheduled_scan_delay() else {
-                    changed.notified().await;
+                    notified.await;
                     continue;
                 };
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
-                    () = changed.notified() => continue,
+                    () = notified => continue,
                 }
                 let Some(inner) = app.upgrade() else { return };
                 if inner.stopping.load(std::sync::atomic::Ordering::Relaxed) {

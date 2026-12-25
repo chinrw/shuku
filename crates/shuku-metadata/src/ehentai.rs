@@ -5,7 +5,7 @@
 use crate::{
     Error, Metadata, Result,
     ehentai_match::{CandidateInfo, Selection, search_title_query, select_best},
-    http::{Client, Http},
+    http::{Client, Http, SharedHttp},
     json_arr, json_str, parse_host_url, parse_tag, push_tag, resolve_id,
     translate::Translations,
     unescape_html,
@@ -119,7 +119,12 @@ impl Cookies {
 
 /// 只给 E-Hentai 用的客户端，每个请求都带登录 cookie。
 pub fn client(cookies: &Cookies) -> Result<Client> {
-    Client::new(cookies.header().map(|c| (reqwest::header::COOKIE, c)))
+    Ok(client_with(&SharedHttp::new()?, cookies))
+}
+
+/// 复用共享连接池构造 E-Hentai 客户端，只附加本次请求的登录 cookie。
+pub fn client_with(shared: &SharedHttp, cookies: &Cookies) -> Client {
+    shared.with_header(cookies.header().map(|c| (reqwest::header::COOKIE, c)))
 }
 
 #[derive(Debug, Default)]

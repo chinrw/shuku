@@ -13,7 +13,8 @@ use serde_json::json;
 const DEFAULT_NAME: &str = "书库";
 
 pub(crate) async fn info(State(app): State<App>) -> Response {
-    let name = app.settings().server.name;
+    let settings = app.settings();
+    let name = settings.server.name.as_str();
     let mut response = Json(json!({
         "name": if name.is_empty() { DEFAULT_NAME } else { &name },
         "version": env!("CARGO_PKG_VERSION"),

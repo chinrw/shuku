@@ -62,7 +62,7 @@ impl Drop for ContentWatcher {
 impl App {
     pub fn sync_watcher(&self) {
         let mut watcher = lock(&self.0.watcher);
-        let scan = self.settings().scan;
+        let scan = self.settings().scan.clone();
         match (scan.watch, watcher.as_ref().map(|w| w.scan_hidden)) {
             (true, None) => {
                 *watcher = self
@@ -102,6 +102,8 @@ impl App {
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| match event {
                 Ok(event) => {
+                    let Some(inner) = app.upgrade() else { return };
+                    let scan_hidden = App(inner).settings().scan.scan_hidden;
                     if event.need_rescan() {
                         recorder.rewatch.store(true, Ordering::Release);
                     }
@@ -109,12 +111,13 @@ impl App {
                         let dirs = event
                             .paths
                             .iter()
-                            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+                            .filter(|p| {
+                                (scan_hidden || !is_hidden(p, &content))
+                                    && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+                            })
                             .cloned();
                         lock(&recorder.new_dirs).extend(dirs);
                     }
-                    let Some(inner) = app.upgrade() else { return };
-                    let scan_hidden = App(inner).settings().scan.scan_hidden;
                     if event.need_rescan() || is_change(&event, &content, scan_hidden) {
                         recorder.record();
                     }
@@ -443,5 +446,123 @@ mod tests {
         std::fs::write(content.join("a.cbz"), b"x").unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hash_queue_mid_run_request_triggers_followup_pass_without_lost_wakeup() {
+        let (_root, app) = temp_app().await;
+        // Seed one archive so hashing actually does work.
+        let mut empty_zip = [0u8; 22];
+        empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+        std::fs::write(app.0.config.content_dir.join("first.cbz"), empty_zip).unwrap();
+        app.scan().await.unwrap();
+
+        let queue = std::sync::Arc::new(super::HashQueue::default());
+        // Hold hash_lock on a helper thread so pass #1 is actively running (`state == (true, false)`).
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let locker_app = app.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_app.0.hash_lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        queue.request(&app);
+        let start = std::time::Instant::now();
+        while *crate::lock(&queue.state) != (true, false) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "pass #1 never transitioned to (running=true, again=false)"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // INV-V3: second request arriving mid-run must set `again = true` and schedule a follow-up pass.
+        queue.request(&app);
+        assert_eq!(*crate::lock(&queue.state), (true, true));
+
+        // Add a second archive before releasing pass #1 so pass #2 has fresh unhashed work.
+        std::fs::write(app.0.config.content_dir.join("second.cbz"), empty_zip).unwrap();
+        app.scan().await.unwrap();
+        release_tx.send(()).unwrap();
+        locker.join().unwrap();
+
+        let wait_start = std::time::Instant::now();
+        while *crate::lock(&queue.state) != (false, false) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "HashQueue never returned to idle"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(app.reader().unwrap().unhashed_count().unwrap(), 0);
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_scan_hidden_toggle_rebuilds_watcher_and_watches_hidden_dirs() {
+        let (_root, app) = temp_app().await;
+        let hidden_dir = app.0.config.content_dir.join(".secret");
+        std::fs::create_dir(&hidden_dir).unwrap();
+
+        app.sync_watcher();
+        let before_ptr = {
+            let w = app.0.watcher.lock().unwrap();
+            let cw = w.as_ref().expect("watcher should be running");
+            assert!(!cw.scan_hidden);
+            std::sync::Arc::as_ptr(&cw.changes)
+        };
+
+        // Flip scan_hidden=true while watch=true -> sync_watcher must rebuild ContentWatcher (INV-V14).
+        app.update_settings(
+            serde_json::from_str(r#"{"scan_hidden": true}"#).unwrap(),
+            |a| &mut a.scan,
+        )
+        .unwrap();
+        app.sync_watcher();
+        let after_ptr = {
+            let w = app.0.watcher.lock().unwrap();
+            let cw = w.as_ref().expect("rebuilt watcher should be running");
+            assert!(cw.scan_hidden);
+            std::sync::Arc::as_ptr(&cw.changes)
+        };
+        assert_ne!(
+            before_ptr, after_ptr,
+            "sync_watcher must replace ContentWatcher when scan_hidden flips"
+        );
+
+        // Verify a short-quiet watcher built with scan_hidden=true catches writes inside `.secret/`.
+        let quiet = Duration::from_millis(20);
+        let _short_watcher = app.watch_content(quiet, Duration::from_secs(1)).unwrap();
+        let mut empty_zip = [0u8; 22];
+        empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+        std::fs::write(hidden_dir.join("inside.cbz"), empty_zip).unwrap();
+
+        let start = std::time::Instant::now();
+        while app
+            .reader()
+            .unwrap()
+            .find_by_path(".secret/inside.cbz")
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "rebuilt watcher with scan_hidden=true did not index .secret/inside.cbz"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Flipping scan_hidden back to false rebuilds the watcher again with scan_hidden=false.
+        app.update_settings(
+            serde_json::from_str(r#"{"scan_hidden": false}"#).unwrap(),
+            |a| &mut a.scan,
+        )
+        .unwrap();
+        app.sync_watcher();
+        assert!(!app.0.watcher.lock().unwrap().as_ref().unwrap().scan_hidden);
+        app.shutdown().await;
     }
 }

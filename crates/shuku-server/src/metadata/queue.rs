@@ -18,6 +18,14 @@ impl App {
         self.network().eh_pacer.notify.notify_waiters();
     }
 
+    pub(crate) fn stop_metadata(&self) {
+        for wake in self.0.metadata.network.wake.values() {
+            wake.notify_waiters();
+        }
+        self.network().stop_notify.notify_waiters();
+        self.network().eh_pacer.notify.notify_waiters();
+    }
+
     fn wake_provider(&self, provider: Provider) {
         if let Some(wake) = self.0.metadata.network.wake.get(&provider) {
             wake.notify_one();
@@ -333,5 +341,282 @@ fn stops_queue(error: &Error) -> bool {
         Error::Config(_) | Error::Lock => true,
         Error::Store(e) => !matches!(e, shuku_store::Error::ArchiveNotFound(_)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Config, lock,
+        metadata::network::{NetworkFound, NetworkRunHook},
+    };
+    use axum::{body::Body, http::Request};
+    use shuku_metadata::{Error as MetaErr, Metadata};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    async fn queue_test_app() -> (tempfile::TempDir, App, i64) {
+        let root = tempfile::tempdir().unwrap();
+        let content_dir = root.path().join("content");
+        std::fs::create_dir(&content_dir).unwrap();
+        let app = App::open(Config {
+            content_dir,
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        })
+        .await
+        .unwrap();
+        let id = app
+            .write(|w| {
+                Ok(w.save_archive(
+                    None,
+                    &shuku_store::ArchiveMetadata {
+                        path: "q.cbz".into(),
+                        title: "Initial".into(),
+                        summary: String::new(),
+                        file_size: 10,
+                        mtime: 1,
+                        quick_hash: "qq".into(),
+                        content_hash: None,
+                        date_added: 1,
+                        source_url: None,
+                        is_new: false,
+                        lrr_id: None,
+                    },
+                    &[],
+                )?)
+            })
+            .unwrap();
+        (root, app, id)
+    }
+
+    async fn wait_until(msg: &str, mut cond: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{msg}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn stops_queue_classifies_fatal_vs_nonfatal_errors() {
+        assert!(stops_queue(&Error::Metadata(MetaErr::Banned)));
+        assert!(stops_queue(&Error::Metadata(MetaErr::EmptyPage)));
+        assert!(stops_queue(&Error::Metadata(MetaErr::Status(401))));
+        assert!(stops_queue(&Error::Metadata(MetaErr::Status(403))));
+        assert!(stops_queue(&Error::Metadata(MetaErr::Status(500))));
+        assert!(stops_queue(&Error::Metadata(MetaErr::Status(503))));
+        assert!(stops_queue(&Error::Config("bad db".into())));
+        assert!(stops_queue(&Error::Lock));
+        assert!(stops_queue(&Error::Store(shuku_store::Error::StaleCursor)));
+
+        assert!(!stops_queue(&Error::Metadata(MetaErr::NotFound)));
+        assert!(!stops_queue(&Error::Metadata(MetaErr::Throttled)));
+        assert!(!stops_queue(&Error::Metadata(MetaErr::Status(404))));
+        assert!(!stops_queue(&Error::Metadata(MetaErr::Status(400))));
+        assert!(!stops_queue(&Error::Store(
+            shuku_store::Error::ArchiveNotFound(1)
+        )));
+    }
+
+    #[tokio::test]
+    async fn worker_wakes_on_enqueue_pauses_on_fatal_and_resumes_cleanly() {
+        let (_root, app, id) = queue_test_app().await;
+        // Disable review for Bangumi so direct apply runs on worker completion.
+        app.save_metadata_settings(&serde_json::json!({
+            "bangumi": {"review": false}
+        }))
+        .unwrap();
+
+        let scripted: Arc<Mutex<VecDeque<Result<NetworkFound>>>> =
+            Arc::new(Mutex::new(VecDeque::from([
+                // 1) Non-fatal NotFound -> increments failed and dequeues without pausing.
+                Err(Error::Metadata(MetaErr::NotFound)),
+                // 2) Fatal Banned -> pauses queue WITHOUT dequeuing the job.
+                Err(Error::Metadata(MetaErr::Banned)),
+                // 3) After resume -> succeeds and applies metadata!
+                Ok(NetworkFound {
+                    metadata: Metadata {
+                        summary: Some("Synced summary".into()),
+                        ..Metadata::default()
+                    },
+                    needs_review: false,
+                    match_info: None,
+                }),
+            ])));
+        let hook_replies = scripted.clone();
+        let hook: NetworkRunHook = Arc::new(move |_, _, _| {
+            let next = lock(&hook_replies)
+                .pop_front()
+                .expect("unexpected extra run_network call");
+            Box::pin(async move { next })
+        });
+        *lock(&app.network().network_hook) = Some(hook);
+
+        // INV-Q2: Spawn worker while queue is EMPTY so it sleeps on `wake.notified()`.
+        app.spawn_metadata_worker();
+        tokio::task::yield_now().await;
+
+        // Enqueue job #1 (NotFound): sleeping worker must wake, fail, dequeue, and stay unpaused.
+        app.write(|w| Ok(w.request_metadata(id, "bangumi")?))
+            .unwrap();
+        app.metadata_queued();
+        wait_until("worker did not process non-fatal job", || {
+            app.queue_status(Provider::Bangumi, |s| s.failed == 1 && s.current.is_none())
+        })
+        .await;
+        assert!(app.queue_status(Provider::Bangumi, |s| s.paused.is_none()));
+        assert!(
+            app.reader()
+                .unwrap()
+                .next_queued_metadata_entry("bangumi")
+                .unwrap()
+                .is_none()
+        );
+
+        // INV-Q5: Enqueue job #2 (Banned): worker must pause AND keep job in SQLite queue.
+        app.write(|w| Ok(w.request_metadata(id, "bangumi")?))
+            .unwrap();
+        app.metadata_queued();
+        wait_until("worker did not pause on fatal error", || {
+            app.queue_status(Provider::Bangumi, |s| {
+                s.paused.is_some() && s.current.is_none()
+            })
+        })
+        .await;
+        assert_eq!(
+            app.reader()
+                .unwrap()
+                .next_queued_metadata_entry("bangumi")
+                .unwrap()
+                .map(|(aid, _)| aid),
+            Some(id),
+            "fatal error must not dequeue job"
+        );
+
+        // INV-Q1: POST /api/admin/metadata/resume clears pause, wakes worker, and completes retained job.
+        let resp = app
+            .router()
+            .oneshot(
+                Request::post("/api/admin/metadata/resume")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"provider":"bangumi"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        wait_until("resumed worker did not finish retained job", || {
+            app.queue_status(Provider::Bangumi, |s| s.done == 1 && s.current.is_none())
+        })
+        .await;
+        assert_eq!(
+            app.reader()
+                .unwrap()
+                .archive(id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .summary,
+            "Synced summary"
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resume_generation_fences_stale_in_flight_fatal_error() {
+        // Dedicated isolated app without a background metadata_worker so `resume_metadata`
+        // cannot race with a second worker picking up the same queued job.
+        let (_root, app, id) = queue_test_app().await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_c = started.clone();
+        let release_c = release.clone();
+        *lock(&app.network().network_hook) = Some(Arc::new(move |_, _, _| {
+            let started = started_c.clone();
+            let release = release_c.clone();
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Err(Error::Metadata(MetaErr::Banned))
+            })
+        }));
+
+        app.write(|w| Ok(w.request_metadata(id, "bangumi")?))
+            .unwrap();
+        let version = app
+            .reader()
+            .unwrap()
+            .next_queued_metadata_entry("bangumi")
+            .unwrap()
+            .unwrap()
+            .1;
+        let app_for_job = app.clone();
+        let job = tokio::spawn(async move {
+            app_for_job
+                .process_queued(Provider::Bangumi, id, version)
+                .await;
+        });
+        started.notified().await;
+        let gen_before = app.queue_status(Provider::Bangumi, |s| s.generation);
+        app.resume_metadata(Some(Provider::Bangumi));
+        assert_eq!(
+            app.queue_status(Provider::Bangumi, |s| s.generation),
+            gen_before.wrapping_add(1)
+        );
+        release.notify_one();
+        job.await.unwrap();
+        assert!(
+            app.queue_status(Provider::Bangumi, |s| s.paused.is_none()),
+            "stale in-flight error must not re-pause after generation advanced"
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn eh_consecutive_throttles_auto_pause_without_dequeuing() {
+        let (_root, app, id) = queue_test_app().await;
+        let pacer = app.network().eh_pacer.clone();
+        *lock(&app.network().network_hook) = Some(Arc::new(move |_, _, _| {
+            // Simulate E-Hentai pacer recording a throttle streak alongside Err(Throttled).
+            let pacer = pacer.clone();
+            Box::pin(async move {
+                for _ in 0..EH_PAUSE_AFTER_THROTTLES {
+                    pacer.record_throttle_for_test();
+                }
+                Err(Error::Metadata(MetaErr::Throttled))
+            })
+        }));
+
+        app.write(|w| Ok(w.request_metadata(id, "ehentai")?))
+            .unwrap();
+        let version = app
+            .reader()
+            .unwrap()
+            .next_queued_metadata_entry("ehentai")
+            .unwrap()
+            .unwrap()
+            .1;
+        app.process_queued(Provider::Ehentai, id, version).await;
+
+        let paused_msg = app.queue_status(Provider::Ehentai, |s| s.paused.clone());
+        assert_eq!(paused_msg.as_deref(), Some(EH_THROTTLE_PAUSE_MSG));
+        assert_eq!(
+            app.reader()
+                .unwrap()
+                .next_queued_metadata_entry("ehentai")
+                .unwrap()
+                .map(|(aid, _)| aid),
+            Some(id),
+            "throttled job must remain queued for retry after resume"
+        );
+        app.shutdown().await;
     }
 }

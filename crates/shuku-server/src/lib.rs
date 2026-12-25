@@ -223,12 +223,13 @@ struct Inner {
     hash_lock: Mutex<()>,
     tasks: Mutex<admin::Tasks>,
     started_at: SystemTime,
-    cache_usage: Mutex<Option<(std::time::Instant, admin::CacheUsage)>>,
+    cache_usage: Mutex<admin::CacheUsageCache>,
     stats_cache: Mutex<Option<admin::StatsCache>>,
     image_cache: images::ImageCache,
     upscaler: Option<upscale::Upscaler>,
-    upscale_evicting: AtomicBool,
-    settings: Mutex<settings::Settings>,
+    upscale_evicting: Mutex<(bool, bool)>,
+    settings: arc_swap::ArcSwap<settings::Settings>,
+    settings_write: Mutex<()>,
     settings_changed: Arc<Notify>,
     #[cfg(test)]
     scan_batch_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -283,12 +284,13 @@ impl App {
                 hash_lock: Mutex::new(()),
                 tasks: Mutex::new(admin::Tasks::default()),
                 started_at: SystemTime::now(),
-                cache_usage: Mutex::new(None),
+                cache_usage: Mutex::new(admin::CacheUsageCache::default()),
                 stats_cache: Mutex::new(None),
                 image_cache: images::ImageCache::default(),
                 upscaler,
-                upscale_evicting: AtomicBool::new(false),
-                settings: Mutex::new(settings),
+                upscale_evicting: Mutex::new((false, false)),
+                settings: arc_swap::ArcSwap::from_pointee(settings),
+                settings_write: Mutex::new(()),
                 settings_changed: Arc::new(Notify::new()),
                 #[cfg(test)]
                 scan_batch_hook: Mutex::new(None),
@@ -308,7 +310,7 @@ impl App {
         self.0.snapshots.stop();
         *lock(&self.0.watcher) = None;
         self.0.settings_changed.notify_waiters();
-        self.metadata_queued();
+        self.stop_metadata();
         self.wake_translation_updater();
     }
 
