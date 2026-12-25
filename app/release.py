@@ -65,8 +65,17 @@ def manifest(version, tag, assets):
     def signed(name):
         if not (assets / name).is_file():
             raise ValueError(f'missing updater payload: {name}')
-        sig = (assets / (name + '.sig')).read_text().strip()
-        comment = base64.b64decode(sig, validate=True).decode().splitlines()[2]
+        sig_path = assets / (name + '.sig')
+        if not sig_path.is_file():
+            raise ValueError(f'missing updater signature: {name}.sig')
+        sig = sig_path.read_text().strip()
+        try:
+            lines = base64.b64decode(sig, validate=True).decode().splitlines()
+        except Exception as err:
+            raise ValueError(f'{name} signature is not valid base64 UTF-8') from err
+        if len(lines) < 3:
+            raise ValueError(f'{name} signature is truncated')
+        comment = lines[2]
         prefix = 'trusted comment: '
         fields = comment[len(prefix):].split('\t') if comment.startswith(prefix) else []
         versions = [field for field in fields if field.startswith('version:')]

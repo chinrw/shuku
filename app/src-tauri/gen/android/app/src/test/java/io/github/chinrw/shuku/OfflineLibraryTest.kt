@@ -321,4 +321,166 @@ class OfflineLibraryTest {
             assertEquals(listOf(oldBook), library.books())
         }
     }
+
+    @Test fun startupSweepsAbandonedStagingAndTrashDirsOncePerRoot() {
+        val shelfRoot = File(files.root, "offline-books").apply { mkdirs() }
+        val staleDownload = File(shelfRoot, ".download-abandoned").apply {
+            mkdirs()
+            File(this, "0.bmp").writeBytes(bmp(1))
+        }
+        val staleRemove = File(shelfRoot, ".remove-abandoned").apply {
+            mkdirs()
+            File(this, "book.json").writeText("{}")
+        }
+
+        // First initialization for this root sweeps leftover staging/trash directories.
+        val first = OfflineLibrary(files.root)
+        assertFalse(staleDownload.exists())
+        assertFalse(staleRemove.exists())
+        assertTrue(first.books().isEmpty())
+
+        // A second OfflineLibrary on the same root in the same process must NOT wipe an active
+        // download staging directory belonging to another Activity.
+        val activeDownload = File(shelfRoot, ".download-in-flight").apply { mkdirs() }
+        val second = OfflineLibrary(files.root)
+        assertTrue(activeDownload.isDirectory)
+        assertTrue(second.books().isEmpty())
+    }
+
+    @Test fun removeInvokesCallbackImmediatelyAfterAtomicHideAndWhenAlreadyAbsent() {
+        val fixture = Fixture(listOf(bmp(1), bmp(2)))
+        val library = OfflineLibrary(files.root)
+        val book = Server(fixture::reply).use { server ->
+            library.download("p", "测试", server.origin, 1, null) { _, _ -> }
+        }
+        assertEquals(listOf(book), library.books())
+
+        var booksSeenDuringCallback: List<OfflineBook>? = null
+        var callbackCount = 0
+        library.remove(book) {
+            callbackCount += 1
+            booksSeenDuringCallback = library.books()
+        }
+        assertEquals(1, callbackCount)
+        assertEquals(emptyList<OfflineBook>(), booksSeenDuringCallback)
+        assertTrue(library.books().isEmpty())
+
+        // Removing an already-absent book still invokes onRemoved so SharedPreferences stays clean.
+        library.remove(book) { callbackCount += 1 }
+        assertEquals(2, callbackCount)
+    }
+
+    @Test fun booksIsolatesCorruptAndZeroPageDirectoriesWithoutBrickingHealthyShelf() {
+        val fixture = Fixture(listOf(bmp(5), bmp(6)))
+        val library = OfflineLibrary(files.root)
+        val healthy = Server(fixture::reply).use { server ->
+            library.download("p", "正常书库", server.origin, 1, null) { _, _ -> }
+        }
+        val shelfRoot = File(files.root, "offline-books")
+
+        // 1. Missing book.json
+        File(shelfRoot, "missing-manifest").mkdirs()
+        // 2. Zero-byte truncated book.json
+        File(shelfRoot, "empty-manifest").apply {
+            mkdirs()
+            File(this, "book.json").writeText("")
+        }
+        // 3. Malformed JSON
+        File(shelfRoot, "corrupt-json").apply {
+            mkdirs()
+            File(this, "book.json").writeText("{not-json")
+        }
+        // 4. Valid JSON with 0 pages (must be rejected to avoid coerceIn(0, -1) crashes)
+        File(shelfRoot, "zero-pages").apply {
+            mkdirs()
+            File(this, "book.json").writeText(
+                JSONObject().apply {
+                    put("serverId", healthy.serverId)
+                    put("archiveId", 404L)
+                    put("serverName", "损坏")
+                    put("title", "零页书")
+                    put("pages", JSONArray())
+                }.toString(),
+            )
+        }
+        // 5. Valid JSON with invalid serverId / archiveId <= 0
+        File(shelfRoot, "bad-identity").apply {
+            mkdirs()
+            File(this, "book.json").writeText(
+                JSONObject().apply {
+                    put("serverId", "../escape")
+                    put("archiveId", 0L)
+                    put("serverName", "损坏")
+                    put("title", "非法标识")
+                    put("pages", JSONArray().put("jpg"))
+                }.toString(),
+            )
+        }
+
+        assertEquals(listOf(healthy), library.books())
+        assertArrayEquals(fixture.pixels[0], library.page(healthy, 0).readBytes())
+    }
+
+    @Test fun redirectChainSupportsTwoHops307And308AndRejectsThreeHopsOrUnsafeLocations() {
+        val px = bmp(8)
+        val library = OfflineLibrary(files.root)
+        Server { _, _ -> Reply(200, "image/bmp", px) }.use { other ->
+            Server { path, auth ->
+                if (auth != "Bearer secret-tok") return@Server Reply(401, "text/plain", byteArrayOf())
+                when (path) {
+                    // Valid 2-hop chain: 307 -> 308 -> 200
+                    "/api/archives/10" -> Reply(307, "text/plain", byteArrayOf(), "/api/archives/20")
+                    "/api/archives/20" -> Reply(308, "text/plain", byteArrayOf(), "/api/archives/30")
+                    "/api/archives/30" -> Reply(200, "application/json", """{"id":30,"title":"两跳卷","page_count":1}""".toByteArray())
+                    "/api/archives/30/pages" -> Reply(
+                        200,
+                        "application/json",
+                        JSONObject().put(
+                            "pages",
+                            JSONArray().put(
+                                JSONObject().put("url", "/api/archives/30/pages/0?v=r").put("size", px.size),
+                            ),
+                        ).toString().toByteArray(),
+                    )
+                    "/api/archives/30/pages/0?v=r" -> Reply(200, "image/bmp", px)
+                    // 3-hop chain must fail
+                    "/api/archives/11" -> Reply(307, "text/plain", byteArrayOf(), "/api/archives/12")
+                    "/api/archives/12" -> Reply(308, "text/plain", byteArrayOf(), "/api/archives/13")
+                    "/api/archives/13" -> Reply(307, "text/plain", byteArrayOf(), "/api/archives/30")
+                    // Unsafe 308 targets: query, fragment, userinfo, leading-zero ID, missing Location
+                    "/api/archives/41" -> Reply(308, "text/plain", byteArrayOf(), "/api/archives/30?x=1")
+                    "/api/archives/42" -> Reply(308, "text/plain", byteArrayOf(), "/api/archives/30#frag")
+                    "/api/archives/43" -> Reply(308, "text/plain", byteArrayOf(), "http://user:pw@127.0.0.1:1/api/archives/30")
+                    "/api/archives/44" -> Reply(308, "text/plain", byteArrayOf(), "/api/archives/030")
+                    "/api/archives/45" -> Reply(308, "text/plain", byteArrayOf(), null)
+                    // Non-detail 308 redirect on /pages must never be followed
+                    "/api/archives/50" -> Reply(200, "application/json", """{"id":50,"title":"坏跳转","page_count":1}""".toByteArray())
+                    "/api/archives/50/pages" -> Reply(308, "text/plain", byteArrayOf(), other.origin + "/api/archives/30/pages")
+                    else -> Reply(404, "text/plain", byteArrayOf())
+                }
+            }.use { server ->
+                val book = library.download("p", "测试", server.origin, 10, "secret-tok") { _, _ -> }
+                assertEquals(30L, book.archiveId)
+                assertArrayEquals(px, library.page(book, 0).readBytes())
+
+                val hopErr = assertThrows(IOException::class.java) {
+                    library.download("p", "测试", server.origin, 11, "secret-tok") { _, _ -> }
+                }
+                assertTrue(hopErr.message.orEmpty().contains("跳转次数过多"))
+
+                for (badId in listOf(41L, 42L, 43L, 44L)) {
+                    assertThrows(IllegalArgumentException::class.java) {
+                        library.download("p", "测试", server.origin, badId, "secret-tok") { _, _ -> }
+                    }
+                }
+                assertThrows(IOException::class.java) {
+                    library.download("p", "测试", server.origin, 45L, "secret-tok") { _, _ -> }
+                }
+                assertThrows(IOException::class.java) {
+                    library.download("p", "测试", server.origin, 50L, "secret-tok") { _, _ -> }
+                }
+                assertTrue(other.requests.isEmpty())
+            }
+        }
+    }
 }

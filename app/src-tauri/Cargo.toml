@@ -42,3 +42,9 @@ tauri-plugin-updater = "2.14.1"
 
 [dev-dependencies]
 tauri = { version = "2.13", features = ["test"] }
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "warn"

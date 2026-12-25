@@ -13,35 +13,15 @@ const HOME: &str = "http://tauri.localhost/index.html";
 #[cfg(not(any(windows, target_os = "android")))]
 const HOME: &str = "tauri://localhost/index.html";
 
+const INIT_SCRIPT_FN: &str = include_str!("init_script.js");
+
 fn init_script(home: &str, android: bool) -> String {
     // 服务器的网页端看到 `window.shukuApp` 就知道自己在客户端里，左上角的书库名改成
     // 回到服务器列表。脚本在每次加载页面前运行，但仅在启动页或绑定了 Shuku 服务器
     // 上下文的源上暴露 `window.shukuApp`，不向页内打开的外部三方网页暴露。
     format!(
-        "(function(){{\
-var home={home:?},hOrigin=new URL(home).origin;\
-var parts=location.hash.slice(1).split('&').filter(Boolean);\
-var hit=parts.find(function(p){{return p.indexOf('_shuku_server=')===0;}});\
-var sid=null;\
-if(hit){{try{{sid=decodeURIComponent(hit.slice(14))||null;}}catch(_){{sid=null;}}}}\
-if(!sid){{sid=(history.state&&history.state.__shukuServer)||null;}}\
-if(!sid&&location.origin!==hOrigin){{try{{sid=sessionStorage.getItem('shuku.serverId');}}catch(_){{}}}}\
-if(sid&&location.origin!==hOrigin){{\
-try{{sessionStorage.setItem('shuku.serverId',sid);}}catch(_){{}}\
-if(hit||!(history.state&&history.state.__shukuServer===sid)){{\
-var kept=parts.filter(function(p){{return p.indexOf('_shuku_server=')!==0;}}).join('&');\
-var st=(history.state&&typeof history.state==='object')?Object.assign({{}},history.state,{{__shukuServer:sid}}):{{__shukuServer:sid}};\
-history.replaceState(st,'',location.pathname+location.search+(kept?'#'+kept:''));\
-}}\
-var wrap=function(fn){{return function(s,t,u){{var n=(s&&typeof s==='object')?Object.assign({{}},s,{{__shukuServer:sid}}):{{__shukuServer:sid}};return arguments.length>2?fn.call(history,n,t,u):fn.call(history,n,t);}};}};\
-history.pushState=wrap(history.pushState);\
-history.replaceState=wrap(history.replaceState);\
-home=home+'?server='+encodeURIComponent(sid);\
-}}\
-if(location.origin===hOrigin||sid){{\
-window.shukuApp=Object.freeze({{home:home,android:{android},offline:{android}}});\
-}}\
-}})();"
+        "({})({home:?},{android});",
+        INIT_SCRIPT_FN.trim().trim_end_matches(';')
     )
 }
 
@@ -165,15 +145,13 @@ mod tests {
     #[test]
     fn init_script_guards_malformed_hash_arity_and_external_origins() {
         let android = init_script("http://tauri.localhost/index.html", true);
-        assert!(
-            android
-                .contains("try{sid=decodeURIComponent(hit.slice(14))||null;}catch(_){sid=null;}")
-        );
-        assert!(android.contains("arguments.length>2?fn.call(history,n,t,u):fn.call(history,n,t)"));
-        assert!(android.contains("if(location.origin===hOrigin||sid){window.shukuApp=Object.freeze({home:home,android:true,offline:true});}"));
+        assert!(android.contains("decodeURIComponent(hit.slice(14))"));
+        assert!(android.contains("arguments.length > 2"));
+        assert!(android.contains("Object.freeze("));
+        assert!(android.ends_with("(\"http://tauri.localhost/index.html\",true);"));
 
         let desktop = init_script("tauri://localhost/index.html", false);
-        assert!(desktop.contains("if(location.origin===hOrigin||sid){window.shukuApp=Object.freeze({home:home,android:false,offline:false});}"));
+        assert!(desktop.ends_with("(\"tauri://localhost/index.html\",false);"));
     }
 
     #[test]
