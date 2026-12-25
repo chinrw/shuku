@@ -140,6 +140,17 @@ impl Database {
         wal.last_checkpoint = Instant::now();
         Ok(())
     }
+
+    fn checkpoint_final(&self) -> Result<()> {
+        let store = self.store.lock().map_err(|_| Error::Lock)?;
+        let mut wal = self.wal.lock().map_err(|_| Error::Lock)?;
+        if !wal.dirty {
+            return Ok(());
+        }
+        wal.dirty = !store.checkpoint()?;
+        wal.last_checkpoint = Instant::now();
+        Ok(())
+    }
 }
 
 impl Wal {
@@ -154,6 +165,7 @@ pub(crate) enum Request {
     Progress(ProgressRequest),
     ContentHash(HashRequest),
     MarkPageAnimated(MarkPageAnimatedRequest),
+    FlushAndStop,
 }
 
 pub(crate) struct MarkPageAnimatedRequest {
@@ -188,12 +200,12 @@ pub(crate) struct HashRequest {
 pub(crate) fn spawn_writer(
     database: Arc<Database>,
     snapshots: Arc<Snapshots>,
-) -> Result<SyncSender<Request>> {
+) -> Result<(SyncSender<Request>, std::thread::JoinHandle<()>)> {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("shuku-writer".into())
         .spawn(move || run_writer(&database, &receiver, &snapshots))?;
-    Ok(sender)
+    Ok((sender, handle))
 }
 
 pub(crate) fn queue_stopped() -> Error {
@@ -208,20 +220,45 @@ fn run_writer(database: &Database, receiver: &Receiver<Request>, snapshots: &Sna
             COMMIT_INTERVAL.saturating_sub(last.elapsed())
         });
         let wait = if pending.is_empty() { IDLE_POLL } else { due };
+        let mut stopping = false;
         match receiver.recv_timeout(wait) {
+            Ok(Request::FlushAndStop) => stopping = true,
             Ok(request) => pending.push(request),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                commit(database, std::mem::take(&mut pending), snapshots);
-                return;
-            }
+            Err(RecvTimeoutError::Disconnected) => stopping = true,
         }
         // 有界攒批：防止 `pending` 在两次提交之间被无界掏空通道撑爆，满批立即提交。
         while pending.len() < QUEUE_CAPACITY {
             match receiver.try_recv() {
+                Ok(Request::FlushAndStop) => stopping = true,
                 Ok(request) => pending.push(request),
-                Err(_) => break,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stopping = true;
+                    break;
+                }
             }
+        }
+        if stopping {
+            loop {
+                if !pending.is_empty() {
+                    commit(database, std::mem::take(&mut pending), snapshots);
+                }
+                while pending.len() < QUEUE_CAPACITY {
+                    match receiver.try_recv() {
+                        Ok(Request::FlushAndStop) => {}
+                        Ok(request) => pending.push(request),
+                        Err(_) => break,
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+            if let Err(error) = database.checkpoint_final() {
+                tracing::error!(%error, "退出前 checkpoint 失败");
+            }
+            return;
         }
         if !pending.is_empty()
             && (pending.len() >= QUEUE_CAPACITY
@@ -246,6 +283,7 @@ fn commit(database: &Database, requests: Vec<Request>, snapshots: &Snapshots) {
             Request::Progress(r) => progress.push(r),
             Request::ContentHash(r) => hashes.push(r),
             Request::MarkPageAnimated(r) => animated_marks.push(r),
+            Request::FlushAndStop => {}
         }
     }
     let commit = |writer: &mut Writer<'_>, updates: &mut ProgressUpdates| -> Result<_> {
@@ -462,5 +500,73 @@ mod tests {
         );
         holder.execute_batch("COMMIT").unwrap();
         assert_ne!(db.stamp().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_pending_writes_and_checkpoints_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let content_dir = root.path().join("content");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir(&content_dir).unwrap();
+        let config = crate::Config {
+            content_dir,
+            data_dir: data_dir.clone(),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        };
+        let app = crate::App::open(config).await.unwrap();
+        let db_path = data_dir.join("shuku.sqlite");
+        shuku_store::open_connection(&db_path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new)
+                 VALUES(1,'book.cbz','book','',1,1,'q',4,1,1);",
+            )
+            .unwrap();
+        app.refresh().await.unwrap();
+
+        // First progress write triggers immediate commit (last_commit = Some(now)).
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        app.enqueue(super::Request::Progress(super::ProgressRequest {
+            id: 1,
+            page: 1,
+            client_time: 100,
+            last_page_time: None,
+            reply: tx1,
+        }))
+        .unwrap();
+        assert!(rx1.await.unwrap().unwrap().accepted);
+
+        // Second progress write lands inside the 1s COMMIT_INTERVAL batch window.
+        // Calling shutdown() must flush it immediately and checkpoint WAL even while an App clone lives.
+        let extra_clone = app.clone();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        app.enqueue(super::Request::Progress(super::ProgressRequest {
+            id: 1,
+            page: 3,
+            client_time: 200,
+            last_page_time: Some(200),
+            reply: tx2,
+        }))
+        .unwrap();
+
+        app.shutdown().await;
+        // Shutdown must be idempotent.
+        app.shutdown().await;
+
+        let reply2 = rx2.await.unwrap().unwrap();
+        assert!(reply2.accepted);
+        assert_eq!(reply2.progress.as_ref().map(|p| p.page), Some(3));
+        assert!(!app.0.database.wal.lock().unwrap().dirty);
+
+        // Reopen a fresh connection and verify the buffered write persisted cleanly on disk.
+        let reader = shuku_store::Reader::open(&db_path).unwrap();
+        let progress = reader.archive(1).unwrap().unwrap().progress.unwrap();
+        assert_eq!(
+            (progress.page, progress.client_time, progress.finished),
+            (3, 200, true)
+        );
+        drop(extra_clone);
     }
 }

@@ -8,8 +8,8 @@
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 use shuku_store::{
-    Archive, ArchivePreviewRecord, ArchiveTankoubonRef, Page, PreviewTargetState, Progress, Tag,
-    detect_source_conflicts, extract_archive_sources, sanitize_source_url,
+    Archive, ArchivePreviewRecord, ArchiveSourceRecord, ArchiveTankoubonRef, Page,
+    PreviewTargetState, Progress, Tag, detect_source_conflicts, sanitize_source_url,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -175,9 +175,8 @@ pub(crate) async fn preview(
 }
 
 fn build_preview(app: &App, req: VersionPreviewRequest) -> Result<VersionPreviewResponse> {
-    let (_, src_state, dst_state) = app
-        .reader()?
-        .archive_preview_pair(req.source_id, req.target_id)?;
+    let reader = app.reader()?;
+    let (_, src_state, dst_state) = reader.archive_preview_pair(req.source_id, req.target_id)?;
     let data_version = app.db_version()?;
 
     let src = match src_state {
@@ -200,6 +199,9 @@ fn build_preview(app: &App, req: VersionPreviewRequest) -> Result<VersionPreview
         }
         PreviewTargetState::NotFound => return Err(Error::not_found()),
     };
+    let src_sources = reader.archive_sources(src.archive.id)?;
+    let dst_sources = reader.archive_sources(dst.archive.id)?;
+    drop(reader);
 
     let mut snapshot_reasons = Vec::new();
     if let Some(expected) = req.source_image_revision
@@ -274,7 +276,7 @@ fn build_preview(app: &App, req: VersionPreviewRequest) -> Result<VersionPreview
         alignment_map.as_ref(),
         snapshot_changed,
     );
-    let conflicts = build_conflicts(&src, &dst, &page_analysis);
+    let conflicts = build_conflicts(&src, &dst, &src_sources, &dst_sources, &page_analysis);
 
     let overall_status = if snapshot_changed {
         "snapshot_changed"
@@ -917,6 +919,8 @@ fn build_progress_plan(
 fn build_conflicts(
     src: &ArchivePreviewRecord,
     dst: &ArchivePreviewRecord,
+    src_sources: &[ArchiveSourceRecord],
+    dst_sources: &[ArchiveSourceRecord],
     pages: &PageAnalysis,
 ) -> MetadataConflicts {
     let title_differs = src.archive.metadata.title != dst.archive.metadata.title;
@@ -924,14 +928,8 @@ fn build_conflicts(
     let dst_sum = dst.archive.metadata.summary.trim();
     let summary_conflict = !src_sum.is_empty() && !dst_sum.is_empty() && src_sum != dst_sum;
 
-    let mut combined_sources = extract_archive_sources(
-        src.archive.metadata.source_url.as_deref(),
-        &src.archive.tags,
-    );
-    combined_sources.extend(extract_archive_sources(
-        dst.archive.metadata.source_url.as_deref(),
-        &dst.archive.tags,
-    ));
+    let mut combined_sources = crate::comic18::active_source_evidence(src_sources);
+    combined_sources.extend(crate::comic18::active_source_evidence(dst_sources));
     let source_conflict_reasons = detect_source_conflicts(&combined_sources);
     let source_conflict = !source_conflict_reasons.is_empty();
 

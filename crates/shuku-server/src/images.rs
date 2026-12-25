@@ -387,20 +387,35 @@ async fn serve_upscaled(
             if page.width == 0 {
                 return Err(broken_page());
             }
+            enum SkipKind {
+                RuntimeConfig,
+                Permanent,
+            }
             let scale_sq = u64::from(crate::upscale::SCALE) * u64::from(crate::upscale::SCALE);
             let skip = match &app.0.upscaler {
-                None => true,
+                None => Some(SkipKind::RuntimeConfig),
                 Some(upscaler) => {
-                    page.animated
+                    if page.animated
                         || page.height == 0
-                        || page.width.max(page.height) > upscaler.max_edge()
                         || u64::from(page.width)
                             .saturating_mul(u64::from(page.height))
                             .saturating_mul(scale_sq)
                             > MAX_PIXELS
+                    {
+                        Some(SkipKind::Permanent)
+                    } else if page.width.max(page.height) > upscaler.max_edge() {
+                        Some(SkipKind::RuntimeConfig)
+                    } else {
+                        None
+                    }
                 }
             };
-            if skip {
+            if let Some(kind) = skip {
+                let empty_headers = HeaderMap::new();
+                let req_headers = match kind {
+                    SkipKind::RuntimeConfig => &empty_headers,
+                    SkipKind::Permanent => &headers_for_prep,
+                };
                 let mut resp = respond_verified(
                     &app,
                     id,
@@ -410,9 +425,22 @@ async fn serve_upscaled(
                     &path,
                     &mut verified,
                     w_param,
-                    &headers_for_prep,
+                    req_headers,
                     None,
                 )?;
+                match kind {
+                    SkipKind::RuntimeConfig => {
+                        resp.headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static(CC_NO_STORE));
+                        resp.headers_mut().remove(header::ETAG);
+                    }
+                    SkipKind::Permanent => {
+                        resp.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static(CC_PRIVATE_IMMUTABLE),
+                        );
+                    }
+                }
                 set_upscaled_headers(resp.headers_mut(), "skipped", TIMING_SKIPPED);
                 return Ok(UpscalePrep::Skipped(resp));
             }
@@ -502,6 +530,10 @@ async fn serve_upscaled(
                     &headers,
                     cached_original,
                 )?;
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(CC_PRIVATE_IMMUTABLE),
+                );
                 set_upscaled_headers(resp.headers_mut(), "skipped", TIMING_SKIPPED);
                 Ok(resp)
             })

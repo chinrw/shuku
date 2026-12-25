@@ -141,8 +141,8 @@ impl App {
             let archive = writer.archive(id)?.ok_or_else(Error::not_found)?;
             let existing_sources = writer.archive_sources(id)?;
             let needs_review = needs_review
-                || source_requires_review(
-                    archive.metadata.source_url.as_deref(),
+                || network_apply_requires_review(
+                    &archive,
                     &existing_sources,
                     found.source_url.as_deref(),
                 );
@@ -274,6 +274,24 @@ impl App {
             tokio::time::sleep(RETRY_DELAY).await;
         }
     }
+}
+
+pub(super) fn network_apply_requires_review(
+    archive: &shuku_store::Archive,
+    existing_sources: &[shuku_store::ArchiveSourceRecord],
+    found_source_url: Option<&str>,
+) -> bool {
+    let raw_src = archive.metadata.source_url.as_deref();
+    let has_placeholder = raw_src.is_some_and(shuku_store::is_placeholder_source);
+    let has_conflict = !shuku_store::detect_source_record_conflicts(
+        raw_src,
+        archive.image_revision,
+        existing_sources,
+    )
+    .is_empty();
+    has_conflict
+        || has_placeholder
+        || source_requires_review(raw_src, existing_sources, found_source_url)
 }
 
 /// Returns `true` when an automatically fetched `found_source_url` must be held for human review:

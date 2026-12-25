@@ -79,6 +79,7 @@ pub(crate) struct ScanTask {
     pub(crate) run: TaskRun<ScanReport>,
     pub(crate) total: usize,
     processed: usize,
+    pub(crate) pending: usize,
     pub(crate) issues: ScanIssues,
 }
 
@@ -177,9 +178,10 @@ impl ScanTask {
     }
 
     pub(crate) fn claim(&mut self) -> bool {
-        if !self.run.claim() {
+        if self.pending > 0 || !self.run.claim() {
             return false;
         }
+        self.pending = 1;
         self.total = 0;
         self.processed = 0;
         self.issues = ScanIssues::default();
@@ -203,14 +205,18 @@ impl ScanTask {
     }
 
     pub(crate) fn finish(&mut self, result: &Result<ScanReport>) {
+        self.pending = self.pending.saturating_sub(1);
         if result.is_ok() {
             self.processed = self.total;
         }
         self.run.finish(result);
+        self.run.running = self.pending > 0;
     }
 
     pub(crate) fn fail(&mut self, error: &Error) {
+        self.pending = self.pending.saturating_sub(1);
         self.run.fail(error);
+        self.run.running = self.pending > 0;
     }
 }
 
@@ -332,7 +338,7 @@ impl App {
         if claimed {
             let app = self.clone();
             tokio::spawn(async move {
-                match app.scan().await {
+                match app.scan_claimed().await {
                     Ok(_) => {
                         if let Err(e) = app.hash_contents().await {
                             tracing::error!(error = %e, "计算完整指纹失败");

@@ -1346,3 +1346,113 @@ async fn p2_near_version_reviews_classification_filtering_staleness_and_delete()
     e.ds("/api/admin/near-versions/review", S::BAD_REQUEST)
         .await;
 }
+
+#[tokio::test]
+async fn previews_respect_active_archive_sources_over_rejected_legacy_tags() {
+    let f = Fixture::new();
+    let img = Fixture::png_bytes(40, 60);
+    let img2 = Fixture::png_bytes(44, 60);
+    let comic18_json = br#"{
+        "id": 998877,
+        "title": "JM Book",
+        "authors": ["AuthA"],
+        "tags": ["new_tag"]
+    }"#;
+    f.zip(
+        "jm.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &img), ("18comic_metadata.json", comic18_json)],
+    );
+    f.zip("other.cbz", CompressionMethod::Stored, &[("1.png", &img2)]);
+    let e = f.boot_scan().await;
+    let jm_id = e.id("jm.cbz");
+    let other_id = e.id("other.cbz");
+
+    // 1. Add legacy `gid:111` tag, then explicitly reject it via source review.
+    e.store()
+        .write(|w| {
+            w.add_tags(
+                jm_id,
+                &[shuku_store::Tag {
+                    namespace: "gid".into(),
+                    value: "111".into(),
+                }],
+            )
+        })
+        .unwrap();
+    let snap = e.j(&format!("/api/archives/{jm_id}/sources")).await;
+    let gid_rec_id = snap["sources"][0]["id"].as_i64().unwrap();
+    e.ok(
+        "POST",
+        &format!("/api/archives/{jm_id}/sources/review"),
+        json!({
+            "expected_image_revision": snap["image_revision"],
+            "expected_source_version": snap["source_version"],
+            "apply": true,
+            "action": {
+                "type": "update_source",
+                "source_id": gid_rec_id,
+                "status": "rejected",
+                "note": "wrong legacy gid"
+            }
+        }),
+    )
+    .await;
+
+    // Rejected legacy `gid:111` must NOT block 18comic-preview or trigger version-preview source conflict.
+    let jm_preview = e
+        .j(&format!("/api/archives/{jm_id}/metadata/18comic-preview"))
+        .await;
+    assert_eq!(jm_preview["status"], "preview_ready");
+    assert_eq!(
+        jm_preview["to_add"]["source_url"],
+        "https://18comic.vip/album/998877"
+    );
+    assert!(arr(&jm_preview, "conflicts").is_empty());
+
+    e.store()
+        .write(|w| w.set_source_url(other_id, Some("https://18comic.vip/album/998877")))
+        .unwrap();
+    let vp_clean = e
+        .ok(
+            "POST",
+            "/api/archives/version-preview",
+            json!({"source_id": jm_id, "target_id": other_id}),
+        )
+        .await;
+    assert_eq!(vp_clean["conflicts"]["source_conflict"], false);
+
+    // 2. Manually add an active secondary source in `archive_source` (not stored in tags):
+    // BOTH 18comic-preview and version-preview must detect the conflict!
+    let snap2 = e.j(&format!("/api/archives/{jm_id}/sources")).await;
+    e.ok(
+        "POST",
+        &format!("/api/archives/{jm_id}/sources/review"),
+        json!({
+            "expected_image_revision": snap2["image_revision"],
+            "expected_source_version": snap2["source_version"],
+            "apply": true,
+            "action": {
+                "type": "add_source",
+                "url_or_gid": "https://bgm.tv/subject/55555",
+                "role": "unverified_lead",
+                "status": "unverified"
+            }
+        }),
+    )
+    .await;
+    let jm_conflict = e
+        .j(&format!("/api/archives/{jm_id}/metadata/18comic-preview"))
+        .await;
+    assert_eq!(jm_conflict["status"], "conflict");
+    assert!(jm_conflict["to_add"]["source_url"].is_null());
+
+    let vp_conflict = e
+        .ok(
+            "POST",
+            "/api/archives/version-preview",
+            json!({"source_id": jm_id, "target_id": other_id}),
+        )
+        .await;
+    assert_eq!(vp_conflict["conflicts"]["source_conflict"], true);
+}

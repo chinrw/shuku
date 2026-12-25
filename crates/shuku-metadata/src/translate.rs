@@ -18,6 +18,7 @@ pub const DEFAULT_URL: &str =
 
 const MAX_URL_CHARS: usize = 2000;
 const MAX_REDIRECTS: usize = 10;
+const TAG_LIMIT: usize = 500;
 
 /// 载入后的翻译表，键都是小写。
 #[derive(Debug, Default)]
@@ -166,6 +167,51 @@ impl Translations {
             .unwrap_or_else(|| tag.value.clone());
         Tag { namespace, value }
     }
+
+    /// Translate one tag while guaranteeing Shuku's tag-syntax invariants (trimmed non-empty
+    /// value, no commas or control chars, no `:` in namespace, and total length <= 500 chars).
+    /// Falls back to namespace-only translation when a localized value violates tag validation,
+    /// preserving idempotency and avoiding silent tag drops downstream.
+    pub fn translate_safe(&self, tag: &Tag) -> Tag {
+        let translated = self.translate(tag);
+        if is_valid_tag_syntax(&translated) {
+            return translated;
+        }
+        let ns_only = Tag {
+            namespace: translated.namespace,
+            value: tag.value.clone(),
+        };
+        if is_valid_tag_syntax(&ns_only) {
+            ns_only
+        } else {
+            tag.clone()
+        }
+    }
+}
+
+fn is_valid_tag_syntax(tag: &Tag) -> bool {
+    if tag.value.trim().is_empty() || tag.value.trim() != tag.value {
+        return false;
+    }
+    if tag.namespace.trim() != tag.namespace {
+        return false;
+    }
+    if tag.namespace.contains(',') || tag.value.contains(',') {
+        return false;
+    }
+    if tag.namespace.chars().any(char::is_control) || tag.value.chars().any(char::is_control) {
+        return false;
+    }
+    if tag.namespace.contains(':') {
+        return false;
+    }
+    let len = tag.value.chars().count()
+        + if tag.namespace.is_empty() {
+            0
+        } else {
+            tag.namespace.chars().count() + 1
+        };
+    len <= TAG_LIMIT
 }
 
 /// Successful download payload from a remote translation database URL.
@@ -519,5 +565,43 @@ mod tests {
                 "expected URL to be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn translate_safe_falls_back_to_namespace_only_on_invalid_syntax() {
+        let json = r#"{
+            "data": [
+                {
+                    "namespace": "female",
+                    "frontMatters": {"name": "女性"},
+                    "data": {
+                        "comma tag": {"name": "甲,乙"},
+                        "ctrl tag": {"name": "甲\n乙"},
+                        "ok tag": {"name": "正常"}
+                    }
+                },
+                {
+                    "namespace": "badns",
+                    "frontMatters": {"name": "含:冒号"},
+                    "data": {
+                        "v": {"name": "译文"}
+                    }
+                }
+            ]
+        }"#;
+        let tr = Translations::from_json(json.as_bytes()).unwrap();
+        let comma = tr.translate_safe(&tag("female", "comma tag"));
+        assert_eq!(comma, tag("女性", "comma tag"));
+        assert_eq!(tr.translate_safe(&comma), comma);
+
+        let ctrl = tr.translate_safe(&tag("female", "ctrl tag"));
+        assert_eq!(ctrl, tag("女性", "ctrl tag"));
+        assert_eq!(tr.translate_safe(&ctrl), ctrl);
+
+        assert_eq!(
+            tr.translate_safe(&tag("female", "ok tag")),
+            tag("女性", "正常")
+        );
+        assert_eq!(tr.translate_safe(&tag("badns", "v")), tag("badns", "v"));
     }
 }

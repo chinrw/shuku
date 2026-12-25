@@ -221,16 +221,18 @@ async fn main() -> Result<()> {
         upscale,
     };
     let app = App::open(config).await?;
-    if let Some(mode) = cli.upscale_mode {
-        app.set_upscale_mode(mode)
-            .with_context(|| format!("套用超分模式 {} 失败", mode.as_str()))?;
-    }
     if let Some(path) = &cli.settings {
         app.apply_settings_file(path)
             .with_context(|| format!("套用设置文件 {} 失败", path.display()))?;
     }
+    if let Some(mode) = cli.upscale_mode {
+        app.set_upscale_mode(mode)
+            .with_context(|| format!("套用超分模式 {} 失败", mode.as_str()))?;
+    }
     if matches!(cli.command, Some(Command::Scan)) {
-        let report = app.scan().await?;
+        let report = app.scan().await;
+        app.shutdown().await;
+        let report = report?;
         anyhow::ensure!(
             report.failed == 0,
             "{} 个文件扫描失败，详情见日志",
@@ -238,6 +240,7 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let startup_claimed = app.claim_scan();
     app.sync_watcher();
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     tracing::info!(listen = %listener.local_addr()?, "HTTP 服务已启动");
@@ -245,7 +248,11 @@ async fn main() -> Result<()> {
     app.spawn_translation_updater();
     let background = app.clone();
     tokio::spawn(async move {
-        let scanned = background.scan().await;
+        let scanned = if startup_claimed {
+            background.scan_claimed().await
+        } else {
+            background.scan().await
+        };
         background.spawn_metadata_worker();
         if let Err(error) = scanned {
             tracing::error!(%error, "启动扫描失败");
@@ -257,15 +264,41 @@ async fn main() -> Result<()> {
         }
     });
     let stopper = app.clone();
-    axum::serve(listener, app.router())
+    let serve = axum::serve(listener, app.router())
         .with_graceful_shutdown(async move {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                tracing::error!(%error, "等待退出信号失败");
-            }
+            shutdown_signal().await;
             stopper.stop();
         })
-        .await?;
+        .await;
+    app.shutdown().await;
+    serve?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "等待 SIGINT 信号失败");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "监听 SIGTERM 信号失败");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }
 
 fn token_command(store: &mut TokenStore, command: TokenCommand) -> Result<()> {

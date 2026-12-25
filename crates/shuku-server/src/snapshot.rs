@@ -289,7 +289,8 @@ fn promote_grouped(
 }
 
 /// Update `recent_both` incrementally. Returns `true` if a full rebuild is needed because a book
-/// belonging to both a series and an edition group displaced two distinct entries from a full list.
+/// belonging to both a series and an edition group displaced two distinct entries from a full list,
+/// or because a removed entry released a series/edition group that may unshadow an older book.
 fn promote_both(
     list: &mut Vec<(i64, i64, Option<i64>, Option<i64>)>,
     id: i64,
@@ -310,9 +311,13 @@ fn promote_both(
     };
     let mut best_existing: Option<(i64, i64)> = None;
     let mut match_count = 0usize;
+    let mut releases_group = false;
     for e in list.iter() {
         if matches(e) {
             match_count += 1;
+            if (e.2.is_some() && e.2 != series) || (e.3.is_some() && e.3 != edition) {
+                releases_group = true;
+            }
             let ek = (e.0, e.1);
             if best_existing.is_none_or(|b| ek > b) {
                 best_existing = Some(ek);
@@ -322,7 +327,7 @@ fn promote_both(
     if best_existing.is_some_and(|b| key <= b) {
         return false;
     }
-    if was_full && match_count > 1 {
+    if releases_group || (was_full && match_count > 1) {
         return true;
     }
     list.retain(|e| !matches(e));
@@ -1234,6 +1239,7 @@ impl Snapshots {
     pub(crate) fn stop(&self) {
         // 不让长轮询拖住 HTTP 服务退出。
         self.published.send_replace(None);
+        self.changed.notify_waiters();
     }
 
     pub(crate) async fn wait_for_change(&self, since: i64) -> Option<Arc<Snapshot>> {
@@ -1385,8 +1391,16 @@ impl App {
         tokio::spawn(async move {
             loop {
                 changed.notified().await;
+                let Some(inner) = app.upgrade() else { return };
+                if inner.stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                drop(inner);
                 tokio::time::sleep(REFRESH_DELAY).await;
                 let Some(inner) = app.upgrade() else { return };
+                if inner.stopping.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Err(error) = App(inner).blocking(|app| app.refresh_pending()).await {
                     tracing::error!(%error, "刷新快照失败，稍后重试");
                     changed.notify_one();
@@ -1691,5 +1705,79 @@ mod tests {
                 .all(|(a, b)| Arc::ptr_eq(a, b)),
             "same-winner finish must not CoW any series_latest shard"
         );
+    }
+
+    #[test]
+    fn promote_both_rebuilds_when_replacing_dual_group_entry_unshadows_edition_book() {
+        // D (id=10, series=1, edition=10, t=100) shadows both E (id=11, series=1, t=90)
+        // and F (id=12, edition=10, t=80). Promoting E at t=200 releases edition=10, so
+        // promote_both must request a rebuild rather than hiding F until the 10s reconciler.
+        let mut list = vec![(100, 10, Some(1), Some(10))];
+        assert!(promote_both(&mut list, 11, Some(1), None, 200));
+
+        // End-to-end check on Snapshot::apply_progress vs fresh Snapshot::load.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unshadow.sqlite");
+        let database = db::Database::open(&path).unwrap();
+        shuku_store::open_connection(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO series(id, key, name) VALUES(1, 's1', 'S1');
+                 INSERT INTO archive(id,path,title,summary,file_size,mtime,quick_hash,page_count,date_added,is_new,series_id,volume)
+                 VALUES
+                   (10,'d.cbz','D','',1,1,'qd',4,1,0,1,1.0),
+                   (11,'e.cbz','E','',1,1,'qe',4,2,0,1,2.0),
+                   (12,'f.cbz','F','',1,1,'qf',4,3,0,NULL,NULL);
+                 INSERT INTO edition_groups(id, primary_archive_id, created_at, updated_at) VALUES(10, 10, 1, 1);
+                 INSERT INTO edition_group_member(group_id, archive_id, label, sort_order) VALUES
+                   (10, 10, 'raw', 0),
+                   (10, 12, 'cn', 1);
+                 INSERT INTO progress(archive_id, page, client_time, updated_at, finished) VALUES
+                   (10, 1, 100, 100, 0),
+                   (11, 1, 90, 90, 0),
+                   (12, 1, 80, 80, 0);",
+            )
+            .unwrap();
+        let snap = Snapshot::load(&database.reader().unwrap(), database.stamp().unwrap()).unwrap();
+        let before_ids: Vec<i64> = snap
+            .recently_read(10, true, true)
+            .into_iter()
+            .map(|i| i.archive.id)
+            .collect();
+        assert_eq!(before_ids, vec![10]);
+
+        database
+            .write(|w| {
+                w.write_progress(11, 2, 200)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut updates = HashMap::new();
+        updates.insert(
+            11,
+            shuku_store::Progress {
+                page: 2,
+                client_time: 200,
+                updated_at: 200,
+                finished: false,
+            },
+        );
+        let stamp = database.stamp().unwrap();
+        let mut incremental = snap.clone();
+        incremental.apply_progress(updates);
+        let fresh = Snapshot::load(&database.reader().unwrap(), stamp).unwrap();
+
+        let inc_ids: Vec<i64> = incremental
+            .recently_read(10, true, true)
+            .into_iter()
+            .map(|i| i.archive.id)
+            .collect();
+        let fresh_ids: Vec<i64> = fresh
+            .recently_read(10, true, true)
+            .into_iter()
+            .map(|i| i.archive.id)
+            .collect();
+        assert_eq!(inc_ids, vec![11, 12]);
+        assert_eq!(inc_ids, fresh_ids);
     }
 }

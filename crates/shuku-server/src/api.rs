@@ -31,6 +31,18 @@ impl IntoResponse for Error {
             Self::Store(
                 shuku_store::Error::StaleCursor | shuku_store::Error::SourceConflict(_),
             ) => StatusCode::CONFLICT,
+            Self::Image(
+                image::ImageError::Decoding(_)
+                | image::ImageError::Unsupported(_)
+                | image::ImageError::Parameter(_)
+                | image::ImageError::Limits(_),
+            )
+            | Self::Avif(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Image(image::ImageError::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::Metadata(e) => match e {
                 shuku_metadata::Error::NotFound
                 | shuku_metadata::Error::Uncertain { .. }
@@ -846,6 +858,7 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
         })
         .collect();
     let (
+        rescan_required,
         source_version,
         source_placeholder,
         primary_source_id,
@@ -854,6 +867,7 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
         source_records,
     ) = match source_snapshot {
         Some(s) => (
+            s.rescan_required,
             s.source_version,
             s.source_placeholder,
             s.primary_source_id,
@@ -862,6 +876,7 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
             s.sources,
         ),
         None => (
+            false,
             0,
             shuku_store::placeholder_source(archive.metadata.source_url.as_deref()),
             None,
@@ -875,6 +890,7 @@ pub(crate) fn detail_json(app: &App, id: i64) -> Result<Value> {
         "page_count": archive.page_count, "is_new": archive.metadata.is_new,
         "date_added": archive.metadata.date_added, "source_url": archive.metadata.source_url,
         "image_revision": archive.image_revision,
+        "rescan_required": rescan_required,
         "source_version": source_version,
         "source_placeholder": source_placeholder,
         "primary_source_id": primary_source_id,

@@ -179,7 +179,7 @@ impl App {
             }
             let Some(inner) = app.upgrade() else { return };
             let this = App(inner);
-            if !this.claim_scan(&changes, quiet).await {
+            if !this.wait_for_scan_claim(&changes, quiet).await {
                 return;
             }
             // 先划定本轮事件边界再取新目录。等待扫描期间入队的目录也要注册，
@@ -192,7 +192,7 @@ impl App {
             }
             this.add_watches(&watcher, &changes, scan_hidden).await;
             tracing::info!("内容目录有变化，开始扫描");
-            if let Err(error) = this.scan().await {
+            if let Err(error) = this.scan_claimed().await {
                 tracing::error!(%error, "扫描失败");
                 continue;
             }
@@ -228,12 +228,12 @@ impl App {
         }
     }
 
-    async fn claim_scan(&self, changes: &Changes, retry: Duration) -> bool {
+    async fn wait_for_scan_claim(&self, changes: &Changes, retry: Duration) -> bool {
         loop {
             if changes.is_stopped() || self.0.stopping.load(Ordering::Relaxed) {
                 return false;
             }
-            if self.tasks(|t| t.scan.claim()) {
+            if self.claim_scan() {
                 return true;
             }
             #[cfg(test)]

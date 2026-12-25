@@ -39,5 +39,6 @@ ENV SHUKU_CONTENT_DIR=/comics \
 WORKDIR /data
 VOLUME ["/comics", "/data"]
 EXPOSE 3002
+STOPSIGNAL SIGINT
 
 ENTRYPOINT ["shuku"]

@@ -488,7 +488,8 @@ mod tests {
             .unwrap();
         assert_eq!(multi_normal.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        // 同秒等长替换为不同内容：原强 ETag 携带 If-Range 必须退回 200 全量新文件，禁止同秒拼接。
+        // 同秒等长替换为不同内容：未重新扫描前必须返回 409（INV-V11）；重新扫描后，
+        // 原强 ETag 携带 If-Range 必须退回 200 全量新文件，禁止同秒拼接。
         let same_sec = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         std::fs::File::options()
             .write(true)
@@ -496,6 +497,13 @@ mod tests {
             .unwrap()
             .set_modified(same_sec)
             .unwrap();
+        let before_rescan = app
+            .router()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(before_rescan.status(), StatusCode::CONFLICT);
+        app.scan().await.unwrap();
         let first_etag = app
             .router()
             .oneshot(Request::head(&uri).body(Body::empty()).unwrap())
@@ -505,11 +513,48 @@ mod tests {
             .to_str()
             .unwrap()
             .to_owned();
-        let mut mutated = expected.clone();
-        let tail = mutated.len() - 1;
-        mutated[tail] ^= 0xFF;
+
+        // 若完整指纹已知且仅时间戳变化而字节一致，单副本应经 content_hash 回退放行 200。
+        app.hash_contents().await.unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(same_sec + Duration::from_secs(5))
+            .unwrap();
+        let touched_ok = app
+            .router()
+            .oneshot(Request::head(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(touched_ok.status(), StatusCode::OK);
+        // 恢复 same_sec 以便测试同秒等长替换。
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(same_sec)
+            .unwrap();
+
         let tmp_path = path.with_extension("cbz.new");
-        std::fs::write(&tmp_path, &mutated).unwrap();
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&tmp_path).unwrap());
+            zip.start_file("1.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(png.get_ref()).unwrap();
+            zip.start_file(
+                "pad.bin",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            let pad = vec![0x5Bu8; 160 * 1024];
+            zip.write_all(&pad).unwrap();
+            zip.finish().unwrap();
+        }
+        let mutated = std::fs::read(&tmp_path).unwrap();
+        assert_eq!(mutated.len(), expected.len());
+        assert_ne!(mutated, expected);
         std::fs::File::options()
             .write(true)
             .open(&tmp_path)
@@ -517,6 +562,14 @@ mod tests {
             .set_modified(same_sec)
             .unwrap();
         std::fs::rename(&tmp_path, &path).unwrap();
+
+        let replaced_before_scan = app
+            .router()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(replaced_before_scan.status(), StatusCode::CONFLICT);
+        app.scan().await.unwrap();
 
         let replaced = app
             .router()
@@ -539,13 +592,20 @@ mod tests {
             mutated.as_slice()
         );
 
-        // 改为 1970 年前 mtime，验证流式多帧传输、强 ETag 续传、HEAD、单段 Range、多段 416 与 If-Range 回退。
+        // 改为 1970 年前 mtime，重新扫描后验证流式多帧传输、强 ETag 续传、HEAD、单段 Range、多段 416 与 If-Range 回退。
         std::fs::File::options()
             .write(true)
             .open(&path)
             .unwrap()
             .set_modified(UNIX_EPOCH - Duration::from_secs(60))
             .unwrap();
+        let pre_before_scan = app
+            .router()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(pre_before_scan.status(), StatusCode::CONFLICT);
+        app.scan().await.unwrap();
 
         let resp = app
             .router()

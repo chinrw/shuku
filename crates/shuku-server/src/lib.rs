@@ -216,6 +216,7 @@ struct Inner {
     config: Config,
     database: Arc<db::Database>,
     writes: SyncSender<db::Request>,
+    writer_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     snapshots: Arc<snapshot::Snapshots>,
     listing_changed: AtomicBool,
     scan_lock: Mutex<()>,
@@ -270,11 +271,12 @@ impl App {
             let auth = auth::AuthState::load(reader.setting(auth::KEY));
             drop(reader);
             let snapshots = Arc::new(snapshot::Snapshots::new(snapshot));
-            let writes = db::spawn_writer(database.clone(), snapshots.clone())?;
+            let (writes, writer_thread) = db::spawn_writer(database.clone(), snapshots.clone())?;
             Ok(Self(Arc::new(Inner {
                 config,
                 database,
                 writes,
+                writer_thread: Mutex::new(Some(writer_thread)),
                 snapshots,
                 listing_changed: AtomicBool::new(false),
                 scan_lock: Mutex::new(()),
@@ -304,8 +306,31 @@ impl App {
     pub fn stop(&self) {
         self.0.stopping.store(true, Ordering::Relaxed);
         self.0.snapshots.stop();
+        *lock(&self.0.watcher) = None;
+        self.0.settings_changed.notify_waiters();
         self.metadata_queued();
         self.wake_translation_updater();
+    }
+
+    /// Stop background loops, flush all buffered write-queue batches, join `shuku-writer`,
+    /// and run the final WAL checkpoint. Safe to call after HTTP draining finishes.
+    pub async fn shutdown(&self) {
+        self.stop();
+        let Some(handle) = lock(&self.0.writer_thread).take() else {
+            return;
+        };
+        let writes = self.0.writes.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = writes.send(db::Request::FlushAndStop);
+            if let Err(panic) = handle.join() {
+                tracing::error!(?panic, "写队列线程异常退出");
+            }
+        })
+        .await;
+    }
+
+    pub fn claim_scan(&self) -> bool {
+        self.tasks(|t| t.scan.claim())
     }
 
     pub fn index(&self) -> Arc<Index> {

@@ -25,6 +25,11 @@ async fn duplicate_download_survives_losing_either_path_without_waiting_for_a_sc
     let redir_u = format!("/api/archives/{old}/pages");
     let redir = e.gs(&redir_u, S::TEMPORARY_REDIRECT).await;
     assert_eq!(redir.headers["location"], format!("{uri}/pages"));
+    let head_redir = e
+        .req("HEAD", &format!("/api/archives/{old}/file"), None, &[])
+        .await;
+    assert_eq!(head_redir.status, S::TEMPORARY_REDIRECT);
+    assert_eq!(head_redir.headers["location"], format!("{uri}/file"));
     e.ds(&format!("{uri}?file=true"), S::CONFLICT).await;
     assert_eq!(e.j(&uri).await["files"].as_array().unwrap().len(), 2);
 
