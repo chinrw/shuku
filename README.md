@@ -12,7 +12,7 @@ The web interface and client apps are currently in Simplified Chinese only.
 
 Run Shuku with **Docker** (`linux/amd64` and `linux/arm64`), a prebuilt Linux binary tarball, or **Nix / NixOS** (`x86_64-linux` and `aarch64-linux`).
 
-Keep your comics and Shuku's own data in separate directories. The content directory holds ZIP and CBZ archives or folders of images, and can be mounted read-only: Shuku only deletes an original file when you explicitly choose to delete it along with its entry. The data directory holds the SQLite database and image cache.
+Keep your comics and Shuku's own data in separate directories. The content directory holds ZIP and CBZ archives or folders of images, and can be mounted read-only (including over NFS/SMB): Shuku only deletes an original file when you explicitly choose to delete it along with its entry. The data directory holds the SQLite database (WAL) and image cache, and must reside on a local POSIX filesystem.
 
 ### Docker
 

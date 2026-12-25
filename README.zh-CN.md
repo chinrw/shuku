@@ -12,7 +12,7 @@ Shuku（拼音“书库”）是一个自托管的漫画与同人志书库服务
 
 Shuku 支持通过 **Docker**（`linux/amd64` 与 `linux/arm64`）、Linux 预编译包，或 **Nix / NixOS**（`x86_64-linux` 与 `aarch64-linux`）部署。
 
-漫画和 Shuku 自身的数据须放在独立目录中。内容目录存放 ZIP、CBZ 归档或直接放图片的子目录，可以只读挂载：只有明确选择连原文件一起删除时，Shuku 才会删除原文件。数据目录存放 SQLite 数据库和图片缓存。
+漫画和 Shuku 自身的数据须放在独立目录中。内容目录存放 ZIP、CBZ 归档或直接放图片的子目录，可以只读挂载（包括 NFS/SMB 网络盘）：只有明确选择连原文件一起删除时，Shuku 才会删除原文件。数据目录存放 SQLite 数据库（WAL）和图片缓存，必须放在本地 POSIX 文件系统上。
 
 ### Docker 部署
 

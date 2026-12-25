@@ -13,7 +13,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Shuku 不修改也不重新打包内容目录里的文件，只在网页端明确连文件删除一本书时删掉它的原文件；内容目录可以只读挂载，这时网页端不提供删除文件。数据目录不存在时会自动创建，不能与内容目录相同或互相包含。数据库保存在 `shuku.sqlite`（运行时另有 `shuku.sqlite-wal`、`shuku.sqlite-shm`），缩放图片变体保存在 `cache/images/`，可选的 2x 超分缓存保存在 `cache/upscale/`（启用超分时另建 `cache/mesa/` 存放 Vulkan 着色器缓存）。
+Shuku 不修改也不重新打包内容目录里的文件，只在网页端明确连文件删除一本书时删掉它的原文件；内容目录可以只读挂载（包括放在 NFS/SMB 网络盘上），这时网页端不提供删除文件。数据目录不存在时会自动创建，不能与内容目录相同或互相包含，且**必须放在本地 POSIX 文件系统**（本机硬盘/SSD/NVMe）：SQLite WAL（`shuku.sqlite-wal`、`shuku.sqlite-shm`）与 2 GiB `mmap_size` 依赖本地 POSIX 文件锁和共享内存，放在 NFS/SMB 上可能导致 `SQLITE_IOERR` 或静默数据库损坏。数据库保存在 `shuku.sqlite`，缩放图片变体保存在 `cache/images/`，可选的 2x 超分缓存保存在 `cache/upscale/`（启用 GPU 超分时另建 `cache/mesa/` 存放 Vulkan 着色器缓存）。
 
 扫描递归遍历普通文件，不跟随符号链接，只认三种书：扩展名是 `.zip` 或 `.cbz` 的 ZIP、改成图片扩展名但按魔数是 ZIP 的文件，以及散放图片的文件夹（7z、RAR、PDF 以后再加）。其他文件不读，只在扫描结果里计为“其他文件”，不列进问题页。
 
@@ -41,7 +41,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 | `--settings` | `SHUKU_SETTINGS` | 不用 |
 | `--upscale-bin` | `SHUKU_UPSCALE_BIN` | 不用（GPU 2x 超分可执行文件，例如 `realesrgan-ncnn-vulkan`；与 `--upscale-cpu-bin` 任设其一即启用按需超分） |
 | `--upscale-cpu-bin` | `SHUKU_UPSCALE_CPU_BIN` | 不用（原生 CPU 2x 超分可执行文件，例如 `shuku-upscale-cpu`；可单独运行或与 GPU 组成混合池） |
-| `--upscale-mode` | `SHUKU_UPSCALE_MODE` | 不用（`gpu`、`cpu` 或 `hybrid`；省略时保留控制台保存的模式） |
+| `--upscale-mode` | `SHUKU_UPSCALE_MODE` | 不用（`gpu`、`cpu` 或 `hybrid`；在 `--settings` 之后生效，覆盖 `--settings` 中的 `server.upscale_mode` 并持久化到 SQLite；省略时保留控制台或文件保存的模式） |
 | `--upscale-gpu` | `SHUKU_UPSCALE_GPU` | `0`（非负 Vulkan GPU 编号） |
 | `--upscale-tile` | `SHUKU_UPSCALE_TILE` | `512`（GPU 分块边长，范围 `64`–`512`，上限 512 以免核显计算超时） |
 | `--upscale-cpu-tile` | `SHUKU_UPSCALE_CPU_TILE` | `96`（CPU 分块边长，范围 `64`–`512`，默认 `96` 以完整驻留 L3 缓存、避免与核显抢内存带宽） |
@@ -59,7 +59,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- \
 }
 ```
 
-`scan` 可以有 `watch`、`scan_hidden`、`scan_interval_hours`、`extra_skip`、`series_from_top_dir`，`server` 可以有 `name`、`detect_webtoons`、`allowed_hosts`、`upscale_cache_max_mb`、`upscale_mode`（`"gpu"`、`"cpu"` 或 `"hybrid"`）。文件里有不认识的字段或超出范围的值时服务不启动。服务运行时仍可以在控制台改，下次启动会被文件里的值盖回去。NixOS 模块用它把这些设置写进配置，见 [nixos.md](nixos.md)。
+`scan` 可以有 `watch`、`scan_hidden`、`scan_interval_hours`、`extra_skip`、`series_from_top_dir`，`server` 可以有 `name`、`detect_webtoons`、`allowed_hosts`、`upscale_cache_max_mb`、`upscale_mode`（`"gpu"`、`"cpu"` 或 `"hybrid"`）。文件里有不认识的字段、超出范围的值，或在启用超分的实例上指定了未配置后端的 `upscale_mode` 时，服务会直接拒绝启动（与控制台校验一致）。启动时先套用 `--settings`，再套用显式传入的命令行 `--upscale-mode` / `SHUKU_UPSCALE_MODE`，因此命令行参数优先于配置文件并同样写入 SQLite。服务运行时仍可以在控制台改，下次启动会被文件里的值盖回去。NixOS 模块用它把这些设置写进配置，见 [nixos.md](nixos.md)。
 
 默认网页端和 `/api` 不需要令牌。要开启令牌认证，先在控制台设置页的“设备令牌”里新建一个、在这台设备上登录，再打开“网页端也需要令牌”。没有设备能登录时，在服务器上运行令牌命令新建后再到 `/login` 输入：
 
@@ -77,7 +77,12 @@ shuku --data-dir /path/to/shuku-data token revoke 1
 curl -H "Authorization: Bearer shuku_…" http://nas:3002/api/admin/sources/review
 ```
 
-服务端只接受 Host 是 IP 地址、`localhost`、`*.localhost` 或不带点的主机名（例如 `nas:3002`）的请求，其他域名返回 421。这是为了防 DNS rebinding：没有认证时，任意网页都能把自己的域名解析到局域网地址来读书库。用带点的名字访问（Tailscale 的完整域名、`.local`、自己的域名）时，先用 IP 打开控制台，在设置页的“允许的域名”里加上它。
+### 部署模型与防护边界
+
+- **私有网络单人定位**：Shuku 面向个人设备与受控私有网络（`localhost`、局域网或 Tailscale 等私网 VPN），并非公网多租户部署。
+- **Host 与同源检查**：服务端只接受 Host 是 IP 地址、`localhost`、`*.localhost` 或不带点的主机名（例如 `nas:3002`）的请求，其他域名返回 421（防 DNS rebinding）。用带点的名字访问（Tailscale 完整域名、`.local` 或自定义域名）时，先用 IP 打开控制台，在设置页的“允许的域名”里加上它。控制台、认证及各类写接口还强制同源检查（`Sec-Fetch-Site` 与 `Origin` 对齐 `Host`）；阅读进度（`PUT /progress`、`PUT /finished`）与只读 JSON `POST` 查询接口不套用 `same_origin`，依赖 `Host` 校验、CORS 预检以及仅在 `GET /api/info` 输出 `Access-Control-Allow-Origin`。
+- **中文诊断文案**：命令行 `--help`、日志以及 API 返回的人类可读 `error`、元数据 `paused` 原因和来源审核 `diff.changes` 文本均固定为简体中文；脚本和 agent 应依据 HTTP 状态码与结构化枚举字段分支判断。
+- **内存规划**：全量快照重建期间，旧快照会保留在 `ArcSwap` 中供在途请求完成，因此峰值内存约为稳态的 2 倍（例如 30 万本书稳态约 209 MiB、重建峰值约 420+ MiB）。内存与 SQLite 边界见[存储与搜索（英文）](../storage.md#memory-envelope-and-single-node-sqlite-boundaries)。
 
 相对路径以进程的工作目录为准。按 Ctrl-C 停止 HTTP 服务。
 
@@ -127,9 +132,12 @@ tailscale serve --bg 3002
 
 JPEG、PNG、GIF、WebP、AVIF、JXL 和 BMP 都可以读取原图并生成 JPEG 变体。AVIF 和 JXL 使用额外的 Rust 解码器；Nix 环境中的 NASM 只用于编译 AVIF 解码器的 x86 汇编，不需要系统图像库。
 
-配置 `--upscale-bin` 和/或 `--upscale-cpu-bin` 后，带 `upscale=1` 的页面请求会先在 Rust 侧解码原图（套用 EXIF 方向、提取内嵌 ICC 色彩配置文件并兼容上述全部 7 种格式），将临时 PNG 写入 `<data_dir>/cache/upscale/.tmp/`（即使请求取消或崩溃也由 RAII 自动清理），并经由 singleflight 去重进入当前算力模式的工作池（`gpu`：1 个 GPU worker；`cpu`：1 个 CPU worker；`hybrid`：GPU 与 CPU 各 1 个 worker 从共享池并行领页）。尚在排队等待算力锁的请求会随客户端断连立即取消，而一旦拿到 GPU/CPU 锁开始推理的任务会脱离 HTTP 连接在后台跑完并落盘缓存，避免翻页把算到一半的超分进程杀掉重算。GPU 任务调用 `<upscale-bin> -i <in> -o <out.png> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png`（可执行文件名以 `upscayl` 开头时同时传 `-z 2 -s 2`；配置了 `--upscale-models-dir` 时传入 `-m <目录>`，必要时透明建立 `models` 符号链接），首次超时或出现 Vulkan 提交/上下文丢失错误（`vkQueueSubmit failed` / `context is lost`）且 `tile > 256` 时自动改用 `-t 256` 重试一次；CPU 任务调用 `<upscale-cpu-bin> -i <in> -o <out.png> -n <model> -m <models_dir> -s 2 -t <cpu_tile> -j <cpu_threads> -f png`（并设置 `GOMP_SPINCOUNT=5000`），复用完全相同的 `.param`/`.bin` NCNN 模型。校验输出尺寸（允许 ±2 像素容差）并拒绝静默纯色/全黑帧后，自动识别的黑白/灰度页以纯 `L8` 灰度 92 质量 JPEG 编码（消除模型引入的偏色），彩页以 `Rgb8` 92 质量 JPEG 编码并保留原图 ICC 配置文件，原子写入 `<data_dir>/cache/upscale/`；瞬时失败则以 `Cache-Control: no-store` 回退返回原图。缓存命中按 60 秒节流刷新文件修改时间；总大小超过 `upscale_cache_max_mb`（默认 `2048` MiB，`0` 表示不限制）时，后台防抖任务按最旧修改时间顺序淘汰 `.jpg` 文件至上限的 90%。源文件永不修改，`DELETE /api/admin/cache` 会一并清理 `cache/images/` 与 `cache/upscale/`。
-
 ### 按需本地 2x 超分
+
+只要配置了 `--upscale-bin`（GPU）和/或 `--upscale-cpu-bin`（CPU），服务端即启用按需本地 2x 超分，全程不修改任何源归档。管线设计、色彩/黑白灰度编码与 EMA 调度细节见[服务端设计（英文）](../design.md#on-demand-local-2x-upscaling)；HTTP 参数与 `X-Shuku-Upscaled` / `Server-Timing` 响应头见 [API 文档 · 图片](api.md#图片)。
+
+- **算力模式与热切换**：`upscale_mode`（`gpu`、`cpu` 或 GPU+CPU 并行 `hybrid`）可在控制台免重启切换，也可通过 `--settings` 或 `--upscale-mode` 启动指定。GPU 任务执行 `<upscale-bin> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png`（`upscayl*` 同时传 `-z 2`，`tile > 256` 超时或 Vulkan 报错时自动以 `-t 256` 重试一次）；CPU 任务执行 `<upscale-cpu-bin> -n <model> -m <models_dir> -s 2 -t <cpu_tile> -j <cpu_threads> -f png` 并设置 `GOMP_SPINCOUNT=5000`。
+- **磁盘缓存与淘汰**：校验通过的 2x 结果以 92 质量 JPEG 原子写入 `<data_dir>/cache/upscale/`（`.tmp/` 临时文件由 RAII 自动清理）。总大小超过 `upscale_cache_max_mb`（默认 `2048` MiB，`0` 表示不限制）时，后台防抖 LRU 任务按最旧修改时间淘汰 `.jpg` 至上限的 90%。`DELETE /api/admin/cache` 会一并清理 `cache/images/` 与 `cache/upscale/`。
 
 Shuku 与外部 NCNN 超分程序（`realesrgan-ncnn-vulkan`、`upscayl-bin`）都不会在运行时联网自动下载模型权重：
 
@@ -199,7 +207,7 @@ nix develop -c cargo run -p shuku-migrate-lrr -- \
 
 同人志和普通漫画适合各跑一个实例：同一个 `shuku` 程序，各自的内容目录、数据目录和端口。设置存在各自的数据库里，各自配置不同的元数据来源与系列归组规则。两边的搜索、分类和阅读进度不互通。
 
-导入 LANraragi 或合并副本不会把自动任务转给带 LANraragi 身份的主书；明确通过接口排队的任务保留。升级前的队列没有记录任务来源。如果带 LANraragi 身份的书上已有这样的排队任务，查到的结果先放候选，不直接覆盖。
+导入 LANraragi 或合并副本不会把自动任务转给带 LANraragi 身份的主书；明确通过接口排队的任务保留。从 schema 17 升级前的队列没有记录任务来源。如果带 LANraragi 身份的书上已有这样的排队任务，查到的结果先放候选，不直接覆盖。
 
 在线来源可以设成“查到的先放进候选”。这时后台查到的结果不直接写入，等人或 agent 通过 `/api/metadata/candidates` 读取、改写（例如把 AniList 的英文标签译成中文）后批准。已经入库的书可以用 `POST /api/metadata/queue` 成批放进某个来源的队列。
 
@@ -249,6 +257,6 @@ docker run --rm --network host \
 
 [Linux x86_64 Nightly 服务端](https://github.com/chinrw/shuku/releases/download/nightly/shuku-nightly-x86_64-linux.tar.gz)和正式版使用相同的打包方式。Nightly 跟随 main 上成功的 Clients 构建；只有服务端改动时，也可以手动运行 Clients 发布当前 main 的开发版。校验文件为同一 Release 的 `SHA256SUMS`。
 
-推送 `vX.Y.Z` 形式的标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）后，GitHub Actions 构建并发布 `shuku-<标签>-x86_64-linux.tar.gz`、它的 SHA-256 校验文件、`ghcr.io/chinrw/shuku` 多架构 Docker 镜像，以及同一个 Release 里的桌面和 Android 客户端安装包（见 [clients.md](clients.md)），在仓库的 Releases 页面下载。包里有静态链接（musl）的 `shuku` 和 `shuku-migrate-lrr`，不依赖系统库，NixOS 上也能直接运行；网页端构建产物在 `web/build`。
+推送 `vX.Y.Z` 形式的标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）后，GitHub Actions 构建并发布 `shuku-<标签>-x86_64-linux.tar.gz`、`SHA256SUMS`、`ghcr.io/chinrw/shuku` 多架构 Docker 镜像，以及同一个 Release 里的桌面和 Android 客户端安装包（见 [clients.md](clients.md)），在仓库的 Releases 页面下载。包里有静态链接（musl）的 `shuku` 和 `shuku-migrate-lrr`，不依赖系统库，NixOS 上也能直接运行；网页端构建产物在 `web/build`。
 
 在解压出的目录里运行 `./shuku`，默认的 `--web-dir web/build` 就能找到网页端；从别的目录运行时用 `--web-dir` 指向它。其余参数与上文相同。

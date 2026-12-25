@@ -7,6 +7,7 @@ The repository flake provides Shuku packages, a NixOS module, development shells
 Flake outputs:
 
 - `packages.<system>.default` (alias `packages.<system>.shuku`): server binaries and wrapped web interface.
+- `packages.<system>.shuku-upscale-cpu`: native NCNN CPU 2x upscaler companion with bundled default 2x model (no Vulkan closure).
 - `nixosModules.default` (alias `nixosModules.shuku`): multi-instance NixOS module.
 - `checks.<system>.reading` and `checks.<system>.nixos-module`: browser regression check and NixOS VM test.
 - `devShells.<system>.default` and `devShells.<system>.app`: development shells for server/web and the Linux desktop client (`app/`).
@@ -80,7 +81,7 @@ Per instance (`services.shuku.instances.<name>`):
 | `allowFileDeletion` | `false` | Grant write access to `libraryDir` so the detail page can delete original files. |
 | `user`, `group` | Top-level values | Override the user and group for this instance. Non-default users must be created separately. |
 | `environment` | `{}` | Extra environment variables such as `HTTPS_PROXY` for outbound metadata requests. Values enter the Nix store, so do not put secrets here. |
-| `environmentFile` | `null` | systemd `EnvironmentFile` for variables that should not enter the Nix store. |
+| `environmentFile` | `null` | systemd `EnvironmentFile` path string (`nullOr str`, not a Nix path literal) for variables that should not enter the Nix store. |
 | `extraArgs` | `[]` | Extra arguments appended to the `shuku` command line. |
 | `upscale.enable` | `false` | Opt in to on-demand local 2x upscaling (GPU, CPU, or GPU+CPU hybrid pool) for this instance. |
 | `upscale.gpuEnable` | `true` | Enable the Vulkan GPU upscaler backend. Set to `false` on CPU-only machines without `/dev/dri`. |
@@ -94,15 +95,15 @@ Per instance (`services.shuku.instances.<name>`):
 | `upscale.tile` | `512` | GPU tile size (`64`–`512`) passed to `--upscale-tile`. |
 | `upscale.maxEdge` | `1600` | Source max-edge threshold (`256`–`8192`) passed to `--upscale-max-edge`. |
 | `upscale.model` | `"realesr-animevideov3"` | Model name passed to `--upscale-model`. |
-| `upscale.modelsDir` | `null` | Optional path or Nix derivation containing custom NCNN `.param`/`.bin` models, passed to `--upscale-models-dir` (defaults to `${upscale.package}/share/models` when CPU backend is enabled). |
+| `upscale.modelsDir` | `null` | Optional path or Nix derivation containing custom NCNN `.param`/`.bin` models, passed to `--upscale-models-dir` only when set. When `null`, `--upscale-models-dir` is omitted and `shuku` auto-discovers models from enabled backend packages (`upscale.package` first on hybrid, `upscale.cpuPackage` on CPU-only so GPU `upscale.package`/Vulkan is not pulled). |
 | `upscale.device` | `"/dev/dri/renderD128"` | DRM render node granted via systemd `DeviceAllow` (only used when `upscale.gpuEnable = true`). |
 | `package` | Top-level value | Override the Shuku package for this instance. |
 
-The module asserts that no two enabled instances share the same `port` or `dataDir`, and validates `upscale.model`, backend availability (`gpuEnable || cpuEnable`), plus `upscale.binName` and `upscale.device` when `upscale.gpuEnable` is true.
+The module asserts that no two enabled instances share the same `port` or `dataDir`, and when `upscale.enable = true` validates `upscale.model`, backend availability (`upscale.gpuEnable || upscale.cpuEnable`), plus `upscale.binName` and `upscale.device` when `upscale.gpuEnable = true`.
 
-The service user needs read access to `libraryDir`. Systemd hardening mounts the filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`), leaving only `dataDir` writable (and `libraryDir` when `allowFileDeletion` is enabled). Libraries stored under `/home` remain readable. When `libraryDir` or `dataDir` lives on a network mount, `RequiresMountsFor` waits for the mount before starting the service.
+The service user needs read access to `libraryDir`. Systemd hardening mounts the filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`), leaving only `dataDir` writable (and `libraryDir` when `allowFileDeletion` is enabled). Libraries stored under `/home` remain readable. `RequiresMountsFor` waits for external mounts before starting the service. **Storage safety warning:** `libraryDir` is opened read-only and works safely on NFS/SMB network mounts, whereas `dataDir` **must** reside on a local POSIX filesystem (such as local disk or an externally mounted NVMe volume) — SQLite WAL (`-wal`/`-shm`) and 2 GiB `mmap_size` rely on local POSIX locking and shared memory and risk `SQLITE_IOERR` or silent database corruption on NFS/SMB.
 
-When `upscale.enable = true`, the module wires the enabled GPU (`--upscale-bin`) and/or native NCNN CPU (`--upscale-cpu-bin`) backends along with `--upscale-models-dir` (falling back to `${upscale.package}/share/models` when `cpuEnable = true` and `modelsDir = null`). When `upscale.gpuEnable = true`, it switches `PrivateDevices` to `false` with `DevicePolicy = "closed"` and `DeviceAllow = [ "${upscale.device} rw" ]`, adds `SupplementaryGroups = [ "render" ]`, and sets `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"`; CPU-only deployments (`gpuEnable = false`) keep `PrivateDevices = true` with no `/dev/dri` requirement. `ProtectSystem = "strict"` and `MemoryDenyWriteExecute = true` remain enabled. On Linux hosts or Proxmox LXC containers using GPU upscaling, ensure the DRM render node (such as `/dev/dri/renderD128`) is accessible to the `render` group (for example `root:render`, mode `0660`).
+When `upscale.enable = true`, the module wires the enabled GPU (`--upscale-bin`) and/or native NCNN CPU (`--upscale-cpu-bin`) backends, passing `--upscale-models-dir` only when `upscale.modelsDir` is set; when `upscale.modelsDir = null`, `shuku` auto-discovers models from the enabled backend packages (checking `upscale.package` first in hybrid mode, and using `upscale.cpuPackage` alone on CPU-only instances so `upscale.package` and Vulkan are never pulled). When `upscale.gpuEnable = true`, it switches `PrivateDevices` to `false` with `DevicePolicy = "closed"` and `DeviceAllow = [ "${upscale.device} rw" ]`, adds `SupplementaryGroups = [ "render" ]`, and sets `MESA_SHADER_CACHE_DIR = "${dataDir}/cache/mesa"`; CPU-only deployments (`upscale.gpuEnable = false`) keep `PrivateDevices = true` with no `/dev/dri` or Vulkan requirement. `ProtectSystem = "strict"` and `MemoryDenyWriteExecute = true` remain enabled. On Linux hosts or Proxmox LXC containers using GPU upscaling, ensure the DRM render node (such as `/dev/dri/renderD128`) is accessible to the `render` group (for example `root:render`, mode `0660`). See [server.md](server.md#on-demand-local-2x-upscaling) and [design.md](design.md#on-demand-local-2x-upscaling) for model setup and upscaling pipeline behavior.
 
 ```nix
 services.shuku.instances.manga.upscale = {

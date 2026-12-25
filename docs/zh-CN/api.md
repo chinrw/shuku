@@ -2,9 +2,17 @@
 
 [English](../api.md) | 简体中文
 
-服务端、网页客户端、桌面/移动端应用和外部工具共同遵守本文件定义的接口。所有接口都在 `/api` 下，请求和响应都是 JSON（图片和原文件下载接口除外）。出错时返回合适的状态码和 `{"error": "说明"}`。认证见[认证](#认证)，默认不需要令牌；`Host` 不是 IP、`localhost`、`*.localhost`、不带点的主机名或控制台设置里允许的域名时，所有路径都返回 421（防 DNS rebinding）。
+服务端、网页客户端、桌面/移动端应用和外部工具共同遵守本文件定义的接口。所有接口都在 `/api` 下，请求和响应都是 JSON（图片和原文件下载接口除外）。出错时返回合适的状态码和 `{"error": "说明"}`；服务端生成的人类可读 `error`、元数据 `paused` 原因和来源审核 `diff.changes` 文本目前仅提供简体中文，脚本和 agent 应按 HTTP 状态码与结构化枚举字段（`status`、`conflict_reasons`、`classification` 等）分支判断。认证见[认证](#认证)，默认不需要令牌；`Host` 不是 IP、`localhost`、`*.localhost`、不带点的主机名或控制台设置里允许的域名时，所有路径都返回 421（防 DNS rebinding）。
 
-ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Unix 毫秒，只有 `date_added` 是 Unix 秒（沿用 LRR 的数据）。
+ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Unix 毫秒，只有 `date_added` 是 Unix 秒（沿用 LRR 的数据）。大部分 JSON 写接口与查询接口启用了严格字段校验（`deny_unknown_fields`，出现未知键返回 `400`：`PATCH /api/archives/{id}`、`PUT /api/archives/{id}/finished`、`POST /api/batch`、`POST`/`PATCH /api/editions`、`POST /api/archives/{id}/sources/review`、`POST /api/archives/sources/batch`、`POST /api/archives/lookup`、`POST /api/archives/check-duplicate`、`POST /api/archives/version-preview`、`POST`/`DELETE /api/admin/near-versions/review`、`PUT /api/admin/settings/*`、认证/令牌写接口及元数据写接口）；部分早期接口（`POST`/`PATCH /api/categories`、`PUT /api/archives/{id}/progress`、`PUT`/`DELETE /api/saved-tags`、`POST /api/admin/missing/delete`、`POST /api/admin/tags/rename` 与 `POST /api/admin/duplicates/merge`）会静默忽略未知字段。
+
+## 目录
+
+- **基础与认证**：[认证](#认证) · [共用对象](#共用对象) · [静态文件](#静态文件)
+- **书库与检索**：[搜索](#搜索)（[搜索语句语法](#搜索语句语法)） · [分类](#分类) · [收藏的标签](#收藏的标签) · [标签统计和补全](#标签统计和补全) · [归档详情](#归档详情) · [系列](#系列) · [版本组](#版本组) · [相似作品](#相似作品)
+- **阅读与同步**：[页面清单](#页面清单) · [图片](#图片) · [下载原文件](#下载原文件) · [阅读进度](#阅读进度)（[订阅阅读进度](#订阅阅读进度)）
+- **编辑、元数据与控制台**：[编辑和删除](#编辑和删除) · [批量修改](#批量修改) · [元数据功能](#元数据功能) · [控制台](#控制台)
+- **来源审计与只读维护**：[入库前查重](#入库前查重) · [多来源与人工审核](#多来源与人工审核) · [只读维护与精确查询](#只读维护与精确查询)
 
 ## 认证
 
@@ -13,7 +21,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 - `/api` 默认不要令牌，适合局域网内使用。控制台打开“网页端也需要令牌”（`require_token`）以后，除了 `GET /api/auth`、`GET /api/info` 和 `/api/auth/session`（`POST` 和 `DELETE`），都要令牌。
 - 网页和网页端的静态文件不要令牌；网页端收到 401 时转到 `/login`。
 
-令牌放在 `Authorization: Bearer <令牌>` 头里，`Bearer` 不分大小写；网页端登录后由服务端放进 `HttpOnly`、`SameSite=Strict`、`Path=/`、`Max-Age` 为 400 天（34560000 秒）的 cookie，名字是 `shuku_token_<监听端口>`，同一台机器上的几个实例互不覆盖。请求带了 `Authorization` 头而令牌无效、已吊销或者头的格式不对时，即使这个接口不需要令牌也返回 401，好让程序发现令牌失效。401 响应带 `WWW-Authenticate: Bearer`。需要令牌时，响应里含 `public` 的 `Cache-Control` 会改成 `private`（例如图片接口），共享缓存不会把一台设备取到的图片转给别的设备。
+令牌放在 `Authorization: Bearer <令牌>` 头里，`Bearer` 不分大小写；网页端登录后由服务端放进 `HttpOnly`、`SameSite=Strict`、`Path=/`、`Max-Age` 为 400 天（34560000 秒）的 cookie，名字是 `shuku_token_<监听端口>`，同一台机器上的几个实例互不覆盖。发往 `/api` 的请求若带了 `Authorization` 头而令牌无效、已吊销或者头的格式不对，即使这个接口不需要令牌也返回 401，好让程序发现令牌失效。401 响应带 `WWW-Authenticate: Bearer`。需要令牌时，响应里含 `public` 的 `Cache-Control` 会改成 `private`（例如图片接口），共享缓存不会把一台设备取到的图片转给别的设备。
 
 认证接口的所有非安全方法（`PUT`、`POST`、`DELETE`）和控制台、分类、收藏标签、编辑删除、来源审核、批量修改、元数据接口一样受同源检查保护（见[控制台](#控制台)），跨站浏览器请求返回 403。
 
@@ -22,7 +30,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 ```json
 {
   "name": "本子",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "archives": 12804,
   "require_token": true,
   "upscale": { "enabled": false, "scale": 2, "max_edge": 1600, "mode": "gpu", "concurrency": 0, "gpu_available": false, "cpu_available": false }
@@ -91,8 +99,8 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 `GET /api/search?q=&category=&tag=&filter=&sort=&order=&after=&offset=&limit=&group=&group_editions=&include_files=`
 
 - `q`：LRR 风格的搜索语句，语法见[搜索语句语法](#搜索语句语法)。为空时返回全部。
-- `category`：分类 ID（见下面的分类接口），只返回这个分类里的归档，和 `q` 同时生效。静态分类按成员筛选；动态分类按它的搜索语句筛选，语句 Shuku 还不能解析时这个分类为空。分类不存在时返回 400。
-- `tag`：可以重复，每个都是要完整匹配的标签名（`artist:某某`，没有命名空间时只有值，去掉首个冒号两侧空白并按小写匹配），全部同时生效。书库筛选行上选中的收藏标签用它查：搜索语句里没有命名空间的词条总是子串匹配，表达不了“正好是这个标签”。随机接口也接受 `tag=`，批量接口按搜索条件选书时写成 `"tags": [...]`。
+- `category`：分类 ID（见 `GET /api/categories`），只返回这个分类里的归档，和 `q` 同时生效。静态分类按成员筛选；动态分类按它的搜索语句筛选，语句 Shuku 还不能解析时这个分类为空。分类不存在时返回 400。
+- `tag`：可以重复，每个都是要完整匹配的标签名（`artist:某某`，没有命名空间时只有值，去掉首个冒号两侧空白并按小写匹配），全部同时生效。书库筛选行上选中的收藏标签用它查：搜索语句里没有命名空间的词条总是子串匹配，表达不了“正好是这个标签”。`GET /api/random` 也接受 `tag=`，`POST /api/batch` 按搜索条件选书时写成 `"tags": [...]`。
 - `filter`：书库页的快捷筛选，逗号分隔，同时生效。`new` 是新入库还没读过的书（`is_new` 为真且没有进度），`unread` 是没读过的，`reading` 是现在停在最后一页之前的（包括读完以后又从头重看的），`finished` 是读到过最后一页的（之后重读到前面也算，见进度上报），`unfinished` 是从没读到过最后一页的（包括没读过的，书库页“隐藏读完的”开关用它），`untagged` 是一个标签都没有的，`missing_source` 是缺来源的（`source_url` 为 null、空串、纯空白或历史“无条目”占位，与标签无关）。其他值返回 400。
 - `sort`：`title`（默认，标题自然序）、`date`（加入时间）、`pages`（页数）或 `ns:<命名空间>`（按这个命名空间下的标签值自然序，例如 `ns:artist` 按作者）。按命名空间排序时，一本有几个值取自然序最小的那个，没有这个命名空间的在升序时排在最后，同值按标题；`order` 反向时整个排列倒过来，没有这个命名空间的排到最前，同值的标题次序也倒过来。某个命名空间第一次用来排序时要先算一遍排列（30 万本的合成数据上约 60 ms），之后缓存到快照重建。其他值返回 400。
 - `order`：`asc` 或 `desc`。不给时加入时间是新的在前，其余从小到大。
@@ -144,7 +152,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `GET /api/categories`
 
-书库页搜索框下面的一排按钮，和 LRR 首页一样是用户自己的分类（从 LRR 导入或在 Shuku 中新建），置顶的在前，再按名字排。`count` 是分类里的本数，和搜索结果一样来自内存快照。`new_count` 是同一快照里全库的新书本数，等于不带其他条件、也不折叠系列的 `filter=new` 搜索总数。
+书库页搜索框下面的一排按钮，和 LRR 首页一样是用户自己的分类（从 LRR 导入或在 Shuku 中新建），置顶的在前，再按名字排。`count` 是分类里的本数，和搜索结果一样来自内存快照。`new_count` 是同一快照里全库的新书本数，等于不带其他条件、也不带 `group=series` 的 `GET /api/search?filter=new` 搜索总数。
 
 ```json
 {
@@ -199,7 +207,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `POST /api/archives/check-duplicate` 是只读查询，沿用本实例的 API 认证，不经过同源 CSRF 检查。调用方不必上传漫画或提供暂存路径。查询覆盖这个 Shuku 实例所有未标为缺失的归档，包括多卷系列里的每一卷，不受书库分页、分类和搜索条件限制。
 
-请求体的 `page_sha256` 是每页图片文件解压后的原始字节的 SHA-256，编码为 64 位十六进制，大小写均可。每页填一次，哪怕两页相同。只取 Shuku 支持的图片（jpg、jpeg、jfif、png、gif、webp、avif、jxl、bmp），不取目录、`__MACOSX` 和 `._` 条目、`ComicInfo.xml` 或其他附带文件。至少需要一页；空列表、非法摘要或错误的 JSON 返回 400。
+请求体的 `page_sha256` 是每页图片文件解压后的原始字节的 SHA-256，编码为 64 位十六进制，大小写均可。每页填一次，哪怕两页相同。只取 Shuku 支持的图片（jpg、jpeg、jfif、png、gif、webp、avif、jxl、bmp），不取目录、`__MACOSX` 和 `._*` 条目、`ComicInfo.xml` 或其他附带文件。至少需要一页；空列表、非法摘要或错误的 JSON 返回 400。
 
 ```json
 {"page_sha256":["6c63cc5063ac82d8bbc925f9a31adf3a87f1510c021e0fde51854d60484b5019","4495c163ec0c65f1326b768135003cc49f436e67d59c98ac8011e6d59c9f19b9"]}
@@ -285,6 +293,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
     { "path": "作品/作品名 第1卷.cbz", "missing": false, "deletable": true }
   ],
   "missing": false,
+  "rescan_required": false,
   "deletable": true,
   "progress": null,
   "tags": [
@@ -302,7 +311,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `tags` 按命名空间分组，组按命名空间名排序，没有命名空间的标签放在 `namespace` 为空字符串的组里。
 
-`path` 是相对内容目录的路径。`missing` 为 `true` 表示扫描已确认归档缺失，或打开详情时发现路径不存在。有副本时，`path` 优先返回可读路径，`files` 列出所有登记的相对路径和各自的 `missing`、`deletable`。删除记录时会再次核实所有路径。`deletable` 为 `true` 表示服务能写原文件所在的目录（散放图片的文件夹看文件夹本身），可以用下面的 `?file=true` 连文件一起删除；内容目录只读挂载时为 `false`。
+`path` 是相对内容目录的路径。`missing` 为 `true` 表示扫描已确认归档缺失，或打开详情时发现路径不存在；`rescan_required` 为 `true` 表示读图时检测到磁盘文件已变更、等待重扫。有副本时，`path` 优先返回可读路径，`files` 列出所有登记的相对路径和各自的 `missing`、`deletable`。删除记录时会再次核实所有路径。`deletable` 为 `true` 表示服务能写原文件所在的目录（散放图片的文件夹看文件夹本身），可以用下面的 `?file=true` 连文件一起删除；内容目录只读挂载时为 `false`。
 
 `categories` 是这本书所在的静态分类的 ID，按 ID 升序；动态分类不列出。
 
@@ -497,11 +506,11 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 返回第 `n` 页（从 0 开始）的图片。不带 `w` 和 `upscale` 时返回原始字节，`Content-Type` 按图片格式设置。带 `w` 时返回缩到该宽度的 JPEG，原图不比 `w` 宽或者是动图（GIF、APNG、动画 WebP）时返回原图；缩放结果缓存在数据目录。`w` 只接受 720、1080、1440、2160 这几档，其他值返回 400，避免同一页缓存过多变体。超过 6400 万像素的图片不缩放，请求 `w` 或缩略图时返回 422。认不出格式的坏页也返回 422。
 
-可选参数 `upscale` 接受 `1`/`true` 或 `0`/`false`（不区分大小写，默认 `false`，其他值返回 400）。当 `upscale` 开启时：
+可选参数 `upscale` 接受 `1`/`true` 或 `0`/`false`（不区分大小写，默认 `false`，其他值返回 400）。编码、色彩/黑白灰度与工作池内部设计见[服务端设计（英文）](../design.md#on-demand-local-2x-upscaling)，命令行配置见[服务端手册](server.md#按需本地-2x-超分)。当 `upscale` 开启时：
 
-- 若服务端未启用超分（`--upscale-bin` 和 `--upscale-cpu-bin` 都未设置）、页面为动图（所有 `GIF8*` 文件头、在 `IDAT` 前含 `acTL` 块的 APNG 或带 `VP8X` 动画标志的动画 WebP——优先根据 `page_list.animated` 判定，对迁移 `023` 之前的旧归档则在获取算力锁前探测文件头，并在命中时异步自愈回写 `page_list.animated` 且不推进 `image_revision`），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不等待繁忙的超分工作槽位、不调用超分程序，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped` 与 `Server-Timing: shuku-upscaled;desc=skipped`。不可读的 `0x0` 坏页仍返回 422。
-- 其余页面由本地 2x 超分工作池处理（按当前 `upscale_mode` 使用 `gpu`、`cpu` 或 GPU+CPU 并行 `hybrid` 池 + singleflight 去重；拿到算力锁后脱离 HTTP 连接跑完落盘，翻页不会中断已开始的超分），通过尺寸与像素方差校验后，彩页保留源图内嵌 ICC 色彩配置文件、自动识别的黑白/灰度页以纯 `L8` 灰度编码为 92 质量 JPEG 缓存至 `<data_dir>/cache/upscale/`（若同时传了小于超分后宽度的 `w`，会再缩放到该宽度并缓存），响应带 `X-Shuku-Upscaled: 1`、`Server-Timing: shuku-upscaled;desc=1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。缓存命中时会按 60 秒节流刷新文件修改时间，以便在启用 `upscale_cache_max_mb` 时按 LRU 淘汰。
-- 若超分遇到瞬时故障（超时、非零退出、`-t 256` 重试后仍报 Vulkan 提交/上下文丢失错误、输出尺寸异常或静默纯色/全黑帧），服务端记录警告日志、不写入缓存，并优雅回退为普通页面，带 `Cache-Control: no-store`、不带 `ETag` 且带 `X-Shuku-Upscaled: fallback` 与 `Server-Timing: shuku-upscaled;desc=fallback`。
+- 若服务端未启用超分（`--upscale-bin` 和 `--upscale-cpu-bin` 都未设置）、页面为动图（优先读取 `page_list.animated`，迁移 `023` 之前的旧归档在获取算力锁前探测文件头并异步自愈回写且不推进 `image_revision`），或源图 `max(width, height) > max_edge`（或 2x 后超过 6400 万像素），服务端不等待繁忙工作槽位，直接按普通页面返回并附带 `X-Shuku-Upscaled: skipped` 与 `Server-Timing: shuku-upscaled;desc=skipped`。不可读的 `0x0` 坏页仍返回 422。
+- 其余页面由本地 2x 超分工作池处理（含 singleflight 去重及可选 `w` 缩放），校验通过后缓存为 JPEG 至 `<data_dir>/cache/upscale/`，响应带 `X-Shuku-Upscaled: 1`、`Server-Timing: shuku-upscaled;desc=1`、`ETag` 与 `Cache-Control: private, max-age=31536000, immutable`。
+- 若超分遇到瞬时故障（超时、进程/Vulkan 错误、输出尺寸异常或纯色/全黑帧），服务端记录警告日志、不写入缓存，并回退为普通页面，带 `Cache-Control: no-store`、不带 `ETag` 且带 `X-Shuku-Upscaled: fallback` 与 `Server-Timing: shuku-upscaled;desc=fallback`。
 
 `GET /api/archives/{id}/thumbnail?v=<图片版本>`
 
@@ -513,7 +522,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 这三个图片接口都要求带 `v`（缺 `v` 返回 400，版本不符返回 404；文件变化未重扫时返回 409），响应带 `ETag` 和 `Cache-Control: public, max-age=31536000, immutable`，开启 `require_token` 时将 `public` 换成 `private`。验源通过后，匹配的 `If-None-Match` 返回 304。
 
-服务端准备图片响应耗时达到 1 秒时，控制台日志会记录归档 ID、请求类型（页号从 0 开始）、排队时间 `queue_ms`、查库与验源时间 `lookup_verify_ms`、取图与转码时间 `image_ms`。这些时间不含网络传输和客户端解码。
+服务端准备普通原图、缩放变体或缩略图响应耗时达到 1 秒时（不含走独立异步超分路径的 `?upscale=1` 请求），控制台日志会记录归档 ID、请求类型（页号从 0 开始）、排队时间 `queue_ms`、查库与验源时间 `lookup_verify_ms`、取图与转码时间 `image_ms`。这些时间不含网络传输和客户端解码。
 
 ## 下载原文件
 
@@ -558,7 +567,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 `GET /api/random?q=&category=&tag=&filter=`
 
-在和搜索相同的条件下随机挑一本，返回 `{"id": 42}`；没有符合条件的书时返回 404。参数的语法和错误处理与搜索相同。
+在和 `GET /api/search` 相同的条件下随机挑一本，返回 `{"id": 42}`；没有符合条件的书时返回 404。参数的语法和错误处理与 `GET /api/search` 相同。
 
 `GET /api/recent?limit=&group=&group_editions=`
 
@@ -588,7 +597,7 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
 
 扫描新加入的书（不是从 LRR 迁移来的，也不是移动了位置的旧书）时，打开了自动运行的文件名和 ComicInfo 在扫描的事务里直接写入；打开了自动运行的在线来源把这本书放进各自的后台队列。队列存在数据库里，服务重启后接着处理。每个来源各自限速与退避（例如 Bangumi 1 秒、限速时 30 秒，AniList 2 秒、限速时 60 秒；对严格限额来源还支持逐请求间隔与滑动时间窗口配额）。队列里的书不管自动运行开没开都会查，自动运行只决定新书放不放进来。只有 HTTP 服务处理队列，`shuku scan` 不联网。
 
-导入 LRR 元数据或合并含 LRR 身份的副本时，会撤销该书的自动排队任务，保留通过接口手动排队的任务。如果升级前的旧队列（未记录是否手动入队）里已有针对 LRR 归档的非手动任务，查到的结果即使在未开启 `review` 时也强制存为候选，不会直接覆写归档。
+导入 LRR 元数据或合并含 LRR 身份的副本时，会撤销该书的自动排队任务，保留通过 `POST /api/metadata/queue` 手动排队的任务。如果升级前的旧队列（未记录是否手动入队）里已有针对 LRR 归档的非手动任务，查到的结果即使在未开启 `review` 时也强制存为候选，不会直接覆写归档。
 
 在线来源打开 `review`（先放候选）后，后台队列查到的结果不直接写入，存成候选，等人或 agent 读取、改写（例如把标签译成中文）后批准或拒绝。无可靠来源的推断匹配在置信度不足、需要人工复核时，即使关闭 `review` 也会存成候选而不会静默覆写。每本书每个来源最多一条候选，再查一次会替换它。
 
@@ -605,7 +614,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 如果 ComicInfo.xml 的 `Web` 字段指向已拒绝的来源或已确认的非当前版本，预览和写入都会跳过该地址（`source_url: null`），其他字段照常处理。
 
-权威直达路径（显式 `url`、已确认的 `current_version`/`repacked_same_pages` 来源记录，或无冲突非占位的 `source_url`）优先于未核实的旧 `source:`/`gid:` 标签和推断多候选搜索。对于非显式指定 `url` 的在线查找，只要归档带有历史占位或未解决多来源冲突、查到的 `source_url` 命中了已拒绝（`rejected`）或已确认非当前版本（`other_translation`/`revision_or_historical`）来源，或推断候选证据不足，均会强制 `needs_review: true`（后台队列存为候选，手动 `apply: true` 返回 422 而不静默覆写）。当推断多候选查找因平局、卷号/页数/语言冲突或证据不足而拒绝自动选中时，`422` 响应体除 `"error"` 外还会附带 `"candidates"`（排序后的评估候选列表），便于调用方人工或交给 Agent 比对后指定 `"url"` 重试。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效、对本地来源传 `url` 或 `save_candidate` 组合非法返回 400；来源达到滑动时间窗口配额上限返回 429；IP 被封或请求太快返回 503；上游返回空页面或未授权、对方出错或网络请求失败返回 502；打开标签翻译但本地词典读取或解析失败返回 500。
+权威直达路径（显式 `url`、已确认的 `current_version`/`repacked_same_pages` 来源记录，或无冲突非占位的 `source_url`）优先于未核实的旧 `source:`/`gid:` 标签和推断多候选搜索。对于非显式指定 `url` 的在线查找，只要归档带有历史占位或未解决多来源冲突、查到的 `source_url` 命中了已拒绝（`rejected`）或已确认非当前版本（`other_translation`/`revision_or_historical`）来源，或推断候选证据不足，均会强制 `needs_review: true`（后台队列存为候选，手动 `apply: true` 返回 422 而不静默覆写）。当推断多候选查找因平局、卷号/页数/语言冲突或证据不足而拒绝自动选中时，`422` 响应体除 `"error"` 外还会附带 `"candidates"`（排序后的评估候选列表），便于调用方人工或交给 Agent 比对后指定 `"url"` 重试。错误：文件名和正则匹配不上、书里没有 ComicInfo.xml、XML 解析失败、在线来源没找到，或推断候选冲突/平局/证据不足及 `apply: true` 遇到需复核的候选返回 422；地址无效、对本地来源传 `url` 或 `save_candidate` 组合非法返回 400；来源达到滑动时间窗口配额上限返回 429；IP 被封或请求太快返回 503；上游返回空页面或未授权、对方出错或网络请求失败返回 502；在线 `ehentai` 查询打开标签翻译但本地词典读取或解析失败返回 500（本地 `filename`/`comicinfo` 来源遇词典错误时仅记录警告并降级返回 200 未翻译标签，`bangumi` 与 `anilist` 不使用本地翻译词典）。
 
 `GET /api/metadata/queue?provider=&after=&after_provider=&limit=`
 
@@ -645,13 +654,20 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 `GET /api/admin/settings/metadata`、`PUT /api/admin/settings/metadata`
 
-读写设置。`PUT` 的请求体是补丁，只写要改的字段，对象逐层合并；不认识的字段、正则编译不过、数值限制超范围（如 `anilist.min_tag_rank` 或 `bangumi.tag_limit` 超出 `0..=100`，或来源限速/配额参数超限），以及凭据或令牌包含换行或控制字符，都返回 400。两者都返回合并后的完整设置：
+读写设置。`PUT` 的请求体是补丁，只写要改的字段，对象逐层合并；不认识的字段、正则编译不过、数值限制超范围（`anilist.min_tag_rank` 或 `bangumi.tag_limit` 超出 `0..=100`、`ehentai.request_interval_secs` 超出 `2..=300`、`ehentai.quota_window_minutes` 超出 `1..=10080`、`ehentai.quota_max_books` 超出 `0..=10000`），以及凭据或令牌包含非法请求头字符（控制字符、非 ASCII 字符或单个 cookie 值内含 `;`），都返回 400。两者都返回合并后的完整设置：
 
 ```json
 {
   "replace_title": true,
   "filename": { "auto": false, "trailing_tags": false, "keep_all_captures": false, "regex": "" },
   "comicinfo": { "auto": false },
+  "ehentai": {
+    "auto": false, "review": false, "exhentai": false, "language": "",
+    "use_thumbnail": true, "search_gid": false, "japanese_title": false,
+    "extra_tags": false, "expunged": false,
+    "request_interval_secs": 10, "quota_window_minutes": 60, "quota_max_books": 30,
+    "cookies_set": { "ipb_member_id": false, "ipb_pass_hash": false, "star": false, "igneous": false }
+  },
   "translation": {
     "enabled": false,
     "url": "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
@@ -663,15 +679,19 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 }
 ```
 
-来源凭据和 Bangumi 的令牌只写不读：读到的 `token_set` / `cookies_set` 只说有没有设置；写时用 `{"bangumi": {"token": "…"}}` 等字段，写空字符串清除。没有 Bangumi 令牌也能查常规条目，配置令牌后可查受限条目。`filename.regex` 为空时用默认的同人志格式 `(活动) [作者] 标题 (原作) [语言]`，写法是 Rust 的 regex 语法（字符类里的 `[` 要转义），命名分组的名字就是标签的命名空间，`title` 分组是标题，`tag` 分组是不带命名空间的标签，`artist2` 这样带数字后缀的和 `artist` 是同一个命名空间。AniList 的 `title` 是 `series:` 用哪种标题（`native`、`romaji`、`english`）。保存设置会让暂停的来源继续（来源未暂停时不会清掉正在生效的限速退避）。
+来源凭据和 Bangumi 的令牌只写不读：`GET` 隐藏 `bangumi.token` 与 `ehentai.cookies`，改为返回布尔值 `bangumi.token_set` 和 4 键布尔对象 `ehentai.cookies_set`（`ipb_member_id`、`ipb_pass_hash`、`star`、`igneous`）；`PUT` 通过 `{"bangumi": {"token": "…"}}` 或 `{"ehentai": {"cookies": {"ipb_member_id": "…", "ipb_pass_hash": "…"}}}` 等字段写入，写空字符串清除。没有 Bangumi 令牌也能查常规条目，配置令牌后可查受限条目。`filename.regex` 为空时用默认的同人志格式 `(活动) [作者] 标题 (原作) [语言]`，写法是 Rust 的 regex 语法（字符类里的 `[` 要转义），命名分组的名字就是标签的命名空间，`title` 分组是标题，`tag` 分组是不带命名空间的标签，`artist2` 这样带数字后缀的和 `artist` 是同一个命名空间。AniList 的 `title` 是 `series:` 用哪种标题（`native`、`romaji`、`english`）。保存设置会让暂停的来源继续（来源未暂停时不会清掉正在生效的限速退避）。
 
 `GET /api/admin/metadata`
 
-每个在线来源的队列和运行状态，以及可选本地标签翻译词典的状态。`queued` 和 `candidates` 是排着的本数和待确认的候选数；`done`、`failed` 和 `last_error` 只数这次启动以来的；`paused` 不为空时这个来源停着，原因是 IP 被封、连续多次触发限速、凭据或令牌无效、对方出错、网络不通或翻译词典读不了，那本书留在队列里，别的来源照常。启用了滑动时间窗口配额的来源还会附带 `cooldown_until`（下一次允许发 HTTP 请求的 Unix 毫秒，不冷却时为 `null`）与 `quota`（`used`、`limit`、`window_minutes` 和窗口已满时后台队列预计自动恢复的 `reset_at`）。`translation.entries` 是载入的翻译条数。
+每个在线来源（`ehentai`、`bangumi`、`anilist`）的队列和运行状态，加上本地标签翻译词典状态以及顶层布尔值 `cookies`（当 `ehentai` 必需的 `ipb_member_id` 与 `ipb_pass_hash` 均已设置时为 `true`）。`queued` 和 `candidates` 是排着的本数和待确认的候选数；`done`、`failed` 和 `last_error` 只数这次启动以来的；`paused` 不为空时这个来源停着，原因是 IP 被封、连续多次触发限速、凭据或令牌无效、对方出错、网络不通或翻译词典读不了，那本书留在队列里，别的来源照常。`providers.ehentai` 还附带 `cooldown_until`（下一次允许发 HTTP 请求的 Unix 毫秒，不冷却时为 `null`）与 `quota`（`used`、`limit`、`window_minutes` 和窗口已满时后台队列预计自动恢复的 `reset_at`）。`translation.entries` 是载入的翻译条数。
 
 ```json
 {
   "providers": {
+    "ehentai": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
+                 "done": 0, "failed": 0, "last_error": null, "paused": null,
+                 "cooldown_until": null,
+                 "quota": { "used": 0, "limit": 30, "window_minutes": 60, "reset_at": null } },
     "bangumi": { "auto": false, "review": true, "queued": 0, "candidates": 5, "current": null,
                  "done": 5, "failed": 0, "last_error": null, "paused": null },
     "anilist": { "auto": false, "review": false, "queued": 0, "candidates": 0, "current": null,
@@ -707,7 +727,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ```json
 {
-  "server": { "version": "0.1.0", "started_at": 1761800000000, "content_dir": "/srv/comics",
+  "server": { "version": "0.2.1", "started_at": 1761800000000, "content_dir": "/srv/comics",
               "data_dir": "/var/lib/shuku", "web_dir": "web/build", "listen": "0.0.0.0:3002" },
   "library": { "archives": 58756, "pages": 1912340, "bytes": 2001000000000, "hashed": 31020,
                "lrr_imported": 58548, "lrr_pending": 76403, "with_progress": 767,
@@ -732,7 +752,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 - `library.tags` 和 `namespaces` 只数至少被一本用到的标签；`read_last_week` 是翻页时间在最近 7 天内的本数。
 - `storage.cache_*` 统计 `数据目录/cache/images` 和 `数据目录/cache/upscale` 里的全部缓存图片，`storage.upscale_cache_*` 单独列出 `数据目录/cache/upscale` 的占用，每分钟最多统计一次。
-- `scan` 是正在进行或服务启动以来最近一次的扫描，`report.skipped` 是不认得、只计数的其他文件。`total` 在遍历完内容目录后才有值；`issues` 是各类问题的数量，明细见下面的接口。`hash` 同理，`total` 是这轮开始时还没有完整指纹的本数。服务重启后两者都从空开始。
+- `scan` 是正在进行或服务启动以来最近一次的扫描，`report.skipped` 是不认得、只计数的其他文件。`total` 在遍历完内容目录后才有值；`issues` 是各类问题的数量，明细见 `GET /api/admin/issues`。`hash` 同理，`total` 是这轮开始时还没有完整指纹的本数。服务重启后两者都从空开始。
 
 `GET /api/admin/issues`
 
@@ -748,7 +768,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 }
 ```
 
-路径都相对内容目录。`unreadable` 是没有读权限的子目录和单个文件；`missing` 列出扫描确认缺失的归档及其当前标题；重启和扫描失败都保留上次确认的状态。`broken` 是有坏页的书和坏页的条目名，存在库里（`archive.broken_pages`），不随扫描清空；状态接口的 `scan.issues.broken` 是它的本数。
+路径都相对内容目录。`unreadable` 是没有读权限的子目录和单个文件；`missing` 列出扫描确认缺失的归档及其当前标题；重启和扫描失败都保留上次确认的状态。`broken` 是有坏页的书和坏页的条目名，存在库里（`archive.broken_pages`），不随扫描清空；`GET /api/admin/status` 中的 `scan.issues.broken` 是它的本数。
 
 `GET /api/admin/duplicates?limit=&cursor=`
 
@@ -801,16 +821,16 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 ```
 
 - `watch` 为 `true`（默认）时监视内容目录的文件变化并自动触发扫描，修改后立即更新监视状态。`scan_hidden` 为 `true` 时也扫描以 `.` 开头的目录和文件。`scan_interval_hours` 是定时扫描的间隔，从上一次扫描结束算起，0（默认）表示不定时，最大 720。`extra_skip` 是额外跳过的目录或文件名，`*` 通配、不分大小写，不能带路径分隔符；它不作用于文件夹书里的单张图片，要跳过整本就写文件夹的名字。`series_from_top_dir` 为 `true` 时内容目录下每个第一级文件夹是一部作品，见 [server.md](server.md#系列和卷)。
-- `name` 是书库名，最多 100 个字、不能有换行或控制字符，空字符串表示用默认的“书库”；它显示在书库页左上角和 `/api/info` 里。`detect_webtoons` 见页面清单的 `webtoon`。`allowed_hosts` 是除 IP、`localhost`、`*.localhost`、不带点的主机名以外允许的 Host，不带端口和通配。`upscale_cache_max_mb` 是 `数据目录/cache/upscale` 的磁盘上限（MiB，默认 `2048`，最大 `1048576`，`0` 表示不限制）；超限时在后台按最近最少使用顺序淘汰 `.jpg` 缓存至上限的 90%，通过 `PUT` 调低该值也会立即触发一次后台清理。`upscale_mode` 是本地 2x 超分算力模式（`"gpu"`、`"cpu"` 或 `"hybrid"`，默认 `"gpu"`），修改后立即生效无需重启；若服务端启用了超分但未配置目标后端，返回 `400`。
+- `name` 是书库名，最多 100 个字、不能有换行或控制字符，空字符串表示用默认的“书库”；它显示在书库页左上角和 `/api/info` 里。`detect_webtoons` 见 `GET /api/archives/{id}/pages` 的 `webtoon`。`allowed_hosts` 是除 IP、`localhost`、`*.localhost`、不带点的主机名以外允许的 Host，不带端口和通配。`upscale_cache_max_mb` 是 `数据目录/cache/upscale` 的磁盘上限（MiB，默认 `2048`，最大 `1048576`，`0` 表示不限制）；超限时在后台按最近最少使用顺序淘汰 `.jpg` 缓存至上限的 90%，通过 `PUT` 调低该值也会立即触发一次后台清理。`upscale_mode` 是本地 2x 超分算力模式（`"gpu"`、`"cpu"` 或 `"hybrid"`，默认 `"gpu"`），修改后立即生效无需重启；若服务端启用了超分但未配置目标后端，返回 `400`。
 - `PUT` 只需带要改的项，列表整体替换（去掉空白和重复项，最多 100 项）；未知字段或无效值返回 400，响应是改后的这一组设置。
 
 `POST /api/admin/scan`、`POST /api/admin/hash`
 
-在后台开始扫描（结束后接着补算指纹，和服务启动时一样）或补算指纹，立即返回 202 和 `{"started": true}`。同一种任务已经在运行时返回 409。进度从状态接口看。
+在后台开始扫描（结束后接着补算指纹，和服务启动时一样）或补算指纹，立即返回 202 和 `{"started": true}`。同一种任务已经在运行时返回 409。进度从 `GET /api/admin/status` 查看。
 
 `POST /api/admin/refresh`
 
-立即按数据库重建内存快照，返回 `{"snapshot": {...}}`，格式同状态接口的 `snapshot`。服务运行时用迁移工具导入后可以用它让搜索结果马上更新。
+立即按数据库重建内存快照，返回 `{"snapshot": {...}}`，格式同 `GET /api/admin/status` 的 `snapshot`。服务运行时用迁移工具导入后可以用它让搜索结果马上更新。
 
 `DELETE /api/admin/cache`
 
@@ -820,11 +840,12 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 每本归档可跨站点（`bangumi`、`anilist`、`url` 及其他目录站点键）记录 0 条、1 条或多条来源，将来源标识（`site`、`kind`、`key`、`url`、`external_id`）、关系角色 `role`（`current_version`、`repacked_same_pages`、`other_translation`、`revision_or_historical`、`unverified_lead`）、确认状态 `status`（`unverified`、`confirmed`、`rejected`）、单一主来源投影（`is_primary`）、关联文件版本（`linked_image_revision`、`stale_revision`）与脱敏来源证据 `evidence`（`legacy_source_url`、`tag_source`、`tag_gid`、`lrr_import`、`metadata_fetch`、`copy_merge`、`human_review`、`external_report` 等）彼此分离。每本归档最多只有一条 `is_primary: true` 的记录（且必须满足 `status != "rejected"` 与 `role` 为 `current_version` 或 `repacked_same_pages`），`archive.source_url` 严格由该记录投影（未指定主来源时保持 `null` 或历史占位）。本节接口沿用实例令牌认证与同源检查（跨站浏览器 `POST` 返回 403）。
 
-冲突检测（`source_conflict` 与 `conflict_reasons`）感知角色与确认状态：当归档上所有有效（`status != "rejected"`）来源均已 `confirmed` 且关系自洽（例如一条已确认的 `current_version` 主来源加一条已确认的 `other_translation` 或 `revision_or_historical` 来源，或已确认的多站点来源）时，`source_conflict` 为 `false`、`conflict_reasons` 为空，不会永久显示为待解决冲突。冲突码覆盖：
+冲突检测（`source_conflict` 与 `conflict_reasons`）感知角色与确认状态：当归档上所有有效（`status != "rejected"`）来源均已 `confirmed` 且关系自洽（例如一条已确认的 `current_version` 主来源加一条已确认的 `other_translation` 或 `revision_or_historical` 来源，或已确认的多站点来源）时，`source_conflict` 为 `false`、`conflict_reasons` 为空，不会永久显示为待解决冲突。全部 9 个精确机器可读冲突码如下：
 
-- 多个不同的有效画廊 ID（至少一条仍未确认，或存在多个已确认的 `current_version` 记录），或同一外部 ID 存在冲突 token；
+- `multiple_eh_gids`：存在多个不同的有效画廊 ID（至少一条仍未确认，或存在多个已确认的 `current_version` 记录）；
+- `conflicting_eh_tokens`：同一外部画廊 ID 存在冲突的 URL token；
 - `multiple_urls`：存在多个不同来源 URL 且至少一条仍未确认；
-- 来源 URL 与裸画廊 ID 并存且至少一条仍未确认；
+- `mixed_url_and_eh_gid`：画廊 URL 与裸画廊 ID 并存且至少一条仍未确认；
 - `multiple_current_same_site`：同一站点存在多个已确认的 `current_version` 来源；
 - `placeholder_source_url`：`archive.source_url` 为历史占位且同时存在有效来源线索；
 - `unparseable_source_url`：`archive.source_url` 非空、非占位且无法解析为有效 HTTP(S) URL，同时存在有效来源记录；
@@ -929,7 +950,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 `GET /api/archives/{id}/sources/audit?include_embedded=`
 
-面向外部 Agent 与人工审核的单请求只读上下文接口。在单个 SQLite WAL 快照内返回完整来源与书目上下文：`read_only: true`、`data_version`、与 `GET /api/archives/{id}/sources` 一致的 `snapshot`、扩展书目信息 `archive`（`summary`、`date_added`、`is_new`、`broken_pages`、`copies`、`quick_hash`、`content_hash`、`has_page_fingerprint`、`image_version`、`cover_url`、`languages`、分组 `tags`、`categories` 与 `series`）、待审 `metadata_candidates`，以及最多 24 本基于现有索引命中的关联书 `related_archives`（按 `same_content_hash`、`same_page_fingerprint`、`shared_source`、`evidence_related` 标注关联信号）。
+面向外部 Agent 与人工审核的单请求只读上下文接口。在单个 SQLite WAL 快照内返回完整来源与书目上下文：`read_only: true`、`data_version`、与 `GET /api/archives/{id}/sources` 一致的 `snapshot`、扩展书目信息 `archive`（`summary`、`date_added`、`is_new`、`broken_pages`、`copies`、`quick_hash`、`content_hash`、`has_page_fingerprint`、`image_version`、`cover_url`、`languages`、分组 `tags`、`categories` 与 `series`（含 `id`、`name`、`volume`、`previous`、`next`、`unit`））、待审 `metadata_candidates`，以及最多 24 本基于现有索引命中的关联书 `related_archives`（按 `same_content_hash`、`same_page_fingerprint`、`shared_source`、`evidence_related` 标注关联信号）。
 
 当 `include_embedded` 为 `true`（默认；传 `false` 可跳过磁盘读取）时，额外返回只读本地内嵌线索 `embedded`（不修改磁盘或数据库，也不会因为归档已有 `source_url` 而隐藏内嵌来源）：
 
@@ -1013,7 +1034,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 错误语义：
 
-- `400 Bad Request`：无效或占位的 `url_or_gid`、未知字段、不允许的 `evidence_kind`、把 `rejected` 来源或非 `current_version`/`repacked_same_pages` 角色设为主来源、确认来源时仍保持 `unverified_lead`、同时确认同一 GID 下的两个冲突 token、无状态变化、归档下不存在该 `source_id`、无主来源可取消、当前非占位却调用 `clear_placeholder`，或 `note`/`evidence_summary`/`evidence_ref` 未通过脱敏校验（超过 500/500/256 字符，或含换行/控制字符、Cookie/令牌/认证头、`file://`、带账密 URL 或绝对文件路径）。
+- `400 Bad Request`：无效或占位的 `url_or_gid`、未知字段、不允许的 `evidence_kind`、把 `rejected` 来源或非 `current_version`/`repacked_same_pages` 角色设为 `is_primary: true`、确认来源时仍保持 `role: "unverified_lead"`、同时确认同一 GID 下的两个冲突 token、无状态变化、归档下不存在该 `source_id`、无主来源可取消、`source_url` 非占位却调用 `clear_placeholder`，或 `note`/`evidence_summary`/`evidence_ref` 未通过脱敏校验（超过 500/500/256 字符，或含换行/控制字符、Cookie/令牌/认证头、`file://`、带账密 URL 或绝对文件路径）。
 - `403 Forbidden`：跨站浏览器请求被同源 CSRF 检查拦截。
 - `404 Not Found`：归档 ID 不存在（且无合并重定向）。
 - `409 Conflict`：`expected_image_revision` 不匹配（审核期间文件或页清单已变化）、`expected_source_version` 不匹配（来源已被并发编辑）、归档标记为 `rescan_required`、目标归档已合并重定向到其他 ID，或 `add_source` 与当前归档已有的 `(kind, canonical_key)` 重复。
@@ -1026,7 +1047,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 - `filter`：`needs_review`（默认，包含冲突、历史占位与未核实的非主/线索记录）、`conflicts`、`placeholders`、`multi_source`、`unverified`（任意含 `unverified` 来源记录的归档，包括仅有单条未核实主来源的归档）、`stale`（已确认的 `current_version`/`repacked_same_pages` 来源因重扫或换文件导致 `linked_image_revision != archive.image_revision`）、`confirmed` 或 `rejected`（其他值返回 400）。
 - `site`：可选站点筛选（`ehentai`、`18comic`、`bangumi`、`anilist`、`nhentai` 或 `url`；传入时在响应中回显；非法值返回 400）。
-- `conflict_reason`：可选冲突码精确筛选（如 `multiple_urls`、`multiple_current_same_site`、`placeholder_source_url`、`unparseable_source_url`、`primary_revision_stale`、`unverified_sources_pending` 或画廊 ID/token 冲突码；传入时在响应中回显；非法值返回 400）。
+- `conflict_reason`：可选冲突码精确筛选——仅接受 `multiple_eh_gids`、`conflicting_eh_tokens`、`multiple_urls`、`mixed_url_and_eh_gid`、`multiple_current_same_site`、`placeholder_source_url`、`unparseable_source_url`、`primary_revision_stale` 或 `unverified_sources_pending`（传入时在响应中回显；其他值返回 400）。
 - `after`：归档 ID 游标（默认 `0`；负数返回 400）。
 - `limit`：默认 `50`，范围 `1` 到 `200`（超范围返回 400）。
 
@@ -1220,9 +1241,9 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 ### 单页原始字节摘要（`SHA-256` 与 `SHA-1`）
 
-`GET /api/archives/{id}/pages/{n}/sha256?v=`
+`GET /api/archives/{id}/pages/{n}/sha256[?v=<图片版本>]`
 
-按 0 起始页码 `n` 单遍流式计算该页原始解压图片字节的 `sha256`（64 位小写十六进制）与 `sha1`（40 位小写十六进制，便于外部封面/单页哈希检索；ZIP 路径同时核对中央目录定位与 CRC32，并在计算前后只读校验磁盘身份，不返回图片字节和绝对路径）：
+按 0 起始页码 `n` 单遍流式计算该页原始解压图片字节的 `sha256`（64 位小写十六进制）与 `sha1`（40 位小写十六进制，便于外部封面/单页哈希检索；ZIP 路径同时核对中央目录定位与 CRC32，并在计算前后只读校验磁盘身份，不返回图片字节和绝对路径）。查询参数 `v` 在在库归档上可选（省略时返回 200）；传入 `?v=` 用于触发在库归档的版本过期校验（409）与已合并旧 ID 的 `307` 重定向：
 
 ```json
 { "id": 42, "page": 0, "page_count": 76, "version": "<图片版本>",
@@ -1236,7 +1257,7 @@ Bangumi 和 AniList 按系列查：搜索词是书的 `series:` 标签（ComicIn
 
 `GET /api/archives/{id}/metadata/18comic-preview`
 
-严格只读地预览 ZIP 归档内嵌的 `18comic_metadata.json`（上限 1 MiB，绝不修改 ZIP 或 SQLite）。返回 `read_only: true`、`trusted_download_receipt: false`、`status`（`"ready"`、`"conflict"`、`"invalid"`、`"not_found"`、`"not_zip"` 或 `"file_unavailable"`）、解析出的 `album_id`、`members`、`existing`、`to_add`（保留用户标题和已有不同的 `source_url`）、`invalid_tags`、`conflicts` 与 `missing_evidence`。已合并旧 ID 返回 `307 Temporary Redirect`，不存在的 ID 返回 404。
+严格只读地预览 ZIP 归档内嵌的 `18comic_metadata.json`（上限 1 MiB，绝不修改 ZIP 或 SQLite）。返回 `read_only: true`、`trusted_download_receipt: false`、`user_title_preserved: true`、`archive_id`、`status`（`"preview_ready"`、`"conflict"`、`"invalid"`、`"not_found"`、`"not_zip"` 或 `"file_unavailable"`）、`members`、`declared_size`、`oversized`、解析出的 `album_id`、`embedded_title`、`embedded_url`、`existing`、`to_add`（保留用户标题和已有不同的 `source_url`）、`invalid_tags`、`conflicts` 与 `missing_evidence`。已合并旧 ID 返回 `307 Temporary Redirect`，不存在的 ID 返回 404。
 
 ### 安全版本关联与阅读进度迁移预览
 

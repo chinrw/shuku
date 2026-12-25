@@ -13,7 +13,7 @@ nix develop -c cargo run -p shuku-server --bin shuku -- scan \
   --content-dir /path/to/comics --data-dir /path/to/shuku-data
 ```
 
-Shuku does not modify or repack files in the content directory. It deletes source files only when you explicitly delete a book with its file from the detail page. Mounting the content directory read-only works, and the web client hides file deletion in that case. The data directory is created automatically if it does not exist, and must not equal or overlap the content directory. The database lives at `shuku.sqlite` (alongside `shuku.sqlite-wal` and `shuku.sqlite-shm` while running), resized image variants live under `cache/images/`, and optional 2x upscaled pages live under `cache/upscale/` (alongside `cache/mesa/` for Vulkan shader caching when upscaling is enabled).
+Shuku does not modify or repack files in the content directory. It deletes source files only when you explicitly delete a book with its file from the detail page. Mounting the content directory read-only (including over NFS/SMB) works safely, and the web client hides file deletion in that case. The data directory is created automatically if it does not exist, must not equal or overlap the content directory, and **must reside on a local POSIX filesystem** (local disk/SSD/NVMe): SQLite WAL (`shuku.sqlite-wal` / `shuku.sqlite-shm`) and 2 GiB `mmap_size` rely on local POSIX locking and shared memory and risk `SQLITE_IOERR` or silent database corruption on NFS/SMB. The database lives at `shuku.sqlite`, resized image variants live under `cache/images/`, and optional 2x upscaled pages live under `cache/upscale/` (alongside `cache/mesa/` for Vulkan shader caching when GPU upscaling is enabled).
 
 Scanning walks regular files recursively without following symlinks and recognizes three kinds of books: `.zip` and `.cbz` archives, files with an image extension whose leading bytes match ZIP magic, and subdirectories that directly contain image files (7z, RAR, and PDF are planned for later). Other files are not read; they are counted as skipped files and do not appear on the issues page.
 
@@ -41,7 +41,7 @@ All CLI flags have environment variable equivalents, with CLI flags taking prece
 | `--settings` | `SHUKU_SETTINGS` | None |
 | `--upscale-bin` | `SHUKU_UPSCALE_BIN` | None (GPU 2x upscaler executable, e.g. `realesrgan-ncnn-vulkan`; setting this or `--upscale-cpu-bin` enables on-demand 2x upscaling) |
 | `--upscale-cpu-bin` | `SHUKU_UPSCALE_CPU_BIN` | None (native CPU 2x upscaler executable, e.g. `shuku-upscale-cpu`; works standalone or in a hybrid GPU+CPU pool) |
-| `--upscale-mode` | `SHUKU_UPSCALE_MODE` | None (`gpu`, `cpu`, or `hybrid`; omitted preserves the mode saved in the admin console) |
+| `--upscale-mode` | `SHUKU_UPSCALE_MODE` | None (`gpu`, `cpu`, or `hybrid`; applied after `--settings`, overrides `server.upscale_mode` in `--settings`, and persists into SQLite; omitted preserves the saved/file mode) |
 | `--upscale-gpu` | `SHUKU_UPSCALE_GPU` | `0` (non-negative Vulkan GPU index) |
 | `--upscale-tile` | `SHUKU_UPSCALE_TILE` | `512` (GPU tile size, range `64`–`512`; capped at `512` to prevent iGPU compute timeouts) |
 | `--upscale-cpu-tile` | `SHUKU_UPSCALE_CPU_TILE` | `96` (CPU tile size, range `64`–`512`; default `96` fits in L3 cache and avoids starving iGPU memory bandwidth) |
@@ -59,7 +59,7 @@ All CLI flags have environment variable equivalents, with CLI flags taking prece
 }
 ```
 
-`scan` accepts `watch`, `scan_hidden`, `scan_interval_hours`, `extra_skip`, and `series_from_top_dir`. `server` accepts `name`, `detect_webtoons`, `allowed_hosts`, `upscale_cache_max_mb`, and `upscale_mode` (`"gpu"`, `"cpu"`, or `"hybrid"`). Unknown keys or out-of-range values stop the server from starting. You can still change these settings in the admin console at runtime, and the next restart reapplies the values written in the file. The NixOS module uses `--settings` for declarative configuration; see [nixos.md](nixos.md).
+`scan` accepts `watch`, `scan_hidden`, `scan_interval_hours`, `extra_skip`, and `series_from_top_dir`. `server` accepts `name`, `detect_webtoons`, `allowed_hosts`, `upscale_cache_max_mb`, and `upscale_mode` (`"gpu"`, `"cpu"`, or `"hybrid"`). Unknown keys, out-of-range values, or an `upscale_mode` whose backend is not configured on an upscale-enabled server stop the server from starting (matching admin console validation). `--settings` runs before explicit CLI `--upscale-mode` / `SHUKU_UPSCALE_MODE`, so a CLI flag overrides the file and persists into SQLite. You can still change these settings in the admin console at runtime, and the next restart reapplies the values written in the file. The NixOS module uses `--settings` for declarative configuration; see [nixos.md](nixos.md).
 
 By default, the web client and `/api` do not require a token. To require tokens, create a device token in the admin settings page, sign in on that device, and turn on "Require token for web". If no device can sign in, create one on the server and paste it into `/login`:
 
@@ -69,7 +69,7 @@ shuku --data-dir /path/to/shuku-data token list
 shuku --data-dir /path/to/shuku-data token revoke 1
 ```
 
-Token commands read and write SQLite directly without loading the library snapshot and do not need `--content-dir`. They work while the server is running and take effect immediately.
+Token commands read and write SQLite directly without loading the library snapshot; they do not need `--content-dir` and only need `--data-dir` (or `SHUKU_DATA_DIR`). They work while the server is running and take effect immediately.
 
 External scripts and agents access the library over the HTTP API under `http://<host>:3002/api`; see [api.md](api.md) for the endpoints. When token authentication is enabled, create a device token in the admin console and pass it in the `Authorization` header:
 
@@ -77,7 +77,12 @@ External scripts and agents access the library over the HTTP API under `http://<
 curl -H "Authorization: Bearer shuku_…" http://nas:3002/api/admin/sources/review
 ```
 
-The server accepts requests only when the `Host` header is an IP address, `localhost`, `*.localhost`, or a single-label hostname with no dots (such as `nas:3002`). Other hostnames return `421` to prevent DNS rebinding when authentication is off. To access Shuku via a dotted hostname (Tailscale MagicDNS, `.local`, or a custom domain), open the admin console via IP first and add the hostname under "Allowed hosts".
+### Deployment model and guardrails
+
+- **Private-network assumption**: Shuku is built for a single user or personal library on trusted private networks (`localhost`, LAN, or private VPNs such as Tailscale), not multi-tenant public hosting.
+- **Host & same-origin checks**: The server accepts requests only when the `Host` header is an IP address, `localhost`, `*.localhost`, or a single-label hostname with no dots (such as `nas:3002`). Other hostnames return `421` to prevent DNS rebinding when authentication is off. To access Shuku via a dotted hostname (Tailscale MagicDNS, `.local`, or a custom domain), open the admin console via IP first and add the hostname under "Allowed hosts". Mutating API, admin, and auth routes also enforce a `same_origin` check (`Sec-Fetch-Site` + `Origin` vs `Host`); progress updates (`PUT /progress`, `PUT /finished`) and read-only JSON `POST` lookups remain outside `same_origin` and rely on `Host` validation, CORS preflight, and emitting `Access-Control-Allow-Origin` only on `GET /api/info`.
+- **Chinese-only diagnostic strings**: Server CLI `--help`, tracing logs, and human-readable JSON `error`, metadata `paused`, and source-review `diff.changes` strings are intentionally hardcoded in Simplified Chinese. Scripts and agents should branch on HTTP status codes and structured JSON enum fields rather than parsing prose messages.
+- **Memory planning**: Full snapshot rebuilds temporarily keep both old and new `ArcSwap` snapshots alive (~2× steady-state RSS; e.g., ~420+ MiB peak at 300,000 books). See [storage.md](storage.md#memory-envelope-and-single-node-sqlite-boundaries) for RAM and SQLite sizing guidance.
 
 Relative paths are resolved against the process working directory. Press Ctrl-C to stop the HTTP server.
 
@@ -127,9 +132,12 @@ Same-second equal-length overwrites of a ZIP also return `409` on image requests
 
 JPEG, PNG, GIF, WebP, AVIF, JXL, and BMP can all be served as originals and transcoded to JPEG variants. AVIF and JXL use Rust decoders; NASM in the Nix dev shell compiles x86 assembly for the AVIF decoder without needing system image libraries.
 
-When `--upscale-bin` and/or `--upscale-cpu-bin` are configured, page requests with `upscale=1` decode the source page in Rust (applying EXIF orientation, extracting any embedded ICC color profile, and supporting all seven image formats), write a temporary PNG under `<data_dir>/cache/upscale/.tmp/` (cleaned automatically even on cancellation or panic), and dispatch behind singleflight deduplication into the active worker pool (`gpu`: 1 GPU worker, `cpu`: 1 CPU worker, `hybrid`: 1 GPU worker + 1 CPU worker pulling pages in parallel). Queued requests waiting for a free worker cancel immediately on client disconnect, while a job that has already acquired a GPU or CPU permit finishes in a detached task and commits to disk cache so page turns never discard in-progress upscaling. GPU jobs run `<upscale-bin> -i <in> -o <out.png> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png` (passing `-z 2 -s 2` when the binary name starts with `upscayl`, and `-m <models_dir>` when `--upscale-models-dir` is set, transparently symlinking a `models` path inside the job temp dir if needed), retrying once with `-t 256` on timeout or Vulkan submit/context-lost errors (`vkQueueSubmit failed` / `context is lost`) if `tile > 256`. CPU jobs run `<upscale-cpu-bin> -i <in> -o <out.png> -n <model> -m <models_dir> -s 2 -t <cpu_tile> -j <cpu_threads> -f png` with `GOMP_SPINCOUNT=5000`, reusing the exact same `.param`/`.bin` NCNN model files. Verified 2x outputs (matching `2×` dimensions within ±2 px and passing constant/all-black frame checks) are encoded as quality-92 JPEG—pure `L8` grayscale for auto-detected B&W/grayscale pages (eliminating model color tint) or `Rgb8` preserving the source ICC profile for color pages—and stored atomically under `<data_dir>/cache/upscale/`; transient failures fall back to serving the normal page with `Cache-Control: no-store`. Cache hits refresh file modification times (throttled to >60s), and when total size exceeds `upscale_cache_max_mb` (default `2048` MiB; `0` disables), a debounced background task evicts oldest-`mtime` `.jpg` files down to 90% of the cap. Source archives are never modified, and `DELETE /api/admin/cache` clears both `cache/images/` and `cache/upscale/`.
-
 ### On-demand local 2x upscaling
+
+Local 2x upscaling is enabled whenever `--upscale-bin` (GPU) and/or `--upscale-cpu-bin` (CPU) is configured, without ever modifying source archives. For pipeline architecture, color/grayscale encoding, and EMA worker selection details, see [design.md](design.md#on-demand-local-2x-upscaling); for `?upscale=1` parameters and `X-Shuku-Upscaled` / `Server-Timing` headers, see [api.md](api.md#images).
+
+- **Worker modes & runtime switching**: `upscale_mode` (`gpu`, `cpu`, or `hybrid` — GPU + CPU pulling pages in parallel) switches live in the admin console or via `--settings` / `--upscale-mode`. GPU jobs invoke `<upscale-bin> -n <model> -s 2 -t <tile> -j 1:1:2 -g <gpu> -f png` (adding `-z 2` for `upscayl*` binaries, retrying once with `-t 256` on timeout/Vulkan errors when `tile > 256`); CPU jobs invoke `<upscale-cpu-bin> -n <model> -m <models_dir> -s 2 -t <cpu_tile> -j <cpu_threads> -f png` with `GOMP_SPINCOUNT=5000`.
+- **Disk cache & cleanup**: Verified outputs are stored as quality-92 JPEG under `<data_dir>/cache/upscale/` (temporary files under `.tmp/` are cleaned automatically via RAII). A debounced background LRU task evicts oldest-accessed `.jpg` files down to 90% whenever size exceeds `upscale_cache_max_mb` (default `2048` MiB; `0` disables). `DELETE /api/admin/cache` clears both `cache/images/` and `cache/upscale/`.
 
 Neither Shuku nor external NCNN upscalers (`realesrgan-ncnn-vulkan`, `upscayl-bin`) download model weights at runtime:
 
