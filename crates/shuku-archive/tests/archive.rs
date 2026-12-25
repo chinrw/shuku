@@ -661,7 +661,7 @@ fn prop_inspect_zip_file_matches_separate_calls() {
 
 #[test]
 fn prop_is_image_matches_to_lowercase_reference() {
-    let toks: Vec<_> = "a A ._ __MACOSX / . jpg PNG jfif AvIf JXL svg İ 第"
+    let toks: Vec<_> = "a A ._ __MACOSX / \\ . jpg PNG jfif AvIf JXL svg İ 第"
         .split(' ')
         .collect();
     let exts = [
@@ -675,7 +675,7 @@ fn prop_is_image_matches_to_lowercase_reference() {
     let run = |name: &String| {
         let lo = name.to_lowercase();
         let junk = lo
-            .split('/')
+            .split(['/', '\\'])
             .any(|p| p == "__macosx" || p.starts_with("._"));
         let want = !junk && lo.rsplit_once('.').is_some_and(|(_, e)| exts.contains(&e));
         check!(is_image(name) == want);
@@ -1252,9 +1252,16 @@ fn corrupt_deflate_stream_reports_corrupt_entry_not_io_error() {
     let trunc = bad[..bad.len() - 1].to_vec();
     let assert_corrupt = |p: &Path| {
         let (ps, br) = list_pages_with_broken(p).unwrap();
-        assert!(br.is_empty() && ps.iter().any(|g| (g.width, g.height) == (7, 11)));
+        let corrupt_pg = ps
+            .iter()
+            .find(|g| (g.width, g.height) == (7, 11))
+            .expect("corrupt deflate page listed");
+        assert!(br.is_empty());
         let ch = content_hash(p).unwrap();
         for res in [
+            read_page(p, corrupt_pg).map(|_| ()),
+            read_zip_page(&mut open(p), corrupt_pg).map(|_| ()),
+            probe_page_animated(p, corrupt_pg).map(|_| ()),
             verified_page_set(p, &ch).map(|_| ()),
             verified_page_set_serial(p, &ch).map(|_| ()),
             fingerprint_zip_file(&mut open(p), None).map(|_| ()),
@@ -1540,4 +1547,119 @@ fn detects_deflate_and_stored_apng_past_16kib_prefix_boundary() {
             );
         }
     }
+}
+
+#[test]
+fn windows_backslash_zip_entries_filter_junk_skip_dirs_and_find_named_entries() {
+    let img1 = bmp(5, 7);
+    let img2 = bmp(9, 11);
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("win.zip");
+    {
+        let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
+        let stored = SimpleFileOptions::default().compression_method(Stored);
+        let deflated = SimpleFileOptions::default().compression_method(Deflated);
+        z.start_file("sub\\", stored).unwrap();
+        z.start_file("__MACOSX\\01.bmp", stored).unwrap();
+        z.write_all(&img1).unwrap();
+        z.start_file("sub\\._01.bmp", stored).unwrap();
+        z.write_all(&img1).unwrap();
+        z.start_file("sub\\10.bmp", deflated).unwrap();
+        z.write_all(&img2).unwrap();
+        z.start_file("sub\\2.bmp", stored).unwrap();
+        z.write_all(&img1).unwrap();
+        z.start_file("deep\\nested\\ComicInfo.xml", stored).unwrap();
+        z.write_all(b"<deep/>").unwrap();
+        z.start_file("sub\\comicinfo.XML", deflated).unwrap();
+        z.write_all(b"<short/>").unwrap();
+        z.finish().unwrap();
+    }
+
+    let (ps, br) = list_pages_with_broken(&p).unwrap();
+    assert!(br.is_empty());
+    assert_eq!(dims(&ps), [("sub\\2.bmp", 5, 7), ("sub\\10.bmp", 9, 11)]);
+    assert_eq!(
+        read_named_entry(&p, "ComicInfo.xml", 1024).unwrap(),
+        Some(b"<short/>".to_vec())
+    );
+    let insp = inspect_zip_file(&mut open(&p), Some(("ComicInfo.xml", 1024))).unwrap();
+    assert_eq!(insp.pages, ps);
+    assert_eq!(
+        insp.named_entry.unwrap().unwrap(),
+        Some(b"<short/>".to_vec())
+    );
+    let named = inspect_named_entries(&p, "ComicInfo.xml", 1024).unwrap();
+    assert_eq!(
+        named.members,
+        vec!["deep\\nested\\ComicInfo.xml", "sub\\comicinfo.XML"]
+    );
+    let ch = content_hash(&p).unwrap();
+    let vps = verified_page_set(&p, &ch).unwrap().unwrap();
+    let vps_serial = verified_page_set_serial(&p, &ch).unwrap().unwrap();
+    let fp = fingerprint_zip_file(&mut open(&p), None).unwrap().unwrap();
+    assert_eq!(vps, vps_serial);
+    assert_eq!((fp.page_count, fp.page_signature), vps);
+    assert_eq!(fp.page_count, 2);
+}
+
+#[test]
+fn read_named_entry_rejects_non_zip_with_unsupported_format() {
+    let (_d, p) = temp_file(b"");
+    for bad in [
+        &b""[..],
+        b"Rar!\x1a\x07\0",
+        b"%PDF-1.7",
+        b"not a zip archive",
+    ] {
+        fs::write(&p, bad).unwrap();
+        assert!(matches!(
+            read_named_entry(&p, "ComicInfo.xml", 1024),
+            Err(Error::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            inspect_named_entries(&p, "ComicInfo.xml", 1024),
+            Err(Error::UnsupportedFormat)
+        ));
+    }
+}
+
+#[test]
+fn verified_page_set_handles_empty_image_zips_and_replaced_corrupt_files() {
+    // ZIP with zero image pages still hashes cleanly in single-pass mode.
+    let (_d, empty_img_zip) = temp_zip(&[("notes.txt", Stored, b"hello")]);
+    let ch = content_hash(&empty_img_zip).unwrap();
+    let expected_sig = page_set_signature(&mut []);
+    assert_eq!(
+        verified_page_set(&empty_img_zip, &ch).unwrap(),
+        Some((0, expected_sig))
+    );
+    assert_eq!(
+        verified_page_set_serial(&empty_img_zip, &ch).unwrap(),
+        Some((0, expected_sig))
+    );
+
+    // If the file on disk was replaced with non-ZIP or truncated/corrupt bytes after `expected`
+    // was recorded, both parallel and serial `verified_page_set` return `Ok(None)`.
+    let stale_hash = "f".repeat(64);
+    let (_d2, non_zip) = temp_file(b"not a zip anymore");
+    assert_eq!(verified_page_set(&non_zip, &stale_hash).unwrap(), None);
+    assert_eq!(
+        verified_page_set_serial(&non_zip, &stale_hash).unwrap(),
+        None
+    );
+
+    let (_d3, corrupt_zip) = temp_zip(&[("1.bmp", Stored, &bmp(4, 4))]);
+    patch(&corrupt_zip, 0, 14, 16, &0xDEAD_BEEF_u32.to_le_bytes());
+    assert_eq!(verified_page_set(&corrupt_zip, &stale_hash).unwrap(), None);
+    assert_eq!(
+        verified_page_set_serial(&corrupt_zip, &stale_hash).unwrap(),
+        None
+    );
+    // When `expected` actually matches the corrupt ZIP, the CRC32 corruption is still reported.
+    let corrupt_ch = content_hash(&corrupt_zip).unwrap();
+    assert!(is_corrupt(verified_page_set(&corrupt_zip, &corrupt_ch)));
+    assert!(is_corrupt(verified_page_set_serial(
+        &corrupt_zip,
+        &corrupt_ch
+    )));
 }

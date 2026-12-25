@@ -205,7 +205,7 @@ fn identity_with(
             newest: own,
         });
     }
-    let (mut size, mut newest, mut h) = (0, own, blake3::Hasher::new());
+    let (mut size, mut newest, mut h) = (0_u64, own, blake3::Hasher::new());
     let mut child = path.to_path_buf();
     h.update(&unix_nanos(own).to_le_bytes());
     for name in candidate_names(path)? {
@@ -216,7 +216,7 @@ fn identity_with(
             continue;
         };
         let m = meta.modified()?;
-        size += meta.len();
+        size = size.saturating_add(meta.len());
         newest = newest.max(m);
         feed_name(&mut h, &name);
         h.update(&meta.len().to_le_bytes());
@@ -266,9 +266,7 @@ fn scan_folder(dir: &Path, need_pages: bool, need_quick: bool) -> Result<FolderI
                 match fast_anim.unwrap_or(AnimProbe::Static) {
                     AnimProbe::Animated => true,
                     AnimProbe::Static | AnimProbe::NeedMoreHeader => false,
-                    AnimProbe::NeedMorePng(off) => {
-                        probe_png_chunks(&mut file, 0, size, off).unwrap_or(false)
-                    }
+                    AnimProbe::NeedMorePng(off) => probe_png_chunks(&mut file, 0, size, off)?,
                 }
             } else {
                 false
@@ -371,15 +369,13 @@ pub(super) fn hash_folder_ordered(dir: &Path, need_pages: bool) -> Result<Ordere
     Ok((content.finalize().to_hex().to_string(), digests))
 }
 
-/// 流式计算文件夹单页的原始字节 SHA-256（不整页载入内存，拒绝符号链接与路径穿越）。
-pub(super) fn hash_folder_page_with_sink(
-    dir: &Path,
-    page: &Page,
-    sink: &mut dyn FnMut(&[u8]),
-) -> Result<[u8; 32]> {
+fn open_validated_folder_page(dir: &Path, page: &Page) -> Result<File> {
     let name = &page.entry_name;
     let mut c = Path::new(name).components();
-    let ok = matches!((c.next(), c.next()), (Some(std::path::Component::Normal(p)), None) if p == name.as_str());
+    let ok = matches!(
+        (c.next(), c.next()),
+        (Some(std::path::Component::Normal(p)), None) if p == name.as_str()
+    );
     if !ok || page.size > MAX_PAGE_SIZE {
         return Err(corrupt(name, "文件夹页面无效或超过上限"));
     }
@@ -387,11 +383,21 @@ pub(super) fn hash_folder_page_with_sink(
     if meta.len() != page.size {
         return Err(corrupt(name, "图片大小与清单不符"));
     }
+    Ok(file)
+}
+
+/// 流式计算文件夹单页的原始字节 SHA-256（不整页载入内存，拒绝符号链接与路径穿越）。
+pub(super) fn hash_folder_page_with_sink(
+    dir: &Path,
+    page: &Page,
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<[u8; 32]> {
+    let file = open_validated_folder_page(dir, page)?;
     let mut buf = vec![0_u8; QUICK_SAMPLE_LEN];
     let mut sha = Sha256::new();
     crate::fingerprint::hash_stream_sink(
         file,
-        name,
+        &page.entry_name,
         page.size,
         &mut buf,
         None,
@@ -403,21 +409,12 @@ pub(super) fn hash_folder_page_with_sink(
 }
 
 pub(crate) fn probe_folder_page_animated(dir: &Path, page: &Page) -> Result<bool> {
-    let name = &page.entry_name;
-    let mut c = Path::new(name).components();
-    let ok = matches!((c.next(), c.next()), (Some(std::path::Component::Normal(p)), None) if p == name.as_str());
-    if !ok || page.size > MAX_PAGE_SIZE {
-        return Err(corrupt(name, "文件夹页面无效或超过上限"));
-    }
-    let (mut file, meta) = open_image(&dir.join(name))?;
-    if meta.len() != page.size {
-        return Err(corrupt(name, "图片大小与清单不符"));
-    }
+    let mut file = open_validated_folder_page(dir, page)?;
     let mut head = [0_u8; HEADER_BUF_LEN];
     let cap = HEADER_BUF_LEN.min(page.size as usize);
     let n = read_up_to(&mut file, &mut head[..cap])?;
     if n < cap {
-        return Err(corrupt(name, "图片大小与清单不符"));
+        return Err(corrupt(&page.entry_name, "图片大小与清单不符"));
     }
     let full = n as u64 == page.size;
     match probe_animated_prefix(&head[..n], full) {
@@ -428,23 +425,14 @@ pub(crate) fn probe_folder_page_animated(dir: &Path, page: &Page) -> Result<bool
 }
 
 pub(crate) fn read_folder_page(dir: &Path, page: &Page) -> Result<Vec<u8>> {
-    let name = &page.entry_name;
-    let mut c = Path::new(name).components();
-    let ok = matches!((c.next(), c.next()), (Some(std::path::Component::Normal(p)), None) if p == name.as_str());
-    if !ok || page.size > MAX_PAGE_SIZE {
-        return Err(corrupt(name, "文件夹页面无效或超过上限"));
-    }
-    let (file, meta) = open_image(&dir.join(name))?;
-    if meta.len() != page.size {
-        return Err(corrupt(name, "图片大小与清单不符"));
-    }
+    let file = open_validated_folder_page(dir, page)?;
     let mut bytes = Vec::with_capacity(page.size.min(4 * 1024 * 1024) as usize);
     if file
         .take(page.size.saturating_add(1))
         .read_to_end(&mut bytes)? as u64
         != page.size
     {
-        return Err(corrupt(name, "图片大小与清单不符"));
+        return Err(corrupt(&page.entry_name, "图片大小与清单不符"));
     }
     Ok(bytes)
 }
