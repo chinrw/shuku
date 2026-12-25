@@ -155,10 +155,10 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
       # Nix 包使用 Nixpkgs 的 SQLite，构建时会在该库上运行存储层测试；
-      # 同时验证 CPU 超分伴生程序构建与 NixOS 模块求值。
+      # 同时验证 CPU 超分伴生程序构建、无 KVM 的 NixOS 模块断言/闭包求值，以及 VM 测试求值。
       - name: Nix package, CPU upscaler, module eval, and browser reading test
         run: |
-          nix build .#checks.x86_64-linux.reading .#shuku-upscale-cpu --no-link -L
+          nix build .#checks.x86_64-linux.module-eval .#checks.x86_64-linux.reading .#shuku-upscale-cpu --no-link -L
           nix eval .#checks.x86_64-linux.nixos-module.drvPath --raw > /dev/null
 
   docker:
