@@ -368,6 +368,7 @@
 		);
 	});
 	let needsAttention = $derived(snapshot ? hasSourceAttention(snapshot) : false);
+	let actionsBlocked = $derived(busy || Boolean(snapshot?.rescan_required));
 	let versionTooltip = $derived(
 		snapshot ? `文件版本 rev ${snapshot.image_revision} · 来源版本 v${snapshot.source_version}` : undefined
 	);
@@ -489,7 +490,7 @@
 						<button
 							type="button"
 							class="btn xs danger-text"
-							disabled={busy}
+							disabled={actionsBlocked}
 							onclick={handleClearPlaceholder}
 						>
 							清除历史占位
@@ -546,7 +547,7 @@
 						<button
 							type="button"
 							class="btn xs danger-text clear-primary-btn"
-							disabled={busy}
+							disabled={actionsBlocked}
 							onclick={handleClearPrimary}
 						>
 							取消主来源
@@ -753,7 +754,7 @@
 											class="input-box role-select"
 											aria-label="来源 #{record.id} 的关系角色"
 											value={selectedRole(record)}
-											disabled={busy}
+											disabled={actionsBlocked}
 											onchange={(event) => {
 												roleDrafts = {
 													...roleDrafts,
@@ -769,7 +770,7 @@
 									<button
 										type="button"
 										class="btn xs"
-										disabled={busy}
+										disabled={actionsBlocked}
 										onclick={() => handleConfirmRole(record)}
 									>
 										确认关系
@@ -779,7 +780,7 @@
 											type="button"
 											class="btn xs"
 											class:primary={isRecommendedPrimary}
-											disabled={busy}
+											disabled={actionsBlocked}
 											onclick={() => handleSetPrimary(record)}
 										>
 											设为当前主来源
@@ -789,7 +790,7 @@
 										<button
 											type="button"
 											class="btn xs danger-text"
-											disabled={busy}
+											disabled={actionsBlocked}
 											onclick={handleClearPrimary}
 										>
 											取消主来源
@@ -799,7 +800,7 @@
 										<button
 											type="button"
 											class="btn xs"
-											disabled={busy}
+											disabled={actionsBlocked}
 											onclick={() => handleRestore(record)}
 										>
 											撤销拒绝
@@ -808,7 +809,7 @@
 										<button
 											type="button"
 											class="btn xs danger-text"
-											disabled={busy}
+											disabled={actionsBlocked}
 											onclick={() => handleReject(record)}
 										>
 											拒绝候选
@@ -857,7 +858,7 @@
 						type="button"
 						class="btn xs"
 						aria-expanded={addOpen}
-						disabled={busy}
+						disabled={actionsBlocked}
 						onclick={() => (addOpen = !addOpen)}
 					>
 						{addOpen ? '收起添加表单' : '添加来源线索'}

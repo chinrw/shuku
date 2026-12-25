@@ -29,7 +29,8 @@ export function watchReading(
 				const { reading_revision, patch }: ReadingChange = await response.json();
 				if (signal.aborted) return;
 				if (!patch || !apply(patch)) {
-					// 新列表挂载时会用它自己的版本重新订阅。
+					// 新列表挂载时会用它自己的版本重新订阅；先释放 current，避免 reload 未重新挂载时卡死。
+					if (current?.signal === signal) current = undefined;
 					await reload();
 					return;
 				}

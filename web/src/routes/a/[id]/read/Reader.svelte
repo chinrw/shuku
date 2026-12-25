@@ -72,6 +72,7 @@
 		progressiveDisplayUrl,
 		SCROLL_MAX_WIDTH,
 		scrollForwardRemainingBudget,
+		scrollUpscaleAnchor,
 		scrollUpscalePrefetchQueue,
 		scrollVisibleUpscaleOrder,
 		shouldUpscalePage,
@@ -94,7 +95,10 @@
 	const failedUpscaleUrls = new SvelteSet<string>();
 	let retryUpscaleEpoch = $state(0);
 	const leaveReaderSession = readerPrefetch.enterSession();
-	onDestroy(leaveReaderSession);
+	onDestroy(() => {
+		clearTimeout(swipedTimer);
+		leaveReaderSession();
+	});
 	const bookTagRows = tagRows(book);
 	const bookTagCount = bookTagRows.reduce((sum, row) => sum + row.values.length, 0);
 	let similarOpen = $state(false);
@@ -593,6 +597,7 @@
 	const upgraded = new SvelteSet<number>();
 	const keepVariant = new Set<number>();
 	const scrollVisible = new SvelteSet<number>();
+	let jumpingTo = $state<number | null>(null);
 
 	let layoutContext = $derived<PageLayoutContext>({
 		mode,
@@ -625,7 +630,7 @@
 	 */
 	function fittedWidth(index: number): string | null {
 		const size = pageSize(index);
-		if (fitWidth || !size.width || !size.height) return null;
+		if (fitWidth || pages[index]?.broken || !size.width || !size.height) return null;
 		return `${Math.floor(displayWidth(index, size, spreads, pageToSpread) / (splitPage(index) ? 2 : 1))}px`;
 	}
 
@@ -637,7 +642,8 @@
 					upscale,
 					page.width,
 					page.height,
-					page.animated || readerPrefetch.isSkipped(page.url)
+					page.animated || readerPrefetch.isSkipped(page.url),
+					Boolean(page.broken)
 				)
 			: false;
 	}
@@ -745,6 +751,7 @@
 	function fallback(event: Event, index: number) {
 		const image = event.currentTarget as HTMLImageElement;
 		const page = pages[index];
+		if (!page || page.broken) return;
 		const failed = new Set(image.dataset.failed?.split('\n'));
 		const failedSrc = image.getAttribute('src') ?? '';
 		failed.add(failedSrc);
@@ -810,7 +817,13 @@
 	let currentUpscaling = $derived(
 		upscaling &&
 			hasPendingUpscale(
-				mode === 'paged' ? visible : scrollVisible.size > 0 ? [...scrollVisible] : [current],
+				mode === 'paged'
+					? visible
+					: jumpingTo !== null && !scrollVisible.has(jumpingTo)
+						? [jumpingTo]
+						: scrollVisible.size > 0
+							? [...scrollVisible]
+							: [current],
 				pageUpscaled,
 				targetSrc,
 				readerPrefetch.readyUpscaleUrls,
@@ -847,8 +860,14 @@
 	let nextChapterStatus: 'idle' | 'loading' | 'loaded' | 'failed' = 'idle';
 	let nextChapterFetchEpoch = $state(0);
 
+	let scrollAnchor = $derived(
+		mode === 'scroll' ? scrollUpscaleAnchor(scrollVisible, current, jumpingTo) : null
+	);
+
 	let scrollPrefetch = $derived(
-		scrollUpscalePrefetchQueue(scrollVisible, current, last, prefs.upscalePrefetch)
+		scrollAnchor !== null
+			? scrollUpscalePrefetchQueue(scrollVisible, scrollAnchor, last, prefs.upscalePrefetch)
+			: []
 	);
 
 	let nextChapterBudget = $derived.by(() => {
@@ -858,7 +877,9 @@
 		if (mode === 'paged') {
 			return pagedForwardRemainingBudget(spreads, spreadIndex, upscaling, prefs.upscalePrefetch);
 		}
-		return scrollForwardRemainingBudget(scrollVisible, current, last, upscaling, prefs.upscalePrefetch);
+		return scrollAnchor !== null
+			? scrollForwardRemainingBudget(scrollVisible, scrollAnchor, last, upscaling, prefs.upscalePrefetch)
+			: 0;
 	});
 
 	let needsNextChapter = $derived(nextChapterBudget > 0);
@@ -923,7 +944,13 @@
 
 	type PrefetchTask =
 		| { kind: 'current'; index: number; upscale: boolean; decode: 'none' | 'background' | 'await' }
-		| { kind: 'next'; url: string; decode: 'none' | 'background' | 'await' };
+		| {
+				kind: 'next';
+				url: string;
+				decode: 'none' | 'background' | 'await';
+				width?: number;
+				height?: number;
+		  };
 
 	async function runPrefetchPool(
 		tasks: readonly PrefetchTask[],
@@ -936,6 +963,8 @@
 			while (!isCancelled() && taken < tasks.length) {
 				const task = tasks[taken++];
 				if (task.kind === 'current') {
+					const page = pages[task.index];
+					if (!page || page.broken) continue;
 					const url = untrack(() => (task.upscale ? targetSrc(task.index) : normalSrc(task.index)));
 					if (
 						task.upscale &&
@@ -950,7 +979,9 @@
 					}
 					const result = await readerPrefetch.load(url, {
 						upscale: task.upscale,
-						decode: task.decode
+						decode: task.decode,
+						sourceWidth: page.width,
+						sourceHeight: page.height
 					});
 					if (isCancelled()) return;
 					if (result.status === 'ready') measurePage(task.index, result.image);
@@ -968,7 +999,9 @@
 					}
 					const result = await readerPrefetch.load(task.url, {
 						upscale: true,
-						decode: task.decode
+						decode: task.decode,
+						sourceWidth: task.width,
+						sourceHeight: task.height
 					});
 					if (isCancelled()) return;
 					if (result.status === 'failed') failedUpscaleUrls.add(task.url);
@@ -1052,10 +1085,12 @@
 				})
 			),
 			...nextTargets.map(
-				({ url, decode }): PrefetchTask => ({
+				({ url, decode, width, height }): PrefetchTask => ({
 					kind: 'next',
 					url,
-					decode: decode ? 'background' : 'none'
+					decode: decode ? 'background' : 'none',
+					width,
+					height
 				})
 			)
 		];
@@ -1225,6 +1260,7 @@
 	const SWIPE_TIME = 800;
 	let swipe: { x: number; y: number; time: number; pinch: boolean } | null = null;
 	let swiped = false;
+	let swipedTimer: ReturnType<typeof setTimeout> | undefined;
 
 	function touchStart(event: TouchEvent) {
 		if (event.touches.length > 1) {
@@ -1249,7 +1285,11 @@
 		const horizontal = Math.abs(dx) >= SWIPE_DISTANCE && Math.abs(dx) > Math.abs(dy) * 1.5;
 		if (!horizontal || event.timeStamp - start.time > SWIPE_TIME) return;
 		swiped = true;
-		setTimeout(() => (swiped = false), 400);
+		clearTimeout(swipedTimer);
+		swipedTimer = setTimeout(() => {
+			swiped = false;
+			swipedTimer = undefined;
+		}, 400);
 		const forward = dx < 0 === !turnRtl;
 		step(forward ? 1 : -1);
 	}
@@ -1405,11 +1445,11 @@
 			readerPrefetch.prune(new Set());
 			return;
 		}
-		// During a jump the old viewport cannot tell which requests are obsolete.
-		if (!scrollVisible.has(current)) return;
+		// During an explicit jump, wait until the target enters the viewport before pruning or enqueuing.
+		if (scrollAnchor === null) return;
 
 		const visibleSnapshot = [...scrollVisible];
-		const visibleUpscale = scrollVisibleUpscaleOrder(scrollVisible, current).filter((index) =>
+		const visibleUpscale = scrollVisibleUpscaleOrder(scrollVisible, scrollAnchor).filter((index) =>
 			pageUpscaled(index)
 		);
 		const queueUpscale = scrollPrefetch.filter((index) => pageUpscaled(index));
@@ -1431,7 +1471,15 @@
 			...queueUpscale.map(
 				(index): PrefetchTask => ({ kind: 'current', index, upscale: true, decode: 'none' })
 			),
-			...nextTargets.map(({ url }): PrefetchTask => ({ kind: 'next', url, decode: 'none' }))
+			...nextTargets.map(
+				({ url, width, height }): PrefetchTask => ({
+					kind: 'next',
+					url,
+					decode: 'none',
+					width,
+					height
+				})
+			)
 		];
 		if (visibleTasks.length === 0 && prefetchTasks.length === 0) return;
 
@@ -1459,6 +1507,7 @@
 	function scrolled() {
 		const middle = position?.middle();
 		if (middle == null) return;
+		jumpingTo = null;
 		if (panel || route.state.panel) pendingMiddle = middle;
 		else if (middle !== current) record(middle);
 	}
@@ -1501,6 +1550,9 @@
 						if (entry.isIntersecting && entry.intersectionRatio >= threshold) scrollVisible.add(index);
 						else scrollVisible.delete(index);
 					}
+					if (jumpingTo !== null && scrollVisible.has(jumpingTo)) {
+						jumpingTo = null;
+					}
 				},
 				{ root: node, rootMargin: '0px', threshold }
 			);
@@ -1508,11 +1560,13 @@
 			return () => {
 				visibleObserver.disconnect();
 				scrollVisible.clear();
+				jumpingTo = null;
 			};
 		});
 		return () => {
 			nearbyObserver.disconnect();
 			nearby.clear();
+			jumpingTo = null;
 			position = undefined;
 			pendingMiddle = null;
 		};
@@ -1541,6 +1595,7 @@
 			go(spreads[pageToSpread[page]]?.[0] ?? page);
 			return;
 		}
+		jumpingTo = upscaling && scrollVisible.size > 0 && !scrollVisible.has(page) ? page : null;
 		position?.jump(page);
 		pendingMiddle = null;
 		go(page);
@@ -2069,6 +2124,7 @@
 				onpointermove={pointerMove}
 				onpointerup={() => (drag = null)}
 				onpointercancel={() => (drag = null)}
+				onlostpointercapture={() => (drag = null)}
 				{@attach wheelZoom}
 			>
 				<!-- 点击和滑动由外面这层处理，翻页动画播放时照样能接着翻。新旧两屏叠在一起各自滑动。
@@ -2081,28 +2137,39 @@
 						onintroend={() => (turnSign = 0)}
 					>
 						{#each visible as index (index)}
-							<!-- 大图下载并解码完之前用缩略图垫底；放大换原图时垫的是缩小的图。 -->
-							<img
-								class="page"
-								data-index={index}
-								class:half={visible.length === 2}
-								class:split={half !== null}
-								class:right-half={half === 'right'}
-								style:aspect-ratio={half ? `${pageSize(index).width / 2} / ${pageSize(index).height}` : null}
-								class:upgraded={upgraded.has(index)}
-								src={displaySrc(index)}
-								style:width={fittedWidth(index)}
-								style:background-image="url({backgroundVariantUrl(index) ||
-									pages[index].thumbnail_url})"
-								onload={(event) => reveal(event.currentTarget as HTMLImageElement)}
-								onerror={(event) => fallback(event, index)}
-								{@attach showIfCached}
-								decoding="async"
-								draggable="false"
-								width={pages[index].width}
-								height={pages[index].height}
-								alt="第 {index + 1} 页"
-							/>
+							{#if pages[index].broken}
+								<div
+									class="page broken-page"
+									class:half={visible.length === 2}
+									role="img"
+									aria-label="第 {index + 1} 页图片已损坏"
+								>
+									第 {index + 1} 页图片已损坏，无法显示
+								</div>
+							{:else}
+								<!-- 大图下载并解码完之前用缩略图垫底；放大换原图时垫的是缩小的图。 -->
+								<img
+									class="page"
+									data-index={index}
+									class:half={visible.length === 2}
+									class:split={half !== null}
+									class:right-half={half === 'right'}
+									style:aspect-ratio={half ? `${pageSize(index).width / 2} / ${pageSize(index).height}` : null}
+									class:upgraded={upgraded.has(index)}
+									src={displaySrc(index)}
+									style:width={fittedWidth(index)}
+									style:background-image="url({backgroundVariantUrl(index) ||
+										pages[index].thumbnail_url})"
+									onload={(event) => reveal(event.currentTarget as HTMLImageElement)}
+									onerror={(event) => fallback(event, index)}
+									{@attach showIfCached}
+									decoding="async"
+									draggable="false"
+									width={pages[index].width}
+									height={pages[index].height}
+									alt="第 {index + 1} 页"
+								/>
+							{/if}
 						{/each}
 					</div>
 				{/key}
@@ -2156,10 +2223,14 @@
 					<div
 						class="scroll-page"
 						data-index={index}
-						style:aspect-ratio={size.width && size.height ? `${size.width} / ${size.height}` : null}
-						style:min-height={!size.width || !size.height ? '4rem' : null}
+						style:aspect-ratio={!page.broken && size.width && size.height ? `${size.width} / ${size.height}` : null}
+						style:min-height={page.broken || !size.width || !size.height ? '4rem' : null}
 					>
-						{#if scrollImages[index]}
+						{#if page.broken}
+							<div class="broken-page" role="img" aria-label="第 {index + 1} 页图片已损坏">
+								第 {index + 1} 页图片已损坏，无法显示
+							</div>
+						{:else if scrollImages[index]}
 							<img
 								data-index={index}
 								src={displaySrc(index)}
@@ -3031,15 +3102,43 @@
 		}
 	}
 
+	:global(:root[data-motion='off']) .upscale-badge {
+		animation: none;
+		opacity: 1;
+	}
+
+	:global(:root[data-motion='off']) .upscale-spinner {
+		animation: none;
+		border-color: rgb(255 255 255 / 0.75);
+	}
+
 	@media (prefers-reduced-motion: reduce) {
-		.upscale-badge {
+		:global(:root:not([data-motion='on'])) .upscale-badge {
 			animation: none;
 			opacity: 1;
 		}
-		.upscale-spinner {
+		:global(:root:not([data-motion='on'])) .upscale-spinner {
 			animation: none;
 			border-color: rgb(255 255 255 / 0.75);
 		}
+	}
+
+	.broken-page {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		min-height: 8rem;
+		padding: 1.5rem 1rem;
+		border: 1px dashed var(--border);
+		border-radius: var(--r-md);
+		background: var(--sunken);
+		color: var(--muted);
+		font-size: var(--fs-sm);
+		text-align: center;
+	}
+
+	.scroll-page .broken-page {
+		margin: 0.5rem 0;
 	}
 
 	/* 从右往左读时，第一页放在右边。 */

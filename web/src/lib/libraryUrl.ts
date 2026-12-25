@@ -1,7 +1,7 @@
 import type { Filter, Order, Sort } from './api';
 
-/** 地址栏 `f=` 里的筛选。“隐藏读完的”是单独的开关，不进地址。 */
-export type UrlFilter = Exclude<Filter, 'unfinished'>;
+/** 地址栏 `f=` 里的筛选。“隐藏读完的”和缺少来源不在地址栏旧筛选里。 */
+export type UrlFilter = Exclude<Filter, 'unfinished' | 'missing_source'>;
 
 // 地址里认得的筛选值和它们在结果说明里的名字。书库页现在只有“新书”一个按钮，其余几个
 // 是早先的按钮，旧链接里的照样生效，结果说明里也照样写出来，免得筛选着却看不出来。

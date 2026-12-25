@@ -25,6 +25,9 @@
 	/** 最近一次刷新状态失败的原因；成功后清空。失败时仍显示上一次的状态，标明已过期。 */
 	let statusError = $state('');
 	let error = $state('');
+	let busy = $state(false);
+	let refreshSeq = 0;
+	let refreshing = false;
 
 	function describe(cause: unknown) {
 		return cause instanceof ApiError ? cause.message : '网络错误';
@@ -44,21 +47,37 @@
 		return new Date(targetMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 	}
 
-	async function refreshStatus() {
+	async function refreshStatus(force = false) {
+		if (!force && (refreshing || document.hidden)) return;
+		const seq = ++refreshSeq;
+		refreshing = true;
 		now = Date.now();
 		try {
-			status = await metadataStatus();
+			const next = await metadataStatus();
+			if (seq !== refreshSeq) return;
+			status = next;
 			now = Date.now();
 			statusError = '';
 		} catch (cause) {
+			if (seq !== refreshSeq) return;
 			statusError = describe(cause);
+		} finally {
+			if (seq === refreshSeq) refreshing = false;
 		}
 	}
 
 	onMount(() => {
-		refreshStatus();
-		const timer = setInterval(refreshStatus, STATUS_INTERVAL_MS);
-		return () => clearInterval(timer);
+		void refreshStatus(true);
+		const timer = setInterval(() => void refreshStatus(false), STATUS_INTERVAL_MS);
+		const onVisibility = () => {
+			if (!document.hidden) void refreshStatus(true);
+		};
+		document.addEventListener('visibilitychange', onVisibility);
+		return () => {
+			clearInterval(timer);
+			document.removeEventListener('visibilitychange', onVisibility);
+			refreshSeq += 1;
+		};
 	});
 
 	function queueState(queue: ProviderStatus): { label: string; cls: string } {
@@ -73,16 +92,27 @@
 	}
 
 	async function resume(provider: OnlineProvider) {
+		if (busy) return;
+		busy = true;
 		error = '';
-		await resumeMetadataQueue(provider).catch((cause) => (error = describe(cause)));
-		await refreshStatus();
+		try {
+			await resumeMetadataQueue(provider).catch((cause) => (error = describe(cause)));
+			await refreshStatus(true);
+		} finally {
+			busy = false;
+		}
 	}
 
 	async function clearQueue(provider: OnlineProvider, label: string) {
-		if (!confirm(`清空 ${label} 的队列？队列里的书不会再去查。`)) return;
+		if (busy || !confirm(`清空 ${label} 的队列？队列里的书不会再去查。`)) return;
+		busy = true;
 		error = '';
-		await clearMetadataQueue(provider).catch((cause) => (error = describe(cause)));
-		await refreshStatus();
+		try {
+			await clearMetadataQueue(provider).catch((cause) => (error = describe(cause)));
+			await refreshStatus(true);
+		} finally {
+			busy = false;
+		}
 	}
 </script>
 
@@ -107,11 +137,12 @@
 					{#if queue.paused || queue.queued > 0}
 						<span class="adm-actions">
 							{#if queue.paused}
-								<button class="adm-button sm" onclick={() => resume(provider)}>继续</button>
+								<button class="adm-button sm" disabled={busy} onclick={() => resume(provider)}>继续</button>
 							{/if}
 							{#if queue.queued > 0}
 								<button
 									class="adm-button danger sm"
+									disabled={busy}
 									onclick={() => clearQueue(provider, label)}>清空…</button
 								>
 							{/if}

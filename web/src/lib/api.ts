@@ -298,6 +298,8 @@ export type SourceReviewFilter =
 	| 'conflicts'
 	| 'placeholders'
 	| 'multi_source'
+	| 'unverified'
+	| 'stale'
 	| 'confirmed'
 	| 'rejected';
 
@@ -313,6 +315,8 @@ export interface SourceReviewCounts {
 export interface SourceReviewPage {
 	data_version: number;
 	filter: SourceReviewFilter;
+	site?: SourceSite | null;
+	conflict_reason?: string | null;
 	next_after: number | null;
 	more: boolean;
 	counts: SourceReviewCounts;
@@ -362,6 +366,8 @@ export interface ArchiveDetail extends Omit<ArchiveItem, 'series' | 'editions'> 
 	files?: { path: string; missing: boolean; deletable: boolean }[];
 	/** 文件已经不在内容目录里，记录可以删除。 */
 	missing: boolean;
+	/** 归档标记为待重新扫描；旧服务端省略时视为 false。 */
+	rescan_required?: boolean;
 	/** 服务能写原文件所在的目录，可以连文件一起删除。书库只读挂载时为 false。 */
 	deletable: boolean;
 	image_revision?: number;
@@ -376,6 +382,8 @@ export interface ArchiveDetail extends Omit<ArchiveItem, 'series' | 'editions'> 
 export interface PageInfo {
 	width: number;
 	height: number;
+	/** 页面损坏（解码失败或 0 字节，服务端返回 422）；旧服务端省略时视为 false。 */
+	broken?: boolean;
 	/** 页面是动图（GIF、APNG、动画 WebP）；旧服务端省略时视为 false。 */
 	animated?: boolean;
 	url: string;
@@ -390,7 +398,14 @@ export type Sort = 'title' | 'date' | 'pages' | `ns:${string}`;
 export type Order = 'asc' | 'desc';
 
 /** 书库页的快捷筛选，见 docs/api.md 的搜索接口。 */
-export type Filter = 'new' | 'unread' | 'reading' | 'finished' | 'untagged' | 'unfinished';
+export type Filter =
+	| 'new'
+	| 'unread'
+	| 'reading'
+	| 'finished'
+	| 'untagged'
+	| 'unfinished'
+	| 'missing_source';
 
 export interface Category {
 	id: number;

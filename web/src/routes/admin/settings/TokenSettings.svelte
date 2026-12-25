@@ -34,6 +34,11 @@
 		try {
 			[status, tokens] = await Promise.all([authStatus(), deviceTokens()]);
 		} catch (cause) {
+			if (cause instanceof ApiError && cause.status === 401) {
+				status = null;
+				tokens = [];
+				created = null;
+			}
 			error = describe(cause);
 		}
 	}

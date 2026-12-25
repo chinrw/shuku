@@ -6,6 +6,7 @@ import {
 	type SourceMigrationPreview,
 	type SourceReviewFilter,
 	type SourceReviewPage,
+	type SourceSite,
 	type UpscaleMode
 } from './api';
 
@@ -164,11 +165,26 @@ export const updateScanSettings = (patch: Partial<ScanSettings>) =>
 export const serverSettings = () => call<ServerSettings>('/api/admin/settings/server');
 export const updateServerSettings = (patch: Partial<ServerSettings>) =>
 	put<ServerSettings>('/api/admin/settings/server', patch);
+export interface DuplicateGroup {
+	hash: string;
+	pending?: boolean;
+	files: DuplicateFile[];
+}
+
+export interface DuplicatesPage {
+	total: number;
+	version?: number;
+	next_cursor?: string | null;
+	more?: boolean;
+	groups: DuplicateGroup[];
+}
+
 export const issues = () => call<Issues>('/api/admin/issues');
-export const duplicates = (limit = 100) =>
-	call<{ total: number; groups: { hash: string; files: DuplicateFile[] }[] }>(
-		`/api/admin/duplicates?limit=${limit}`
-	);
+export const duplicates = (limit = 100, cursor?: string) => {
+	const query = new URLSearchParams({ limit: String(limit) });
+	if (cursor) query.set('cursor', cursor);
+	return call<DuplicatesPage>(`/api/admin/duplicates?${query}`);
+};
 export const mergeDuplicates = (keep: number, others: number[], hash: string) =>
 	post<{ id: number }>('/api/admin/duplicates/merge', { keep, others, hash });
 export const namespaces = async () =>
@@ -321,19 +337,27 @@ export const resumeMetadataQueue = async (provider: OnlineProvider) => {
 export const clearMetadataQueue = (provider: OnlineProvider) =>
 	call<{ removed: number }>(`/api/metadata/queue?provider=${provider}`, { method: 'DELETE' });
 
+export interface SourceReviewQueryOptions {
+	site?: SourceSite | null;
+	conflictReason?: string | null;
+}
+
 /** 控制台来源审核列表，按归档 ID 键集分页。 */
 export const sourceReviews = (
 	filter: SourceReviewFilter = 'needs_review',
 	after = 0,
-	limit = 50
-) =>
-	call<SourceReviewPage>(
-		`/api/admin/sources/review?${new URLSearchParams({
-			filter,
-			after: String(after),
-			limit: String(limit)
-		})}`
-	);
+	limit = 50,
+	options?: SourceReviewQueryOptions
+) => {
+	const query = new URLSearchParams({
+		filter,
+		after: String(after),
+		limit: String(limit)
+	});
+	if (options?.site) query.set('site', options.site);
+	if (options?.conflictReason) query.set('conflict_reason', options.conflictReason);
+	return call<SourceReviewPage>(`/api/admin/sources/review?${query}`);
+};
 
 /** 只读来源迁移与冲突审计预览，不修改数据库。 */
 export const sourceMigrationPreview = (limit = 50) =>

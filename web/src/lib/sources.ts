@@ -57,6 +57,16 @@ export const SOURCE_REVIEW_FILTERS: {
 		hint: '存在两条及以上未拒绝来源记录的归档，可核对各条目与当前本地文件的关系角色。'
 	},
 	{
+		value: 'unverified',
+		label: '待核实',
+		hint: '包含尚未人工核实的来源线索记录的归档。'
+	},
+	{
+		value: 'stale',
+		label: '版本过期',
+		hint: '归档文件内容在来源确认后发生变化、需重新核对的归档。'
+	},
+	{
 		value: 'confirmed',
 		label: '已确认',
 		hint: '至少有一条人工确认来源记录的归档。'
@@ -232,7 +242,7 @@ export function snapshotFromDetail(book: ArchiveDetail): ArchiveSourceSnapshot |
 		page_count: book.page_count,
 		file_size: book.file_size,
 		missing: book.missing,
-		rescan_required: false,
+		rescan_required: book.rescan_required ?? false,
 		image_revision: book.image_revision,
 		source_version: book.source_version,
 		source_url: book.source_url,

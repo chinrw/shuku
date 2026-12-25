@@ -1,7 +1,9 @@
 // 设备令牌和登录，接口见 docs/api.md 的“认证”一节。
 import { OFFLINE_CACHES } from '../service-worker/routes';
 import { ApiError } from './api';
+import { forgetFinished } from './finished.svelte';
 import { clearLibraryCache } from './libraryCache';
+import { forgetMembers } from './membership.svelte';
 
 export interface Device {
 	id: number;
@@ -66,6 +68,8 @@ async function notifyWorker(
  */
 export async function forgetOfflineData(timeoutMs = 1500): Promise<ForgetAck | 'direct'> {
 	clearLibraryCache();
+	forgetMembers();
+	forgetFinished();
 	const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
 	let worker: Pick<ServiceWorker, 'postMessage'> | null | undefined = sw?.controller;
 	if (!worker && sw?.getRegistration) {
@@ -83,17 +87,26 @@ export async function forgetOfflineData(timeoutMs = 1500): Promise<ForgetAck | '
 	return 'direct';
 }
 
+let redirecting: Promise<void> | null = null;
+
 /** 接口返回 401 时清掉离线缓存并转到登录页，登录后回到原来的地址。已经在登录页时不转。 */
-export async function redirectToLogin(): Promise<void> {
-	await forgetOfflineData();
-	if (typeof location === 'undefined' || location.pathname === '/login') return;
-	const next = location.pathname + location.search;
-	location.replace(`/login?${new URLSearchParams({ next })}`);
+export function redirectToLogin(): Promise<void> {
+	if (redirecting) return redirecting;
+	const work = (async () => {
+		await forgetOfflineData();
+		if (typeof location === 'undefined' || location.pathname === '/login') return;
+		const next = location.pathname + location.search + location.hash;
+		location.replace(`/login?${new URLSearchParams({ next })}`);
+	})().finally(() => {
+		if (redirecting === work) redirecting = null;
+	});
+	redirecting = work;
+	return work;
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
 	const response = await fetch(path, init);
-	if (response.status === 401) await forgetOfflineData();
+	if (response.status === 401) await redirectToLogin();
 	if (!response.ok) {
 		const body = await response.json().catch(() => null);
 		throw new ApiError(response.status, body?.error ?? response.statusText);

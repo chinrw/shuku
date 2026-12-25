@@ -102,3 +102,15 @@ it('backs off on errors and cancels all activity on navigation', async () => {
 	await vi.advanceTimersByTimeAsync(10_000);
 	expect(requests).toHaveLength(2);
 });
+
+it('clears current controller before reload return so visibilitychange can recover if route stays mounted', async () => {
+	const { requests, reload, doc, stop } = start();
+	requests[0].resolve(Response.json({ reading_revision: 11, patch: null }));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(reload).toHaveBeenCalledOnce();
+	expect(requests).toHaveLength(1);
+	// Tab remains visible; a later visibilitychange event must be able to resume without wedging.
+	doc.dispatchEvent(new Event('visibilitychange'));
+	expect(requests).toHaveLength(2);
+	stop();
+});

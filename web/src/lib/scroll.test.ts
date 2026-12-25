@@ -3,6 +3,8 @@ import { forAll } from './prop.test-util';
 import { ScrollPosition, scrollWindow } from './scroll';
 import {
 	progressiveDisplayUrl,
+	scrollForwardRemainingBudget,
+	scrollUpscaleAnchor,
 	scrollUpscalePrefetchQueue,
 	scrollVisibleUpscaleOrder
 } from './upscale';
@@ -257,7 +259,17 @@ it('keeps visible pages mounted even when prefetch is off and suppresses upscale
 	// After a jump where current is not yet in the stale visible set, mount current ± 4 immediately
 	// for fast original loading while holding off upscale queues until the observer catches up.
 	const staleVisible = new Set([15, 16]);
+	expect(scrollUpscaleAnchor(staleVisible, 1, 1)).toBeNull();
 	expect(scrollUpscalePrefetchQueue(staleVisible, 1, 20, 3)).toEqual([]);
 	expect(scrollVisibleUpscaleOrder(staleVisible, 1)).toEqual([]);
 	expect(scrollWindow(new Set(), 1, 20, staleVisible)).toEqual(new Set([0, 1, 2, 3, 4, 5, 15, 16]));
+
+	// Layout shift (e.g. widening webtoonWidth) moves scrollVisible off current while jumpingTo is null:
+	// scrollUpscaleAnchor picks the closest visible page so upscaling never deadlocks on a spinner.
+	const shiftedVisible = new Set([2, 3]);
+	const anchor = scrollUpscaleAnchor(shiftedVisible, 5, null);
+	expect(anchor).toBe(3);
+	expect(scrollVisibleUpscaleOrder(shiftedVisible, anchor!)).toEqual([3, 2]);
+	expect(scrollUpscalePrefetchQueue(shiftedVisible, anchor!, 20, 2)).toEqual([4, 5]);
+	expect(scrollForwardRemainingBudget(shiftedVisible, anchor!, 4, true, 3)).toBe(2);
 });

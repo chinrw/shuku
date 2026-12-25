@@ -289,13 +289,26 @@ async function shellFirst(request: Request): Promise<Response> {
 	return (await caches.match(request, { cacheName: SHELL })) ?? fetch(request);
 }
 
+function isUpscaleRequest(url: string): boolean {
+	try {
+		return new URL(url).searchParams.get('upscale') === '1';
+	} catch {
+		return false;
+	}
+}
+
 const okBasic = (response: Response) => response.status === 200 && response.type === 'basic';
-const storable = (response: Response) =>
-	okBasic(response) && !isNoStore(response.headers.get('cache-control'));
+function storable(response: Response, url?: string): boolean {
+	if (!okBasic(response) || isNoStore(response.headers.get('cache-control'))) return false;
+	const upscaled = response.headers.get('x-shuku-upscaled')?.trim().toLowerCase();
+	if (upscaled === 'skipped' || upscaled === 'fallback') return false;
+	if (url && isUpscaleRequest(url) && upscaled !== '1') return false;
+	return true;
+}
 
 function store(event: FetchEvent, cache: BoundedCache, started: number, response: Response) {
-	if (started !== generation || !storable(response)) return;
 	const url = event.request.url;
+	if (started !== generation || !storable(response, url)) return;
 	// respondWith 会立即消费原响应，必须在异步检查之前分出缓存用的副本。
 	const copy = response.clone();
 	event.waitUntil(

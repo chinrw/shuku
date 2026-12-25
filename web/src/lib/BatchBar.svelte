@@ -1,5 +1,6 @@
 <script lang="ts">
 	// 书库页的批量操作栏：给选中的书或整个搜索结果加减标签、加进或移出静态分类、标记读完。
+	import { onDestroy } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { ApiError, batch, type BatchSelection, type Category } from '#lib/api.ts';
 	import { forgetFinished, noteFinished } from '#lib/finished.svelte.ts';
@@ -41,7 +42,11 @@
 	let finished = $state('');
 	let busy = $state(false);
 	let error = $state('');
-	let choices = $derived(categories.filter((category) => !category.dynamic));
+	let active = true;
+	onDestroy(() => {
+		active = false;
+	});
+	let choices = $derived(categories.filter((category) => !category.dynamic && !category.duplicates));
 
 	const split = (text: string) =>
 		text
@@ -82,11 +87,13 @@
 				if ('ids' in target) noteFinished(target.ids, change.finished);
 				else forgetFinished();
 			}
-			ondone(`改了 ${changed} 本${tags ? '，标签约 10 秒后出现在搜索结果里' : ''}`, tags);
+			if (active) {
+				ondone(`改了 ${changed} 本${tags ? '，标签约 10 秒后出现在搜索结果里' : ''}`, tags);
+			}
 		} catch (cause) {
-			error = cause instanceof ApiError ? cause.message : '网络错误';
+			if (active) error = cause instanceof ApiError ? cause.message : '网络错误';
 		} finally {
-			busy = false;
+			if (active) busy = false;
 		}
 	}
 </script>
@@ -126,7 +133,7 @@
 					>
 						操作{#if pendingOps}<span class="ops-count tabular">{pendingOps}</span>{/if}
 					</button>
-					<button type="button" class="btn-reset plain" onclick={oncancel}>取消</button>
+					<button type="button" class="btn-reset plain" disabled={busy} onclick={oncancel}>取消</button>
 					<button type="submit" class="btn sm primary" disabled={!ready || busy}>
 						{busy ? '正在改…' : '应用'}
 					</button>
@@ -205,7 +212,7 @@
 					{#if error}<p class="error tight" role="alert">{error}</p>{/if}
 				</div>
 				<div class="sheet-foot">
-					<button type="button" class="btn-reset plain" onclick={oncancel}>取消批量</button>
+					<button type="button" class="btn-reset plain" disabled={busy} onclick={oncancel}>取消批量</button>
 					<button type="submit" class="btn primary" disabled={!ready || busy}>
 						{busy ? '正在改…' : `应用到 ${count} 本`}
 					</button>
@@ -246,7 +253,7 @@
 					<span>全部 {total} 本搜索结果</span>
 				</label>
 				<div class="actions">
-					<button type="button" class="btn-reset plain" onclick={oncancel}>取消</button>
+					<button type="button" class="btn-reset plain" disabled={busy} onclick={oncancel}>取消</button>
 					<button type="submit" class="btn primary" disabled={!ready || busy}>
 						{busy ? '正在改…' : `应用到 ${count} 本`}
 					</button>

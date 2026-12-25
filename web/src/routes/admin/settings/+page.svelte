@@ -68,7 +68,8 @@
 	let nameText = $state('');
 	let upscaleCacheMaxMb = $state<number | null>(2048);
 	let saving = $state(false);
-	let error = $state<string | null>(null);
+	let loadError = $state<string | null>(null);
+	let saveError = $state<string | null>(null);
 
 	const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 	const split = (text: string) =>
@@ -83,7 +84,7 @@
 				scan = loaded;
 				skipText = loaded.extra_skip.join(', ');
 			})
-			.catch((cause) => (error = message(cause)));
+			.catch((cause) => (loadError = message(cause)));
 		serverSettings()
 			.then((loaded) => {
 				general = loaded;
@@ -91,17 +92,18 @@
 				nameText = loaded.name;
 				upscaleCacheMaxMb = loaded.upscale_cache_max_mb;
 			})
-			.catch((cause) => (error = message(cause)));
+			.catch((cause) => (loadError = message(cause)));
 	});
 
 	// 立即保存；失败时保留原值并显示原因。
 	async function save(action: () => Promise<void>) {
+		if (saving) return;
 		saving = true;
-		error = null;
+		saveError = null;
 		try {
 			await action();
 		} catch (cause) {
-			error = message(cause);
+			saveError = message(cause);
 		} finally {
 			saving = false;
 		}
@@ -194,7 +196,8 @@
 </nav>
 
 <div class="adm-stack narrow">
-	{#if error}<p class="error">保存失败：{error}</p>{/if}
+	{#if loadError}<p class="error" role="alert">读取设置失败：{loadError}</p>{/if}
+	{#if saveError}<p class="error" role="alert">保存失败：{saveError}</p>{/if}
 
 	{#if section === 'scan'}
 		<section class="adm-card">
@@ -359,7 +362,7 @@
 								upscaleCacheMaxMb < 0 ||
 								upscaleCacheMaxMb > 1_048_576
 							) {
-								error = '超分缓存上限必须是 0 到 1048576 之间的整数';
+								saveError = '超分缓存上限必须是 0 到 1048576 之间的整数';
 								return;
 							}
 							changeGeneral({ upscale_cache_max_mb: upscaleCacheMaxMb });

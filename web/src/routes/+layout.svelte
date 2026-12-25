@@ -46,6 +46,9 @@
 	let pair = $derived(activeThemes(prefs.theme, prefs.darkTheme, prefs.lightTheme));
 	let theme = $derived(systemLight ? pair.light : pair.dark);
 	$effect.pre(() => applyTheme(theme, pair));
+	$effect.pre(() => {
+		document.documentElement.dataset.motion = prefs.motion;
+	});
 	$effect(() => {
 		const onChange = (event: MediaQueryListEvent) => (systemLight = event.matches);
 		lightQuery.addEventListener('change', onChange);
