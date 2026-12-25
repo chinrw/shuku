@@ -1,6 +1,7 @@
 // 设备令牌和登录，接口见 docs/api.md 的“认证”一节。
 import { OFFLINE_CACHES } from '../service-worker/routes';
 import { ApiError } from './api';
+import { broadcastCrossTab } from './crossTab';
 import { forgetFinished } from './finished.svelte';
 import { clearLibraryCache } from './libraryCache';
 import { forgetMembers } from './membership.svelte';
@@ -132,6 +133,9 @@ export async function logout(): Promise<void> {
 		typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller);
 	await call<void>('/api/auth/session', { method: 'DELETE' });
 	clearLibraryCache();
+	forgetMembers();
+	forgetFinished();
+	broadcastCrossTab({ type: 'logout' });
 	if (!hadController) {
 		await forgetOfflineData();
 	}

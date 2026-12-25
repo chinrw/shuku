@@ -1,4 +1,5 @@
 import type { Order, Sort } from './api';
+import { broadcastCrossTab, SETTINGS_STORAGE_KEY } from './crossTab';
 import { parseOrder, parseSort } from './libraryUrl';
 import { DEFAULT_PAGE_SIZE, isPageSize, type PageSize } from './pages';
 import { DEFAULT_DARK, DEFAULT_LIGHT, findTheme, type ThemeChoice } from './themes';
@@ -30,7 +31,7 @@ export const MOTIONS: [Motion, string][] = [
 /** 手机和平板上阅读器按屏幕取缩小的图（放大时换原图），或者总用原图。 */
 export type Quality = 'auto' | 'original';
 
-const KEY = 'shuku.settings';
+const KEY = SETTINGS_STORAGE_KEY;
 
 /** 条漫宽度滑块的范围和默认值。 */
 export const WEBTOON_WIDTH = { min: 480, max: 1200, step: 40, default: 800 } as const;
@@ -198,10 +199,31 @@ class Settings {
 			bookSplitWide: this.bookSplitWide
 		};
 		for (const key of Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[]) data[key] = this[key];
+		const raw = JSON.stringify(data);
 		try {
-			localStorage.setItem(KEY, JSON.stringify(data));
+			localStorage.setItem(KEY, raw);
 		} catch {
 			// 存储被禁用或配额已满时保留内存状态，不中断当前交互。
+		}
+		broadcastCrossTab({ type: 'settings', raw });
+	}
+
+	/** Apply serialized settings received from a sibling tab without touching transient UI flags. */
+	applyRemote(raw: string | null) {
+		const parsed = parseSettings(raw);
+		for (const key of Object.keys(DEFAULTS) as (keyof typeof DEFAULTS)[]) {
+			if (this[key] !== parsed[key]) {
+				(this as Record<string, unknown>)[key] = parsed[key];
+			}
+		}
+		if (JSON.stringify(this.webtoon) !== JSON.stringify(parsed.webtoon)) {
+			this.webtoon = parsed.webtoon;
+		}
+		if (JSON.stringify(this.bookDirection) !== JSON.stringify(parsed.bookDirection)) {
+			this.bookDirection = parsed.bookDirection;
+		}
+		if (JSON.stringify(this.bookSplitWide) !== JSON.stringify(parsed.bookSplitWide)) {
+			this.bookSplitWide = parsed.bookSplitWide;
 		}
 	}
 }

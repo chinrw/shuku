@@ -1,5 +1,6 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { ApiError, savedTags as fetchSavedTags, setSavedTag } from './api';
+import { broadcastCrossTab } from './crossTab';
 
 // 收藏的标签。书库筛选行、标签弹窗、详情抽屉和阅读器的详情面板共用一份，在一处收藏，
 // 筛选行马上多出这个标签。列表存在服务端，所有设备共用。
@@ -56,6 +57,24 @@ class SavedTags {
 		}
 	}
 
+	/** 接收来自同源其他标签页的新收藏列表；保留当前标签页尚未提交完的本地乐观改动。 */
+	applyRemote(tags: string[]) {
+		this.server = [...tags];
+		this.loaded = true;
+		this.version++;
+		this.refresh();
+	}
+
+	/** 登出或会话失效时清空内存缓存。 */
+	clear() {
+		this.server = [];
+		this.ops.clear();
+		this.loaded = false;
+		this.error = '';
+		this.version++;
+		this.refresh();
+	}
+
 	has(tag: string): boolean {
 		return this.tags.includes(tag);
 	}
@@ -75,6 +94,7 @@ class SavedTags {
 			try {
 				this.server = await setSavedTag(tag, saved);
 				this.loaded = true;
+				broadcastCrossTab({ type: 'saved-tags', tags: this.server });
 			} catch (cause) {
 				this.error = cause instanceof ApiError ? cause.message : '网络错误';
 				// 失败的写请求没带回列表；重新取一次服务端的，只有取成功才视为已加载。
