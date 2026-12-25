@@ -19,26 +19,16 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.IOException
 import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.min
 
 /** 最多保留约 16 MiB 的页图，同时避免为小屏解码远大于显示区域的原图。 */
 internal fun readOfflineBitmap(file: File, screenWidth: Int, screenHeight: Int): Bitmap {
-    fun sample(width: Int, height: Int): Int {
-        val target = max(screenWidth, screenHeight).coerceAtLeast(1) * 2L
-        var factor = 1
-        while (max(width, height) / factor > target ||
-            (width.toLong() / factor) * (height.toLong() / factor) > 4_194_304
-        ) {
-            factor *= 2
-        }
-        return factor
-    }
-
     if (Build.VERSION.SDK_INT >= 28) {
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
             // ImageDecoder 在采样时也会应用文件自身的 EXIF 方向。
-            decoder.setTargetSampleSize(sample(info.size.width, info.size.height))
+            decoder.setTargetSampleSize(
+                offlineBitmapSampleSize(info.size.width, info.size.height, screenWidth, screenHeight),
+            )
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
     }
@@ -46,7 +36,7 @@ internal fun readOfflineBitmap(file: File, screenWidth: Int, screenHeight: Int):
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, options)
     if (options.outWidth <= 0 || options.outHeight <= 0) throw IOException("设备不支持这张图片")
-    options.inSampleSize = sample(options.outWidth, options.outHeight)
+    options.inSampleSize = offlineBitmapSampleSize(options.outWidth, options.outHeight, screenWidth, screenHeight)
     options.inJustDecodeBounds = false
     val bitmap = BitmapFactory.decodeFile(file.path, options) ?: throw IOException("图片解码失败")
     // 能解码但没有 EXIF（例如 GIF）时按正常方向显示。

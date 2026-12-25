@@ -1,6 +1,6 @@
 [package]
 name = "shuku-app"
-version = "0.2.0"
+version = "0.2.7"
 description = "Shuku desktop and Android client"
 edition = "2024"
 license = "MIT"

@@ -731,3 +731,59 @@ test('属性 P1-6-launcher：显式绑定的服务器已删除或换址时，离
 		assert.equal(saved.find((item) => item.id === 's2').lastUrl, `${origin}/a/9`);
 	}, { runs: 20 });
 });
+
+test('localStorage 损坏时不崩溃启动页，自动清为干净列表并进入添加表单', async (t) => {
+	for (const corrupt of ['{corrupt-json', '{"not":"an-array"}', 'null']) {
+		const { document } = launcher(t, {
+			servers: [],
+			started: true,
+			extraStorage: [['shuku.servers', corrupt]],
+			fetcher: async () => info('书库')
+		});
+		await import(`../ui/app.js?corrupt=${encodeURIComponent(corrupt)}`);
+		assert.equal(document.getElementById('form').hidden, false);
+		assert.equal(document.getElementById('list').hidden, true);
+		assert.equal(localStorage.getItem('shuku.servers'), '[]');
+	}
+});
+
+test('需要令牌的提示包含完整控制台路径，且保存表单即使在先前的 open 尚未结束时仍持久化服务器', async (t) => {
+	let releaseArm;
+	const existing = { id: 's1', name: '旧库', url: 'http://old', token: null, lastUrl: null };
+	const { document } = launcher(t, {
+		servers: [existing],
+		started: true,
+		fetcher: async (url) => info(new URL(url).hostname, new URL(url).hostname === 'protected'),
+		invoke: async (command) => {
+			if (command === 'client_info') return { channel: 'stable', version: '0.2.7', managed: false };
+			if (command === 'plugin:nav|arm_history_clear') {
+				await new Promise((resolve) => { releaseArm = resolve; });
+				return null;
+			}
+			return null;
+		}
+	});
+	await import('../ui/app.js?save-persist-and-breadcrumb');
+
+	// Trigger an in-flight open() that stalls inside arm_history_clear (opening === true).
+	document.getElementById('servers').children[0].children[0].dispatchEvent(new Event('click'));
+	await new Promise((resolve) => setImmediate(resolve));
+
+	// Open the Add Server form and check the updated token guidance breadcrumb.
+	document.getElementById('add').dispatchEvent(new Event('click'));
+	document.getElementById('url').value = 'http://protected';
+	document.getElementById('url').dispatchEvent(new Event('input'));
+	document.getElementById('server-form').dispatchEvent(new Event('submit'));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.match(document.getElementById('status').children[1].textContent, /设置 › 网络与安全 › 设备令牌/);
+
+	// Now submit a valid server while opening is still true from the stalled earlier open().
+	document.getElementById('url').value = 'http://fresh';
+	document.getElementById('url').dispatchEvent(new Event('input'));
+	document.getElementById('server-form').dispatchEvent(new Event('submit'));
+	await new Promise((resolve) => setImmediate(resolve));
+
+	const saved = JSON.parse(localStorage.getItem('shuku.servers'));
+	assert.equal(saved.some((entry) => entry.url === 'http://fresh'), true);
+	releaseArm?.();
+});

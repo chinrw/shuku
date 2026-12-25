@@ -214,6 +214,40 @@ export function openTarget(server, freshAt) {
 }
 
 /**
+ * Parse persisted server entries safely, dropping corrupt JSON or malformed records
+ * instead of crashing launcher startup.
+ * @param {string | null | undefined} raw
+ * @returns {Server[]}
+ */
+export function parseStoredServers(raw) {
+	if (!raw) return [];
+	let parsed;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(parsed)) return [];
+	return parsed
+		.filter(
+			(item) =>
+				item &&
+				typeof item === 'object' &&
+				typeof item.id === 'string' &&
+				item.id.length > 0 &&
+				typeof item.url === 'string' &&
+				item.url.length > 0
+		)
+		.map((item) => ({
+			id: item.id,
+			name: typeof item.name === 'string' && item.name.trim() ? item.name : item.url,
+			url: item.url,
+			token: typeof item.token === 'string' && item.token ? item.token : null,
+			lastUrl: sanitizeLastUrl(typeof item.lastUrl === 'string' ? item.lastUrl : null, item.url)
+		}));
+}
+
+/**
  * @param {Server[]} servers
  * @param {Server} server
  * @returns {Server[]}

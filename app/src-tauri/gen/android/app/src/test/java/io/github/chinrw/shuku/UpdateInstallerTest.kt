@@ -132,27 +132,147 @@ class UpdateInstallerTest {
     }
 
     @Test
-    fun pendingInstallRegistryMatchesActiveSessionAndCompletesOnce() {
-        val registry = PendingInstallRegistry<String>()
-        assertNull(registry.peek(1))
-        assertNull(registry.complete(1))
+    fun coordinatorMatchesActiveSessionCompletesOnceAndSupersedesCleanly() {
+        val coordinator = UpdateInstallCoordinator<String, String>(initiallyForeground = true)
+        assertNull(coordinator.peek(1))
+        assertNull(coordinator.complete(1))
 
-        assertNull(registry.register(42, "first"))
-        assertNull(registry.peek(99))
-        assertEquals("first", registry.peek(42))
+        assertNull(coordinator.register(42, "first"))
+        assertEquals(UpdateInstallPhase.COMMITTED, coordinator.phaseOf(42))
+        assertNull(coordinator.peek(99))
+        assertEquals("first", coordinator.peek(42))
         // Peeking keeps the session active for the subsequent terminal broadcast.
-        assertEquals("first", registry.peek(42))
-        assertNull(registry.complete(99))
-        assertEquals("first", registry.complete(42))
+        assertEquals("first", coordinator.peek(42))
+        assertNull(coordinator.complete(99))
+        assertEquals("first", coordinator.complete(42))
         // Duplicate terminal broadcasts are ignored.
-        assertNull(registry.complete(42))
-        assertNull(registry.peek(42))
+        assertNull(coordinator.complete(42))
+        assertNull(coordinator.peek(42))
+        assertNull(coordinator.phaseOf(42))
 
         // Registering a new session returns any superseded entry for cleanup.
-        assertNull(registry.register(7, "old"))
-        assertEquals(7 to "old", registry.register(8, "new"))
-        assertNull(registry.clearIfMatches(7))
-        assertEquals("new", registry.clearIfMatches(8))
-        assertNull(registry.peek(8))
+        assertNull(coordinator.register(7, "old"))
+        assertEquals(7 to "old", coordinator.register(8, "new"))
+        assertNull(coordinator.clearIfMatches(7))
+        assertEquals("new", coordinator.clearIfMatches(8))
+        assertNull(coordinator.peek(8))
+    }
+
+    @Test
+    fun coordinatorDefersConfirmIntentInBackgroundAndLaunchesOnResume() {
+        val coordinator = UpdateInstallCoordinator<String, String>(initiallyForeground = true)
+        assertNull(coordinator.register(10, "invoke-10"))
+
+        // User switches away during APK download -> onPause marks background.
+        coordinator.onForegroundPaused()
+        val deferred = coordinator.onPendingUserAction(10, "confirm-intent-10")
+        assertEquals(PendingUserActionDecision.Deferred("invoke-10"), deferred)
+        assertEquals(UpdateInstallPhase.DEFERRED_BACKGROUND, coordinator.phaseOf(10))
+
+        // Stale session callback is ignored while session 10 is deferred.
+        assertEquals(
+            PendingUserActionDecision.Ignore,
+            coordinator.onPendingUserAction(99, "confirm-intent-99"),
+        )
+
+        // Returning to foreground dispatches the deferred intent exactly once.
+        val resumed = coordinator.onForegroundResumed()
+        assertEquals(
+            ForegroundResumeDecision.LaunchDeferred(10, "invoke-10", "confirm-intent-10"),
+            resumed,
+        )
+        assertEquals(UpdateInstallPhase.CONFIRMING, coordinator.phaseOf(10))
+
+        // System confirmation dialog opens (onPause) and later closes (onResume) without re-launching.
+        coordinator.onForegroundPaused()
+        val afterDialog = coordinator.onForegroundResumed()
+        assertEquals(
+            ForegroundResumeDecision.SchedulePostResumeCheck(10, "invoke-10"),
+            afterDialog,
+        )
+        assertEquals(UpdateInstallPhase.CONFIRMING_RESUMED, coordinator.phaseOf(10))
+
+        // Further resume events while settling do not re-trigger launch or duplicate checks.
+        assertEquals(ForegroundResumeDecision.None, coordinator.onForegroundResumed())
+
+        // Terminal broadcast settles the session cleanly.
+        assertEquals("invoke-10", coordinator.complete(10))
+        assertNull(coordinator.complete(10))
+    }
+
+    @Test
+    fun coordinatorLaunchesImmediatelyInForegroundUnlessHostReportsNotForeground() {
+        val coordinator = UpdateInstallCoordinator<String, String>(initiallyForeground = true)
+        assertNull(coordinator.register(11, "invoke-11"))
+
+        // Even if foreground flag is true, a live host check returning false defers safely.
+        assertEquals(
+            PendingUserActionDecision.Deferred("invoke-11"),
+            coordinator.onPendingUserAction(11, "confirm-11", hostForeground = false),
+        )
+        assertEquals(UpdateInstallPhase.DEFERRED_BACKGROUND, coordinator.phaseOf(11))
+
+        assertEquals("invoke-11", coordinator.complete(11))
+        assertNull(coordinator.register(12, "invoke-12"))
+        assertEquals(
+            PendingUserActionDecision.LaunchNow("invoke-12", "confirm-12"),
+            coordinator.onPendingUserAction(12, "confirm-12", hostForeground = true),
+        )
+        assertEquals(UpdateInstallPhase.CONFIRMING, coordinator.phaseOf(12))
+    }
+
+    @Test
+    fun coordinatorCleansUpOnPhaseTimeoutOverallTimeoutAndHostDestruction() {
+        val coordinator = UpdateInstallCoordinator<String, String>(initiallyForeground = false)
+
+        // 1. Deferred background timeout cleans up the session and ignores stale phase mismatches.
+        assertNull(coordinator.register(20, "invoke-20"))
+        coordinator.onPendingUserAction(20, "confirm-20")
+        assertNull(coordinator.onTimeout(20, UpdateInstallPhase.COMMITTED))
+        assertNull(coordinator.onTimeout(99, UpdateInstallPhase.DEFERRED_BACKGROUND))
+        assertEquals("invoke-20", coordinator.onTimeout(20, UpdateInstallPhase.DEFERRED_BACKGROUND))
+        assertNull(coordinator.peek(20))
+
+        // 2. Post-resume settle timeout releases wedged sessions when OEM drops FAILURE_ABORTED.
+        coordinator.onForegroundResumed()
+        assertNull(coordinator.register(21, "invoke-21"))
+        coordinator.onPendingUserAction(21, "confirm-21")
+        coordinator.onForegroundPaused()
+        coordinator.onForegroundResumed()
+        assertEquals(UpdateInstallPhase.CONFIRMING_RESUMED, coordinator.phaseOf(21))
+        assertEquals("invoke-21", coordinator.onTimeout(21, UpdateInstallPhase.CONFIRMING_RESUMED))
+        assertNull(coordinator.complete(21))
+
+        // 3. Overall timeout (expectedPhase == null) bounds CONFIRMING too.
+        assertNull(coordinator.register(22, "invoke-22"))
+        coordinator.onPendingUserAction(22, "confirm-22")
+        assertEquals("invoke-22", coordinator.onTimeout(22, expectedPhase = null))
+        assertNull(coordinator.peek(22))
+
+        // 4. Host destruction before confirmation abandons the OS session; during confirmation it
+        // releases the invoke/UPDATE_LOCK without killing an active system confirmation dialog.
+        assertNull(coordinator.register(23, "invoke-23"))
+        assertEquals(
+            HostDestroyCleanup(sessionId = 23, token = "invoke-23", abandonSession = true),
+            coordinator.onHostDestroyed(),
+        )
+        assertNull(coordinator.peek(23))
+
+        coordinator.onForegroundPaused()
+        assertNull(coordinator.register(24, "invoke-24"))
+        coordinator.onPendingUserAction(24, "confirm-24")
+        assertEquals(
+            HostDestroyCleanup(sessionId = 24, token = "invoke-24", abandonSession = true),
+            coordinator.onHostDestroyed(),
+        )
+
+        coordinator.onForegroundResumed()
+        assertNull(coordinator.register(25, "invoke-25"))
+        coordinator.onPendingUserAction(25, "confirm-25")
+        assertEquals(
+            HostDestroyCleanup(sessionId = 25, token = "invoke-25", abandonSession = false),
+            coordinator.onHostDestroyed(),
+        )
+        assertNull(coordinator.onHostDestroyed())
     }
 }

@@ -9,9 +9,14 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -23,7 +28,10 @@ import app.tauri.plugin.Plugin
 import app.tauri.plugin.PluginManager
 import java.io.File
 import java.io.FileInputStream
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 @InvokeArg
 class EnsureInstallPermissionArgs {
@@ -34,6 +42,7 @@ class EnsureInstallPermissionArgs {
 class InstallApkArgs {
     lateinit var path: String
     var expectedVersionCode: Long = 0
+    var retainOnRetry: Boolean = false
     var onProgress: Channel? = null
 }
 
@@ -44,11 +53,74 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
     internal data class PendingInstall(
         val invoke: Invoke,
         val onProgress: Channel?,
+        val apkFile: File?,
+        val retainOnRetry: Boolean,
     )
 
     companion object {
+        private const val COMMIT_CALLBACK_TIMEOUT_MS = 60_000L
+        private const val DEFERRED_BACKGROUND_TIMEOUT_MS = 300_000L
+        private const val CONFIRM_OVERALL_TIMEOUT_MS = 120_000L
+        private const val POST_RESUME_GRACE_MS = 2_000L
+        private const val POST_RESUME_IDLE_TIMEOUT_MS = 13_000L
+
         private val executor = Executors.newSingleThreadExecutor()
-        private val pendingInstalls = PendingInstallRegistry<PendingInstall>()
+        private val scheduler = Executors.newSingleThreadScheduledExecutor()
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val timerLock = Any()
+        private var phaseTimer: ScheduledFuture<*>? = null
+        private var overallTimer: ScheduledFuture<*>? = null
+        @Volatile
+        private var resumedActivity: WeakReference<Activity>? = null
+        private val coordinator = UpdateInstallCoordinator<PendingInstall, Intent>()
+
+        internal fun onActivityResumed(activity: Activity) {
+            resumedActivity = WeakReference(activity)
+            when (val decision = coordinator.onForegroundResumed()) {
+                ForegroundResumeDecision.None -> Unit
+                is ForegroundResumeDecision.LaunchDeferred -> {
+                    val context = activity.applicationContext
+                    cancelPhaseTimer()
+                    scheduleOverallTimeout(context, decision.sessionId, CONFIRM_OVERALL_TIMEOUT_MS)
+                    sendStage(decision.token.onProgress, "confirming")
+                    launchConfirmOnActivity(
+                        context = context,
+                        activity = activity,
+                        sessionId = decision.sessionId,
+                        confirmIntent = decision.confirmIntent,
+                    )
+                }
+                is ForegroundResumeDecision.SchedulePostResumeCheck -> {
+                    schedulePostResumeSettleCheck(activity.applicationContext, decision.sessionId)
+                }
+            }
+        }
+
+        internal fun onActivityPaused(activity: Activity) {
+            if (resumedActivity?.get() === activity) {
+                resumedActivity = null
+                coordinator.onForegroundPaused()
+            }
+        }
+
+        internal fun onActivityDestroyed(activity: Activity) {
+            val activeRef = resumedActivity?.get()
+            if (activeRef === activity) {
+                resumedActivity = null
+            } else if (activeRef != null && !activeRef.isFinishing && !activeRef.isDestroyed) {
+                return
+            }
+            val cleanup = coordinator.onHostDestroyed() ?: return
+            cancelAllTimers()
+            if (cleanup.abandonSession) {
+                abandonSessionQuietly(
+                    activity.applicationContext.packageManager.packageInstaller,
+                    cleanup.sessionId,
+                )
+            }
+            cleanupApkIfUnretained(cleanup.token)
+            cleanup.token.invoke.reject("应用窗口已关闭，请重试")
+        }
 
         internal fun handleInstallCallback(
             context: Context,
@@ -56,50 +128,240 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
             outcome: InstallOutcome,
             confirmIntent: Intent?,
         ) {
+            val appCtx = context.applicationContext
             when (outcome) {
                 InstallOutcome.PendingUserAction -> {
-                    val pending = pendingInstalls.peek(sessionId) ?: return
+                    if (coordinator.peek(sessionId) == null) return
                     if (confirmIntent == null) {
-                        val failed = pendingInstalls.complete(sessionId)
-                        abandonSessionQuietly(context.packageManager.packageInstaller, sessionId)
+                        val failed = coordinator.complete(sessionId)
+                        cancelAllTimers()
+                        abandonSessionQuietly(appCtx.packageManager.packageInstaller, sessionId)
+                        failed?.let(::deletePendingApkQuietly)
                         failed?.invoke?.reject("系统未返回安装确认界面")
                         return
                     }
-                    try {
-                        pending.onProgress?.send(JSObject().apply { put("stage", "confirming") })
-                    } catch (_: Exception) {
-                    }
-                    val activeActivity =
-                        pending.invoke.activity?.takeUnless { it.isFinishing || it.isDestroyed }
-                            ?: PluginManager.activity?.takeUnless { it.isFinishing || it.isDestroyed }
-                    try {
-                        if (activeActivity != null) {
-                            activeActivity.startActivity(confirmIntent)
-                        } else {
-                            val launchIntent =
-                                Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.applicationContext.startActivity(launchIntent)
+                    val host = foregroundResumedActivity()
+                    when (
+                        val decision =
+                            coordinator.onPendingUserAction(sessionId, confirmIntent, host != null)
+                    ) {
+                        PendingUserActionDecision.Ignore -> return
+                        is PendingUserActionDecision.Deferred -> {
+                            sendStage(decision.token.onProgress, "waiting_foreground")
+                            schedulePhaseTimeout(
+                                context = appCtx,
+                                sessionId = sessionId,
+                                expectedPhase = UpdateInstallPhase.DEFERRED_BACKGROUND,
+                                delayMs = DEFERRED_BACKGROUND_TIMEOUT_MS,
+                                timeoutMessage = "等待返回应用确认安装已超时，请重试",
+                            )
                         }
-                    } catch (e: Exception) {
-                        val failed = pendingInstalls.complete(sessionId)
-                        abandonSessionQuietly(context.packageManager.packageInstaller, sessionId)
-                        failed?.invoke?.reject(
-                            e.message?.takeIf { it.isNotBlank() } ?: "无法打开系统安装确认界面"
-                        )
+                        is PendingUserActionDecision.LaunchNow -> {
+                            cancelPhaseTimer()
+                            scheduleOverallTimeout(appCtx, sessionId, CONFIRM_OVERALL_TIMEOUT_MS)
+                            sendStage(decision.token.onProgress, "confirming")
+                            launchConfirmOnActivity(
+                                context = appCtx,
+                                activity = host!!,
+                                sessionId = sessionId,
+                                confirmIntent = decision.confirmIntent,
+                            )
+                        }
                     }
                 }
                 InstallOutcome.Installed -> {
-                    val pending = pendingInstalls.complete(sessionId) ?: return
+                    val pending = coordinator.complete(sessionId) ?: return
+                    cancelAllTimers()
+                    deletePendingApkQuietly(pending)
                     pending.invoke.resolve(JSObject().apply { put("status", "installed") })
                 }
                 InstallOutcome.Aborted -> {
-                    val pending = pendingInstalls.complete(sessionId) ?: return
+                    val pending = coordinator.complete(sessionId) ?: return
+                    cancelAllTimers()
+                    cleanupApkIfUnretained(pending)
                     pending.invoke.resolve(JSObject().apply { put("status", "aborted") })
                 }
                 is InstallOutcome.Failed -> {
-                    val pending = pendingInstalls.complete(sessionId) ?: return
+                    val pending = coordinator.complete(sessionId) ?: return
+                    cancelAllTimers()
+                    deletePendingApkQuietly(pending)
                     pending.invoke.reject(outcome.message)
                 }
+            }
+        }
+
+        private fun foregroundResumedActivity(): Activity? {
+            val activity = resumedActivity?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+                ?: return null
+            val activityResumed = (activity as? LifecycleOwner)
+                ?.lifecycle
+                ?.currentState
+                ?.isAtLeast(Lifecycle.State.RESUMED)
+                ?: true
+            val processStarted = try {
+                ProcessLifecycleOwner.get()
+                    .lifecycle
+                    .currentState
+                    .isAtLeast(Lifecycle.State.STARTED)
+            } catch (_: Exception) {
+                true
+            }
+            return if (activityResumed && processStarted) activity else null
+        }
+
+        private fun launchConfirmOnActivity(
+            context: Context,
+            activity: Activity,
+            sessionId: Int,
+            confirmIntent: Intent,
+        ) {
+            val launch = Runnable {
+                try {
+                    activity.startActivity(confirmIntent)
+                } catch (e: Exception) {
+                    val failed = coordinator.complete(sessionId)
+                    cancelAllTimers()
+                    abandonSessionQuietly(context.packageManager.packageInstaller, sessionId)
+                    failed?.let(::cleanupApkIfUnretained)
+                    failed?.invoke?.reject(
+                        e.message?.takeIf { it.isNotBlank() } ?: "无法打开系统安装确认界面"
+                    )
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                launch.run()
+            } else {
+                mainHandler.post(launch)
+            }
+        }
+
+        private fun schedulePhaseTimeout(
+            context: Context,
+            sessionId: Int,
+            expectedPhase: UpdateInstallPhase,
+            delayMs: Long,
+            timeoutMessage: String,
+        ) {
+            synchronized(timerLock) {
+                phaseTimer?.cancel(false)
+                phaseTimer = scheduler.schedule(
+                    {
+                        val expired = coordinator.onTimeout(sessionId, expectedPhase) ?: return@schedule
+                        cancelAllTimers()
+                        abandonSessionQuietly(context.packageManager.packageInstaller, sessionId)
+                        cleanupApkIfUnretained(expired)
+                        expired.invoke.reject(timeoutMessage)
+                    },
+                    delayMs,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
+        }
+
+        private fun scheduleOverallTimeout(
+            context: Context,
+            sessionId: Int,
+            delayMs: Long,
+        ) {
+            synchronized(timerLock) {
+                overallTimer?.cancel(false)
+                overallTimer = scheduler.schedule(
+                    {
+                        val expired = coordinator.onTimeout(sessionId, expectedPhase = null)
+                            ?: return@schedule
+                        cancelAllTimers()
+                        abandonSessionQuietly(context.packageManager.packageInstaller, sessionId)
+                        cleanupApkIfUnretained(expired)
+                        expired.invoke.reject("安装确认已超时，请重试")
+                    },
+                    delayMs,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
+        }
+
+        private fun schedulePostResumeSettleCheck(context: Context, sessionId: Int) {
+            synchronized(timerLock) {
+                phaseTimer?.cancel(false)
+                phaseTimer = scheduler.schedule(
+                    {
+                        val installer = context.packageManager.packageInstaller
+                        val info = try {
+                            installer.getSessionInfo(sessionId)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (info == null) {
+                            val settled = coordinator.onTimeout(
+                                sessionId,
+                                UpdateInstallPhase.CONFIRMING_RESUMED,
+                            ) ?: return@schedule
+                            cancelAllTimers()
+                            cleanupApkIfUnretained(settled)
+                            settled.invoke.resolve(JSObject().apply { put("status", "aborted") })
+                            return@schedule
+                        }
+                        if (coordinator.phaseOf(sessionId) != UpdateInstallPhase.CONFIRMING_RESUMED) {
+                            return@schedule
+                        }
+                        if (!info.isActive && info.progress <= 0f) {
+                            scheduleIdlePostResumeAbandon(context, sessionId)
+                        }
+                    },
+                    POST_RESUME_GRACE_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
+        }
+
+        private fun scheduleIdlePostResumeAbandon(context: Context, sessionId: Int) {
+            synchronized(timerLock) {
+                phaseTimer?.cancel(false)
+                phaseTimer = scheduler.schedule(
+                    {
+                        val installer = context.packageManager.packageInstaller
+                        val latest = try {
+                            installer.getSessionInfo(sessionId)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (latest == null || (!latest.isActive && latest.progress <= 0f)) {
+                            val settled = coordinator.onTimeout(
+                                sessionId,
+                                UpdateInstallPhase.CONFIRMING_RESUMED,
+                            ) ?: return@schedule
+                            cancelAllTimers()
+                            abandonSessionQuietly(installer, sessionId)
+                            cleanupApkIfUnretained(settled)
+                            settled.invoke.resolve(JSObject().apply { put("status", "aborted") })
+                        }
+                    },
+                    POST_RESUME_IDLE_TIMEOUT_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
+        }
+
+        private fun cancelPhaseTimer() {
+            synchronized(timerLock) {
+                phaseTimer?.cancel(false)
+                phaseTimer = null
+            }
+        }
+
+        private fun cancelAllTimers() {
+            synchronized(timerLock) {
+                phaseTimer?.cancel(false)
+                phaseTimer = null
+                overallTimer?.cancel(false)
+                overallTimer = null
+            }
+        }
+
+        private fun sendStage(onProgress: Channel?, stage: String) {
+            try {
+                onProgress?.send(JSObject().apply { put("stage", stage) })
+            } catch (_: Exception) {
             }
         }
 
@@ -114,6 +376,16 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
             try {
                 file.delete()
             } catch (_: Exception) {
+            }
+        }
+
+        private fun deletePendingApkQuietly(pending: PendingInstall) {
+            pending.apkFile?.let(::deleteQuietly)
+        }
+
+        private fun cleanupApkIfUnretained(pending: PendingInstall) {
+            if (!pending.retainOnRetry) {
+                deletePendingApkQuietly(pending)
             }
         }
 
@@ -146,10 +418,7 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
             invoke.resolve(JSObject().apply { put("granted", true) })
             return
         }
-        try {
-            args.onProgress?.send(JSObject().apply { put("stage", "permission_prompt") })
-        } catch (_: Exception) {
-        }
+        sendStage(args.onProgress, "permission_prompt")
         val intent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:${host.packageName}"),
@@ -187,6 +456,7 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                     !context.packageManager.canRequestPackageInstalls()
                 ) {
+                    if (args.retainOnRetry) apkFile = null
                     invoke.resolve(JSObject().apply { put("status", "permission_required") })
                     return@execute
                 }
@@ -232,16 +502,40 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
                     opened.fsync(out)
                 }
 
-                // PackageInstaller now holds its own staged copy; delete the temp APK immediately.
-                deleteQuietly(resolvedApk)
-                apkFile = null
+                // When the manifest has no SHA-256 (retainOnRetry == false), delete immediately
+                // because PackageInstaller already holds its own copy. When retainOnRetry == true,
+                // keep the SHA-256-verified APK until install succeeds or fails so a same-session
+                // retry after cancellation avoids re-downloading the APK; startup cleanup still
+                // wipes cache/updates on the next launch.
+                val trackedApk = if (args.retainOnRetry) {
+                    apkFile = null
+                    resolvedApk
+                } else {
+                    deleteQuietly(resolvedApk)
+                    apkFile = null
+                    null
+                }
 
-                val pending = PendingInstall(invoke = invoke, onProgress = args.onProgress)
-                val replaced = pendingInstalls.register(id, pending)
+                val pending = PendingInstall(
+                    invoke = invoke,
+                    onProgress = args.onProgress,
+                    apkFile = trackedApk,
+                    retainOnRetry = args.retainOnRetry,
+                )
+                val replaced = coordinator.register(id, pending)
                 if (replaced != null) {
+                    cancelAllTimers()
                     abandonSessionQuietly(packageInstaller, replaced.first)
+                    cleanupApkIfUnretained(replaced.second)
                     replaced.second.invoke.resolve(JSObject().apply { put("status", "aborted") })
                 }
+                schedulePhaseTimeout(
+                    context = context,
+                    sessionId = id,
+                    expectedPhase = UpdateInstallPhase.COMMITTED,
+                    delayMs = COMMIT_CALLBACK_TIMEOUT_MS,
+                    timeoutMessage = "系统安装器未响应，请重试",
+                )
 
                 // Android 14+ (targetSdk 37) requires an explicit Intent for FLAG_MUTABLE PendingIntent.
                 val callbackIntent = Intent(context, UpdateInstallReceiver::class.java)
@@ -262,7 +556,9 @@ class UpdateInstallerPlugin(activity: Activity) : Plugin(activity) {
                 val id = sessionId
                 if (!committed) {
                     if (id != null) {
-                        pendingInstalls.clearIfMatches(id)
+                        val cleared = coordinator.clearIfMatches(id)
+                        cancelAllTimers()
+                        cleared?.let(::deletePendingApkQuietly)
                     }
                     val openedSession = session
                     if (openedSession != null) {
