@@ -8,15 +8,14 @@
 		type ArchiveSourceSnapshot,
 		type SourceReviewAction,
 		type SourceReviewResult,
-		type SourceRole,
-		type SourceSite
+		type SourceRole
 	} from '#lib/api.ts';
+	import AddSourceForm from '#lib/AddSourceForm.svelte';
 	import { clock } from '#lib/format.ts';
 	import Icon from '#lib/Icon.svelte';
+	import SourceDiffPreview from '#lib/SourceDiffPreview.svelte';
 	import {
 		SOURCE_ROLES,
-		SOURCE_SITES,
-		buildAddSourceTarget,
 		buildClearPlaceholderAction,
 		buildClearPrimaryAction,
 		buildConfirmRoleAction,
@@ -31,8 +30,7 @@
 		roleLabel,
 		safeSourceHref,
 		siteLabel,
-		statusLabel,
-		untouchedFieldLabel
+		statusLabel
 	} from '#lib/sources.ts';
 
 	interface PendingPreview {
@@ -70,15 +68,9 @@
 		untrack(() => draftsFrom(initialSnapshot?.sources ?? []))
 	);
 
-	// 添加来源线索表单状态
+	// 添加来源线索表单状态由 AddSourceForm 内部持有，这里仅同步展开与重置信号。
 	let addOpen = $state(false);
-	let addUrl = $state('');
-	let addSite = $state<SourceSite>('ehentai');
-	let addExternalId = $state('');
-	let addRole = $state<SourceRole>('unverified_lead');
-	let addConfirm = $state(false);
-	let addSetPrimary = $state(false);
-	let addNote = $state('');
+	let addResetEpoch = $state(0);
 
 	let requestSeq = 0;
 	let lastIncoming: ArchiveSourceSnapshot | null = untrack(() => initialSnapshot);
@@ -159,15 +151,6 @@
 		return roleDrafts[record.id] ?? record.role;
 	}
 
-	function onAddRoleChange() {
-		if (addRole === 'unverified_lead') {
-			addConfirm = false;
-			addSetPrimary = false;
-		} else if (!canRoleBePrimary(addRole)) {
-			addSetPrimary = false;
-		}
-	}
-
 	async function requestPreview(label: string, action: SourceReviewAction) {
 		if (!snapshot || busy) return;
 		const current = snapshot;
@@ -224,13 +207,7 @@
 			applySnapshot(result.after);
 			statusMessage = `已写入：${currentPending.label}`;
 			if (currentPending.action.type === 'add_source') {
-				addUrl = '';
-				addExternalId = '';
-				addRole = 'unverified_lead';
-				addConfirm = false;
-				addSetPrimary = false;
-				addNote = '';
-				addOpen = false;
+				addResetEpoch += 1;
 			}
 			await onApplied?.(result);
 		} catch (cause) {
@@ -285,46 +262,6 @@
 
 	function handleClearPlaceholder() {
 		void requestPreview('清除历史占位（nogalleryinehentai）', buildClearPlaceholderAction());
-	}
-
-	function handleAddSubmit(event: SubmitEvent) {
-		event.preventDefault();
-		const target = buildAddSourceTarget({
-			url: addUrl,
-			site: addSite,
-			externalId: addExternalId
-		});
-		if ('error' in target) {
-			actionError = target.error;
-			return;
-		}
-		const confirmSelected = addRole !== 'unverified_lead' && addConfirm;
-		const primarySelected = canRoleBePrimary(addRole) && addSetPrimary;
-		const cleanNote = addNote.trim();
-		const action: SourceReviewAction = {
-			type: 'add_source',
-			url_or_gid: target.value,
-			role: addRole,
-			status: confirmSelected ? 'confirmed' : 'unverified',
-			set_primary: primarySelected,
-			...(cleanNote ? { note: cleanNote } : {})
-		};
-		void requestPreview(`添加来源线索（${target.value}）`, action);
-	}
-
-	function beforeRecordFor(
-		preview: SourceReviewResult,
-		record: ArchiveSourceRecord
-	): ArchiveSourceRecord | undefined {
-		if (record.id < 0) return undefined;
-		return preview.before.sources.find((item) => item.id === record.id);
-	}
-
-	function recordStateSummary(record: ArchiveSourceRecord): string {
-		const parts = [roleLabel(record.role), statusLabel(record.status)];
-		if (record.is_primary) parts.push('主来源');
-		if (record.stale_revision) parts.push('文件版本已变更');
-		return parts.join(' · ');
 	}
 
 	let staleRecords = $derived(snapshot?.sources.filter((record) => record.stale_revision) ?? []);
@@ -556,127 +493,13 @@
 				</div>
 
 				{#if pending}
-					{@const preview = pending.result}
-					<div class="preview-card" role="region" aria-label="来源变更预览">
-						<div class="preview-head">
-							<strong>变更预览：{pending.label}</strong>
-							<span class="badge-inline warn">只读预览 · 未写入</span>
-						</div>
-						<p class="muted-sm tight tabular" title="image_revision={preview.image_revision} · source_version {preview.before.source_version} → {preview.after.source_version}">
-							确认后将原子写入以下变更，不影响标签、分类与阅读进度。
-						</p>
-
-						<dl class="diff-grid">
-							<dt title="变更前 source_url">变更前来源</dt>
-							<dd class="mono wrap-any">{preview.diff.old_source_url ?? '（空）'}</dd>
-							<dt title="变更后 projected_source_url">变更后来源</dt>
-							<dd class="mono wrap-any">
-								{preview.diff.new_source_url ?? '（空）'}
-								<span class="badge-inline {preview.diff.source_url_changed ? 'accent' : ''}">
-									{preview.diff.source_url_changed ? '将更新' : '不变'}
-								</span>
-							</dd>
-							{#if preview.diff.primary_source_changed}
-								<dt>主来源记录</dt>
-								<dd class="mono">
-									{preview.diff.old_primary_source_id !== null
-										? `#${preview.diff.old_primary_source_id}`
-										: '无'}
-									→
-									{preview.diff.new_primary_source_id !== null
-										? preview.diff.new_primary_source_id < 0
-											? '新增记录'
-											: `#${preview.diff.new_primary_source_id}`
-										: '无'}
-								</dd>
-							{/if}
-							{#if preview.before.source_placeholder || preview.after.source_placeholder}
-								<dt>历史占位</dt>
-								<dd class="mono">
-									{preview.before.source_placeholder ?? '无'} → {preview.after.source_placeholder ?? '无'}
-								</dd>
-							{/if}
-							<dt>冲突状态（变更前 → 变更后）</dt>
-							<dd>
-								<div class="conflict-compare">
-									<span>
-										前：{#if preview.before.conflict_reasons.length === 0}
-											无冲突
-										{:else}
-											{preview.before.conflict_reasons.map(conflictReasonLabel).join('；')}
-										{/if}
-									</span>
-									<span>
-										后：{#if preview.after.conflict_reasons.length === 0}
-											<strong class="ok-text">无冲突</strong>
-										{:else}
-											{preview.after.conflict_reasons.map(conflictReasonLabel).join('；')}
-										{/if}
-									</span>
-								</div>
-							</dd>
-						</dl>
-
-						{#if preview.diff.changes.length > 0}
-							<div class="diff-section">
-								<span class="label">具体变更：</span>
-								<ul class="diff-list">
-									{#each preview.diff.changes as change, idx (idx)}
-										<li class="wrap-any">{change}</li>
-									{/each}
-								</ul>
-							</div>
-						{/if}
-
-						<div class="diff-section">
-							<span class="label">来源条目对比：</span>
-							<ul class="diff-records">
-								{#each preview.after.sources as afterRec (afterRec.id + ':' + afterRec.key)}
-									{@const beforeRec = beforeRecordFor(preview, afterRec)}
-									<li class="wrap-any">
-										<span class="mono">
-											{afterRec.url ??
-												(afterRec.kind === 'eh_gid' ? `GID ${afterRec.key}` : afterRec.key)}
-										</span>
-										{#if !beforeRec}
-											<span class="badge-inline accent">新增</span>
-											<span>{recordStateSummary(afterRec)}</span>
-										{:else if recordStateSummary(beforeRec) !== recordStateSummary(afterRec) || beforeRec.note !== afterRec.note}
-											<span class="badge-inline warn">变更</span>
-											<span>{recordStateSummary(beforeRec)} → {recordStateSummary(afterRec)}</span>
-										{:else}
-											<span class="muted-sm">不变（{recordStateSummary(afterRec)}）</span>
-										{/if}
-									</li>
-								{/each}
-							</ul>
-						</div>
-
-						{#if preview.diff.untouched.length > 0}
-							<p class="muted-sm tight">
-								不影响：{preview.diff.untouched.map(untouchedFieldLabel).join('、')}
-							</p>
-						{/if}
-
-						<div class="preview-actions">
-							<button
-								type="button"
-								class="btn primary"
-								disabled={busy}
-								onclick={confirmApply}
-							>
-								{busy ? '正在写入…' : '确认写入'}
-							</button>
-							<button
-								type="button"
-								class="btn"
-								disabled={busy}
-								onclick={cancelPreview}
-							>
-								取消预览
-							</button>
-						</div>
-					</div>
+					<SourceDiffPreview
+						label={pending.label}
+						preview={pending.result}
+						{busy}
+						onconfirm={confirmApply}
+						oncancel={cancelPreview}
+					/>
 				{/if}
 
 				{#if snapshot.sources.length === 0}
@@ -853,113 +676,15 @@
 					</ul>
 				{/if}
 
-				<div class="add-wrap">
-					<button
-						type="button"
-						class="btn xs"
-						aria-expanded={addOpen}
-						disabled={actionsBlocked}
-						onclick={() => (addOpen = !addOpen)}
-					>
-						{addOpen ? '收起添加表单' : '添加来源线索'}
-					</button>
-
-					{#if addOpen}
-						<form class="add-form" onsubmit={handleAddSubmit}>
-							<div class="form-grid">
-								<label class="field wide">
-									<span>来源 URL（优先使用，或留空改为填写站点与外部 ID）</span>
-									<input
-										class="input-box"
-										type="text"
-										inputmode="url"
-										bind:value={addUrl}
-										placeholder="https://e-hentai.org/g/123456/abcdef1234/"
-										spellcheck="false"
-										disabled={busy}
-									/>
-								</label>
-								<label class="field">
-									<span>站点</span>
-									<select class="input-box" bind:value={addSite} disabled={busy}>
-										{#each SOURCE_SITES as item (item.value)}
-											<option value={item.value}>{item.label}</option>
-										{/each}
-									</select>
-								</label>
-								<label class="field">
-									<span>外部 ID（如 GID / 条目 ID）</span>
-									<input
-										class="input-box"
-										type="text"
-										bind:value={addExternalId}
-										placeholder="如 123456"
-										spellcheck="false"
-										disabled={busy}
-									/>
-								</label>
-								<label class="field">
-									<span>关系角色</span>
-									<select
-										class="input-box"
-										bind:value={addRole}
-										onchange={onAddRoleChange}
-										disabled={busy}
-									>
-										{#each SOURCE_ROLES as item (item.value)}
-											<option value={item.value}>{item.label}</option>
-										{/each}
-									</select>
-								</label>
-								<label class="field wide">
-									<span>备注（可选，请勿包含 Cookie、凭据或绝对路径）</span>
-									<input
-										class="input-box"
-										type="text"
-										maxlength="500"
-										bind:value={addNote}
-										placeholder="如：核对页数与封面后确认"
-										disabled={busy}
-									/>
-								</label>
-							</div>
-
-							{#if addRole !== 'unverified_lead'}
-								<div class="add-checks">
-									<label class="check-label">
-										<input type="checkbox" bind:checked={addConfirm} disabled={busy} />
-										直接标记为已确认
-									</label>
-									{#if canRoleBePrimary(addRole)}
-										<label class="check-label">
-											<input type="checkbox" bind:checked={addSetPrimary} disabled={busy} />
-											同时设为当前主来源
-										</label>
-									{/if}
-								</div>
-							{/if}
-
-							<div class="form-actions">
-								<button
-									type="submit"
-									class="btn xs"
-									class:primary={!pending}
-									disabled={busy || (!addUrl.trim() && !addExternalId.trim())}
-								>
-									预览添加
-								</button>
-								<button
-									type="button"
-									class="btn xs"
-									disabled={busy}
-									onclick={() => (addOpen = false)}
-								>
-									取消
-								</button>
-							</div>
-						</form>
-					{/if}
-				</div>
+				<AddSourceForm
+					bind:open={addOpen}
+					{busy}
+					disabled={actionsBlocked}
+					hasPending={pending !== null}
+					resetEpoch={addResetEpoch}
+					onpreview={(label, action) => void requestPreview(label, action)}
+					onerror={(message) => (actionError = message)}
+				/>
 			</div>
 		{/if}
 	{/if}
@@ -1121,81 +846,6 @@
 		}
 	}
 
-	.preview-card {
-		display: grid;
-		gap: 0.65rem;
-		padding: 0.85rem;
-		border: 2px solid var(--accent);
-		border-radius: var(--r-md);
-		background: var(--raised);
-		font-size: var(--fs-sm);
-		line-height: 1.5;
-	}
-
-	.preview-head {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.4rem;
-	}
-
-	.diff-grid {
-		display: grid;
-		grid-template-columns: max-content minmax(0, 1fr);
-		gap: 0.35rem 0.75rem;
-		margin: 0;
-	}
-
-	.diff-grid dt {
-		color: var(--muted);
-		font-size: var(--fs-xs);
-	}
-
-	.diff-grid dd {
-		margin: 0;
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 0.35rem;
-	}
-
-	.conflict-compare {
-		display: grid;
-		gap: 0.15rem;
-	}
-
-	.ok-text {
-		color: var(--group);
-	}
-
-	.diff-section {
-		display: grid;
-		gap: 0.25rem;
-	}
-
-	.diff-list,
-	.diff-records {
-		margin: 0;
-		padding-left: 1.15rem;
-		display: grid;
-		gap: 0.25rem;
-	}
-
-	.diff-records li {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 0.35rem;
-	}
-
-	.preview-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.5rem;
-		padding-top: 0.25rem;
-	}
-
 	.record-list {
 		list-style: none;
 		margin: 0;
@@ -1321,67 +971,6 @@
 		color: var(--fg);
 	}
 
-	.add-wrap {
-		display: grid;
-		gap: 0.6rem;
-		justify-items: start;
-	}
-
-	.add-form {
-		width: 100%;
-		display: grid;
-		gap: 0.65rem;
-		padding: 0.75rem;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: var(--bg);
-	}
-
-	.form-grid {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
-		gap: 0.55rem;
-	}
-
-	.field {
-		display: grid;
-		gap: 0.25rem;
-		min-width: 0;
-	}
-
-	.field.wide {
-		grid-column: 1 / -1;
-	}
-
-	.field span {
-		color: var(--muted);
-		font-size: 0.78rem;
-	}
-
-	.add-checks {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.5rem 1rem;
-	}
-
-	.check-label {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.4rem;
-		font-size: 0.82rem;
-		cursor: pointer;
-	}
-
-	.check-label input {
-		accent-color: var(--accent);
-	}
-
-	.form-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.45rem;
-	}
-
 	.mono {
 		font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 		font-size: 0.8rem;
@@ -1397,12 +986,5 @@
 		clip: rect(0, 0, 0, 0);
 		white-space: nowrap;
 		border: 0;
-	}
-
-	@media (max-width: 599px) {
-		.diff-grid {
-			grid-template-columns: minmax(0, 1fr);
-			gap: 0.2rem;
-		}
 	}
 </style>
