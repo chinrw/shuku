@@ -19,8 +19,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::tag $TAG is not vX.Y.Z"
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::tag $TAG is not strict SemVer vX.Y.Z"
             exit 1
           fi
 
@@ -39,8 +39,8 @@ jobs:
       release_tag: ${{ github.ref_name }}
     secrets: inherit
 
-  # 多架构 Docker 镜像（linux/amd64、linux/arm64），发布到 ghcr.io/chinrw/shuku。
-  docker:
+  # 阶段 1：与 server/clients 并行构建各架构镜像并仅按 digest 推送，不改写任何公开标签。
+  docker-build:
     needs: tag
     permissions:
       contents: read
@@ -49,9 +49,22 @@ jobs:
     with:
       revision: ${{ github.sha }}
       tag: ${{ github.ref_name }}
+      mode: build
+
+  # 阶段 2：等 server、clients 与双架构镜像全部成功后，再发布 :vX.Y.Z / :vX.Y / :latest 多架构清单。
+  docker-publish:
+    needs: [server, clients, docker-build]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      revision: ${{ github.sha }}
+      tag: ${{ github.ref_name }}
+      mode: merge
 
   publish:
-    needs: [server, clients, docker]
+    needs: [server, clients, docker-publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -60,21 +73,24 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: release
-          path: dist
+          path: server
 
       - uses: actions/download-artifact@v8
         with:
           pattern: client-*
           merge-multiple: true
-          path: dist/clients
+          path: clients
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          (cd dist/clients && sha256sum -- * > SHA256SUMS)
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            "dist/shuku-${TAG}-x86_64-linux.tar.gz" \
-            "dist/shuku-${TAG}-x86_64-linux.tar.gz.sha256" \
-            dist/clients/*
+          mkdir dist
+          for sum in server/*.tar.gz.sha256; do
+            (cd server && sha256sum --check "$(basename "$sum")")
+          done
+          cp server/*.tar.gz clients/* dist/
+          (cd dist && LC_ALL=C sha256sum -- * > SHA256SUMS)
+          cp server/*.tar.gz.sha256 dist/
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dist/*

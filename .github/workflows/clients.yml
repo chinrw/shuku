@@ -14,10 +14,16 @@ on:
       base:
         description: "校验客户端版本号所用的目标分支或提交"
         type: string
+        required: false
+        default: ""
       release_tag:
         description: "正式版下载所在的 v* 标签，独立 main 构建发到 nightly"
         type: string
         default: ""
+      verify_only:
+        description: "仅校验编译与测试，不签名也不生成发布清单（供 ci.yml 调用）"
+        type: boolean
+        default: false
     secrets:
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
@@ -40,7 +46,7 @@ permissions:
   contents: read
 
 env:
-  PUBLISH: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || inputs.release_tag != '') }}
+  PUBLISH: ${{ inputs.verify_only != true && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || inputs.release_tag != '') }}
   SHUKU_CLIENT_CHANNEL: ${{ inputs.release_tag && 'stable' || 'nightly' }}
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
@@ -104,12 +110,34 @@ jobs:
 
       # 通用二进制要同时编译 Intel 和 Apple Silicon 两个目标。
       - name: Install Rust
+        id: rust
         run: |
-          rustup toolchain install stable --profile minimal
+          components=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            components=(--component rustfmt --component clippy)
+          fi
+          rustup toolchain install stable --profile minimal "${components[@]}"
           rustup default stable
           if [ "${{ matrix.target }}" = universal-apple-darwin ]; then
             rustup target add aarch64-apple-darwin x86_64-apple-darwin
           fi
+          echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/src-tauri/target
+          key: client-desktop-${{ matrix.name }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: client-desktop-${{ matrix.name }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}-
+
+      - name: Rust checks
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
 
       - name: Build
         env:
@@ -189,10 +217,29 @@ jobs:
 
       # 只构建 arm64，手机和平板几乎都是它；runner 自带 Android SDK 和 NDK。
       - name: Install Rust
+        id: rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-linux-android
+          echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/src-tauri/target
+          key: client-android-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: client-android-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}-
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: client-android-gradle-${{ hashFiles('app/src-tauri/gen/android/**/*.gradle*', 'app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: client-android-gradle-
 
       # Android 工程的 Gradle 任务回调 `cargo tauri android android-studio-script`（见
       # gen/android/buildSrc 的 BuildTask.kt），所以这里要 cargo 子命令形式的 CLI，npm 的不行。
@@ -222,6 +269,7 @@ jobs:
           fi
           if [ -n "$KEYSTORE" ]; then
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
             echo "$KEYSTORE" | base64 -d > "$ANDROID_KEYSTORE_PATH"
           else
             echo "::warning::Android release signing secrets are not set; the APK is signed with a throwaway debug key"
@@ -230,7 +278,6 @@ jobs:
           args=(--ci --apk --target aarch64)
           cargo tauri android build "${args[@]}"
           (cd gen/android && ./gradlew :app:testArm64DebugUnitTest)
-          rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Collect APK
         run: |
@@ -268,7 +315,7 @@ jobs:
 
   manifest:
     needs: [test, desktop, android]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || inputs.release_tag != '')
+    if: inputs.verify_only != true && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
