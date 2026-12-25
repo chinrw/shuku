@@ -130,4 +130,38 @@ class OfflineReadingTest {
             stepOfflinePage(2, 3, currentSplit = true, secondHalf = false, delta = 1, portrait = true, splitEnabled = true),
         )
     }
+
+    @Test
+    fun offlineBitmapSampleSizeEnforcesPixelAndEdgeCapsWithoutOverflow() {
+        // Normal phone-sized page needs no downsampling.
+        assertEquals(1, offlineBitmapSampleSize(1200, 1700, 1080, 2400))
+        // Wide spreads exceeding 4 MiPx budget downsample by powers of two.
+        val spreadSample = offlineBitmapSampleSize(4800, 3400, 1080, 2400)
+        assertEquals(2, spreadSample)
+        assertTrue((4800L / spreadSample) * (3400L / spreadSample) <= OFFLINE_BITMAP_MAX_PIXELS)
+        val largeSpreadSample = offlineBitmapSampleSize(5000, 4000, 1080, 2400)
+        assertEquals(4, largeSpreadSample)
+        assertTrue((5000L / largeSpreadSample) * (4000L / largeSpreadSample) <= OFFLINE_BITMAP_MAX_PIXELS)
+
+        // Small screen caps long edge to 2x viewport long edge.
+        val tinyScreenSample = offlineBitmapSampleSize(1600, 1200, 100, 200)
+        assertEquals(4, tinyScreenSample)
+        assertTrue(1600L / tinyScreenSample <= 400L)
+
+        // Zero, negative, and extreme Int.MAX_VALUE dimensions always terminate safely with power-of-2 >= 1.
+        assertEquals(1, offlineBitmapSampleSize(0, 1000, 1080, 2400))
+        assertEquals(1, offlineBitmapSampleSize(1000, -5, 1080, 2400))
+        val zeroScreen = offlineBitmapSampleSize(2000, 3000, 0, 0)
+        assertTrue(zeroScreen >= 1 && (zeroScreen and (zeroScreen - 1)) == 0)
+        val huge = offlineBitmapSampleSize(Int.MAX_VALUE, Int.MAX_VALUE, 1080, 2400)
+        assertTrue(huge >= 1 && (huge and (huge - 1)) == 0)
+        assertTrue((Int.MAX_VALUE.toLong() / huge) * (Int.MAX_VALUE.toLong() / huge) <= OFFLINE_BITMAP_MAX_PIXELS)
+    }
+
+    @Test
+    fun offlineBackActionFinishesFromDownloadOrShelfAndReturnsToShelfFromReader() {
+        assertEquals(OfflineBackAction.FINISH_ACTIVITY, offlineBackAction(OfflineScreen.SHELF))
+        assertEquals(OfflineBackAction.FINISH_ACTIVITY, offlineBackAction(OfflineScreen.DOWNLOAD))
+        assertEquals(OfflineBackAction.SHOW_SHELF, offlineBackAction(OfflineScreen.READER))
+    }
 }

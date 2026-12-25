@@ -151,6 +151,32 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(second['android_sha256'], hashlib.sha256(apk_v2).hexdigest())
             self.assertNotEqual(first['android_sha256'], second['android_sha256'])
 
+    def test_missing_or_malformed_sig_raises_descriptive_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            version = '0.2.7'
+            full_ver = release.update_version(version)
+            sig = base64.b64encode(
+                f'untrusted comment: test\nx\ntrusted comment: timestamp:1\tversion:{full_ver}\nx'.encode()
+            ).decode()
+            for name in [release.APK, release.WINDOWS, release.MAC, 'shuku-macos-universal.dmg']:
+                (assets / name).write_bytes(b'fixture')
+            (assets / (release.WINDOWS + '.sig')).write_text(sig)
+
+            # Missing .sig file
+            with self.assertRaisesRegex(ValueError, 'missing updater signature'):
+                release.manifest(version, 'nightly', assets)
+
+            # Invalid base64
+            (assets / (release.MAC + '.sig')).write_text('not-valid-base64!!!')
+            with self.assertRaisesRegex(ValueError, 'not valid base64'):
+                release.manifest(version, 'nightly', assets)
+
+            # Truncated signature (< 3 lines)
+            (assets / (release.MAC + '.sig')).write_text(base64.b64encode(b'only-one-line').decode())
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                release.manifest(version, 'nightly', assets)
+
 
 if __name__ == '__main__':
     unittest.main()
