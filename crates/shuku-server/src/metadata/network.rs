@@ -906,11 +906,8 @@ impl App {
                 ))
             })
             .await?;
-        let source = archive
-            .metadata
-            .source_url
-            .as_deref()
-            .filter(|u| !shuku_store::is_placeholder_source(u));
+        let source =
+            direct_source_for_catalog(archive.metadata.source_url.as_deref(), force_review);
         let query = series_query(&archive.metadata.title, &archive.tags, series.as_deref());
         let next = limiter.lock().await;
         if let Some(at) = *next {
@@ -1333,6 +1330,13 @@ impl App {
         }
         Duration::ZERO
     }
+}
+
+fn direct_source_for_catalog(raw_source: Option<&str>, force_review: bool) -> Option<&str> {
+    (!force_review)
+        .then_some(raw_source)
+        .flatten()
+        .filter(|u| !u.trim().is_empty())
 }
 
 fn apply_network_source_guard(
@@ -1989,5 +1993,17 @@ mod tests {
             &mut info,
         );
         assert!(!nr);
+
+        // 6. Bangumi/AniList direct source_url lookup is suppressed whenever force_review is true
+        // (including unresolved conflicts, not just placeholders — INV-M6).
+        assert_eq!(
+            direct_source_for_catalog(Some("https://bgm.tv/subject/123"), false),
+            Some("https://bgm.tv/subject/123")
+        );
+        assert_eq!(
+            direct_source_for_catalog(Some("https://bgm.tv/subject/123"), true),
+            None
+        );
+        assert_eq!(direct_source_for_catalog(Some("   "), false), None);
     }
 }

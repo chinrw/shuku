@@ -376,6 +376,8 @@ async fn upscale_skips_when_disabled_oversized_animated_or_broken() {
     let u_dis = format!("{}&upscale=1", e_dis.page0_url(e_dis.id("small.cbz")).await);
     let r_dis = e_dis.gs(&u_dis, S::OK).await;
     assert_eq!(r_dis.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(r_dis.headers["cache-control"], "no-store");
+    assert!(r_dis.headers.get("etag").is_none());
     assert_eq!(r_dis.bytes, small_png);
 
     // 2. Enabled on server, but high-res (> max_edge), animated GIF, and broken 0x0 page all skip
@@ -418,14 +420,20 @@ async fn upscale_skips_when_disabled_oversized_animated_or_broken() {
         .map(|p| format!("{}&upscale=1", p["url"].as_str().unwrap()))
         .collect();
 
-    // High-res page skipped
+    // High-res page skipped due to runtime max_edge config -> must not be immutably cached
     let r_hi = e.gs(&urls[0], S::OK).await;
     assert_eq!(r_hi.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(r_hi.headers["cache-control"], "no-store");
+    assert!(r_hi.headers.get("etag").is_none());
     assert_eq!(r_hi.bytes, high_res);
 
-    // Animated GIF skipped
+    // Animated GIF skipped (permanent page property) -> keeps private immutable cache
     let r_gif = e.gs(&urls[1], S::OK).await;
     assert_eq!(r_gif.headers["x-shuku-upscaled"], "skipped");
+    assert_eq!(
+        r_gif.headers["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
     assert_eq!(r_gif.headers["content-type"], "image/gif");
     assert_eq!(r_gif.bytes, anim_gif);
 

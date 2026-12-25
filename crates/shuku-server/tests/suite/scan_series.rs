@@ -100,11 +100,14 @@ async fn scan_unix_symlinks_and_unreadable_dirs() {
         assert_eq!(e.indexed().len(), 3);
     }
 
-    let (e, _) = Env::scanned(&["book.cbz"]).await;
+    let (e, ids) = Env::scanned(&["book.cbz"]).await;
     let book = e.p("book.cbz");
     e.rm("book.cbz");
     symlink(&book, &book).unwrap();
-    assert_eq!(e.scan().await.failed, 1);
+    assert_eq!(e.scan().await.failed, 0);
+    assert!(e.store().archive(ids[0]).unwrap().unwrap().missing);
+    e.ds(&format!("/api/archives/{}", ids[0]), S::NO_CONTENT)
+        .await;
     let content = &e.config.content_dir;
     fs::set_permissions(content, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read_dir(content).is_ok() {

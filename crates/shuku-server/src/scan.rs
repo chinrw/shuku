@@ -35,15 +35,25 @@ struct Prepared {
 
 impl App {
     pub async fn scan(&self) -> Result<ScanReport> {
-        self.blocking(|app| app.scan_blocking()).await
+        self.blocking(|app| app.scan_blocking(false)).await
     }
 
-    fn scan_blocking(&self) -> Result<ScanReport> {
+    pub async fn scan_claimed(&self) -> Result<ScanReport> {
+        self.blocking(|app| app.scan_blocking(true)).await
+    }
+
+    fn scan_blocking(&self, claimed: bool) -> Result<ScanReport> {
+        if !claimed {
+            self.tasks(|t| {
+                t.scan.pending += 1;
+                t.scan.run.running = true;
+            });
+        }
+        let _interrupted = crate::admin::FailOnUnwind::scan(self);
         let Ok(_scan) = self.0.scan_lock.lock() else {
             self.tasks(|t| t.scan.fail(&Error::Lock));
             return Err(Error::Lock);
         };
-        let _interrupted = crate::admin::FailOnUnwind::scan(self);
         self.tasks(|t| t.scan.start());
         let result = self.scan_locked();
         self.tasks(|t| t.scan.finish(&result));
@@ -153,12 +163,23 @@ impl App {
                 {
                     continue;
                 }
-                match crate::files::try_exists(&path) {
-                    Ok(true) if !path.is_dir() || folders.contains(&path) => {}
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() || (meta.is_dir() && folders.contains(&path)) => {}
                     Ok(_) => missing
                         .entry(entry.quick_hash.clone())
                         .or_default()
                         .push_back(entry),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        missing
+                            .entry(entry.quick_hash.clone())
+                            .or_default()
+                            .push_back(entry)
+                    }
                     Err(error) => {
                         tracing::warn!(path = %path.display(), %error, "无法确认已入库的文件是否存在");
                         self.tasks(|t| t.scan.issues.failed.push(issue(content, &path, &error)));
@@ -787,5 +808,152 @@ mod tests {
             "不可读散图书目录不得被标记为失踪"
         );
         assert!(!app.reader().unwrap().archive(id).unwrap().unwrap().missing);
+    }
+
+    #[tokio::test]
+    async fn scan_task_pending_keeps_running_true_across_queued_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        };
+        std::fs::create_dir(&config.content_dir).unwrap();
+        let app = App::open(config).await.unwrap();
+
+        // Hold scan_lock on a helper thread while queuing two scans (one claimed, one unclaimed).
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let locker_app = app.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_app.0.scan_lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        assert!(app.claim_scan());
+        assert!(
+            !app.claim_scan(),
+            "second claim must fail while pending > 0"
+        );
+        assert!(app.tasks(|t| t.scan.run.running && t.scan.pending == 1));
+
+        let a1 = app.clone();
+        let t1 = tokio::spawn(async move { a1.scan_claimed().await });
+        let a2 = app.clone();
+        let t2 = tokio::spawn(async move { a2.scan().await });
+
+        let start = Instant::now();
+        while app.tasks(|t| t.scan.pending) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(app.tasks(|t| t.scan.run.running && t.scan.pending == 2));
+
+        // Simulate finishing one scan while another is still pending: running must remain true!
+        app.tasks(|t| {
+            t.scan.pending = 2;
+            t.scan.finish(&Ok(super::ScanReport::default()));
+            assert!(t.scan.run.running);
+            assert_eq!(t.scan.pending, 1);
+            assert!(t.scan.inventory().1.is_some());
+            // Restore pending = 2 before releasing the two real tasks.
+            t.scan.pending = 2;
+        });
+
+        release_tx.send(()).unwrap();
+        locker.join().unwrap();
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
+        assert!(app.tasks(|t| !t.scan.run.running && t.scan.pending == 0));
+        assert!(app.tasks(|t| t.scan.inventory().1.is_none()));
+        app.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_and_live_symlinks_are_marked_missing_and_deletable() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        };
+        std::fs::create_dir(&config.content_dir).unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 6))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let make_cbz = |path: &std::path::Path| {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+            z.start_file("1.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut z, png.get_ref()).unwrap();
+            z.finish().unwrap();
+        };
+        let p_dangle = config.content_dir.join("dangle.cbz");
+        let p_live = config.content_dir.join("live.cbz");
+        let target_outside = root.path().join("outside.cbz");
+        make_cbz(&p_dangle);
+        make_cbz(&p_live);
+        make_cbz(&target_outside);
+
+        let app = App::open(config).await.unwrap();
+        assert_eq!(app.scan().await.unwrap().added, 2);
+        let id_dangle = app
+            .reader()
+            .unwrap()
+            .find_by_path("dangle.cbz")
+            .unwrap()
+            .unwrap();
+        let id_live = app
+            .reader()
+            .unwrap()
+            .find_by_path("live.cbz")
+            .unwrap()
+            .unwrap();
+
+        // Replace indexed archives with a dangling symlink and a live symlink.
+        std::fs::remove_file(&p_dangle).unwrap();
+        symlink(root.path().join("nonexistent.cbz"), &p_dangle).unwrap();
+        std::fs::remove_file(&p_live).unwrap();
+        symlink(&target_outside, &p_live).unwrap();
+
+        app.scan().await.unwrap();
+        assert!(
+            app.reader()
+                .unwrap()
+                .archive(id_dangle)
+                .unwrap()
+                .unwrap()
+                .missing
+        );
+        assert!(
+            app.reader()
+                .unwrap()
+                .archive(id_live)
+                .unwrap()
+                .unwrap()
+                .missing
+        );
+
+        // INV-V5: both missing symlink records must be cleanly deletable via delete_missing (not 409).
+        let outcomes = app.delete_missing(&[id_dangle, id_live]).unwrap();
+        assert_eq!(
+            outcomes,
+            vec![
+                crate::edit::Deletion::Deleted,
+                crate::edit::Deletion::Deleted
+            ]
+        );
+        assert!(app.reader().unwrap().archive(id_dangle).unwrap().is_none());
+        assert!(app.reader().unwrap().archive(id_live).unwrap().is_none());
+        app.shutdown().await;
     }
 }

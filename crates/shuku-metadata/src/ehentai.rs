@@ -442,7 +442,7 @@ async fn fetch_direct(
         .and_then(|n| u32::try_from(n).ok())
         .filter(|&n| n > 0);
     if let Some(tr) = translations {
-        metadata.tags = metadata.tags.iter().map(|t| tr.translate(t)).collect();
+        metadata.tags = metadata.tags.iter().map(|t| tr.translate_safe(t)).collect();
     }
     let candidate_url = format!("https://{site}/g/{}/{}/", gallery.0, gallery.1);
     if !has_source {
@@ -475,7 +475,7 @@ fn finalize_candidate(
     translations: Option<&Translations>,
 ) -> Found {
     if let Some(tr) = translations {
-        metadata.tags = metadata.tags.iter().map(|t| tr.translate(t)).collect();
+        metadata.tags = metadata.tags.iter().map(|t| tr.translate_safe(t)).collect();
     }
     let candidate_url = format!("https://{}/g/{}/{}/", info.site, info.gid, info.token);
     metadata.source_url = Some(candidate_url.clone());
@@ -2137,5 +2137,72 @@ mod tests {
             "https://exhentai.org/g/604/dddddddddd/"
         );
         assert!(!found.match_info.candidates[1].qualified);
+    }
+
+    #[tokio::test]
+    async fn ehentai_translation_falls_back_to_namespace_only_on_comma_values() {
+        let tr = Translations::from_json(
+            r#"{
+                "data": [
+                    {
+                        "namespace": "female",
+                        "frontMatters": {"name": "女性"},
+                        "data": {
+                            "multi": {"name": "甲,乙"},
+                            "good": {"name": "正常"}
+                        }
+                    }
+                ]
+            }"#
+            .as_bytes(),
+        )
+        .unwrap();
+        let opts = EhOptions::default();
+
+        // 1. Direct gallery fetch (`fetch_direct`)
+        let gdata = r#"{"gmetadata":[
+            {"gid":701,"token":"aaaaaaaaaa","title":"[A] Test","title_jpn":"[A] テスト","category":"Doujinshi","filecount":"12","tags":["female:multi","female:good"]}
+        ]}"#;
+        let direct_req = Lookup {
+            title: "[A] Test",
+            gallery_url: Some("https://e-hentai.org/g/701/aaaaaaaaaa/"),
+            ..Default::default()
+        };
+        let (res, _) = run(&[gdata], &opts, &direct_req, Some(&tr)).await;
+        let direct = res.unwrap();
+        let multi = Tag {
+            namespace: "女性".into(),
+            value: "multi".into(),
+        };
+        let good = Tag {
+            namespace: "女性".into(),
+            value: "正常".into(),
+        };
+        assert!(
+            direct.metadata.tags.contains(&multi),
+            "direct fetch must fall back to namespace-only instead of emitting comma value: {:?}",
+            direct.metadata.tags
+        );
+        assert!(direct.metadata.tags.contains(&good));
+
+        // 2. Inferred search candidate (`finalize_candidate`)
+        let html = html_rows(&[(702, "bbbbbbbbbb", "[MyArtist] Safe Tag Test [Chinese]")]);
+        let cand_gdata = r#"{"gmetadata":[
+            {"gid":702,"token":"bbbbbbbbbb","title":"[MyArtist] Safe Tag Test [Chinese]","title_jpn":"[MyArtist] Safe Tag Test [中国翻訳]","category":"Doujinshi","filecount":"24","tags":["artist:myartist","female:multi","female:good"]}
+        ]}"#;
+        let search_req = Lookup {
+            title: "[MyArtist] Safe Tag Test [中国翻訳]",
+            cover_hash: Some("11223344"),
+            page_count: Some(24),
+            ..Default::default()
+        };
+        let (res, _) = run(&[&html, cand_gdata], &opts, &search_req, Some(&tr)).await;
+        let inferred = res.unwrap();
+        assert!(
+            inferred.metadata.tags.contains(&multi),
+            "inferred fetch must fall back to namespace-only instead of emitting comma value: {:?}",
+            inferred.metadata.tags
+        );
+        assert!(inferred.metadata.tags.contains(&good));
     }
 }

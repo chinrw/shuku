@@ -22,7 +22,7 @@ impl App {
     pub(crate) fn open_download_file(&self, book: &Archive) -> Result<OpenedDownload> {
         if book.copies.is_empty() {
             let path = self.0.config.content_dir.join(&book.metadata.path);
-            let file = match open_no_follow(&path) {
+            let mut file = match open_no_follow(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Err(Error::not_found());
@@ -39,14 +39,53 @@ impl App {
             if metadata.is_dir() {
                 return Err(dir_download_error());
             }
-            if !metadata.is_file() {
+            if !metadata.is_file() || metadata.len() != book.metadata.file_size {
                 return Err(conflict("归档文件已变化或无法确认，请重新扫描"));
             }
-            return Ok(OpenedDownload {
-                name: book.metadata.path.clone(),
-                file,
-                metadata,
-            });
+            let cur_stamp = file_stamp(&metadata)?;
+            let mtime_ok = shuku_archive::unix_seconds(metadata.modified()?) == book.metadata.mtime;
+            let fast_ok = match book.copy_stamp {
+                Some(stamp) => cur_stamp == stamp && mtime_ok,
+                None => {
+                    if mtime_ok
+                        && shuku_archive::quick_hash_file(&mut file)? == book.metadata.quick_hash
+                        && file
+                            .metadata()
+                            .ok()
+                            .and_then(|m| file_stamp(&m).ok())
+                            .is_some_and(|s| s == cur_stamp)
+                    {
+                        file.seek(SeekFrom::Start(0))?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if fast_ok {
+                return Ok(OpenedDownload {
+                    name: book.metadata.path.clone(),
+                    file,
+                    metadata,
+                });
+            }
+            if let Some(hash) = &book.metadata.content_hash
+                && let Ok(actual) = shuku_archive::content_hash_file(&mut file)
+                && actual == *hash
+                && file
+                    .metadata()
+                    .ok()
+                    .and_then(|m| file_stamp(&m).ok())
+                    .is_some_and(|cur| cur == cur_stamp)
+            {
+                file.seek(SeekFrom::Start(0))?;
+                return Ok(OpenedDownload {
+                    name: book.metadata.path.clone(),
+                    file,
+                    metadata,
+                });
+            }
+            return Err(conflict("归档文件已变化或无法确认，请重新扫描"));
         }
         let mut changed = false;
         let mut recheck = Vec::new();
@@ -528,7 +567,9 @@ pub(crate) async fn redirect_old_link(
         http::{Method, StatusCode},
         response::{IntoResponse, Redirect},
     };
-    if request.method() != Method::GET || !request.uri().path().starts_with("/api/archives/") {
+    if !matches!(*request.method(), Method::GET | Method::HEAD)
+        || !request.uri().path().starts_with("/api/archives/")
+    {
         return Ok(next.run(request).await);
     }
     let uri = request.uri().clone();

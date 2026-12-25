@@ -112,6 +112,7 @@ async fn run(
         .url
         .map(|u| u.trim().to_owned())
         .filter(|u| !u.is_empty());
+    let explicit_url = url.is_some();
     let (found, needs_review, match_info) = match url {
         _ if provider.is_network() => {
             let net = app.run_network(provider, id, url).await?;
@@ -130,6 +131,7 @@ async fn run(
             provider,
             body.apply,
             body.save_candidate,
+            explicit_url,
             found,
             needs_review,
             match_info,
@@ -149,8 +151,17 @@ impl App {
         needs_review: bool,
         match_info: Option<shuku_metadata::ehentai::MatchInfo>,
     ) -> Result<Value> {
-        self.finalize_run_with_options(id, provider, apply, false, found, needs_review, match_info)
-            .await
+        self.finalize_run_with_options(
+            id,
+            provider,
+            apply,
+            false,
+            false,
+            found,
+            needs_review,
+            match_info,
+        )
+        .await
     }
 
     #[allow(
@@ -163,6 +174,7 @@ impl App {
         provider: Provider,
         apply: bool,
         save_candidate: bool,
+        explicit_url: bool,
         found: Metadata,
         needs_review: bool,
         match_info: Option<shuku_metadata::ehentai::MatchInfo>,
@@ -203,7 +215,7 @@ impl App {
                     })?;
                 }
                 if apply {
-                    app.apply_found(id, provider, found)
+                    app.apply_found(id, provider, explicit_url, found)
                 } else {
                     app.preview_found(id, provider, found)
                 }

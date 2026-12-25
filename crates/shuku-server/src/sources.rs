@@ -184,8 +184,9 @@ async fn get_archive_source_audit(
             .iter()
             .map(format_candidate_for_audit)
             .collect::<Result<Vec<_>>>()?;
-        let embedded =
-            include_embedded.then(|| inspect_embedded_metadata(&app, &data.archive, &data.pages));
+        let embedded = include_embedded.then(|| {
+            inspect_embedded_metadata(&app, &data.archive, &data.pages, &data.snapshot.sources)
+        });
         let copies = data
             .archive
             .copies

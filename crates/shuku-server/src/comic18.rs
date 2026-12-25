@@ -7,10 +7,10 @@ use axum::{Json, extract::State};
 use serde::Serialize;
 use shuku_metadata::comic18;
 use shuku_store::{
-    SourceKind, Tag, detect_source_conflicts, extract_archive_sources, normalize_source_url,
-    sanitize_source_url,
+    ArchiveSourceRecord, SourceEvidence, SourceKind, SourceOrigin, SourceStatus, Tag,
+    detect_source_conflicts, extract_archive_sources, normalize_source_url, sanitize_source_url,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::{App, Error, Result, ValidPath, images::verify_source_readonly};
 
@@ -66,18 +66,59 @@ pub(crate) async fn preview(
         .await
 }
 
+/// Build flat conflict-detection evidence strictly from active (`status != 'rejected'`)
+/// structured `archive_source` rows instead of raw legacy `source:`/`gid:` tags.
+pub(crate) fn active_source_evidence(records: &[ArchiveSourceRecord]) -> Vec<SourceEvidence> {
+    let mut set = BTreeSet::new();
+    for rec in records {
+        if rec.status == SourceStatus::Rejected {
+            continue;
+        }
+        match rec.kind {
+            SourceKind::EhGid => {
+                let key = rec.external_id.as_deref().unwrap_or(rec.key.as_str());
+                set.insert(SourceEvidence {
+                    kind: SourceKind::EhGid,
+                    key: key.to_owned(),
+                    origin: SourceOrigin::SourceRecord,
+                });
+            }
+            SourceKind::Url => {
+                let key = rec.url.as_deref().unwrap_or(rec.key.as_str());
+                set.insert(SourceEvidence {
+                    kind: SourceKind::Url,
+                    key: key.to_owned(),
+                    origin: SourceOrigin::SourceRecord,
+                });
+                if let Some(norm) = normalize_source_url(key)
+                    && let Some(gid) = norm.eh_gid
+                {
+                    set.insert(SourceEvidence {
+                        kind: SourceKind::EhGid,
+                        key: gid.to_string(),
+                        origin: SourceOrigin::SourceRecord,
+                    });
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 fn build_preview(app: &App, id: i64) -> Result<Comic18PreviewResponse> {
-    let (archive, pages) = app
-        .reader()?
+    let reader = app.reader()?;
+    let (archive, pages) = reader
         .archive_with_pages(id)?
         .ok_or_else(Error::not_found)?;
-    Ok(build_preview_for(app, &archive, &pages))
+    let source_records = reader.archive_sources(id)?;
+    Ok(build_preview_for(app, &archive, &pages, &source_records))
 }
 
 pub(crate) fn build_preview_for(
     app: &App,
     archive: &shuku_store::Archive,
     pages: &[shuku_store::Page],
+    source_records: &[ArchiveSourceRecord],
 ) -> Comic18PreviewResponse {
     let id = archive.id;
 
@@ -378,9 +419,9 @@ pub(crate) fn build_preview_for(
         .collect();
     missing_evidence.push(RECEIPT_DISCLAIMER.into());
 
-    // Compare proposed source (and any embedded source/gid tags) against ALL existing archive sources.
-    let existing_sources =
-        extract_archive_sources(archive.metadata.source_url.as_deref(), &archive.tags);
+    // Compare proposed source (and any embedded source/gid tags) against active (`status != rejected`)
+    // structured `archive_source` records instead of raw legacy tags.
+    let existing_sources = active_source_evidence(source_records);
     let existing_has_source = archive
         .metadata
         .source_url
@@ -419,7 +460,7 @@ pub(crate) fn build_preview_for(
             conflicts.push("existing_eh_gid_present_on_archive".into());
             source_conflict = true;
         }
-        // Check existing `source:` tag URLs even when `archive.source_url` is NULL.
+        // Check active `archive_source` URLs even when `archive.source_url` is NULL.
         for ev in &existing_sources {
             if ev.kind == SourceKind::Url && ev.key != *prop_url {
                 conflicts.push(format!(
@@ -431,15 +472,12 @@ pub(crate) fn build_preview_for(
         }
     }
 
-    // Check combined source evidence including any `source:`/`gid:`/`eh_gid:` tags inside embedded JSON.
-    let mut combined_tags = archive.tags.clone();
-    combined_tags.extend(parsed.tags.iter().cloned());
-    let combined_url = archive
-        .metadata
-        .source_url
-        .as_deref()
-        .or(proposed_norm.as_deref());
-    let combined_sources = extract_archive_sources(combined_url, &combined_tags);
+    // Check combined source evidence from active `archive_source` rows plus newly proposed URL/tags.
+    let mut combined_sources = existing_sources;
+    combined_sources.extend(extract_archive_sources(
+        proposed_norm.as_deref(),
+        &parsed.tags,
+    ));
     for reason in detect_source_conflicts(&combined_sources) {
         let code = format!("combined_source_conflict:{reason}");
         if !conflicts.contains(&code) {

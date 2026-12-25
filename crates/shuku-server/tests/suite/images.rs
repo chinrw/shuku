@@ -435,13 +435,15 @@ async fn download_range_pixel_limit_animated_gif_and_exif() {
             && bad_range.parse_json()["error"].is_string()
     );
 
-    // 1970 年前 mtime 归档正常下载、Range 与 If-Range 不因 httpdate panic
+    // 1970 年前 mtime 归档：未重扫前返回 409（INV-V11），重扫后正常下载、Range 与 If-Range 不因 httpdate panic
     File::options()
         .write(true)
         .open(e.p("作品/第1卷.cbz"))
         .unwrap()
         .set_modified(UNIX_EPOCH - Duration::from_secs(60))
         .unwrap();
+    e.gs(&uri, S::CONFLICT).await;
+    e.scan().await;
     let pre_full = e.gs(&uri, S::OK).await;
     assert_eq!(pre_full.bytes, original);
     assert!(!pre_full.headers.contains_key("last-modified"));
@@ -551,4 +553,48 @@ async fn download_range_pixel_limit_animated_gif_and_exif() {
         dims(&e4.g(item4["cover_url"].as_str().unwrap()).await.bytes),
         (400, 800)
     );
+}
+
+#[tokio::test]
+async fn truncated_valid_header_image_returns_422_and_detail_exposes_rescan_required() {
+    // Build a valid PNG, then truncate it inside IDAT so `imagesize` still reads 800x600
+    // during scanning while pixel decoding fails on resize/thumbnail.
+    let mut full_png = Vec::new();
+    image::DynamicImage::ImageRgb8(RgbImage::from_fn(800, 600, |x, y| {
+        Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 233) as u8])
+    }))
+    .write_to(
+        &mut std::io::Cursor::new(&mut full_png),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    // Keep PNG signature (8) + IHDR chunk (25) + partial corrupt IDAT payload.
+    let mut truncated = full_png[..45].to_vec();
+    truncated.extend_from_slice(&[0xFF, 0x00, 0xDE, 0xAD]);
+
+    let f = Fixture::new();
+    f.zip(
+        "truncated.cbz",
+        CompressionMethod::Stored,
+        &[("1.png", &truncated)],
+    );
+    let e = f.boot_scan().await;
+    let id = e.id("truncated.cbz");
+    let detail = e.j(&format!("/api/archives/{id}")).await;
+    assert_eq!(detail["rescan_required"], false);
+
+    // Header parsed as 800x600 (not marked broken at scan time), yet thumbnail and resized page
+    // must return 422 Unprocessable Entity rather than 500 Internal Server Error.
+    let cover = detail["cover_url"].as_str().unwrap().to_owned();
+    e.gs(&cover, S::UNPROCESSABLE_ENTITY).await;
+    let page0 = e.page0_url(id).await;
+    e.gs(&format!("{page0}&w=720"), S::UNPROCESSABLE_ENTITY)
+        .await;
+
+    // Flip `rescan_required = 1` and verify `GET /api/archives/{id}` exposes it immediately.
+    e.sql_batch(&format!(
+        "UPDATE archive SET rescan_required = 1 WHERE id = {id};"
+    ));
+    let detail_after = e.j(&format!("/api/archives/{id}")).await;
+    assert_eq!(detail_after["rescan_required"], true);
 }

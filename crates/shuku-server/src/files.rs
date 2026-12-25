@@ -10,11 +10,15 @@ use std::path::Path;
 /// 删除散放图片的文件夹时，页面先挪进这个隐藏目录。扫描默认跳过以 `.` 开头的目录。
 const STAGING: &str = ".shuku-deleting";
 
+/// 路径是否存在且不是符号链接（扫描与读取都不跟随符号链接）；
 /// 上级目录被普通文件替换后，旧路径同样已经不存在；权限等其他错误仍交给调用方处理。
 pub(crate) fn try_exists(path: &Path) -> std::io::Result<bool> {
-    match path.try_exists() {
-        Err(error) if error.kind() == ErrorKind::NotADirectory => Ok(false),
-        result => result,
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() || meta.is_dir()),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -143,8 +147,8 @@ fn read_only() -> Error {
 pub(crate) fn can_delete(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => writable_dir(path),
-        Ok(_) => deletable(path),
-        Err(_) => false,
+        Ok(metadata) if metadata.is_file() => deletable(path),
+        Ok(_) | Err(_) => false,
     }
 }
 
@@ -153,10 +157,11 @@ pub(crate) fn deletable(file: &Path) -> bool {
     file.parent().is_some_and(writable_dir)
 }
 
-/// 文件已不存在，或散图文件夹里已无可入库图片（与 `scan::classify` 保持一致，排除点文件与伪装 ZIP）时返回 `Ok(true)`；
+/// 文件已不存在、变成符号链接，或散图文件夹里已无可入库图片（与 `scan::classify` 保持一致，排除点文件与伪装 ZIP）时返回 `Ok(true)`；
 /// 图片无读权限等 I/O 错误返回 `Err`，绝不误判为失踪。
 pub(crate) fn path_missing(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Ok(true),
         Ok(meta) if meta.is_dir() => {
             for entry in std::fs::read_dir(path)? {
                 let entry = entry?;
@@ -178,7 +183,8 @@ pub(crate) fn path_missing(path: &Path) -> std::io::Result<bool> {
             }
             Ok(true)
         }
-        Ok(_) => Ok(false),
+        Ok(meta) if meta.is_file() => Ok(false),
+        Ok(_) => Ok(true),
         Err(error)
             if matches!(
                 error.kind(),
@@ -265,5 +271,28 @@ mod tests {
         let res = path_missing(dir.path());
         std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(res.is_err(), "无读权限图片不能误判为失踪：{res:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_missing_and_try_exists_treat_symlinks_as_missing() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.cbz");
+        std::fs::write(&target, b"real").unwrap();
+        let live = dir.path().join("live.cbz");
+        let dangle = dir.path().join("dangle.cbz");
+        symlink(&target, &live).unwrap();
+        symlink(dir.path().join("missing.cbz"), &dangle).unwrap();
+
+        assert!(!path_missing(&target).unwrap());
+        assert!(try_exists(&target).unwrap());
+        assert!(can_delete(&target));
+
+        for link in [&live, &dangle] {
+            assert!(path_missing(link).unwrap());
+            assert!(!try_exists(link).unwrap());
+            assert!(!can_delete(link));
+        }
     }
 }

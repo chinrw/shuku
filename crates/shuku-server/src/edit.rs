@@ -255,7 +255,12 @@ impl App {
                 let (next, t, stamp) = archive
                     .copies
                     .iter()
-                    .find(|(n, ..)| content.join(n).is_file())
+                    .find(|(n, ..)| {
+                        content
+                            .join(n)
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file())
+                    })
                     .unwrap_or(&archive.copies[0]);
                 w.set_primary_file(id, next, *t, *stamp)?;
                 if matches!(files::try_exists(&content.join(next)), Ok(false)) {

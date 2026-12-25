@@ -125,12 +125,28 @@ pub(crate) struct EhSettings {
     pub(crate) cookies: Cookies,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BangumiSettings {
     #[serde(flatten)]
     pub(crate) online: OnlineSettings<BangumiOptions>,
     pub(crate) token: String,
+}
+
+impl std::fmt::Debug for BangumiSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BangumiSettings")
+            .field("online", &self.online)
+            .field(
+                "token",
+                if self.token.trim().is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,9 +411,31 @@ impl App {
         })?))
     }
 
-    fn apply_found(&self, id: i64, provider: Provider, metadata: Metadata) -> Result<Metadata> {
+    fn apply_found(
+        &self,
+        id: i64,
+        provider: Provider,
+        explicit_url: bool,
+        metadata: Metadata,
+    ) -> Result<Metadata> {
         self.write_metadata(|w, settings| {
             let archive = w.archive(id)?.ok_or_else(Error::not_found)?;
+            if provider.is_network() && !explicit_url {
+                let existing_sources = w.archive_sources(id)?;
+                if queue::network_apply_requires_review(
+                    &archive,
+                    &existing_sources,
+                    metadata.source_url.as_deref(),
+                ) {
+                    let hint = match metadata.source_url.as_deref() {
+                        Some(url) => format!(
+                            "来源记录存在冲突、占位或已拒绝记录，需要人工或 Agent 复核，未自动写入（候选：{url}；请核对后指定来源地址，或放入后台队列审阅）"
+                        ),
+                        None => "来源记录存在冲突、占位或已拒绝记录，需要人工或 Agent 复核，未自动写入（请核对后指定来源地址，或放入后台队列审阅）".into(),
+                    };
+                    return Err(nothing_found(&hint));
+                }
+            }
             apply_in(w, settings, &archive, provider, metadata)
         })
     }
@@ -485,6 +523,15 @@ impl App {
             if value.chars().any(char::is_control) {
                 return Err(Error::bad_request(format!("{name} 不能包含换行或控制字符")));
             }
+            let trimmed = value.trim();
+            if axum::http::HeaderValue::from_str(trimmed).is_err() {
+                return Err(Error::bad_request(format!(
+                    "{name} 只能包含可写入 HTTP 请求头的 ASCII 字符"
+                )));
+            }
+            if name.starts_with("ehentai.cookies.") && trimmed.contains(';') {
+                return Err(Error::bad_request(format!("{name} 不能包含分号 `;`")));
+            }
         }
         let eh_interval =
             std::time::Duration::from_secs(settings.ehentai.rate_limit.request_interval_secs);
@@ -510,19 +557,11 @@ pub(crate) fn translate_tag_safe(
     tr: &shuku_metadata::translate::Translations,
     tag: &shuku_store::Tag,
 ) -> shuku_store::Tag {
-    let translated = tr.translate(tag);
+    let translated = tr.translate_safe(tag);
     if crate::edit::valid_tags(std::slice::from_ref(&translated)).is_ok() {
         return translated;
     }
-    let ns_only = shuku_store::Tag {
-        namespace: translated.namespace,
-        value: tag.value.clone(),
-    };
-    if crate::edit::valid_tags(std::slice::from_ref(&ns_only)).is_ok() {
-        ns_only
-    } else {
-        tag.clone()
-    }
+    tag.clone()
 }
 
 fn translate_tags(tags: &mut [shuku_store::Tag], tr: &shuku_metadata::translate::Translations) {
@@ -631,11 +670,11 @@ fn read_comicinfo(path: &FilePath) -> Result<Option<Metadata>> {
                 && entry.file_type()?.is_file()
             {
                 let mut bytes = Vec::new();
-                std::fs::File::open(entry.path())?
+                open_folder_file_readonly(&entry.path())?
                     .take(COMICINFO_LIMIT + 1)
                     .read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > COMICINFO_LIMIT {
-                    return Err(Error::File(format!("{} 太大", entry.path().display())));
+                    return Err(nothing_found("ComicInfo.xml 超过大小限制"));
                 }
                 found = Some(bytes);
                 break;
@@ -940,6 +979,7 @@ pub(crate) fn inspect_embedded_metadata(
     app: &App,
     archive: &shuku_store::Archive,
     pages: &[shuku_store::Page],
+    source_records: &[shuku_store::ArchiveSourceRecord],
 ) -> EmbeddedMetadataAudit {
     let settings = app.metadata_settings();
     let is_folder_hint = pages.first().map(|p| p.data_offset == 0);
@@ -974,7 +1014,7 @@ pub(crate) fn inspect_embedded_metadata(
     };
 
     let comicinfo = inspect_comicinfo_readonly(app, archive, pages);
-    let comic18 = crate::comic18::build_preview_for(app, archive, pages);
+    let comic18 = crate::comic18::build_preview_for(app, archive, pages, source_records);
     EmbeddedMetadataAudit {
         filename,
         comicinfo,
@@ -1372,6 +1412,7 @@ mod tests {
             app.apply_found(
                 id,
                 Provider::Filename,
+                false,
                 app.run_local(id, Provider::Filename).unwrap(),
             )
             .unwrap()
@@ -1385,7 +1426,8 @@ mod tests {
             summary: Some("简介".into()),
             ..Metadata::default()
         };
-        app.apply_found(id, Provider::Comicinfo, summary).unwrap();
+        app.apply_found(id, Provider::Comicinfo, false, summary)
+            .unwrap();
         assert_eq!(
             app.reader()
                 .unwrap()
@@ -1639,7 +1681,16 @@ mod tests {
 
         // `apply=false, save_candidate=true` stages StoredCandidate without touching the archive.
         let preview = app
-            .finalize_run_with_options(20, Provider::Ehentai, false, true, found, true, Some(info))
+            .finalize_run_with_options(
+                20,
+                Provider::Ehentai,
+                false,
+                true,
+                false,
+                found,
+                true,
+                Some(info),
+            )
             .await
             .unwrap();
         assert_eq!(preview["saved_candidate"], true);
@@ -1684,5 +1735,187 @@ mod tests {
             "https://exhentai.org/g/900/aaaaaaaaaa/"
         );
         assert_eq!(body["candidates"][0]["qualified"], true);
+    }
+
+    #[tokio::test]
+    async fn manual_network_apply_rechecks_rejected_and_conflicting_sources_in_tx() {
+        let (_root, app) = test_library().await;
+        app.write(|w| {
+            w.save_archive(
+                None,
+                &shuku_store::ArchiveMetadata {
+                    path: "toctou.cbz".into(),
+                    title: "TOCTOU Book".into(),
+                    summary: String::new(),
+                    file_size: 10,
+                    mtime: 1,
+                    quick_hash: "q-toctou".into(),
+                    content_hash: None,
+                    date_added: 1,
+                    source_url: None,
+                    is_new: false,
+                    lrr_id: None,
+                },
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let id = app
+            .reader()
+            .unwrap()
+            .find_by_path("toctou.cbz")
+            .unwrap()
+            .unwrap();
+
+        // Simulate a reviewer rejecting gallery 777 WHILE a manual online lookup was in flight
+        // (so `needs_review` computed before the review was `false`).
+        let rejected_url = "https://exhentai.org/g/777/aaaaaaaaaa/";
+        let snap = match app.reader().unwrap().archive_source_snapshot(id).unwrap() {
+            shuku_store::ArchiveSourceState::Found(s) => *s,
+            other => panic!("unexpected state: {other:?}"),
+        };
+        app.write(|w| {
+            w.apply_source_review(
+                id,
+                snap.image_revision,
+                snap.source_version,
+                &shuku_store::SourceReviewAction::AddSource {
+                    url_or_gid: rejected_url.into(),
+                    role: shuku_store::SourceRole::UnverifiedLead,
+                    status: shuku_store::SourceStatus::Rejected,
+                    set_primary: false,
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: Some("wrong gallery".into()),
+                    evidence_kind: None,
+                    evidence_summary: None,
+                    evidence_ref: None,
+                    related_archive_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let found = Metadata {
+            title: Some("Fetched Title".into()),
+            source_url: Some(rejected_url.into()),
+            ..Metadata::default()
+        };
+
+        // Without explicit_url, transactional guard must block reviving the rejected source with 422.
+        let err = app
+            .finalize_run_with_options(
+                id,
+                Provider::Ehentai,
+                true,
+                false,
+                false,
+                found.clone(),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Http {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
+        ));
+        assert!(
+            app.reader()
+                .unwrap()
+                .archive(id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .source_url
+                .is_none()
+        );
+
+        // With explicit_url = true, an explicit user override is still permitted.
+        app.finalize_run_with_options(id, Provider::Ehentai, true, false, true, found, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            app.reader()
+                .unwrap()
+                .archive(id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .source_url
+                .as_deref(),
+            Some(rejected_url)
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn metadata_settings_rejects_non_ascii_and_semicolon_credentials() {
+        let (_root, app) = test_library().await;
+        for patch in [
+            json!({"bangumi": {"token": "Bearer 令牌"}}),
+            json!({"ehentai": {"cookies": {"ipb_member_id": "123; evil=1"}}}),
+            json!({"ehentai": {"cookies": {"ipb_pass_hash": "非法值"}}}),
+            json!({"ehentai": {"cookies": {"igneous": "abc\r\nX: 1"}}}),
+        ] {
+            let err = app.save_metadata_settings(&patch).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Http {
+                        status: axum::http::StatusCode::BAD_REQUEST,
+                        ..
+                    }
+                ),
+                "expected 400 for {patch}, got {err:?}"
+            );
+        }
+        // Valid ASCII credentials and empty clear strings are accepted.
+        app.save_metadata_settings(&json!({
+            "bangumi": {"token": "valid-ascii-token-123"},
+            "ehentai": {"cookies": {"ipb_member_id": "12345", "ipb_pass_hash": "abcdef"}}
+        }))
+        .unwrap();
+        assert!(
+            !format!("{:?}", app.metadata_settings().bangumi).contains("valid-ascii-token-123")
+        );
+        app.shutdown().await;
+    }
+
+    #[test]
+    fn folder_comicinfo_oversized_returns_422_without_host_path_and_skips_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("ComicInfo.xml");
+        fs::write(&big, vec![b'x'; (COMICINFO_LIMIT as usize) + 16]).unwrap();
+        let err = read_comicinfo(dir.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Http {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(!msg.contains(&dir.path().display().to_string()), "{msg}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("ComicInfo.xml");
+            fs::write(
+                &secret,
+                b"<ComicInfo><Title>Outside Secret</Title></ComicInfo>",
+            )
+            .unwrap();
+            symlink(&secret, link_dir.path().join("ComicInfo.xml")).unwrap();
+            assert!(read_comicinfo(link_dir.path()).unwrap().is_none());
+        }
     }
 }

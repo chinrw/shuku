@@ -316,6 +316,11 @@ impl App {
         let text = std::fs::read_to_string(path)?;
         let file: SettingsFile = serde_json::from_str(&text)
             .map_err(|e| Error::Config(format!("设置文件 {} 无效：{e}", path.display())))?;
+        if let Some(patch) = &file.server
+            && let (Some(mode), Some(upscaler)) = (patch.upscale_mode, &self.0.upscaler)
+        {
+            upscaler.validate_mode_choice(mode)?;
+        }
         if let Some(patch) = file.scan {
             self.update_settings(patch, |all| &mut all.scan)?;
         }
@@ -330,6 +335,9 @@ impl App {
         tokio::spawn(async move {
             loop {
                 let Some(inner) = app.upgrade() else { return };
+                if inner.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 let Some(delay) = App(inner).scheduled_scan_delay() else {
                     changed.notified().await;
                     continue;
@@ -339,6 +347,9 @@ impl App {
                     () = changed.notified() => continue,
                 }
                 let Some(inner) = app.upgrade() else { return };
+                if inner.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 let app = App(inner);
                 if app.scheduled_scan_delay() == Some(Duration::ZERO) && app.start_background_scan()
                 {
@@ -505,5 +516,76 @@ mod tests {
                 && wildcard_match("a*b*c", "aXbYc")
                 && !wildcard_match("a*b", "ab c")
         );
+    }
+
+    #[tokio::test]
+    async fn apply_settings_file_validates_upscale_mode_and_cli_can_override() {
+        let root = tempfile::tempdir().unwrap();
+        let content_dir = root.path().join("content");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir(&content_dir).unwrap();
+        let fake_gpu = root.path().join("fake-gpu");
+        let fake_cpu = root.path().join("fake-cpu");
+        std::fs::write(&fake_gpu, "#!/bin/sh\n").unwrap();
+        std::fs::write(&fake_cpu, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&fake_gpu, &fake_cpu] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // GPU-only server must reject `upscale_mode: "hybrid"` in `--settings` without applying scan patch.
+        let gpu_only_app = crate::App::open(crate::Config {
+            content_dir: content_dir.clone(),
+            data_dir: data_dir.clone(),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: Some(crate::UpscaleConfig::new(&fake_gpu)),
+        })
+        .await
+        .unwrap();
+        let bad_file = root.path().join("bad-settings.json");
+        std::fs::write(
+            &bad_file,
+            r#"{"scan":{"scan_hidden":true},"server":{"upscale_mode":"hybrid"}}"#,
+        )
+        .unwrap();
+        assert!(gpu_only_app.apply_settings_file(&bad_file).is_err());
+        assert!(!gpu_only_app.settings().scan.scan_hidden);
+        assert_eq!(
+            gpu_only_app.settings().server.upscale_mode,
+            crate::UpscaleMode::Gpu
+        );
+        gpu_only_app.shutdown().await;
+
+        // Hybrid server accepts `cpu` from `--settings`, and explicit CLI `set_upscale_mode` overrides it.
+        let mut hybrid_cfg = crate::UpscaleConfig::new(&fake_gpu);
+        hybrid_cfg.cpu_bin = Some(fake_cpu);
+        let hybrid_app = crate::App::open(crate::Config {
+            content_dir,
+            data_dir: root.path().join("data-hybrid"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: Some(hybrid_cfg),
+        })
+        .await
+        .unwrap();
+        let good_file = root.path().join("good-settings.json");
+        std::fs::write(&good_file, r#"{"server":{"upscale_mode":"cpu"}}"#).unwrap();
+        hybrid_app.apply_settings_file(&good_file).unwrap();
+        assert_eq!(
+            hybrid_app.settings().server.upscale_mode,
+            crate::UpscaleMode::Cpu
+        );
+        hybrid_app
+            .set_upscale_mode(crate::UpscaleMode::Hybrid)
+            .unwrap();
+        assert_eq!(
+            hybrid_app.settings().server.upscale_mode,
+            crate::UpscaleMode::Hybrid
+        );
+        hybrid_app.shutdown().await;
     }
 }

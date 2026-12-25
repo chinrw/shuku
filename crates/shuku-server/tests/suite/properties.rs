@@ -434,6 +434,10 @@ async fn check_download_if_range(rng: &mut prop::Rng) {
     e.zip(name, CompressionMethod::Stored, &[("1.png", &raw)]);
     e.set_mtime(name, 1_700_000_002);
     let b = std::fs::read(e.p(name)).unwrap();
+    e.gh(&u, &[("range", "bytes=4-15"), ("if-range", &lm)])
+        .await
+        .is(S::CONFLICT);
+    e.scan().await;
     let stale = e
         .gh(&u, &[("range", "bytes=4-15"), ("if-range", &lm)])
         .await
