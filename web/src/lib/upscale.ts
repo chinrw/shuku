@@ -81,6 +81,36 @@ export function upscaleConcurrency(capability: UpscaleInfo | undefined): number 
 	return Math.max(1, Math.min(2, Math.floor(raw)));
 }
 
+/**
+ * Resolve the active anchor page inside `visible` for scroll-mode upscaling.
+ * - While a programmatic jump (`jumpingTo`) has not yet entered `visible`, returns `null`
+ *   so stale pre-jump viewport pages neither trigger upscales nor prune in-flight requests.
+ * - Once settled (`jumpingTo === null`), if a layout shift (e.g. `webtoonWidth` change or
+ *   `measurePage` resize) moves `visible` off `current` without firing a `scroll` event,
+ *   anchors on the visible page closest to `current` instead of deadlocking.
+ */
+export function scrollUpscaleAnchor(
+	visible: ReadonlySet<number>,
+	current: number,
+	jumpingTo: number | null = null
+): number | null {
+	if (visible.size === 0) return null;
+	if (jumpingTo !== null) {
+		return visible.has(jumpingTo) ? jumpingTo : null;
+	}
+	if (visible.has(current)) return current;
+	let closest: number | null = null;
+	let bestDist = Infinity;
+	for (const index of visible) {
+		const dist = Math.abs(index - current);
+		if (dist < bestDist || (dist === bestDist && closest !== null && index < closest)) {
+			bestDist = dist;
+			closest = index;
+		}
+	}
+	return closest;
+}
+
 /** Prefetch beyond the last visible page, never into the previous viewport after a jump. */
 export function scrollUpscalePrefetchQueue(
 	visible: ReadonlySet<number>,
@@ -112,17 +142,18 @@ export function stalePrefetchUrls(
 }
 
 /**
- * 仅在用户开启、服务端启用、页面非动图、尺寸有效且长边不超过服务端上限时启用超分。
- * 动图和高分辨率页保持原始地址，避免缓存碎片和无效的 GPU 调用。
+ * 仅在用户开启、服务端启用、页面非动图、非坏页、尺寸有效且长边不超过服务端上限时启用超分。
+ * 动图、坏页和高分辨率页保持原始地址，避免缓存碎片和无效的 GPU/422 调用。
  */
 export function shouldUpscalePage(
 	enabled: boolean,
 	capability: UpscaleInfo | undefined,
 	width: number,
 	height: number,
-	animated = false
+	animated = false,
+	broken = false
 ): boolean {
-	if (!enabled || !capability?.enabled || animated) return false;
+	if (!enabled || !capability?.enabled || animated || broken) return false;
 	if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false;
 	if (!Number.isFinite(capability.max_edge) || capability.max_edge <= 0) return false;
 	return Math.max(width, height) <= capability.max_edge;
@@ -134,7 +165,7 @@ export function upscaleScale(capability: UpscaleInfo | undefined): number {
 	return typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : DEFAULT_UPSCALE_SCALE;
 }
 
-/** 结合超分开关与可选缩放宽度构造页面图片地址；动图、高清页或未启用时保持原地址。 */
+/** 结合超分开关与可选缩放宽度构造页面图片地址；动图、坏页、高清页或未启用时保持原地址。 */
 export function readerPageUrl(
 	base: string,
 	width: number,
@@ -142,9 +173,10 @@ export function readerPageUrl(
 	enabled: boolean,
 	capability: UpscaleInfo | undefined,
 	variantWidth?: number,
-	animated = false
+	animated = false,
+	broken = false
 ): string {
-	const upscale = shouldUpscalePage(enabled, capability, width, height, animated);
+	const upscale = shouldUpscalePage(enabled, capability, width, height, animated, broken);
 	return pageUrl(base, { w: variantWidth, upscale });
 }
 
@@ -208,8 +240,10 @@ export function upscaleStatusFromHeaders(
 /**
  * Read upscale disposition from a browser `PerformanceResourceTiming` entry produced by an
  * `Image` load (avoiding a separate `fetch` that would miss Blink's image MemoryCache).
- * Prefers `Server-Timing: shuku-upscaled;desc=<1|skipped|fallback>`, falling back to
- * non-JPEG animated MIME types when `Server-Timing` is absent.
+ * Prefers `Server-Timing: shuku-upscaled;desc=<1|skipped|fallback>`. When `Server-Timing`
+ * is absent (such as plain-HTTP LAN origins), only `image/gif` is treated as permanently
+ * `'skipped'`; static-or-animated `image/png` and `image/webp` (never emitted by the JPEG
+ * upscaler) map to retryable `'fallback'` so transient failures never poison `skippedUpscalePages`.
  */
 export function upscaleStatusFromResourceEntry(
 	entry: UpscaleResourceTimingEntry | null | undefined
@@ -221,10 +255,48 @@ export function upscaleStatusFromResourceEntry(
 		if (parsed !== 'unknown') return parsed;
 	}
 	const mime = entry.contentType?.split(';', 1)[0].trim().toLowerCase();
-	if (mime === 'image/gif' || mime === 'image/webp' || mime === 'image/png') {
+	if (mime === 'image/gif') {
 		return 'skipped';
 	}
+	if (mime === 'image/webp' || mime === 'image/png') {
+		return 'fallback';
+	}
 	return 'unknown';
+}
+
+/**
+ * When `Server-Timing` is unavailable (e.g. plain-HTTP LAN origins), verify that an
+ * `?upscale=1` image load actually enlarged beyond the source dimensions whenever the
+ * requested URL is not downscaled at or below the source's long edge.
+ */
+export function didUpscaleGrow(
+	url: string,
+	naturalWidth: number,
+	naturalHeight: number,
+	sourceWidth?: number,
+	sourceHeight?: number
+): boolean {
+	if (
+		!sourceWidth ||
+		!sourceHeight ||
+		!Number.isFinite(sourceWidth) ||
+		!Number.isFinite(sourceHeight) ||
+		sourceWidth <= 0 ||
+		sourceHeight <= 0
+	) {
+		return true;
+	}
+	const sourceMax = Math.max(sourceWidth, sourceHeight);
+	const naturalMax = Math.max(naturalWidth, naturalHeight);
+	const queryIndex = url.indexOf('?');
+	if (queryIndex >= 0) {
+		const rawW = new URLSearchParams(url.slice(queryIndex + 1)).get('w');
+		if (rawW !== null) {
+			const w = Number(rawW);
+			if (Number.isFinite(w) && w > 0 && w <= sourceMax) return true;
+		}
+	}
+	return naturalMax > sourceMax;
 }
 
 /**
@@ -302,7 +374,7 @@ export function pageDisplayWidth(
 
 /** Scaled touch variant URL for a page, or `null` when original/full dimensions should be used. */
 export function pageVariantUrl(
-	page: Pick<PageInfo, 'width' | 'height' | 'url'>,
+	page: Pick<PageInfo, 'width' | 'height' | 'url' | 'broken'>,
 	layout: PageLayoutContext,
 	spreadLength: number,
 	options: {
@@ -312,7 +384,7 @@ export function pageVariantUrl(
 		upscaleFactor: number;
 	}
 ): string | null {
-	if (!options.variants || page.width <= 0 || page.height <= 0) return null;
+	if (!options.variants || page.broken || page.width <= 0 || page.height <= 0) return null;
 	const scale = options.upscale ? options.upscaleFactor : 1;
 	const effectiveWidth = page.width * scale;
 	const effectiveHeight = page.height * scale;
@@ -326,7 +398,7 @@ export function pageVariantUrl(
 
 /** Resolve the exact page URL respecting touch variant selection and upscale state. */
 export function pageImageUrl(
-	page: Pick<PageInfo, 'width' | 'height' | 'url'>,
+	page: Pick<PageInfo, 'width' | 'height' | 'url' | 'broken'>,
 	layout: PageLayoutContext,
 	spreadLength: number,
 	options: {
@@ -375,12 +447,14 @@ export interface NextChapterPrefetchTarget {
 	index: number;
 	url: string;
 	decode: boolean;
+	width?: number;
+	height?: number;
 }
 
 export interface NextChapterPrefetchOptions {
 	/** Canonical archive ID of the next chapter (`detail.id` after any redirect). */
 	archiveId: number;
-	pages: readonly Pick<PageInfo, 'width' | 'height' | 'url' | 'animated'>[];
+	pages: readonly Pick<PageInfo, 'width' | 'height' | 'url' | 'animated' | 'broken'>[];
 	/** Server-detected webtoon flag from `/api/archives/{id}/pages`. */
 	detectedWebtoon: boolean;
 	/** Exact starting page from `resumePage(canonicalId, effectiveProgress(...))`. */
@@ -474,7 +548,18 @@ export function nextChapterUpscaleQueue(
 	for (const { index, spreadLength, decode } of selected) {
 		const page = pages[index];
 		const animated = Boolean(page.animated || options.isSkipped?.(page.url));
-		if (!shouldUpscalePage(prefs.upscale, upscale, page.width, page.height, animated)) continue;
+		if (
+			!shouldUpscalePage(
+				prefs.upscale,
+				upscale,
+				page.width,
+				page.height,
+				animated,
+				Boolean(page.broken)
+			)
+		) {
+			continue;
+		}
 		const url = pageImageUrl(page, layout, spreadLength, {
 			variants: options.variants,
 			upgraded: false,
@@ -482,7 +567,7 @@ export function nextChapterUpscaleQueue(
 			upscale: true,
 			upscaleFactor: factor
 		});
-		targets.push({ index, url, decode });
+		targets.push({ index, url, decode, width: page.width, height: page.height });
 	}
 	return targets;
 }

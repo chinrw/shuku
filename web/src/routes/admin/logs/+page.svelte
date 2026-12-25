@@ -18,22 +18,30 @@
 	let error = $state<string | null>(null);
 	/** 显示中的日志来自哪个服务端进程。 */
 	let instance = 0;
+	let requestSeq = 0;
+	let inFlight = false;
 
-	async function fetchNew(current: LogLevel) {
+	async function fetchNew(current: LogLevel, force = false) {
+		if (!force && (inFlight || document.hidden)) return;
+		const seq = ++requestSeq;
+		inFlight = true;
 		try {
 			let response = await logs(current, entries.at(-1)?.seq ?? 0);
+			if (seq !== requestSeq || current !== level) return;
 			// 服务端重启过：旧游标比新进程的序号大，会把新日志全部滤掉，从头再取。
 			if (instance !== 0 && response.started_at !== instance) {
 				response = await logs(current, 0);
+				if (seq !== requestSeq || current !== level) return;
 				entries = [];
 			}
-			// 请求期间切换了级别时丢掉这次的结果。
-			if (current !== level) return;
 			instance = response.started_at;
 			entries = appendLogs(entries, response.entries);
 			error = null;
 		} catch (cause) {
+			if (seq !== requestSeq || current !== level) return;
 			error = cause instanceof Error ? cause.message : String(cause);
+		} finally {
+			if (seq === requestSeq) inFlight = false;
 		}
 	}
 
@@ -42,16 +50,29 @@
 	$effect(() => {
 		const current = level;
 		untrack(() => {
+			requestSeq += 1;
+			inFlight = false;
 			entries = [];
-			fetchNew(current);
+			error = null;
+			void fetchNew(current, true);
 		});
+		return () => {
+			requestSeq += 1;
+		};
 	});
 
 	$effect(() => {
 		if (!follow) return;
 		const current = level;
-		const timer = setInterval(() => fetchNew(current), INTERVAL);
-		return () => clearInterval(timer);
+		const timer = setInterval(() => void fetchNew(current, false), INTERVAL);
+		const onVisibility = () => {
+			if (!document.hidden) void fetchNew(current, true);
+		};
+		document.addEventListener('visibilitychange', onVisibility);
+		return () => {
+			clearInterval(timer);
+			document.removeEventListener('visibilitychange', onVisibility);
+		};
 	});
 
 	// 最新的在最上面，不用滚到底；支持客户端关键字筛选。
@@ -91,7 +112,7 @@
 		/>
 		<label class="adm-check follow"><input type="checkbox" bind:checked={follow} />自动刷新</label>
 		{#if !follow}
-			<button class="adm-button sm" onclick={() => fetchNew(level)}>取新日志</button>
+			<button class="adm-button sm" onclick={() => fetchNew(level, true)}>取新日志</button>
 		{/if}
 	</div>
 	{#if error}<p class="error">加载失败：{error}</p>{/if}

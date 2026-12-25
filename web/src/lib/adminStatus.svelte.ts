@@ -13,22 +13,53 @@ class AdminStatus {
 	/** 最近一次成功取到状态的时间，Unix 毫秒。 */
 	updated = $state(0);
 	#timer: ReturnType<typeof setInterval> | undefined;
+	#onVisibility: (() => void) | undefined;
+	#seq = 0;
+	#inFlight = false;
 
-	async refresh() {
+	async refresh(force = true) {
+		if (!force && (this.#inFlight || (typeof document !== 'undefined' && document.hidden))) return;
+		const seq = ++this.#seq;
+		this.#inFlight = true;
 		try {
-			this.current = await status();
+			const next = await status();
+			if (seq !== this.#seq) return;
+			this.current = next;
 			this.error = null;
 			this.updated = Date.now();
 		} catch (error) {
+			if (seq !== this.#seq) return;
 			this.error = error instanceof Error ? error.message : String(error);
+		} finally {
+			if (seq === this.#seq) this.#inFlight = false;
 		}
+	}
+
+	#stopPolling() {
+		clearInterval(this.#timer);
+		this.#timer = undefined;
+		if (this.#onVisibility && typeof document !== 'undefined') {
+			document.removeEventListener('visibilitychange', this.#onVisibility);
+		}
+		this.#onVisibility = undefined;
 	}
 
 	/** 返回停止轮询的函数，给 $effect 当清理函数用。 */
 	poll(): () => void {
-		this.refresh();
-		this.#timer = setInterval(() => this.refresh(), INTERVAL);
-		return () => clearInterval(this.#timer);
+		this.#stopPolling();
+		void this.refresh(true);
+		const timer = setInterval(() => void this.refresh(false), INTERVAL);
+		this.#timer = timer;
+		const onVisibility = () => {
+			if (typeof document !== 'undefined' && !document.hidden) void this.refresh(true);
+		};
+		this.#onVisibility = onVisibility;
+		if (typeof document !== 'undefined') {
+			document.addEventListener('visibilitychange', onVisibility);
+		}
+		return () => {
+			if (this.#timer === timer) this.#stopPolling();
+		};
 	}
 }
 

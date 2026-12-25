@@ -8,6 +8,7 @@ import {
 } from './api';
 import {
 	canonicalPageUrl,
+	didUpscaleGrow,
 	stalePrefetchUrls,
 	upscaleStatusFromResourceEntry,
 	type UpscaleResourceTimingEntry,
@@ -69,6 +70,8 @@ export interface PrefetchImage {
 export interface PrefetchLoadOptions {
 	upscale: boolean;
 	decode?: DecodeMode;
+	sourceWidth?: number;
+	sourceHeight?: number;
 }
 
 export interface PrefetchResult {
@@ -81,6 +84,8 @@ interface InFlightEntry {
 	aborted: boolean;
 	upscale: boolean;
 	decode: DecodeMode;
+	sourceWidth?: number;
+	sourceHeight?: number;
 	promise: Promise<PrefetchResult>;
 }
 
@@ -210,6 +215,18 @@ export class ReaderPrefetchStore {
 		}
 	}
 
+	#disconnectResourceObserver(): void {
+		if (this.#resourceObserver) {
+			try {
+				this.#resourceObserver.disconnect();
+			} catch {
+				// Ignore disconnect errors in partial environments.
+			}
+			this.#resourceObserver = null;
+		}
+		this.#observerInitAttempted = false;
+	}
+
 	#recordResourceEntries(entries: readonly PerformanceEntry[]): void {
 		for (const entry of entries) {
 			if (!entry.name.includes('upscale=')) continue;
@@ -264,7 +281,10 @@ export class ReaderPrefetchStore {
 				this.#cleanupScheduled = true;
 				queueMicrotask(() => {
 					this.#cleanupScheduled = false;
-					if (this.#activeReaders === 0) this.abortAll();
+					if (this.#activeReaders === 0) {
+						this.abortAll();
+						this.#disconnectResourceObserver();
+					}
 				});
 			}
 		};
@@ -300,6 +320,12 @@ export class ReaderPrefetchStore {
 		if (existing) {
 			if (options.upscale) existing.upscale = true;
 			if (DECODE_RANK[decode] > DECODE_RANK[existing.decode]) existing.decode = decode;
+			if (existing.sourceWidth === undefined && options.sourceWidth !== undefined) {
+				existing.sourceWidth = options.sourceWidth;
+			}
+			if (existing.sourceHeight === undefined && options.sourceHeight !== undefined) {
+				existing.sourceHeight = options.sourceHeight;
+			}
 			return existing.promise;
 		}
 
@@ -309,6 +335,8 @@ export class ReaderPrefetchStore {
 			aborted: false,
 			upscale: options.upscale,
 			decode,
+			sourceWidth: options.sourceWidth,
+			sourceHeight: options.sourceHeight,
 			promise: Promise.resolve({ status: 'aborted', image })
 		};
 
@@ -324,6 +352,18 @@ export class ReaderPrefetchStore {
 							return { status: 'skipped', image };
 						}
 						if (upscaleStatus === 'fallback') {
+							return { status: 'failed', image };
+						}
+						if (
+							upscaleStatus === 'unknown' &&
+							!didUpscaleGrow(
+								url,
+								image.naturalWidth,
+								image.naturalHeight,
+								entry.sourceWidth,
+								entry.sourceHeight
+							)
+						) {
 							return { status: 'failed', image };
 						}
 					}

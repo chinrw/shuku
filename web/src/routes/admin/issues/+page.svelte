@@ -5,6 +5,8 @@
 		mergeDuplicates,
 		issues,
 		type DuplicateFile,
+		type DuplicateGroup,
+		type DuplicatesPage,
 		type Issues
 	} from '#lib/admin.ts';
 	import { categories, search, type ArchiveItem } from '#lib/api.ts';
@@ -16,11 +18,18 @@
 	type Tab = 'failed' | 'broken' | 'unreadable' | 'missing' | 'duplicates';
 
 	let data = $state<Issues | null>(null);
-	let groups = $state<{ total: number; groups: { hash: string; files: DuplicateFile[] }[] } | null>(null);
+	let groups = $state<DuplicatesPage | null>(null);
+	let dupLoading = $state(false);
+	let dupLoadingMore = $state(false);
+	let dupError = $state<string | null>(null);
 	let tab = $state<Tab>('failed');
 	let error = $state<string | null>(null);
 	let loading = $state(false);
+	let loadSeq = 0;
+	let dupSeq = 0;
+	let lrrSeq = 0;
 
+	const DUP_PAGE = 100;
 	// LRR 查重插件放进 DuplicateArchives 分类的书。分类里只有书没有分组，按标题排，
 	// 同一部作品的几个版本挨在一起。几千本，分页取。
 	const LRR_PAGE = 200;
@@ -33,14 +42,47 @@
 	let lrrLoading = $state(false);
 	let lrrError = $state<string | null>(null);
 
+	async function loadDuplicates(append = false) {
+		if (append && (dupLoading || dupLoadingMore || !groups?.more || !groups.next_cursor)) return;
+		const seq = ++dupSeq;
+		if (append) dupLoadingMore = true;
+		else dupLoading = true;
+		dupError = null;
+		try {
+			const cursor = append ? (groups?.next_cursor ?? undefined) : undefined;
+			const page = await duplicates(DUP_PAGE, cursor);
+			if (seq !== dupSeq) return;
+			if (append && groups) {
+				const seen = new Set(groups.groups.map((group) => group.hash));
+				const added = page.groups.filter((group) => !seen.has(group.hash));
+				groups = {
+					...page,
+					groups: [...groups.groups, ...added]
+				};
+			} else {
+				groups = page;
+			}
+		} catch (cause) {
+			if (seq !== dupSeq) return;
+			dupError = cause instanceof Error ? cause.message : String(cause);
+		} finally {
+			if (seq === dupSeq) {
+				dupLoading = false;
+				dupLoadingMore = false;
+			}
+		}
+	}
+
 	async function loadLrrDuplicates(more = false) {
-		if (lrrLoading) return;
+		if (more && lrrLoading) return;
+		const seq = ++lrrSeq;
 		lrrLoading = true;
 		lrrError = null;
 		try {
 			let current = more ? lrrDuplicates : null;
 			if (!current) {
 				const category = (await categories(fetch)).find((shelf) => shelf.duplicates);
+				if (seq !== lrrSeq) return;
 				current = { category: category?.id ?? null, total: 0, items: [], next: null };
 			}
 			if (current.category !== null) {
@@ -51,6 +93,7 @@
 					limit: LRR_PAGE,
 					after: current.next ?? undefined
 				});
+				if (seq !== lrrSeq) return;
 				current = {
 					...current,
 					total: result.total,
@@ -60,9 +103,10 @@
 			}
 			lrrDuplicates = current;
 		} catch (cause) {
+			if (seq !== lrrSeq) return;
 			lrrError = cause instanceof Error ? cause.message : String(cause);
 		} finally {
-			lrrLoading = false;
+			if (seq === lrrSeq) lrrLoading = false;
 		}
 	}
 
@@ -89,7 +133,7 @@
 	let merging = $state(false);
 	let mergeNote = $state('');
 
-	async function merge(keep: DuplicateFile, group: { hash: string; files: DuplicateFile[] }) {
+	async function merge(keep: DuplicateFile, group: DuplicateGroup) {
 		const others = [...new Set(group.files.map((f) => f.id))].filter((id) => id !== keep.id);
 		if (merging || !confirm(`保留《${keep.title}》(#${keep.id})，将 ${others.map(id => '#'+id).join('、')} 并入？所有文件留在原处；标签和分类合并，进度取最近一次，旧链接转到保留的书。`)) return;
 		merging = true;
@@ -106,29 +150,40 @@
 	}
 
 	async function load() {
+		const seq = ++loadSeq;
 		loading = true;
 		error = null;
 		try {
-			data = await issues();
+			const next = await issues();
+			if (seq !== loadSeq) return;
+			data = next;
 			// 重复文件要全表分组，切到这一栏时才查。
 			if (tab === 'duplicates') {
-				groups = await duplicates();
-				loadLrrDuplicates();
+				await Promise.all([loadDuplicates(false), loadLrrDuplicates(false)]);
 			}
 		} catch (cause) {
+			if (seq !== loadSeq) return;
 			error = cause instanceof Error ? cause.message : String(cause);
 		} finally {
-			loading = false;
+			if (seq === loadSeq) loading = false;
 		}
 	}
 
 	$effect(() => {
-		load();
+		void load();
+		return () => {
+			loadSeq += 1;
+			dupSeq += 1;
+			lrrSeq += 1;
+		};
 	});
 
 	function pick(next: Tab) {
 		tab = next;
-		if (next === 'duplicates' && groups === null) load();
+		if (next === 'duplicates' && groups === null && !dupLoading) {
+			void loadDuplicates(false);
+			if (lrrDuplicates === null && !lrrLoading) void loadLrrDuplicates(false);
+		}
 	}
 
 	const hints: Record<Tab, string> = {
@@ -259,11 +314,14 @@
 				{@render footer(data.missing, '没有丢失的文件。')}
 
 			{:else if groups}
+				{#if dupError}<p class="error">重复文件加载失败：{dupError}</p>{/if}
 				<table class="adm-table">
 					<thead><tr><th>组</th><th>路径</th><th class="num">大小</th><th>书库记录</th></tr></thead>
 					<tbody class="dups">
-						{#each groups.groups as group, index (group.files[0].id)}
-							{@const merged = group.files.every((file) => file.id === group.files[0].id)}
+						{#each groups.groups as group, index (group.hash)}
+							{@const firstId = group.files[0]?.id}
+							{@const merged =
+								group.files.length > 0 && group.files.every((file) => file.id === firstId)}
 							{#each group.files as file, position (file.path)}
 								<tr class:first={position === 0}>
 									<td class="group-col">{position === 0 ? `第 ${index + 1} 组` : ''}</td>
@@ -278,8 +336,19 @@
 				{#if groups.groups.length === 0}
 					<p class="adm-empty empty-ok"><Icon name="check" size={15} /><span>没有重复文件。</span></p>
 				{/if}
-				{#if groups.total > groups.groups.length}
-					<p class="adm-empty">只列出前 {groups.groups.length} 组，共 {count(groups.total)} 组</p>
+				{#if groups.more && groups.next_cursor}
+					<div class="more-wrap">
+						<button
+							class="adm-button sm"
+							disabled={dupLoading || dupLoadingMore}
+							onclick={() => loadDuplicates(true)}
+						>
+							{dupLoadingMore ? '加载中…' : '加载更多'}
+						</button>
+						<span class="adm-note">已列出 {count(groups.groups.length)} 组，共 {count(groups.total)} 组</span>
+					</div>
+				{:else if groups.total > groups.groups.length}
+					<p class="adm-empty">只列出前 {count(groups.groups.length)} 组，共 {count(groups.total)} 组</p>
 				{/if}
 
 				<h2 class="lrr-head">
@@ -318,6 +387,8 @@
 						</div>
 					{/if}
 				{/if}
+			{:else if dupError}
+				<p class="error">重复文件加载失败：{dupError}</p>
 			{:else}
 				<p class="adm-empty">加载中…</p>
 			{/if}
@@ -333,6 +404,10 @@
 	}
 
 	.more-wrap {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem;
 		padding: 0.75rem 0.9rem;
 	}
 

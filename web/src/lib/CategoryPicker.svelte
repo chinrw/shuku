@@ -26,7 +26,7 @@
 	let name = $state('');
 	let creating = $state(false);
 	let error = $state('');
-	let choices = $derived(categories.filter((category) => !category.dynamic));
+	let choices = $derived(categories.filter((category) => !category.dynamic && !category.duplicates));
 	let selectedCategories = $derived(
 		choices.filter((category) => current.includes(category.id))
 	);

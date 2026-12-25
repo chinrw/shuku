@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, type ArchiveDetail, type ArchiveSourceRecord } from './api';
 import {
+	SOURCE_REVIEW_FILTERS,
 	buildAddSourceTarget,
 	buildClearPlaceholderAction,
 	buildClearPrimaryAction,
@@ -196,10 +197,24 @@ describe('review helpers and snapshot projection', () => {
 			]
 		});
 		expect(full?.archive_id).toBe(42);
+		expect(full?.rescan_required).toBe(false);
 		expect(full?.image_revision).toBe(4);
 		expect(full?.source_version).toBe(2);
 		expect(full?.source_placeholder).toBe('nogalleryinehentai');
 		expect(full?.sources).toHaveLength(1);
+
+		const rescanning = snapshotFromDetail({
+			...base,
+			rescan_required: true,
+			image_revision: 4,
+			source_version: 2,
+			source_records: []
+		});
+		expect(rescanning?.rescan_required).toBe(true);
+
+		const filterKeys = SOURCE_REVIEW_FILTERS.map((item) => item.value);
+		expect(filterKeys).toContain('unverified');
+		expect(filterKeys).toContain('stale');
 	});
 
 	it('resolves manual add-source form inputs into canonical url_or_gid targets', () => {

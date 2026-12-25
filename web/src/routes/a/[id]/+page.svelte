@@ -97,8 +97,11 @@
 	let hasEditions = $derived(Boolean(book.editions && book.editions.members.length >= 2));
 
 	afterNavigate(({ from, to }) => {
-		// 换了书就结束这次编辑；不清掉的话，回到原书时编辑框会带着旧的保存回调重新出现。
-		if (from?.params?.id !== to?.params?.id) editing = null;
+		// 换了书就结束这次编辑并清掉上本书的删除报错；不清掉的话，回到原书或切换后状态会串页。
+		if (from?.params?.id !== to?.params?.id) {
+			editing = null;
+			deleteError = '';
+		}
 		// 书库的详情抽屉和阅读器的详情面板用 `?edit` 直接打开编辑。
 		if (to?.url.searchParams.has('edit')) editing = { id: book.id };
 	});

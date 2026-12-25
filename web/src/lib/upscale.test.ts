@@ -8,6 +8,7 @@ import { parseSettings } from './settings.svelte';
 import {
 	canonicalPageUrl,
 	DEFAULT_UPSCALE_PREFETCH,
+	didUpscaleGrow,
 	hasPendingUpscale,
 	isUpscaleBadgeVisible,
 	isUpscalePrefetch,
@@ -21,6 +22,7 @@ import {
 	readerPageUrl,
 	SCROLL_MAX_WIDTH,
 	scrollForwardRemainingBudget,
+	scrollUpscaleAnchor,
 	scrollVisibleUpscaleOrder,
 	shouldUpscalePage,
 	stalePrefetchUrls,
@@ -71,10 +73,11 @@ describe('shouldUpscalePage', () => {
 		expect(shouldUpscalePage(true, { enabled: true, scale: 2, max_edge: 0 }, 800, 1200)).toBe(false);
 	});
 
-	it('bypasses animated pages regardless of dimensions or capability', () => {
+	it('bypasses animated and broken pages regardless of dimensions or capability', () => {
 		expect(shouldUpscalePage(true, enabledCap, 800, 1200, true)).toBe(false);
 		expect(shouldUpscalePage(true, enabledCap, 400, 600, true)).toBe(false);
-		expect(shouldUpscalePage(true, enabledCap, 800, 1200, false)).toBe(true);
+		expect(shouldUpscalePage(true, enabledCap, 1000, 1414, false, true)).toBe(false);
+		expect(shouldUpscalePage(true, enabledCap, 800, 1200, false, false)).toBe(true);
 		expect(shouldUpscalePage(true, enabledCap, 800, 1200, undefined)).toBe(true);
 	});
 
@@ -248,9 +251,25 @@ describe('progressiveDisplayUrl and scrollVisibleUpscaleOrder', () => {
 			})
 		).toBe('upscaled');
 		expect(upscaleStatusFromResourceEntry({ contentType: 'image/gif' })).toBe('skipped');
-		expect(upscaleStatusFromResourceEntry({ contentType: 'image/webp' })).toBe('skipped');
-		expect(upscaleStatusFromResourceEntry({ contentType: 'image/png; charset=binary' })).toBe('skipped');
+		// Without Server-Timing (plain-HTTP LAN), static PNG/WebP transient fallback stays retryable instead of permanently skipped.
+		expect(upscaleStatusFromResourceEntry({ contentType: 'image/webp' })).toBe('fallback');
+		expect(upscaleStatusFromResourceEntry({ contentType: 'image/png; charset=binary' })).toBe('fallback');
 		expect(upscaleStatusFromResourceEntry({ contentType: 'image/jpeg' })).toBe('unknown');
+
+		// Plain-HTTP growth check catches un-upscaled JPEG fallbacks while allowing valid downscaled variants.
+		expect(didUpscaleGrow('/p/0?v=1&upscale=1', 1600, 2400, 800, 1200)).toBe(true);
+		expect(didUpscaleGrow('/p/0?v=1&upscale=1', 800, 1200, 800, 1200)).toBe(false);
+		expect(didUpscaleGrow('/p/0?v=1&w=1440&upscale=1', 1440, 2160, 800, 1200)).toBe(true);
+		expect(didUpscaleGrow('/p/0?v=1&w=1440&upscale=1', 800, 1200, 800, 1200)).toBe(false);
+		expect(didUpscaleGrow('/p/0?v=1&w=1440&upscale=1', 1440, 1080, 1600, 1200)).toBe(true);
+		expect(didUpscaleGrow('/p/0?v=1&upscale=1', 800, 1200)).toBe(true);
+
+		// Scroll anchor suppresses stale pre-jump viewports while recovering after layout shifts off current.
+		expect(scrollUpscaleAnchor(new Set([5, 6]), 5, null)).toBe(5);
+		expect(scrollUpscaleAnchor(new Set([15, 16]), 1, 1)).toBeNull();
+		expect(scrollUpscaleAnchor(new Set([1, 2]), 1, 1)).toBe(1);
+		expect(scrollUpscaleAnchor(new Set([2, 3]), 5, null)).toBe(3);
+		expect(scrollUpscaleAnchor(new Set(), 5, null)).toBeNull();
 
 		const target = '/api/archives/7/pages/0?v=1&w=1440&upscale=1';
 		const ready = new Set<string>();
@@ -314,13 +333,21 @@ describe('pageDisplayWidth, pageVariantUrl, and pageImageUrl', () => {
 			})
 		).toBe('/api/archives/1/pages/1?v=a&w=2160&upscale=1');
 
-		// Broken pages (0x0) and oversized (>64MP) pages stay on base/full URL.
+		// Broken pages (0x0 or server dummy 1000x1414 with broken: true) and oversized (>64MP) pages stay on base/full URL.
 		expect(
 			pageVariantUrl(
 				{ width: 0, height: 0, url: '/p?v=a' },
 				portraitLayout,
 				1,
 				{ variants: true, devicePixelRatio: 2, upscale: false, upscaleFactor: 2 }
+			)
+		).toBeNull();
+		expect(
+			pageVariantUrl(
+				{ width: 1000, height: 1414, broken: true, url: '/p?v=a' },
+				portraitLayout,
+				1,
+				{ variants: true, devicePixelRatio: 2, upscale: true, upscaleFactor: 2 }
 			)
 		).toBeNull();
 		expect(
@@ -406,8 +433,33 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				devicePixelRatio: 1
 			})
 		).toEqual([
-			{ index: 0, url: '/api/archives/20/pages/0?v=rev1&upscale=1', decode: true },
-			{ index: 1, url: '/api/archives/20/pages/1?v=rev1&upscale=1', decode: false }
+			{ index: 0, url: '/api/archives/20/pages/0?v=rev1&upscale=1', decode: true, width: 800, height: 1200 },
+			{ index: 1, url: '/api/archives/20/pages/1?v=rev1&upscale=1', decode: false, width: 800, height: 1200 }
+		]);
+
+		// Broken pages with server dummy 1000x1414 dimensions never enter cross-chapter upscale queue.
+		const withBroken = makePages(21, [
+			[1000, 1414],
+			[800, 1200]
+		]).map((page, index) => (index === 0 ? { ...page, broken: true } : page));
+		expect(
+			nextChapterUpscaleQueue({
+				archiveId: 21,
+				pages: withBroken,
+				detectedWebtoon: true,
+				startPage: 0,
+				budget: 2,
+				decodeFirstScreen: false,
+				prefs: basePrefs,
+				upscale: enabledCap,
+				landscape: false,
+				stageWidth: 390,
+				stageHeight: 800,
+				variants: false,
+				devicePixelRatio: 1
+			})
+		).toEqual([
+			{ index: 1, url: '/api/archives/21/pages/1?v=rev1&upscale=1', decode: false, width: 800, height: 1200 }
 		]);
 
 		// Previously read chapter resuming at page 4 (inside spread [3, 4]) with budget=1 -> completes whole spread [3, 4], skipping animated page 4.
@@ -428,7 +480,7 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				devicePixelRatio: 1
 			})
 		).toEqual([
-			{ index: 3, url: '/api/archives/20/pages/3?v=rev1&upscale=1', decode: true }
+			{ index: 3, url: '/api/archives/20/pages/3?v=rev1&upscale=1', decode: true, width: 800, height: 1200 }
 		]);
 
 		// Session-local skipped pages (e.g. legacy animated book detected via skipped header) are also excluded.
@@ -449,7 +501,9 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				variants: false,
 				devicePixelRatio: 1
 			})
-		).toEqual([{ index: 0, url: '/api/archives/20/pages/0?v=rev1&upscale=1', decode: true }]);
+		).toEqual([
+			{ index: 0, url: '/api/archives/20/pages/0?v=rev1&upscale=1', decode: true, width: 800, height: 1200 }
+		]);
 	});
 
 	it('respects canonical ID per-book webtoon/splitWide overrides and touch variant widths', () => {
@@ -477,7 +531,15 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				variants: true,
 				devicePixelRatio: 2
 			})
-		).toEqual([{ index: 0, url: '/api/archives/42/pages/0?v=rev1&w=1440&upscale=1', decode: false }]);
+		).toEqual([
+			{
+				index: 0,
+				url: '/api/archives/42/pages/0?v=rev1&w=1440&upscale=1',
+				decode: false,
+				width: 1280,
+				height: 800
+			}
+		]);
 
 		// With bookSplitWide[42] = true (split): display width = 780; needed = 780 * 2 = 1560 -> tier 2160 (< 2560).
 		expect(
@@ -496,7 +558,15 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				variants: true,
 				devicePixelRatio: 2
 			})
-		).toEqual([{ index: 0, url: '/api/archives/42/pages/0?v=rev1&w=2160&upscale=1', decode: false }]);
+		).toEqual([
+			{
+				index: 0,
+				url: '/api/archives/42/pages/0?v=rev1&w=2160&upscale=1',
+				decode: false,
+				width: 1280,
+				height: 800
+			}
+		]);
 
 		// Per-book webtoon override forces scroll mode and caps lookahead at chapter length (never beyond).
 		expect(
@@ -516,8 +586,8 @@ describe('cross-chapter upscale prefetch budgets and nextChapterUpscaleQueue', (
 				devicePixelRatio: 1
 			})
 		).toEqual([
-			{ index: 1, url: '/api/archives/42/pages/1?v=rev1&upscale=1', decode: false },
-			{ index: 2, url: '/api/archives/42/pages/2?v=rev1&upscale=1', decode: false }
+			{ index: 1, url: '/api/archives/42/pages/1?v=rev1&upscale=1', decode: false, width: 800, height: 1200 },
+			{ index: 2, url: '/api/archives/42/pages/2?v=rev1&upscale=1', decode: false, width: 800, height: 1200 }
 		]);
 	});
 

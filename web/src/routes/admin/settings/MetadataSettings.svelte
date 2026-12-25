@@ -10,6 +10,7 @@
 		saveMetadataSettings,
 		updateTranslationDb,
 		type CookieName,
+		type MetadataPatch,
 		type MetadataSettings,
 		type MetadataStatus,
 		type TranslationApplyResult
@@ -185,9 +186,59 @@
 		}
 	}
 
-	/** `clear` 是要清除的 cookie，或者 `'token'` 清除 Bangumi 的令牌。 */
-	async function save(clear?: CookieName | 'token') {
+	function validateNumericFields(current: MetadataSettings): string | null {
+		const checks: [unknown, number, number, string][] = [
+			[current.ehentai.request_interval_secs, 2, 300, 'E-Hentai 每次请求间隔（秒）'],
+			[current.ehentai.quota_window_minutes, 1, 10080, 'E-Hentai 配额时间窗口（分钟）'],
+			[current.ehentai.quota_max_books, 0, 10000, 'E-Hentai 窗口内最多刮削（本）'],
+			[current.bangumi.tag_limit, 0, 100, 'Bangumi 最多加几个用户标签'],
+			[current.anilist.min_tag_rank, 0, 100, 'AniList 标签的最低相关度']
+		];
+		for (const [value, min, max, label] of checks) {
+			if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+				return `${label}必须是 ${min} 到 ${max} 之间的整数`;
+			}
+		}
+		return null;
+	}
+
+	/** 单独清除一个 cookie 或 Bangumi 令牌，不提交其他未保存更改，也不清空其他输入框。 */
+	async function clearSecret(target: CookieName | 'token') {
 		if (!form || saving) return;
+		saving = true;
+		message = '';
+		error = '';
+		const patch: MetadataPatch =
+			target === 'token'
+				? { bangumi: { token: '' } }
+				: { ehentai: { cookies: { [target]: '' } } };
+		try {
+			const updated = await saveMetadataSettings(patch);
+			if (target === 'token') {
+				form.bangumi.token_set = updated.bangumi.token_set;
+				if (savedForm) savedForm.bangumi.token_set = updated.bangumi.token_set;
+				token = '';
+			} else {
+				form.ehentai.cookies_set = { ...updated.ehentai.cookies_set };
+				if (savedForm) savedForm.ehentai.cookies_set = { ...updated.ehentai.cookies_set };
+				cookies[target] = '';
+			}
+			message = '已清除';
+			await refreshStatus();
+		} catch (cause) {
+			error = `没有清除：${describe(cause)}`;
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function save() {
+		if (!form || saving) return;
+		const invalid = validateNumericFields(form);
+		if (invalid) {
+			error = invalid;
+			return;
+		}
 		saving = true;
 		message = '';
 		error = '';
@@ -196,8 +247,7 @@
 		const typed = Object.fromEntries(
 			Object.entries(cookies).filter(([, value]) => value.trim() !== '')
 		) as Partial<Record<CookieName, string>>;
-		if (clear && clear !== 'token') typed[clear] = '';
-		const newToken = clear === 'token' ? '' : token.trim() || undefined;
+		const newToken = token.trim() || undefined;
 		try {
 			form = await saveMetadataSettings({
 				replace_title: form.replace_title,
@@ -313,7 +363,7 @@
 						<span class="cookie">
 							<input class="adm-input" type="password" autocomplete="off" bind:value={cookies[name]} />
 							{#if form.ehentai.cookies_set[name]}
-								<button type="button" class="adm-button sm" disabled={saving} onclick={() => save(name)}>清除</button>
+								<button type="button" class="adm-button sm" disabled={saving} onclick={() => clearSecret(name)}>清除</button>
 							{/if}
 						</span>
 					</label>
@@ -520,7 +570,7 @@
 				<span class="cookie">
 					<input class="adm-input" type="password" autocomplete="off" bind:value={token} />
 					{#if form.bangumi.token_set}
-						<button type="button" class="adm-button sm" disabled={saving} onclick={() => save('token')}>清除</button>
+						<button type="button" class="adm-button sm" disabled={saving} onclick={() => clearSecret('token')}>清除</button>
 					{/if}
 				</span>
 			</label>

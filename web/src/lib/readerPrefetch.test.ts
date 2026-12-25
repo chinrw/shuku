@@ -409,7 +409,94 @@ describe('ReaderPrefetchStore', () => {
 			expect((await p2).status).toBe('ready');
 			expect(store.isReady(upscaledUrl)).toBe(true);
 
+			// Plain-HTTP LAN transient fallback on static PNG stays retryable instead of poisoning skippedUpscalePages.
+			const pngFallbackUrl = '/api/archives/7/pages/3?v=r1&upscale=1';
+			const p3 = store.load(pngFallbackUrl, { upscale: true, sourceWidth: 600, sourceHeight: 800 });
+			queued.push({
+				name: pngFallbackUrl,
+				serverTiming: [],
+				contentType: 'image/png'
+			} as unknown as PerformanceEntry);
+			created[3].succeed(600, 800);
+			expect((await p3).status).toBe('failed');
+			expect(store.isSkipped(pngFallbackUrl)).toBe(false);
+			expect(store.isReady(pngFallbackUrl)).toBe(false);
+
+			// Plain-HTTP LAN transient fallback on JPEG does not fake ready/badge when dimensions did not grow.
+			const jpegFallbackUrl = '/api/archives/7/pages/4?v=r1&upscale=1';
+			const p4 = store.load(jpegFallbackUrl, { upscale: true, sourceWidth: 600, sourceHeight: 800 });
+			queued.push({
+				name: jpegFallbackUrl,
+				serverTiming: [],
+				contentType: 'image/jpeg'
+			} as unknown as PerformanceEntry);
+			created[4].succeed(600, 800);
+			expect((await p4).status).toBe('failed');
+			expect(store.isReady(jpegFallbackUrl)).toBe(false);
+			expect(store.isSkipped(jpegFallbackUrl)).toBe(false);
+
+			// Once JPEG upscaling succeeds (dimensions doubled), plain-HTTP marks ready cleanly.
+			const p4Retry = store.load(jpegFallbackUrl, { upscale: true, sourceWidth: 600, sourceHeight: 800 });
+			queued.push({
+				name: jpegFallbackUrl,
+				serverTiming: [],
+				contentType: 'image/jpeg'
+			} as unknown as PerformanceEntry);
+			created[5].succeed(1200, 1600);
+			expect((await p4Retry).status).toBe('ready');
+			expect(store.isReady(jpegFallbackUrl)).toBe(true);
+
 			leave();
+		} finally {
+			vi.stubGlobal('PerformanceObserver', originalObserver);
+		}
+	});
+
+	it('disconnects PerformanceObserver when last active reader leaves and re-attaches on next session', async () => {
+		const originalObserver = globalThis.PerformanceObserver;
+		const observeCalls = vi.fn();
+		const disconnectCalls = vi.fn();
+		class TrackedPerformanceObserver {
+			observe() {
+				observeCalls();
+			}
+			takeRecords() {
+				return [];
+			}
+			disconnect() {
+				disconnectCalls();
+			}
+		}
+		vi.stubGlobal('PerformanceObserver', TrackedPerformanceObserver);
+		try {
+			const { store, created } = makeStore();
+			const leave1 = store.enterSession();
+			const p1 = store.load('/api/archives/7/pages/0?v=r1&upscale=1', { upscale: true });
+			created[0].succeed(1600, 2400);
+			await p1;
+			expect(observeCalls).toHaveBeenCalledTimes(1);
+			expect(disconnectCalls).toHaveBeenCalledTimes(0);
+
+			// Chapter remount keeps observer alive without churn.
+			leave1();
+			const leave2 = store.enterSession();
+			await Promise.resolve();
+			expect(disconnectCalls).toHaveBeenCalledTimes(0);
+
+			// Leaving reader completely disconnects the observer.
+			leave2();
+			await Promise.resolve();
+			expect(disconnectCalls).toHaveBeenCalledTimes(1);
+
+			// Re-entering reader later re-attaches a fresh observer cleanly.
+			const leave3 = store.enterSession();
+			const p2 = store.load('/api/archives/7/pages/1?v=r1&upscale=1', { upscale: true });
+			created[1].succeed(1600, 2400);
+			await p2;
+			expect(observeCalls).toHaveBeenCalledTimes(2);
+			leave3();
+			await Promise.resolve();
+			expect(disconnectCalls).toHaveBeenCalledTimes(2);
 		} finally {
 			vi.stubGlobal('PerformanceObserver', originalObserver);
 		}

@@ -113,7 +113,7 @@ it('caches verified upscaled pages separately by full query URL and never caches
 	const { request, network, detail, stores } = await setup();
 	const normalUrl = detail + '/pages/0?v=abc';
 	const upscaledUrl = detail + '/pages/0?v=abc&upscale=1';
-	const pageResponse = (payload: Uint8Array, headers: Record<string, string>) => {
+	const pageResponse = (payload: Uint8Array<ArrayBuffer>, headers: Record<string, string>) => {
 		const res = new Response(payload, {
 			status: 200,
 			headers: { 'content-length': String(payload.byteLength), ...headers }
@@ -155,6 +155,60 @@ it('caches verified upscaled pages separately by full query URL and never caches
 
 	// 离线状态下各自命中对应缓存，绝不串图。
 	expect(new Uint8Array(await (await request(normalUrl))!.arrayBuffer())).toEqual(normalBytes);
+	expect(new Uint8Array(await (await request(upscaledUrl))!.arrayBuffer())).toEqual(upscaledBytes);
+});
+
+it('never caches skipped or unverified ?upscale=1 responses even when Cache-Control is immutable', async () => {
+	const { request, network, detail, stores } = await setup();
+	const normalUrl = detail + '/pages/1?v=rev1';
+	const upscaledUrl = detail + '/pages/1?v=rev1&upscale=1';
+	const pageResponse = (payload: Uint8Array<ArrayBuffer>, headers: Record<string, string>) => {
+		const res = new Response(payload, {
+			status: 200,
+			headers: { 'content-length': String(payload.byteLength), ...headers }
+		});
+		Object.defineProperty(res, 'type', { value: 'basic' });
+		return res;
+	};
+
+	const rawBytes = new Uint8Array([9, 8, 7, 6]);
+	// 服务端跳过超分（如动图、超过 max_edge 或超分器未启用）仍带 immutable，但绝不能写入 ?upscale=1 缓存槽。
+	network.mockResolvedValueOnce(
+		pageResponse(rawBytes, {
+			'cache-control': 'private, max-age=31536000, immutable',
+			'x-shuku-upscaled': 'skipped'
+		})
+	);
+	const skippedRes = await request(upscaledUrl);
+	expect(skippedRes?.status).toBe(200);
+	expect(new Uint8Array(await skippedRes!.arrayBuffer())).toEqual(rawBytes);
+	expect(stores.get('pages-v1')?.has(upscaledUrl) ?? false).toBe(false);
+
+	// 缺少 x-shuku-upscaled: 1 的 ?upscale=1 响应也不得污染超分缓存键。
+	network.mockResolvedValueOnce(
+		pageResponse(rawBytes, { 'cache-control': 'private, max-age=31536000, immutable' })
+	);
+	await request(upscaledUrl);
+	expect(stores.get('pages-v1')?.has(upscaledUrl) ?? false).toBe(false);
+
+	// 普通 ?v= 原图缓存完全不受影响。
+	network.mockResolvedValueOnce(
+		pageResponse(rawBytes, { 'cache-control': 'private, max-age=31536000, immutable' })
+	);
+	await request(normalUrl);
+	expect(stores.get('pages-v1')?.has(normalUrl)).toBe(true);
+	expect(new Uint8Array(await (await request(normalUrl))!.arrayBuffer())).toEqual(rawBytes);
+
+	// 随后真正返回 x-shuku-upscaled: 1 时正常缓存并可离线命中。
+	const upscaledBytes = new Uint8Array([42, 43, 44, 45, 46]);
+	network.mockResolvedValueOnce(
+		pageResponse(upscaledBytes, {
+			'cache-control': 'private, max-age=31536000, immutable',
+			'x-shuku-upscaled': '1'
+		})
+	);
+	await request(upscaledUrl);
+	expect(stores.get('pages-v1')?.has(upscaledUrl)).toBe(true);
 	expect(new Uint8Array(await (await request(upscaledUrl))!.arrayBuffer())).toEqual(upscaledBytes);
 });
 

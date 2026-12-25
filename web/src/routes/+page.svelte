@@ -161,6 +161,9 @@
 	onDestroy(() => {
 		clearTimeout(reloadTimer);
 		clearTimeout(hoverTimer);
+		clearTimeout(suggestTimer);
+		suggestAbort?.abort();
+		pinRequest?.abort();
 		prefs.ungroupForBatch = false;
 		clearLibraryCache();
 	});

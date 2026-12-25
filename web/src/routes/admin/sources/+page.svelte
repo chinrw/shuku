@@ -135,6 +135,7 @@
 
 	function handleApplied(result: SourceReviewResult) {
 		items = items.map((item) => (item.archive_id === result.archive_id ? result.after : item));
+		needsReviewMeta = null;
 		void loadPreview();
 	}
 
@@ -151,6 +152,11 @@
 			case 'multi_source':
 				if (counts) return count(counts.multi_source);
 				return preview ? count(preview.with_multiple_sources) : null;
+			case 'unverified':
+				if (counts) return count(counts.unverified_leads);
+				return preview ? count(preview.with_unverified_leads) : null;
+			case 'stale':
+				return null;
 			case 'confirmed':
 				if (counts) return count(counts.confirmed);
 				return preview ? count(preview.with_confirmed_sources) : null;
