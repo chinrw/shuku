@@ -152,6 +152,12 @@ pub(crate) struct CacheUsage {
     upscale_files: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct CacheUsageCache {
+    generation: u64,
+    cached: Option<(Instant, CacheUsage)>,
+}
+
 pub(crate) struct StatsCache {
     stamp: crate::db::DbStamp,
     stats: LibraryStats,
@@ -272,12 +278,12 @@ impl App {
             .route("/api/admin/logs", get(logs))
             .route(
                 "/api/admin/settings/scan",
-                get(|State(app): State<App>| async move { Json(app.settings().scan) })
+                get(|State(app): State<App>| async move { Json(app.settings().scan.clone()) })
                     .put(write_scan_settings),
             )
             .route(
                 "/api/admin/settings/server",
-                get(|State(app): State<App>| async move { Json(app.settings().server) })
+                get(|State(app): State<App>| async move { Json(app.settings().server.clone()) })
                     .put(write_server_settings),
             )
             .route("/api/admin/scan", post(start_scan))
@@ -294,26 +300,35 @@ impl App {
         ]
     }
 
+    pub(crate) fn invalidate_cache_usage(&self) {
+        let mut cache = lock(&self.0.cache_usage);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.cached = None;
+    }
+
     fn cache_usage(&self) -> Result<CacheUsage> {
-        let mut cached = lock(&self.0.cache_usage);
-        if let Some((at, usage)) = *cached
-            && at.elapsed() < CACHE_USAGE_TTL
-        {
-            return Ok(usage);
-        }
-        let mut usage = CacheUsage::default();
+        let start_gen = {
+            let cache = lock(&self.0.cache_usage);
+            if let Some((at, usage)) = cache.cached
+                && at.elapsed() < CACHE_USAGE_TTL
+            {
+                return Ok(usage);
+            }
+            cache.generation
+        };
         let [images_dir, upscale_dir] = self.cache_dirs();
-        for (_, size) in cached_images(&images_dir)? {
-            usage.bytes += size;
-            usage.files += 1;
+        let (img_files, img_bytes) = cache_dir_usage(&images_dir)?;
+        let (up_files, up_bytes) = cache_dir_usage(&upscale_dir)?;
+        let usage = CacheUsage {
+            bytes: img_bytes.saturating_add(up_bytes),
+            files: img_files.saturating_add(up_files),
+            upscale_bytes: up_bytes,
+            upscale_files: up_files,
+        };
+        let mut cache = lock(&self.0.cache_usage);
+        if cache.generation == start_gen {
+            cache.cached = Some((Instant::now(), usage));
         }
-        for (_, size) in cached_images(&upscale_dir)? {
-            usage.upscale_bytes += size;
-            usage.upscale_files += 1;
-            usage.bytes += size;
-            usage.files += 1;
-        }
-        *cached = Some((Instant::now(), usage));
         Ok(usage)
     }
 
@@ -352,18 +367,13 @@ impl App {
     }
 }
 
-/// 拒绝别的网站发来的写请求：同时校验 `Sec-Fetch-Site` 与 `Origin`，忽略默认端口与大小写。
+/// 拒绝别的网站发来的写请求：同时校验全部 `Sec-Fetch-Site` 与 `Origin` 头（非 UTF-8 或重复头一律拒绝），忽略默认端口与大小写。
 pub(crate) async fn same_origin(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let headers = request.headers();
-    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let cross_site = !request.method().is_safe()
-        && (text("sec-fetch-site").is_some_and(|s| !matches!(s, "same-origin" | "none"))
-            || text("origin").is_some_and(|o| !origin_matches_host(o, text("host"))));
-    if cross_site {
+    if !same_origin_allowed(request.method(), request.headers()) {
         return Error::Http {
             status: StatusCode::FORBIDDEN,
             message: "写操作只接受同源请求".into(),
@@ -371,6 +381,42 @@ pub(crate) async fn same_origin(
         .into_response();
     }
     next.run(request).await
+}
+
+fn same_origin_allowed(method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+    if method.is_safe() {
+        return true;
+    }
+    let mut fetch_sites = headers.get_all("sec-fetch-site").iter();
+    if let Some(first) = fetch_sites.next() {
+        if fetch_sites.next().is_some() {
+            return false;
+        }
+        let Ok(site) = first.to_str() else {
+            return false;
+        };
+        if !matches!(site, "same-origin" | "none") {
+            return false;
+        }
+    }
+    let mut origins = headers.get_all("origin").iter();
+    if let Some(first) = origins.next() {
+        if origins.next().is_some() {
+            return false;
+        }
+        let Ok(origin) = first.to_str() else {
+            return false;
+        };
+        let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+        let host = match (hosts.next(), hosts.next()) {
+            (Some(h), None) => h.to_str().ok(),
+            _ => None,
+        };
+        if !origin_matches_host(origin, host) {
+            return false;
+        }
+    }
+    true
 }
 
 fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
@@ -387,6 +433,32 @@ fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
     auth.strip_suffix(port)
         .unwrap_or(auth)
         .eq_ignore_ascii_case(host.strip_suffix(port).unwrap_or(host))
+}
+
+fn cache_dir_usage(directory: &Path) -> Result<(u64, u64)> {
+    let entries = match fs::read_dir(directory) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e.into()),
+    };
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Path::new(&name).extension().is_none_or(|ext| ext != "jpg") {
+            continue;
+        }
+        match fs::metadata(entry.path()) {
+            Ok(m) if m.is_file() => {
+                files += 1;
+                bytes = bytes.saturating_add(m.len());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((files, bytes))
 }
 
 fn cached_images(directory: &Path) -> Result<Vec<(std::path::PathBuf, u64)>> {
@@ -636,7 +708,7 @@ async fn clear_cache(State(app): State<App>) -> Result<Json<Value>> {
                 }
             }
         }
-        *lock(&app.0.cache_usage) = None;
+        app.invalidate_cache_usage();
         Ok(Json(
             json!({"removed_files": removed.files, "removed_bytes": removed.bytes}),
         ))
@@ -664,6 +736,53 @@ mod tests {
         assert!(!origin_matches_host("http://library", None));
     }
 
+    #[test]
+    fn same_origin_fails_closed_on_non_utf8_and_duplicate_headers() {
+        use axum::http::{HeaderMap, HeaderValue, Method, header};
+
+        let mut ok = HeaderMap::new();
+        ok.insert(header::HOST, HeaderValue::from_static("library:3002"));
+        ok.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://library:3002"),
+        );
+        ok.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(super::same_origin_allowed(&Method::POST, &ok));
+
+        // Non-UTF-8 Origin or Sec-Fetch-Site must fail closed on mutating methods.
+        let non_utf8 = HeaderValue::from_bytes(b"http://\xff.example").unwrap();
+        let mut bad_origin = HeaderMap::new();
+        bad_origin.insert(header::HOST, HeaderValue::from_static("library"));
+        bad_origin.insert(header::ORIGIN, non_utf8.clone());
+        assert!(!super::same_origin_allowed(&Method::POST, &bad_origin));
+        assert!(super::same_origin_allowed(&Method::GET, &bad_origin));
+
+        let mut bad_sfs = HeaderMap::new();
+        bad_sfs.insert("sec-fetch-site", non_utf8);
+        assert!(!super::same_origin_allowed(&Method::DELETE, &bad_sfs));
+
+        // Duplicate Origin, Sec-Fetch-Site, or Host headers must fail closed.
+        let mut dup_origin = HeaderMap::new();
+        dup_origin.insert(header::HOST, HeaderValue::from_static("library"));
+        dup_origin.append(header::ORIGIN, HeaderValue::from_static("http://library"));
+        dup_origin.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert!(!super::same_origin_allowed(&Method::POST, &dup_origin));
+
+        let mut dup_sfs = HeaderMap::new();
+        dup_sfs.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        dup_sfs.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!super::same_origin_allowed(&Method::PUT, &dup_sfs));
+
+        let mut dup_host = HeaderMap::new();
+        dup_host.insert(header::ORIGIN, HeaderValue::from_static("http://library"));
+        dup_host.append(header::HOST, HeaderValue::from_static("library"));
+        dup_host.append(header::HOST, HeaderValue::from_static("other"));
+        assert!(!super::same_origin_allowed(&Method::POST, &dup_host));
+    }
+
     #[tokio::test]
     async fn a_second_trigger_while_a_task_runs_is_rejected() {
         let root = tempfile::tempdir().unwrap();
@@ -688,5 +807,63 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), axum::http::StatusCode::CONFLICT, "{uri}");
         }
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fail_on_unwind_clears_running_and_records_error_on_panic() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            content_dir: root.path().join("content"),
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        };
+        std::fs::create_dir(&config.content_dir).unwrap();
+        let app = App::open(config).await.unwrap();
+
+        // 1) ScanTask unwind clears running & pending and records error (INV-V8).
+        assert!(app.tasks(|t| t.scan.claim()));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::FailOnUnwind::scan(&app);
+            panic!("simulated scan panic");
+        }));
+        assert!(res.is_err());
+        app.tasks(|t| {
+            assert!(!t.scan.run.running);
+            assert_eq!(t.scan.pending, 0);
+            assert!(t.scan.run.error.is_some());
+            assert!(t.scan.run.finished_at.is_some());
+        });
+        assert!(app.tasks(|t| t.scan.claim()));
+
+        // 2) HashTask unwind with pending=2 decrements pending to 1 and keeps running=true;
+        // a second unwind drops pending to 0 and clears running.
+        app.tasks(|t| {
+            t.hash.pending = 2;
+            t.hash.run.running = true;
+        });
+        let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::FailOnUnwind::hash(&app);
+            panic!("simulated hash panic #1");
+        }));
+        assert!(res1.is_err());
+        app.tasks(|t| {
+            assert!(t.hash.run.running);
+            assert_eq!(t.hash.pending, 1);
+            assert!(t.hash.run.error.is_some());
+        });
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::FailOnUnwind::hash(&app);
+            panic!("simulated hash panic #2");
+        }));
+        assert!(res2.is_err());
+        app.tasks(|t| {
+            assert!(!t.hash.run.running);
+            assert_eq!(t.hash.pending, 0);
+        });
+        assert!(app.tasks(|t| t.hash.claim()));
+        app.shutdown().await;
     }
 }

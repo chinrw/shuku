@@ -2,7 +2,7 @@
 
 use crate::{
     Error, Metadata, Result,
-    http::{Client, Http},
+    http::{Client, Http, SharedHttp},
     json_arr, json_bool, json_opt_str, json_str, json_u64, non_empty, parse_host_id, push_tag,
     resolve_id, unescape_html,
 };
@@ -61,7 +61,11 @@ impl Default for AnilistOptions {
 }
 
 pub fn client() -> Result<Client> {
-    Client::new(None)
+    Ok(client_with(&SharedHttp::new()?))
+}
+
+pub fn client_with(shared: &SharedHttp) -> Client {
+    shared.with_header(None)
 }
 
 #[derive(Debug, Default)]

@@ -106,6 +106,9 @@ impl App {
         if queued > 0 {
             return Err(db::queue_stopped());
         }
+        if self.0.stopping.load(Ordering::Relaxed) {
+            return Ok(report);
+        }
         self.group_hashed_copies()?;
         self.backfill_page_fingerprints()?;
         tracing::info!(?report, "完整指纹计算结束");

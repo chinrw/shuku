@@ -870,7 +870,7 @@ async fn run_detached_job<F>(
                 .await;
             match persisted {
                 Ok(()) => {
-                    *lock(&app.0.cache_usage) = None;
+                    app.invalidate_cache_usage();
                     schedule_upscale_eviction(&app);
                 }
                 Err(error) => {
@@ -1410,44 +1410,62 @@ pub(crate) fn evict_upscale_cache(cache_dir: &Path, max_bytes: u64) -> Result<(u
 }
 
 pub(crate) fn schedule_upscale_eviction(app: &App) {
-    let max_mb = app.settings().server.upscale_cache_max_mb;
-    if max_mb == 0 {
+    if app.settings().server.upscale_cache_max_mb == 0 {
         return;
     }
-    if app
-        .0
-        .upscale_evicting
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
     {
-        return;
+        let mut state = lock(&app.0.upscale_evicting);
+        state.1 = true;
+        if state.0 {
+            return;
+        }
+        state.0 = true;
     }
-    let max_bytes = max_mb.saturating_mul(1024 * 1024);
     let app = app.clone();
     tokio::spawn(async move {
-        struct ResetGuard(App);
-        impl Drop for ResetGuard {
+        struct ResetOnPanic(App);
+        impl Drop for ResetOnPanic {
             fn drop(&mut self) {
-                self.0.0.upscale_evicting.store(false, Ordering::Release);
+                if std::thread::panicking() {
+                    let mut state = lock(&self.0.0.upscale_evicting);
+                    state.0 = false;
+                    state.1 = false;
+                }
             }
         }
-        let _guard = ResetGuard(app.clone());
-        let cache_dir = app.0.config.data_dir.join("cache/upscale");
-        let res =
-            tokio::task::spawn_blocking(move || evict_upscale_cache(&cache_dir, max_bytes)).await;
-        match res {
-            Ok(Ok((files, bytes))) if files > 0 => {
-                *lock(&app.0.cache_usage) = None;
-                tracing::info!(
-                    removed_files = files,
-                    removed_bytes = bytes,
-                    max_mb,
-                    "超分缓存超出上限，已按 LRU 清理"
-                );
+        let _guard = ResetOnPanic(app.clone());
+        loop {
+            {
+                let mut state = lock(&app.0.upscale_evicting);
+                if !state.1 {
+                    state.0 = false;
+                    return;
+                }
+                state.1 = false;
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "超分缓存 LRU 清理失败"),
-            Err(error) => tracing::warn!(%error, "超分缓存 LRU 清理任务中断"),
+            let max_mb = app.settings().server.upscale_cache_max_mb;
+            if max_mb == 0 {
+                continue;
+            }
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
+            let cache_dir = app.0.config.data_dir.join("cache/upscale");
+            let res =
+                tokio::task::spawn_blocking(move || evict_upscale_cache(&cache_dir, max_bytes))
+                    .await;
+            match res {
+                Ok(Ok((files, bytes))) if files > 0 => {
+                    app.invalidate_cache_usage();
+                    tracing::info!(
+                        removed_files = files,
+                        removed_bytes = bytes,
+                        max_mb,
+                        "超分缓存超出上限，已按 LRU 清理"
+                    );
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "超分缓存 LRU 清理失败"),
+                Err(error) => tracing::warn!(%error, "超分缓存 LRU 清理任务中断"),
+            }
         }
     });
 }
@@ -1662,5 +1680,65 @@ mod tests {
         assert!(p_newest.exists());
         assert!(tmp_dir.join("in.png").is_file());
         assert!(dir.path().join(".tmpStaging").is_file());
+    }
+
+    #[tokio::test]
+    async fn schedule_upscale_eviction_reruns_when_cap_lowered_mid_eviction() {
+        let root = tempfile::tempdir().unwrap();
+        let content_dir = root.path().join("content");
+        let data_dir = root.path().join("data");
+        fs::create_dir(&content_dir).unwrap();
+        let app = crate::App::open(crate::Config {
+            content_dir,
+            data_dir: data_dir.clone(),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        })
+        .await
+        .unwrap();
+
+        let cache_dir = data_dir.join("cache/upscale");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let now = SystemTime::now();
+        for (name, age) in [("old.jpg", 300u64), ("new.jpg", 10u64)] {
+            let p = cache_dir.join(name);
+            fs::write(&p, vec![3u8; 700 * 1024]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        }
+
+        // Hold `(running = true, again = false)` to simulate an active eviction pass.
+        {
+            let mut st = crate::lock(&app.0.upscale_evicting);
+            *st = (true, false);
+        }
+        // Lower cap to 1 MiB (total on disk is ~1.4 MiB) and schedule eviction while already running.
+        app.update_settings(
+            serde_json::from_str(r#"{"upscale_cache_max_mb": 1}"#).unwrap(),
+            |all| &mut all.server,
+        )
+        .unwrap();
+        super::schedule_upscale_eviction(&app);
+        // Contended call must record `again = true` rather than dropping the request.
+        assert_eq!(*crate::lock(&app.0.upscale_evicting), (true, true));
+
+        // Reset running flag and run a fresh scheduled pass to verify eviction honors the new 1 MiB cap.
+        *crate::lock(&app.0.upscale_evicting) = (false, false);
+        super::schedule_upscale_eviction(&app);
+        let started = std::time::Instant::now();
+        while cache_dir.join("old.jpg").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "eviction did not remove old.jpg under 1 MiB cap"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cache_dir.join("new.jpg").exists());
+        app.shutdown().await;
     }
 }

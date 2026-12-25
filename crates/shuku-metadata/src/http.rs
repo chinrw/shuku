@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECTS: usize = 10;
 /// 防止异常上游返回超大响应体耗尽内存。
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Bangumi 要求带能联系到作者的 User-Agent。
@@ -19,6 +21,47 @@ pub trait Http {
     fn post_json(&self, url: &str, body: &Value) -> impl Future<Output = Result<String>> + Send;
 }
 
+fn validate_redirect(previous_hops: usize, url: &str) -> std::result::Result<(), String> {
+    if previous_hops >= MAX_REDIRECTS {
+        return Err("重定向次数过多".into());
+    }
+    crate::translate::validate_remote_url(url)
+        .map(|_| ())
+        .map_err(|_| "重定向目标不允许非 HTTPS、带凭据或内网地址".into())
+}
+
+/// Shared, cheaply-cloneable HTTP transport reusing TLS roots and connection pools across lookups,
+/// configured with a bounded connect timeout and strict HTTPS/public-host redirect validation.
+#[derive(Clone)]
+pub struct SharedHttp {
+    http: reqwest::Client,
+}
+
+impl SharedHttp {
+    pub fn new() -> Result<Self> {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            match validate_redirect(attempt.previous().len(), attempt.url().as_str()) {
+                Ok(()) => attempt.follow(),
+                Err(msg) => attempt.error(msg),
+            }
+        });
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .redirect(policy)
+            .build()?;
+        Ok(Self { http })
+    }
+
+    pub fn with_header(&self, header: Option<(reqwest::header::HeaderName, String)>) -> Client {
+        Client {
+            http: self.http.clone(),
+            header,
+        }
+    }
+}
+
 /// 每个请求都带上同一个请求头（E-Hentai 的 cookie、Bangumi 的令牌）的客户端。
 #[derive(Clone)]
 pub struct Client {
@@ -28,11 +71,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(header: Option<(reqwest::header::HeaderName, String)>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent(USER_AGENT)
-            .build()?;
-        Ok(Self { http, header })
+        Ok(SharedHttp::new()?.with_header(header))
     }
 
     async fn send(&self, mut builder: reqwest::RequestBuilder) -> Result<String> {
@@ -114,6 +153,37 @@ pub(crate) mod fake {
 
         async fn post_json(&self, url: &str, body: &Value) -> Result<String> {
             self.reply(format!("POST {url} {body}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_http_builds_and_redirect_policy_blocks_non_https_private_and_excess_hops() {
+        let shared = SharedHttp::new().unwrap();
+        let _c1 = shared.with_header(None);
+        let _c2 = shared.with_header(Some((reqwest::header::COOKIE, "nw=1".into())));
+
+        assert!(validate_redirect(0, "https://exhentai.org/g/1/a/").is_ok());
+        assert!(validate_redirect(9, "https://api.bgm.tv/v0/subjects/1").is_ok());
+        assert!(validate_redirect(MAX_REDIRECTS, "https://api.bgm.tv/v0/subjects/1").is_err());
+        for bad in [
+            "http://e-hentai.org/",
+            "https://127.0.0.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/admin",
+            "https://localhost/api",
+            "https://[::1]/api",
+        ] {
+            let err = validate_redirect(0, bad)
+                .expect_err(&format!("redirect should be rejected: {bad}"));
+            assert!(
+                !err.contains("翻译库"),
+                "redirect error wording must be provider-neutral: {err}"
+            );
         }
     }
 }

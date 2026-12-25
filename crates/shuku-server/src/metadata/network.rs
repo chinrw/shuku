@@ -223,6 +223,12 @@ impl EhRequestPacer {
             outcome: RequestOutcome::Cancelled,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn record_throttle_for_test(&self) {
+        let mut guard = self.start_request(Duration::from_secs(1));
+        guard.finish(false, &Err(shuku_metadata::Error::Throttled));
+    }
 }
 
 /// RAII per-request cooldown guard: even if an E-Hentai HTTP request is cancelled mid-flight,
@@ -598,7 +604,19 @@ impl Drop for CooldownGuard<'_> {
     }
 }
 
+#[cfg(test)]
+pub(super) type NetworkRunHook = Arc<
+    dyn Fn(
+            Provider,
+            i64,
+            Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<NetworkFound>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct MetadataNetwork {
+    http: Mutex<Option<shuku_metadata::http::SharedHttp>>,
     translations: Mutex<Option<CachedTranslations>>,
     translation_update_lock: tokio::sync::Mutex<()>,
     translation_state: Mutex<TranslationUpdateState>,
@@ -608,7 +626,10 @@ pub(crate) struct MetadataNetwork {
     pub(super) eh_pacer: Arc<EhRequestPacer>,
     pub(super) eh_quota: Arc<EhQuota>,
     pub(super) wake: HashMap<Provider, Notify>,
+    pub(super) stop_notify: Notify,
     pub(super) status: Mutex<HashMap<Provider, QueueStatus>>,
+    #[cfg(test)]
+    pub(super) network_hook: Mutex<Option<NetworkRunHook>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -651,6 +672,7 @@ impl MetadataNetwork {
                 }
             };
         Self {
+            http: Mutex::new(None),
             translations: Mutex::new(None),
             translation_update_lock: tokio::sync::Mutex::new(()),
             translation_state: Mutex::new(TranslationUpdateState {
@@ -670,8 +692,21 @@ impl MetadataNetwork {
                 .into_iter()
                 .map(|p| (p, Notify::new()))
                 .collect(),
+            stop_notify: Notify::new(),
             status: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            network_hook: Mutex::new(None),
         }
+    }
+
+    pub(super) fn shared_http(&self) -> Result<shuku_metadata::http::SharedHttp> {
+        let mut slot = lock(&self.http);
+        if let Some(shared) = slot.as_ref() {
+            return Ok(shared.clone());
+        }
+        let shared = shuku_metadata::http::SharedHttp::new()?;
+        *slot = Some(shared.clone());
+        Ok(shared)
     }
 }
 
@@ -713,12 +748,38 @@ impl App {
         self.network().eh_pacer.on_interval_updated(interval);
     }
 
+    async fn wait_for_catalog_cooldown(&self, at: Instant) -> Result<()> {
+        let notified = self.network().stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.0.stopping.load(Ordering::Relaxed) {
+            return Err(Error::Http {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "服务正在停止".into(),
+            });
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => Ok(()),
+            () = notified => Err(Error::Http {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "服务正在停止".into(),
+            }),
+        }
+    }
+
     pub(super) async fn run_network(
         &self,
         provider: Provider,
         id: i64,
         url: Option<String>,
     ) -> Result<NetworkFound> {
+        #[cfg(test)]
+        {
+            let hook = lock(&self.network().network_hook).clone();
+            if let Some(hook) = hook {
+                return hook(provider, id, url).await;
+            }
+        }
         let settings = self.metadata_settings();
         if provider == Provider::Ehentai {
             if let Some(u) = url.as_deref()
@@ -824,7 +885,11 @@ impl App {
             };
             let s = self.metadata_settings();
             let explicit_url = url.is_some();
-            let http = EhPacedHttp::new(ehentai::client(&s.ehentai.cookies)?, self.clone());
+            let shared_http = self.network().shared_http()?;
+            let http = EhPacedHttp::new(
+                ehentai::client_with(&shared_http, &s.ehentai.cookies),
+                self.clone(),
+            );
             let result = ehentai::lookup(
                 &http,
                 &s.ehentai.online.options,
@@ -911,7 +976,7 @@ impl App {
         let query = series_query(&archive.metadata.title, &archive.tags, series.as_deref());
         let next = limiter.lock().await;
         if let Some(at) = *next {
-            tokio::time::sleep_until(at).await;
+            self.wait_for_catalog_cooldown(at).await?;
         }
         let mut guard = CooldownGuard {
             next,
@@ -920,10 +985,11 @@ impl App {
         };
         let s = self.metadata_settings();
         let explicit_url = url.is_some();
+        let shared_http = self.network().shared_http()?;
         let result = match provider {
             Provider::Bangumi => {
                 bangumi::lookup(
-                    &bangumi::client(&s.bangumi.token)?,
+                    &bangumi::client_with(&shared_http, &s.bangumi.token),
                     &s.bangumi.online.options,
                     &bangumi::Lookup {
                         query: query.as_deref(),
@@ -935,7 +1001,7 @@ impl App {
             }
             Provider::Anilist => {
                 anilist::lookup(
-                    &anilist::client()?,
+                    &anilist::client_with(&shared_http),
                     &s.anilist.options,
                     &anilist::Lookup {
                         query: query.as_deref(),
@@ -986,39 +1052,14 @@ impl App {
     }
 
     /// 翻译表：按规范路径 + `(dev, ino, len, mtime, stamp)` 缓存，兼容 NixOS 符号链接切换。
+    /// 磁盘读取与 JSON 解析在释放缓存锁后进行，避免阻塞并发查询。
     pub(super) fn translations(&self) -> Result<Arc<Translations>> {
         let path = self.translation_path();
         let unavailable = |e: &dyn std::fmt::Display| {
             Error::Config(format!("翻译数据库 {}：{e}", path.display()))
         };
-        let canonical = std::fs::canonicalize(&path).map_err(|e| unavailable(&e))?;
-        let meta = std::fs::metadata(&canonical).map_err(|e| unavailable(&e))?;
-        if !meta.is_file() {
-            return Err(unavailable(&"不是普通文件"));
-        }
-        let modified = meta.modified().map_err(|e| unavailable(&e))?;
-        let stamp = crate::copies::file_stamp(&meta).map_err(|e| unavailable(&e))?;
-        #[cfg(unix)]
-        let key = {
-            use std::os::unix::fs::MetadataExt;
-            TranslationKey {
-                canonical,
-                len: meta.len(),
-                modified,
-                stamp,
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }
-        };
-        #[cfg(not(unix))]
-        let key = TranslationKey {
-            canonical,
-            len: meta.len(),
-            modified,
-            stamp,
-        };
-        let mut cached = lock(&self.network().translations);
-        if let Some(c) = &*cached
+        let key = translation_key(&path).map_err(|e| unavailable(&e))?;
+        if let Some(c) = &*lock(&self.network().translations)
             && c.key == key
         {
             return Ok(c.translations.clone());
@@ -1032,7 +1073,7 @@ impl App {
         }
         let translations = Arc::new(Translations::from_json(&bytes).map_err(|e| unavailable(&e))?);
         tracing::info!(path = %path.display(), entries = translations.len(), "载入标签翻译数据库");
-        *cached = Some(CachedTranslations {
+        *lock(&self.network().translations) = Some(CachedTranslations {
             key,
             translations: translations.clone(),
         });
@@ -1177,10 +1218,12 @@ impl App {
                 let res = self
                     .blocking(move |app| {
                         let parsed =
-                            Translations::from_json(&fetch.bytes).map_err(|e| Error::Http {
-                                status: StatusCode::BAD_GATEWAY,
-                                message: format!("远程翻译库解析失败，未替换本地文件：{e}"),
-                            })?;
+                            Arc::new(Translations::from_json(&fetch.bytes).map_err(|e| {
+                                Error::Http {
+                                    status: StatusCode::BAD_GATEWAY,
+                                    message: format!("远程翻译库解析失败，未替换本地文件：{e}"),
+                                }
+                            })?);
                         if parsed.is_empty() {
                             return Err(Error::Http {
                                 status: StatusCode::BAD_GATEWAY,
@@ -1200,11 +1243,23 @@ impl App {
                             tmp.flush()?;
                             tmp.as_file().sync_all()?;
                             tmp.persist(&target).map_err(|e| Error::Io(e.error))?;
-                            *lock(&app.network().translations) = None;
                             true
                         };
 
-                        let tr = app.translations()?;
+                        // Reuse the already-parsed `Translations` directly instead of re-reading
+                        // and double-parsing the multi-megabyte `db.text.json` from disk.
+                        match translation_key(&target) {
+                            Ok(key) => {
+                                *lock(&app.network().translations) = Some(CachedTranslations {
+                                    key,
+                                    translations: parsed.clone(),
+                                });
+                            }
+                            Err(_) => {
+                                *lock(&app.network().translations) = None;
+                            }
+                        }
+                        let entries = parsed.len();
                         let (size_bytes, mtime_ms) = app
                             .translation_file_info()
                             .unwrap_or((fetch.bytes.len() as u64, now_ms()));
@@ -1228,14 +1283,14 @@ impl App {
                         }
                         tracing::info!(
                             updated,
-                            entries = tr.len(),
+                            entries,
                             size_bytes,
                             url = %url_clone,
                             "标签翻译数据库远程同步完成"
                         );
                         Ok(TranslationUpdateReport {
                             updated,
-                            entries: tr.len(),
+                            entries,
                             size_bytes,
                             updated_at: Some(mtime_ms),
                             source_url: url_clone,
@@ -1329,6 +1384,37 @@ impl App {
             }
         }
         Duration::ZERO
+    }
+}
+
+fn translation_key(path: &std::path::Path) -> std::result::Result<TranslationKey, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("不是普通文件".into());
+    }
+    let modified = meta.modified().map_err(|e| e.to_string())?;
+    let stamp = crate::copies::file_stamp(&meta).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(TranslationKey {
+            canonical,
+            len: meta.len(),
+            modified,
+            stamp,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(TranslationKey {
+            canonical,
+            len: meta.len(),
+            modified,
+            stamp,
+        })
     }
 }
 
@@ -2005,5 +2091,55 @@ mod tests {
             None
         );
         assert_eq!(direct_source_for_catalog(Some("   "), false), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_cooldown_ignores_queue_wakeups_and_aborts_promptly_on_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let content_dir = root.path().join("content");
+        std::fs::create_dir(&content_dir).unwrap();
+        let app = App::open(crate::Config {
+            content_dir,
+            data_dir: root.path().join("data"),
+            web_dir: root.path().join("web"),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upscale: None,
+        })
+        .await
+        .unwrap();
+
+        // 1) Enqueue notifications (`metadata_queued`) must NOT truncate Bangumi/AniList cooldown.
+        let at1 = Instant::now() + Duration::from_secs(30);
+        let a1 = app.clone();
+        let wait1 = tokio::spawn(async move { a1.wait_for_catalog_cooldown(at1).await });
+        tokio::task::yield_now().await;
+
+        app.metadata_queued();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !wait1.is_finished(),
+            "metadata_queued must not cut short catalog cooldown"
+        );
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        wait1.await.unwrap().unwrap();
+
+        // 2) `App::stop()` must abort a long cooldown immediately with 503 Service Unavailable.
+        let at2 = Instant::now() + Duration::from_secs(60);
+        let a2 = app.clone();
+        let wait2 = tokio::spawn(async move { a2.wait_for_catalog_cooldown(at2).await });
+        tokio::task::yield_now().await;
+
+        app.stop();
+        let err = wait2.await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Http {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
+        ));
+        app.shutdown().await;
     }
 }

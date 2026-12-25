@@ -348,6 +348,7 @@ pub async fn fetch_remote(
         attempt.follow()
     });
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .user_agent(crate::http::USER_AGENT)
         .redirect(policy)

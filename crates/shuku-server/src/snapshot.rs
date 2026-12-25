@@ -1390,7 +1390,15 @@ impl App {
         let changed = self.0.snapshots.changed.clone();
         tokio::spawn(async move {
             loop {
-                changed.notified().await;
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let Some(inner) = app.upgrade() else { return };
+                if inner.stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                drop(inner);
+                notified.await;
                 let Some(inner) = app.upgrade() else { return };
                 if inner.stopping.load(Ordering::Relaxed) {
                     return;

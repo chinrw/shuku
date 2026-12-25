@@ -3,7 +3,7 @@
 
 use crate::{
     Error, Metadata, Result,
-    http::{Client, Http},
+    http::{Client, Http, SharedHttp},
     json_arr, json_opt_str, json_str, json_u64, non_empty, parse_host_id, push_tag, resolve_id,
 };
 use serde::{Deserialize, Serialize};
@@ -40,8 +40,13 @@ impl Default for BangumiOptions {
 
 /// 带访问令牌的客户端。没有令牌也能查，但搜不到被标成 NSFW 的条目。
 pub fn client(token: &str) -> Result<Client> {
+    Ok(client_with(&SharedHttp::new()?, token))
+}
+
+/// 复用共享连接池构造 Bangumi 客户端，只附加本次请求的访问令牌。
+pub fn client_with(shared: &SharedHttp, token: &str) -> Client {
     let token = token.trim();
-    Client::new(
+    shared.with_header(
         (!token.is_empty()).then(|| (reqwest::header::AUTHORIZATION, format!("Bearer {token}"))),
     )
 }

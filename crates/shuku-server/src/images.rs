@@ -696,7 +696,7 @@ fn serve_upscaled_resized(
         }
         let bytes = resize_jpeg(upscaled_base, width, crate::upscale::UPSCALE_JPEG_QUALITY)?;
         crate::upscale::persist_atomic(&dir, &cache_path, &bytes)?;
-        *lock(&app.0.cache_usage) = None;
+        app.invalidate_cache_usage();
         crate::upscale::schedule_upscale_eviction(app);
         return Ok(bytes);
     }

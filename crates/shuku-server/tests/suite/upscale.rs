@@ -1181,26 +1181,34 @@ async fn upscale_supports_cpu_only_and_hybrid_gpu_cpu_pool_with_live_mode_switch
     fs::create_dir_all(&gpu_models).unwrap();
     fs::create_dir_all(cpu_dir.join("models")).unwrap();
 
-    let gpu_active = f.root.path().join("gpu.active");
-    let cpu_active = f.root.path().join("cpu.active");
+    let hybrid_barrier = f.root.path().join("hybrid.barrier");
+    let gpu_arrived = f.root.path().join("gpu.arrived");
+    let cpu_arrived = f.root.path().join("cpu.arrived");
     let hybrid_overlap = f.root.path().join("hybrid.overlap");
     let cpu_env_log = f.root.path().join("cpu.env");
 
+    // Deterministic two-party rendezvous barrier (active only while `hybrid.barrier` exists):
+    // both GPU and CPU workers must be inside their subprocess simultaneously before either exits.
     let gpu_fake = standard_fake(
         &gpu_dir,
         &good,
         &format!(
             r#"
-touch '{ga}'
-sleep 0.25
-if [ -f '{ca}' ]; then
-    echo "OVERLAP" >> '{ov}'
+if [ -f '{bar}' ]; then
+    touch '{ga}'
+    i=0
+    while [ ! -f '{ca}' ] && [ "$i" -lt 500 ]; do
+        sleep 0.01
+        i=$((i + 1))
+    done
+    if [ -f '{ca}' ]; then
+        echo "OVERLAP" >> '{ov}'
+    fi
 fi
-sleep 0.1
-rm -f '{ga}'
 "#,
-            ga = gpu_active.display(),
-            ca = cpu_active.display(),
+            bar = hybrid_barrier.display(),
+            ga = gpu_arrived.display(),
+            ca = cpu_arrived.display(),
             ov = hybrid_overlap.display()
         ),
     );
@@ -1210,17 +1218,22 @@ rm -f '{ga}'
         &format!(
             r#"
 printf 'OMP=%s GOMP=%s\n' "${{OMP_WAIT_POLICY:-}}" "${{GOMP_SPINCOUNT:-}}" >> '{env}'
-touch '{ca}'
-sleep 0.25
-if [ -f '{ga}' ]; then
-    echo "OVERLAP" >> '{ov}'
+if [ -f '{bar}' ]; then
+    touch '{ca}'
+    i=0
+    while [ ! -f '{ga}' ] && [ "$i" -lt 500 ]; do
+        sleep 0.01
+        i=$((i + 1))
+    done
+    if [ -f '{ga}' ]; then
+        echo "OVERLAP" >> '{ov}'
+    fi
 fi
-sleep 0.1
-rm -f '{ca}'
 "#,
             env = cpu_env_log.display(),
-            ca = cpu_active.display(),
-            ga = gpu_active.display(),
+            bar = hybrid_barrier.display(),
+            ca = cpu_arrived.display(),
+            ga = gpu_arrived.display(),
             ov = hybrid_overlap.display()
         ),
     );
@@ -1285,6 +1298,7 @@ rm -f '{ca}'
     assert_eq!(info_hyb["upscale"]["mode"], "hybrid");
     assert_eq!(info_hyb["upscale"]["concurrency"], 2);
 
+    fs::write(&hybrid_barrier, b"1").unwrap();
     let (r2, r3) = tokio::join!(e.gs(&urls[2], S::OK), e.gs(&urls[3], S::OK));
     assert_eq!(r2.headers["x-shuku-upscaled"], "1");
     assert_eq!(r3.headers["x-shuku-upscaled"], "1");

@@ -310,7 +310,8 @@ async fn refresh_retries_after_failed_reads_and_rebuilds() {
 #[tokio::test]
 async fn watcher_hash_worker_and_settings_file() {
     use std::os::unix::fs::PermissionsExt;
-    const QUIET: Duration = Duration::from_millis(200);
+    const QUIET: Duration = Duration::from_millis(50);
+    const NO_SCAN_WAIT: Duration = Duration::from_millis(180);
     let f = Fixture::new();
     f.archive_with_pages("a.cbz", 2);
     let outside = f.root.path().join("outside");
@@ -337,7 +338,7 @@ async fn watcher_hash_worker_and_settings_file() {
         if let Some(p) = rel {
             e.archive_with_pages(p, 1);
         }
-        tokio::time::sleep(QUIET * 4).await;
+        tokio::time::sleep(NO_SCAN_WAIT).await;
         assert_eq!(scan_ts(&e).await, s2["started_at"]);
     }
 
@@ -349,12 +350,12 @@ async fn watcher_hash_worker_and_settings_file() {
 
     let linked = scan_ts(&e).await;
     fs::write(outside.join("x.cbz"), b"not a zip").unwrap();
-    tokio::time::sleep(QUIET * 4).await;
+    tokio::time::sleep(NO_SCAN_WAIT).await;
     assert_eq!(scan_ts(&e).await, linked);
 
     drop(watcher);
     e.archive_with_pages("d.cbz", 1);
-    tokio::time::sleep(QUIET * 4).await;
+    tokio::time::sleep(NO_SCAN_WAIT).await;
     assert_eq!(scan_ts(&e).await, linked);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -555,9 +556,32 @@ fn cli_scan_server_and_tokens() {
         "{token}"
     );
     let list = run_shuku(&f3, &["token", "list"]);
+    let list_stdout = String::from_utf8(list.stdout).unwrap();
+    assert!(list_stdout.contains("命令行\t从未使用"), "{list_stdout}");
+
+    // INV-V9: CLI `shuku token revoke <id>` revokes the created token and rejects missing IDs.
+    let token_id = list_stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned();
+    let revoke = run_shuku(&f3, &["token", "revoke", &token_id]);
     assert!(
-        String::from_utf8(list.stdout)
-            .unwrap()
-            .contains("命令行\t从未使用")
+        revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoke.stderr)
     );
+    let list_after = run_shuku(&f3, &["token", "list"]);
+    assert!(
+        String::from_utf8(list_after.stdout)
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+    let revoke_missing = run_shuku(&f3, &["token", "revoke", &token_id]);
+    assert!(!revoke_missing.status.success());
 }
