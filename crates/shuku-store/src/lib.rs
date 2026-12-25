@@ -17,12 +17,12 @@ pub use editions::{
     MAX_EDITION_GROUP_MEMBERS, UpdateEditionGroupOutcome,
 };
 pub use models::{
-    Archive, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord, ArchiveTankoubonRef,
-    BatchTagChangeSample, BatchTagRewriteReport, BrokenArchive, Category, CompressionMethod,
-    DeviceToken, DuplicateFile, DuplicateGroup, DuplicatesCursor, DuplicatesPage, EditionGroup,
-    FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag, LrrArchive, LrrCategory,
-    LrrPending, LrrTankoubon, MetadataCandidate, MissingArchive, Page, PreviewTargetState,
-    Progress, ScanEntry, Series, Tag,
+    Archive, ArchiveDetail, ArchiveFileEntry, ArchiveMetadata, ArchivePreviewRecord,
+    ArchiveTankoubonRef, BatchTagChangeSample, BatchTagRewriteReport, BrokenArchive, Category,
+    CompressionMethod, DeviceToken, DuplicateFile, DuplicateGroup, DuplicatesCursor,
+    DuplicatesPage, EditionGroup, FileSummary, Library, LibraryArchive, LibraryStats, LibraryTag,
+    LrrArchive, LrrCategory, LrrPending, LrrTankoubon, MetadataCandidate, MissingArchive, Page,
+    PreviewTargetState, Progress, ScanEntry, Series, Tag,
 };
 pub use near_versions::{
     NearVersionBucket, NearVersionClassification, NearVersionMemberRev, NearVersionPage,
@@ -33,12 +33,14 @@ pub use near_versions::{
 pub use pool::{PooledReader, ReaderPool};
 pub use reader::Reader;
 pub use source::{
-    ArchiveSourceRecord, CompactSourceRecord, LookupArchive, NormalizedUrl, PLACEHOLDER_NO_EH,
-    ParsedSourceInput, PathMatchKind, SOURCE_CONFLICT_REASONS, SourceEvidence, SourceEvidenceItem,
-    SourceEvidenceKind, SourceKind, SourceLookupResult, SourceOrigin, SourceRole, SourceSite,
-    SourceStatus, detect_source_conflicts, detect_source_record_conflicts, extract_archive_sources,
+    ArchiveSourceRecord, CompactSourceRecord, LookupArchive, LrrArchiveSourceState,
+    LrrExistingSource, LrrSourceImportPlan, NormalizedUrl, PLACEHOLDER_NO_EH, ParsedSourceInput,
+    PathMatchKind, SOURCE_CONFLICT_REASONS, SourceEvidence, SourceEvidenceItem, SourceEvidenceKind,
+    SourceKind, SourceLookupResult, SourceOrigin, SourceRole, SourceSite, SourceStatus,
+    detect_source_conflicts, detect_source_record_conflicts, extract_archive_sources,
     is_placeholder_source, normalize_source_url, parse_conflict_reason, parse_positive_gid,
-    parse_source_input, placeholder_source, sanitize_source_url, validate_sanitized_text,
+    parse_source_input, placeholder_source, preview_lrr_source_import, sanitize_source_url,
+    validate_sanitized_text,
 };
 pub use source_review::{
     ArchiveAuditSeries, ArchiveSourceAuditData, ArchiveSourceAuditState, ArchiveSourceSnapshot,
@@ -106,6 +108,10 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (include_str!("migrations/022_edition_groups.sql"), None),
     (include_str!("migrations/023_page_animated.sql"), None),
+    (
+        include_str!("migrations/024_edition_groups_autoincrement_and_source_indexes.sql"),
+        None,
+    ),
 ];
 
 fn upgrade_metadata_queue(connection: &Connection) -> Result<()> {

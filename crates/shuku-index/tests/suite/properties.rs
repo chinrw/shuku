@@ -367,21 +367,32 @@ fn prop_shrinking_library_search_collapse_facets_suggest_similar_and_dense() {
         0x2026_0007,
         150,
         |rng| {
+            let mut has_primary = [false; 5];
             (0..rng.range(1, 28))
-                .map(|i| ArchiveRecord {
-                    id: (i as i64 + 1) * 11,
-                    title: (*rng.pick(TITLES)).into(),
-                    date_added: rng.range(0, 5) as i64,
-                    tags: (0..rng.range(0, 5))
-                        .map(|_| (*rng.pick(TAGS)).into())
-                        .collect(),
-                    page_count: *rng.pick(&[0, 1, 2, 10, u32::MAX]),
-                    is_new: rng.bool(1, 2),
-                    has_source: false,
-                    series: rng
-                        .bool(1, 2)
-                        .then(|| (rng.range(1, 5) as i64, rng.range(0, 3) as u32)),
-                    edition_group: None,
+                .map(|i| {
+                    let edition_group = rng.bool(1, 3).then(|| {
+                        let gid = rng.range(1, 4);
+                        let is_primary = !has_primary[gid] && rng.bool(1, 2);
+                        if is_primary {
+                            has_primary[gid] = true;
+                        }
+                        (gid as i64, is_primary)
+                    });
+                    ArchiveRecord {
+                        id: (i as i64 + 1) * 11,
+                        title: (*rng.pick(TITLES)).into(),
+                        date_added: rng.range(0, 5) as i64,
+                        tags: (0..rng.range(0, 5))
+                            .map(|_| (*rng.pick(TAGS)).into())
+                            .collect(),
+                        page_count: *rng.pick(&[0, 1, 2, 10, u32::MAX]),
+                        is_new: rng.bool(1, 2),
+                        has_source: false,
+                        series: rng
+                            .bool(1, 2)
+                            .then(|| (rng.range(1, 5) as i64, rng.range(0, 3) as u32)),
+                        edition_group,
+                    }
                 })
                 .collect::<Vec<_>>()
         },
@@ -405,26 +416,44 @@ fn prop_shrinking_library_search_collapse_facets_suggest_similar_and_dense() {
                 Sort::Namespace("artist".into()),
             ] {
                 for collapse_series in [false, true] {
-                    for reverse in [false, true] {
-                        let q = Query {
-                            sort: sort.clone(),
-                            collapse_series,
-                            reverse,
-                            limit: 5,
-                            ..Query::default()
-                        };
-                        let (exp, res, dres) = (
-                            naive.search(&q),
-                            idx.search(&q).unwrap(),
-                            dense.search(&q).unwrap(),
-                        );
-                        if res != dres
-                            || res.total != exp.len() as u64
-                            || res.ids != exp[..exp.len().min(5)]
-                        {
-                            return Err(format!(
-                                "search 不一致 {q:?}: res={res:?}, dres={dres:?}, exp={exp:?}"
-                            ));
+                    for collapse_editions in [false, true] {
+                        for reverse in [false, true] {
+                            let q = Query {
+                                sort: sort.clone(),
+                                collapse_series,
+                                collapse_editions,
+                                reverse,
+                                limit: 5,
+                                ..Query::default()
+                            };
+                            let (exp, res, dres) = (
+                                naive.search(&q),
+                                idx.search(&q).unwrap(),
+                                dense.search(&q).unwrap(),
+                            );
+                            if res != dres
+                                || res.total != exp.len() as u64
+                                || res.ids != exp[..exp.len().min(5)]
+                            {
+                                return Err(format!(
+                                    "search 不一致 {q:?}: res={res:?}, dres={dres:?}, exp={exp:?}"
+                                ));
+                            }
+                            let cnt = idx
+                                .search(&Query {
+                                    limit: 0,
+                                    ..q.clone()
+                                })
+                                .unwrap();
+                            if cnt.total != exp.len() as u64
+                                || !cnt.ids.is_empty()
+                                || cnt.next_after.is_some()
+                            {
+                                return Err(format!(
+                                    "limit=0 不一致 {q:?}: cnt={cnt:?}, exp_len={}",
+                                    exp.len()
+                                ));
+                            }
                         }
                     }
                 }

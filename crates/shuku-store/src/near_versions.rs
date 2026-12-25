@@ -1125,14 +1125,15 @@ fn near_version_page_for_archive(
     limit: usize,
     max_members: usize,
 ) -> Result<NearVersionPage> {
-    let Some((ch, pf)) = query_opt(
+    let Some((ch, pf, missing)) = query_opt(
         tx,
-        "SELECT content_hash, page_fingerprint FROM archive WHERE id = ?1",
+        "SELECT content_hash, page_fingerprint, missing FROM archive WHERE id = ?1",
         [target_id],
         |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, bool>(2)?,
             ))
         },
     )?
@@ -1142,36 +1143,34 @@ fn near_version_page_for_archive(
 
     let mut raw_keys: Vec<(String, String, Vec<i64>)> = Vec::new();
     if let Some(hash) = ch {
-        let mut ids = query_vec(
+        let ids = query_vec(
             tx,
             "SELECT id FROM archive WHERE content_hash = ?1
-             ORDER BY (id != ?2), id LIMIT ?3",
-            params![hash, target_id, max_members as i64],
+             ORDER BY id LIMIT ?2",
+            params![hash, max_members as i64],
             |r| r.get::<_, i64>(0),
         )?;
-        ids.sort_unstable();
         if ids.len() > 1 {
             raw_keys.push(("content_hash".into(), hash, ids));
         }
     }
-    if let Some(fp) = pf {
+    if !missing && let Some(fp) = pf {
         let distinct_ch: i64 = query_one(
             tx,
             "SELECT count(DISTINCT coalesce(content_hash, '')) FROM archive
-             WHERE (missing = 0 OR id = ?2) AND page_fingerprint = ?1",
-            params![fp, target_id],
+             WHERE missing = 0 AND page_fingerprint = ?1",
+            [&fp],
             |r| r.get(0),
         )?;
         if distinct_ch > 1 {
-            let mut ids = query_vec(
+            let ids = query_vec(
                 tx,
                 "SELECT id FROM archive
-                 WHERE (missing = 0 OR id = ?2) AND page_fingerprint = ?1
-                 ORDER BY (id != ?2), id LIMIT ?3",
-                params![fp, target_id, max_members as i64],
+                 WHERE missing = 0 AND page_fingerprint = ?1
+                 ORDER BY id LIMIT ?2",
+                params![fp, max_members as i64],
                 |r| r.get::<_, i64>(0),
             )?;
-            ids.sort_unstable();
             if ids.len() > 1 {
                 let key = bytes_hex(&fp);
                 raw_keys.push(("page_fingerprint".into(), key, ids));
@@ -1185,15 +1184,14 @@ fn near_version_page_for_archive(
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )?;
     for (kind, key) in src_keys {
-        let mut ids = query_vec(
+        let ids = query_vec(
             tx,
             "SELECT DISTINCT archive_id FROM archive_source_index
              WHERE kind = ?1 AND key = ?2
-             ORDER BY (archive_id != ?3), archive_id LIMIT ?4",
-            params![kind, key, target_id, max_members as i64],
+             ORDER BY archive_id LIMIT ?3",
+            params![kind, key, max_members as i64],
             |r| r.get::<_, i64>(0),
         )?;
-        ids.sort_unstable();
         if ids.len() > 1 {
             raw_keys.push((format!("source:{kind}"), key, ids));
         }

@@ -1065,3 +1065,120 @@ fn preview_and_duplicate_imports_preserve_real_sources_and_reviewed_decisions() 
         s.external_id.as_deref() == Some("301") && s.status == SourceStatus::Rejected
     }));
 }
+
+#[test]
+fn lrr_fixes_unparseable_dup_coalescing_duplicate_date_added_and_preview_parity() {
+    use shuku_migrate_lrr::preview;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("parity.sqlite");
+    let mut store = Store::open(&db).unwrap();
+
+    // 1. `unv_promo`: already has an unverified non-primary source row (via `source:` tag, no
+    //    `source_url` / no primary); LRR provides that same URL as primary -> `apply_lrr_sources`
+    //    promotes it to primary, so `preview()` MUST report `primary_sources_to_set == 1`.
+    // 2. `fold_gid`: empty book; LRR has `source:https://e-hentai.org/g/700/aaaa/` +
+    //    `source:https://e-hentai.org/g/701/bbbb/` + `gid:701` -> `gid:701` folds into `701/bbbb`,
+    //    so `preview()` MUST report `secondary_leads_to_add == 1` (not 2!).
+    // 3. `dup_unparseable`: duplicate-path records with two distinct unparseable non-placeholder
+    //    source strings (`legacy-a`, `legacy-b`) + duplicate `date_added:` tags -> neither
+    //    unparseable source is silently dropped, and NO `date_added:` tag leaks into `archive.tags`!
+    let unv_promo = add_archive(&mut store, "p/unv.cbz", 8);
+    let fold_gid = add_archive(&mut store, "p/fold.cbz", 8);
+    let dup_unp = add_archive(&mut store, "p/unp.cbz", 8);
+
+    store
+        .write(|w| {
+            w.add_tags(
+                unv_promo,
+                &[tag("source", "https://e-hentai.org/g/600/aaaaaaaaaa/")],
+            )
+        })
+        .unwrap();
+    assert!(get(&store, unv_promo).metadata.source_url.is_none());
+    assert!(!store.archive_sources(unv_promo).unwrap()[0].is_primary);
+
+    let mut src = MemorySource::default();
+    let f = |p: &str| format!("{PREFIX}/{p}").into_bytes();
+    let u1 = "1111111111111111111111111111111111111111";
+    let u2 = "2222222222222222222222222222222222222222";
+    src.hash(
+        A,
+        &[
+            ("file", &f("p/unv.cbz")),
+            ("title", b"UnvPromo"),
+            ("tags", b"source:https://e-hentai.org/g/600/aaaaaaaaaa/"),
+        ],
+    );
+    src.hash(
+        B,
+        &[
+            ("file", &f("p/fold.cbz")),
+            ("title", b"FoldGid"),
+            (
+                "tags",
+                b"source:https://e-hentai.org/g/700/aaaaaaaaaa/, source:https://e-hentai.org/g/701/bbbbbbbbbb/, gid:701",
+            ),
+        ],
+    );
+    src.hash(
+        u1,
+        &[
+            ("file", &f("p/unp.cbz")),
+            ("title", b"Unp1"),
+            (
+                "tags",
+                b"date_added:1700000100, date_added:1700000200, source:legacy-a, artist:alpha",
+            ),
+        ],
+    );
+    src.hash(
+        u2,
+        &[
+            ("file", &f("p/unp.cbz")),
+            ("title", b"Unp2"),
+            (
+                "tags",
+                b"date_added:1700000300, date_added:1700000400, source:legacy-b, artist:beta",
+            ),
+        ],
+    );
+
+    let pre = preview(&mut src, &store, PREFIX).unwrap();
+    assert_eq!(pre.matched_archives, 3);
+    assert_eq!(pre.primary_sources_to_set, 2); // unv_promo promoted + fold_gid primary
+    assert_eq!(pre.secondary_leads_to_add, 1); // ONLY 701/bbbb (gid:701 folded!)
+    assert_eq!(pre.skipped_reasons.get("already_tracked"), Some(&1)); // gid:701 folded
+    assert_eq!(pre.skipped_reasons.get("invalid_source_url"), Some(&1)); // legacy-a
+    assert_eq!(pre.skipped_reasons.get("invalid_source_tag"), Some(&1)); // legacy-b preserved as source: tag
+
+    migrate(&mut src, &mut store, PREFIX).unwrap();
+
+    // Verify actual DB state matches preview 1:1.
+    assert_eq!(
+        get(&store, unv_promo).metadata.source_url.as_deref(),
+        Some("https://e-hentai.org/g/600/aaaaaaaaaa/")
+    );
+    assert!(store.archive_sources(unv_promo).unwrap()[0].is_primary);
+    assert_eq!(store.archive_sources(fold_gid).unwrap().len(), 2); // 700 primary + 701 secondary (gid:701 folded!)
+
+    let unp_arch = get(&store, dup_unp);
+    assert_eq!(unp_arch.metadata.source_url.as_deref(), Some("legacy-a"));
+    assert_eq!(unp_arch.metadata.date_added, 1_700_000_300);
+    assert!(
+        unp_arch
+            .tags
+            .iter()
+            .any(|t| t.namespace == "source" && t.value == "legacy-b"),
+        "competing unparseable source must be preserved as source: tag: {:?}",
+        unp_arch.tags
+    );
+    assert!(
+        !unp_arch
+            .tags
+            .iter()
+            .any(|t| t.namespace.eq_ignore_ascii_case("date_added")),
+        "duplicate date_added tag leaked into archive.tags: {:?}",
+        unp_arch.tags
+    );
+}

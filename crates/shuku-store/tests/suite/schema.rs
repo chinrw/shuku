@@ -2,8 +2,8 @@ use super::prop::{metadata, pages};
 use rusqlite::{Connection, params};
 use shuku_store::{Error, Store, open_connection};
 
-const CURRENT_VERSION: i64 = 23;
-const MIGRATIONS: [&str; 22] = [
+const CURRENT_VERSION: i64 = 24;
+const MIGRATIONS: [&str; 23] = [
     include_str!("../../src/migrations/001_initial.sql"),
     include_str!("../../src/migrations/002_lrr_ids.sql"),
     concat!(
@@ -32,6 +32,7 @@ const MIGRATIONS: [&str; 22] = [
     include_str!("../../src/migrations/020_archive_sources.sql"),
     include_str!("../../src/migrations/021_near_version_reviews.sql"),
     include_str!("../../src/migrations/022_edition_groups.sql"),
+    include_str!("../../src/migrations/023_page_animated.sql"),
 ];
 
 fn apply_up_to(conn: &Connection, version: usize) {
@@ -1372,4 +1373,87 @@ fn migration_022_to_023_persists_page_animated_bitmap_and_preserves_legacy_pages
     assert!(store.mark_page_animated(id5, 0, "qh5", 0, None).unwrap());
     assert_eq!(store.archive(id5).unwrap().unwrap().image_revision, 0);
     assert!(store.pages(id5).unwrap()[0].animated);
+}
+
+#[test]
+fn migration_023_to_024_prevents_edition_group_id_reuse_and_protects_unrelated_groups() {
+    use shuku_store::CreateEditionGroupOutcome;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v23.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    apply_up_to(&conn, 23);
+    conn.execute_batch(
+        "INSERT INTO archive (id, path, title, summary, page_count, file_size, mtime, quick_hash, date_added, is_new) VALUES
+            (1, 'a.cbz', 'A', '', 1, 10, 1, 'q1', 1, 0),
+            (2, 'b.cbz', 'B', '', 1, 10, 1, 'q2', 1, 0),
+            (3, 'c.cbz', 'C', '', 1, 10, 1, 'q3', 1, 0),
+            (4, 'd.cbz', 'D', '', 1, 10, 1, 'q4', 1, 0);
+         INSERT INTO edition_groups (id, primary_archive_id, created_at, updated_at) VALUES
+            (10, 1, 1, 1),
+            (11, 3, 1, 1);
+         INSERT INTO edition_group_member (archive_id, group_id, label, sort_order) VALUES
+            (1, 10, 'JP', 0),
+            (2, 10, 'CN', 1),
+            (3, 11, 'Raw', 0),
+            (4, 11, 'Scan', 1);",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Upgrade v23 -> v24 preserves existing edition groups, members, and labels.
+    let mut store = Store::open(&path).unwrap();
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(pragma_i64(&conn, "user_version"), CURRENT_VERSION);
+    let g10 = store.edition_group(10).unwrap().unwrap();
+    let g11 = store.edition_group(11).unwrap().unwrap();
+    assert_eq!(g10.members.len(), 2);
+    assert_eq!(g11.members.len(), 2);
+
+    // SI-P0-2: Attempting to dissolve Group 10 while adding archive 3 from unrelated Group 11
+    // MUST be rejected BEFORE detaching archive 3 — both Group 10 and Group 11 survive intact!
+    let err = store.write(|w| w.update_edition_group(10, None, &[3], &[1, 2], &HashMap::new()));
+    assert!(matches!(err, Err(Error::InvalidEditionGroup(_))), "{err:?}");
+    let g10_after = store.edition_group(10).unwrap().unwrap();
+    let g11_after = store.edition_group(11).unwrap().unwrap();
+    assert_eq!(
+        g10_after
+            .members
+            .iter()
+            .map(|m| m.archive.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        g11_after
+            .members
+            .iter()
+            .map(|m| m.archive.id)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // Pure dissolve without add/primary/labels succeeds cleanly.
+    let dissolved = store
+        .write(|w| w.update_edition_group(10, None, &[], &[1], &HashMap::new()))
+        .unwrap();
+    assert!(dissolved.dissolved);
+    assert!(store.edition_group(10).unwrap().is_none());
+
+    // SI-P1-11: Dissolving the highest-ID group (11) MUST NOT allow its ID to be reused.
+    assert!(store.write(|w| w.dissolve_edition_group(11)).unwrap());
+    assert!(store.edition_group(11).unwrap().is_none());
+
+    let CreateEditionGroupOutcome::Saved(fresh) = store
+        .write(|w| w.create_or_merge_edition_group(&[1, 2], Some(1), &HashMap::new(), None))
+        .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    assert!(
+        fresh.group_id > 11,
+        "expected AUTOINCREMENT id > 11, got {}",
+        fresh.group_id
+    );
 }

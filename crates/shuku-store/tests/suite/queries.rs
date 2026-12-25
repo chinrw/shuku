@@ -1142,3 +1142,537 @@ fn filtered_source_review_batch_snapshots_and_audit_data() {
         ArchiveSourceAuditState::NotFound
     ));
 }
+
+#[test]
+fn source_url_sanitization_on_write_and_legacy_read() {
+    use shuku_store::{LrrArchive, open_connection};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sanitize.sqlite");
+    let mut db = Store::open(&db_path).unwrap();
+
+    // 1. Write paths: save_archive, set_source_url, and import_lrr_archive strip credentials/queries
+    //    before persisting while preserving clean URLs and placeholders.
+    let (id_save, id_set, id_lrr, id_clean, id_ph, id_legacy) = db
+        .write(|w| {
+            let mut m1 = metadata("save.cbz");
+            m1.source_url = Some("https://user:pass1@example.org/g/1/?sk=secret1#frag1".into());
+            let id_save = w.save_archive(None, &m1, &[])?;
+
+            let id_set = w.save_archive(None, &metadata("set.cbz"), &[])?;
+            w.set_source_url(
+                id_set,
+                Some("https://u2:pw2@exhentai.org/g/200/AbCdEf0123/?sk=secret2#top"),
+            )?;
+
+            let id_lrr = w.save_archive(None, &metadata("lrr.cbz"), &[])?;
+            w.import_lrr_archive(
+                id_lrr,
+                &LrrArchive {
+                    lrr_id: "1111111111111111111111111111111111111111".into(),
+                    title: "LRR".into(),
+                    summary: String::new(),
+                    date_added: Some(10),
+                    source_url: Some(
+                        "https://u3:pw3@18comic.vip/album/456789/?token=secret3".into(),
+                    ),
+                    is_new: false,
+                    tags: vec![],
+                },
+            )?;
+
+            let id_clean = w.save_archive(None, &metadata("clean.cbz"), &[])?;
+            w.set_source_url(id_clean, Some("exhentai.org/g/300/abcdef"))?;
+
+            let mut m_ph = metadata("ph.cbz");
+            m_ph.source_url = Some("nogalleryinehentai".into());
+            let id_ph = w.save_archive(None, &m_ph, &[])?;
+
+            let id_legacy = w.save_archive(None, &metadata("legacy.cbz"), &[])?;
+            Ok::<_, Error>((id_save, id_set, id_lrr, id_clean, id_ph, id_legacy))
+        })
+        .unwrap();
+
+    // Verify SQLite rows themselves never stored credentials or query tokens.
+    let conn = open_connection(&db_path).unwrap();
+    let raw_of = |id: i64| -> Option<String> {
+        conn.query_row("SELECT source_url FROM archive WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(raw_of(id_save).as_deref(), Some("https://example.org/g/1"));
+    assert_eq!(
+        raw_of(id_set).as_deref(),
+        Some("https://e-hentai.org/g/200/abcdef0123/")
+    );
+    assert_eq!(
+        raw_of(id_lrr).as_deref(),
+        Some("https://18comic.vip/album/456789")
+    );
+    assert_eq!(
+        raw_of(id_clean).as_deref(),
+        Some("exhentai.org/g/300/abcdef")
+    );
+    assert_eq!(raw_of(id_ph).as_deref(), Some("nogalleryinehentai"));
+
+    // 2. Simulate a legacy pre-fix DB row containing raw credentials/query tokens directly in SQLite.
+    conn.execute(
+        "UPDATE archive SET source_url = 'https://legacy:pw9@example.org/g/9/?sk=leak9#h' WHERE id = ?1",
+        [id_legacy],
+    )
+    .unwrap();
+    let read_arch = db.archive(id_legacy).unwrap().unwrap();
+    assert_eq!(
+        read_arch.metadata.source_url.as_deref(),
+        Some("https://example.org/g/9")
+    );
+    let lib = db.library().unwrap();
+    let lib_entry = lib.archives.iter().find(|a| a.id == id_legacy).unwrap();
+    assert_eq!(
+        lib_entry.source_url.as_deref(),
+        Some("https://example.org/g/9")
+    );
+}
+
+#[test]
+fn copy_merge_preserves_merged_tag_evidence_and_keeps_stale_confirmed_sources_stale() {
+    use shuku_store::{
+        SourceEvidenceKind, SourceReviewAction, SourceRole, SourceStatus, Tag, open_connection,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("merge_prov.sqlite");
+    let mut db = Store::open(&db_path).unwrap();
+    let (keep, other) = db
+        .write(|w| {
+            let mut mk = metadata("keep.cbz");
+            mk.content_hash = Some("same_bytes".into());
+            let keep = w.save_archive(None, &mk, &[])?;
+
+            let mut mo = metadata("other.cbz");
+            mo.content_hash = Some("same_bytes".into());
+            mo.source_url = Some("https://e-hentai.org/g/4100/aaaaaaaaaa/".into());
+            let other = w.save_archive(None, &mo, &[])?;
+            w.add_tags(
+                other,
+                &[Tag {
+                    namespace: "source".into(),
+                    value: "https://e-hentai.org/g/4101/bbbbbbbbbb/".into(),
+                }],
+            )?;
+            // Confirm `4100` at image_revision = 0.
+            let s4100 = w
+                .archive_sources(other)?
+                .into_iter()
+                .find(|s| s.external_id.as_deref() == Some("4100"))
+                .unwrap()
+                .id;
+            w.apply_source_review(
+                other,
+                0,
+                1,
+                &SourceReviewAction::UpdateSource {
+                    source_id: s4100,
+                    role: Some(SourceRole::CurrentVersion),
+                    status: Some(SourceStatus::Confirmed),
+                    set_primary: Some(true),
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_summary: None,
+                },
+            )?;
+            Ok::<_, Error>((keep, other))
+        })
+        .unwrap();
+
+    // Bump `other`'s image_revision to 2 so `4100` (linked_image_revision=0) is STALE on `other`,
+    // while `keep` still has image_revision = 0 (matching old linked_rev numerically!).
+    let conn = open_connection(&db_path).unwrap();
+    conn.execute(
+        "UPDATE archive SET image_revision = 2 WHERE id = ?1",
+        [other],
+    )
+    .unwrap();
+    assert!(
+        db.archive_sources(other)
+            .unwrap()
+            .iter()
+            .find(|s| s.external_id.as_deref() == Some("4100"))
+            .unwrap()
+            .stale_revision
+    );
+
+    assert!(
+        db.write(|w| w.merge_copy(keep, other, "same_bytes", Some(1), Some(2), false))
+            .unwrap()
+    );
+
+    let merged_sources = db.archive_sources(keep).unwrap();
+    let s4100 = merged_sources
+        .iter()
+        .find(|s| s.external_id.as_deref() == Some("4100"))
+        .unwrap();
+    assert!(
+        s4100.stale_revision,
+        "stale confirmed source from other must NOT be un-staled on copy merge (linked={:?})",
+        s4100.linked_image_revision
+    );
+    assert_ne!(s4100.linked_image_revision, Some(0));
+
+    // Merged `tag_source` evidence row from `other` must survive `sync_after_tag_change` with
+    // `related_archive_id = Some(other)` intact (INV-S11).
+    let s4101 = merged_sources
+        .iter()
+        .find(|s| s.external_id.as_deref() == Some("4101"))
+        .unwrap();
+    assert!(
+        s4101.evidence.iter().any(|ev| {
+            ev.kind == SourceEvidenceKind::TagSource && ev.related_archive_id == Some(other)
+        }),
+        "merged tag_source evidence was lost: {:?}",
+        s4101.evidence
+    );
+}
+
+#[test]
+fn removing_source_tag_with_remaining_gid_deletes_phantom_url_and_recreates_bare_gid() {
+    use shuku_store::{SourceKind, Tag};
+
+    let mut db = Store::open(":memory:").unwrap();
+    let id = db
+        .write(|w| {
+            let id = w.save_archive(None, &metadata("phantom.cbz"), &[])?;
+            w.add_tags(
+                id,
+                &[
+                    Tag {
+                        namespace: "source".into(),
+                        value: "https://e-hentai.org/g/100/aaaaaaaaaa/".into(),
+                    },
+                    Tag {
+                        namespace: "gid".into(),
+                        value: "100".into(),
+                    },
+                ],
+            )?;
+            Ok::<_, Error>(id)
+        })
+        .unwrap();
+    let before = db.archive_sources(id).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].kind, SourceKind::Url);
+
+    // Removing the `source:` tag while keeping `gid:100` must drop the URL+token row and leave
+    // a clean bare `eh_gid` row with `url = None`.
+    db.write(|w| {
+        w.remove_tags(
+            id,
+            &[Tag {
+                namespace: "source".into(),
+                value: "https://e-hentai.org/g/100/aaaaaaaaaa/".into(),
+            }],
+        )
+    })
+    .unwrap();
+    let after = db.archive_sources(id).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].kind, SourceKind::EhGid);
+    assert_eq!(after[0].key, "100");
+    assert_eq!(after[0].url, None);
+}
+
+#[test]
+fn near_version_single_archive_view_matches_canonical_review_members() {
+    use shuku_store::{NearVersionReviewDecision, SaveNearVersionReviewOutcome};
+
+    let mut db = Store::open(":memory:").unwrap();
+    let fp = [0x42u8; 32];
+    let (missing_id, live_id, ch_ids) = db
+        .write(|w| {
+            let mut m1 = metadata("fp_missing.cbz");
+            m1.content_hash = Some("ch_fp_1".into());
+            let missing_id = w.save_archive(None, &m1, &[])?;
+            let a1 = w.archive(missing_id)?.unwrap();
+            w.record_page_fingerprint(&a1, &fp, None)?;
+            w.set_missing(missing_id, true)?;
+
+            let mut m2 = metadata("fp_live.cbz");
+            m2.content_hash = Some("ch_fp_2".into());
+            let live_id = w.save_archive(None, &m2, &[])?;
+            let a2 = w.archive(live_id)?.unwrap();
+            w.record_page_fingerprint(&a2, &fp, None)?;
+
+            // 5 identical-hash archives with max_members = 3 -> canonical slice is first 3 by ID.
+            let mut ch_ids = Vec::new();
+            for i in 0..5 {
+                let mut m = metadata(&format!("dup_{i}.cbz"));
+                m.content_hash = Some("ch_many".into());
+                ch_ids.push(w.save_archive(None, &m, &[])?);
+            }
+            Ok::<_, Error>((missing_id, live_id, ch_ids))
+        })
+        .unwrap();
+
+    // Missing archive must NOT surface a phantom 2-member `page_fingerprint` bucket.
+    let missing_page = db
+        .near_version_page(Some(missing_id), None, true, 0, 10, 20)
+        .unwrap();
+    assert!(
+        missing_page
+            .buckets
+            .iter()
+            .all(|b| b.signal != "page_fingerprint"),
+        "missing archive surfaced unreviewable page_fingerprint bucket: {:?}",
+        missing_page.buckets
+    );
+    let _ = live_id;
+
+    // For a 5-member bucket with `max_members = 3`, querying the 5th archive MUST return the same
+    // canonical `[ch_ids[0], ch_ids[1], ch_ids[2]]` member slice as the library-wide view, and
+    // saving a review against it succeeds with `stale = false` on both views.
+    let lib_page = db.near_version_page(None, None, true, 0, 10, 3).unwrap();
+    let tail_page = db
+        .near_version_page(Some(ch_ids[4]), None, true, 0, 10, 3)
+        .unwrap();
+    let lib_b = lib_page
+        .buckets
+        .iter()
+        .find(|b| b.signal == "content_hash")
+        .unwrap();
+    let tail_b = tail_page
+        .buckets
+        .iter()
+        .find(|b| b.signal == "content_hash")
+        .unwrap();
+    let ids_of = |b: &shuku_store::NearVersionBucket| -> Vec<i64> {
+        b.members.iter().map(|(a, _)| a.id).collect()
+    };
+    assert_eq!(ids_of(tail_b), ids_of(lib_b));
+    assert_eq!(ids_of(tail_b), vec![ch_ids[0], ch_ids[1], ch_ids[2]]);
+
+    let expected_revs: Vec<_> = tail_b
+        .members
+        .iter()
+        .map(|(a, _)| shuku_store::NearVersionMemberRev {
+            id: a.id,
+            image_revision: a.image_revision,
+        })
+        .collect();
+    let outcome = db
+        .write(|w| {
+            w.save_near_version_review(
+                "content_hash",
+                "ch_many",
+                NearVersionReviewDecision::KeepBoth,
+                &expected_revs,
+                "",
+                3,
+            )
+        })
+        .unwrap();
+    assert!(matches!(outcome, SaveNearVersionReviewOutcome::Saved(_)));
+
+    let after_tail = db
+        .near_version_page(Some(ch_ids[4]), None, true, 0, 10, 3)
+        .unwrap();
+    let rev = after_tail.buckets[0].review.as_ref().unwrap();
+    assert!(!rev.stale, "canonical member review must not show stale");
+}
+
+#[test]
+fn source_review_detects_mixed_role_token_conflicts_unparseable_confirmed_and_matches_preview_apply()
+ {
+    use shuku_store::{
+        SourceReviewAction, SourceReviewFilter, SourceRole, SourceStatus, open_connection,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("conflict_parity.sqlite");
+    let mut db = Store::open(&db_path).unwrap();
+
+    // Case 1: Mixed-role confirmed E-Hentai token conflict (`current_version` + `other_translation`
+    // with same GID 9000 and different tokens, created via copy merge).
+    let token_conflict_id = db
+        .write(|w| {
+            let mut ma = metadata("tok_a.cbz");
+            ma.content_hash = Some("hash_tok".into());
+            ma.source_url = Some("https://e-hentai.org/g/9000/aaaaaaaaaa/".into());
+            let a = w.save_archive(None, &ma, &[])?;
+            let sa = w.archive_sources(a)?[0].id;
+            w.apply_source_review(
+                a,
+                0,
+                0,
+                &SourceReviewAction::UpdateSource {
+                    source_id: sa,
+                    role: Some(SourceRole::CurrentVersion),
+                    status: Some(SourceStatus::Confirmed),
+                    set_primary: Some(true),
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_summary: None,
+                },
+            )?;
+
+            let mut mb = metadata("tok_b.cbz");
+            mb.content_hash = Some("hash_tok".into());
+            let b = w.save_archive(None, &mb, &[])?;
+            w.apply_source_review(
+                b,
+                0,
+                0,
+                &SourceReviewAction::AddSource {
+                    url_or_gid: "https://e-hentai.org/g/9000/bbbbbbbbbb/".into(),
+                    role: SourceRole::OtherTranslation,
+                    status: SourceStatus::Confirmed,
+                    set_primary: false,
+                    demote_existing_primary_role: None,
+                    demote_existing_primary_status: None,
+                    note: None,
+                    evidence_kind: None,
+                    evidence_summary: None,
+                    evidence_ref: None,
+                    related_archive_id: None,
+                },
+            )?;
+
+            assert!(w.merge_copy(a, b, "hash_tok", Some(1), Some(2), false)?);
+            Ok::<_, Error>(a)
+        })
+        .unwrap();
+
+    // Case 2: Unparseable raw DB `source_url = "bad?val"` (contains `?`, so redacted on display)
+    // alongside a single confirmed non-primary source.
+    let unparseable_id = db
+        .write(|w| w.save_archive(None, &metadata("bad_url.cbz"), &[]))
+        .unwrap();
+    let conn = open_connection(&db_path).unwrap();
+    conn.execute(
+        "UPDATE archive SET source_url = 'bad?val' WHERE id = ?1",
+        [unparseable_id],
+    )
+    .unwrap();
+
+    let add_action = SourceReviewAction::AddSource {
+        url_or_gid: "https://e-hentai.org/g/9001/cccccccccc/".into(),
+        role: SourceRole::OtherTranslation,
+        status: SourceStatus::Confirmed,
+        set_primary: false,
+        demote_existing_primary_role: None,
+        demote_existing_primary_status: None,
+        note: None,
+        evidence_kind: None,
+        evidence_summary: None,
+        evidence_ref: None,
+        related_archive_id: None,
+    };
+    let preview = db
+        .preview_source_review(unparseable_id, 0, 0, &add_action)
+        .unwrap();
+    let (applied, _) = db
+        .write(|w| w.apply_source_review(unparseable_id, 0, 0, &add_action))
+        .unwrap();
+    assert_eq!(preview.after.source_url, None);
+    assert_eq!(applied.after.source_url, None);
+    assert_eq!(
+        preview.after.conflict_reasons,
+        vec!["unparseable_source_url"]
+    );
+    assert_eq!(
+        applied.after.conflict_reasons,
+        preview.after.conflict_reasons
+    );
+    assert_eq!(applied.after.source_conflict, preview.after.source_conflict);
+
+    // Both `token_conflict_id` and `unparseable_id` MUST appear in `Conflicts`, `NeedsReview`,
+    // and `source_migration_preview`.
+    let conflicts: Vec<i64> = db
+        .source_review_page(SourceReviewFilter::Conflicts, 0, 50)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|s| s.archive_id)
+        .collect();
+    assert!(conflicts.contains(&token_conflict_id), "{conflicts:?}");
+    assert!(conflicts.contains(&unparseable_id), "{conflicts:?}");
+
+    let mig = db.source_migration_preview(50).unwrap();
+    let sample_ids: Vec<i64> = mig.conflict_samples.iter().map(|s| s.archive_id).collect();
+    assert!(sample_ids.contains(&token_conflict_id), "{sample_ids:?}");
+    assert!(sample_ids.contains(&unparseable_id), "{sample_ids:?}");
+
+    // `ClearPrimary` can also preview and clear the redacted unparseable `bad?val`.
+    let clear_action = SourceReviewAction::ClearPrimary {
+        demote_role: None,
+        note: None,
+    };
+    let clear_pre = db
+        .preview_source_review(unparseable_id, 0, 1, &clear_action)
+        .unwrap();
+    assert!(clear_pre.after.conflict_reasons.is_empty());
+    let (clear_app, changed) = db
+        .write(|w| w.apply_source_review(unparseable_id, 0, 1, &clear_action))
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        clear_app.after.conflict_reasons,
+        clear_pre.after.conflict_reasons
+    );
+}
+
+#[test]
+fn save_archive_update_preserves_inv_s9_on_source_url_change_clear_and_rejected_target() {
+    use shuku_store::{SourceReviewAction, SourceRole, SourceStatus};
+
+    let mut db = Store::open(":memory:").unwrap();
+    let mut m = metadata("inv_s9.cbz");
+    m.source_url = Some("https://e-hentai.org/g/5100/aaaaaaaaaa/".into());
+    let id = db.save_archive(None, &m, &[]).unwrap();
+
+    // Add a second URL and mark it explicitly rejected.
+    db.write(|w| {
+        w.apply_source_review(
+            id,
+            0,
+            0,
+            &SourceReviewAction::AddSource {
+                url_or_gid: "https://e-hentai.org/g/5101/bbbbbbbbbb/".into(),
+                role: SourceRole::UnverifiedLead,
+                status: SourceStatus::Rejected,
+                set_primary: false,
+                demote_existing_primary_role: None,
+                demote_existing_primary_status: None,
+                note: None,
+                evidence_kind: None,
+                evidence_summary: None,
+                evidence_ref: None,
+                related_archive_id: None,
+            },
+        )
+    })
+    .unwrap();
+
+    // 1. Changing source_url via `save_archive(Some(id), ...)` to the previously rejected URL
+    //    must update `is_primary = 1` onto 5101 (resetting rejected -> unverified) and demote 5100.
+    let mut m_changed = m.clone();
+    m_changed.source_url = Some("https://e-hentai.org/g/5101/bbbbbbbbbb/".into());
+    db.save_archive(Some(id), &m_changed, &[]).unwrap();
+    let srcs = db.archive_sources(id).unwrap();
+    let primary: Vec<_> = srcs.iter().filter(|s| s.is_primary).collect();
+    assert_eq!(primary.len(), 1);
+    assert_eq!(primary[0].external_id.as_deref(), Some("5101"));
+    assert_eq!(primary[0].status, SourceStatus::Unverified);
+
+    // 2. Clearing source_url via `save_archive(Some(id), ...)` must leave ZERO `is_primary = 1` rows.
+    let mut m_cleared = m_changed.clone();
+    m_cleared.source_url = None;
+    db.save_archive(Some(id), &m_cleared, &[]).unwrap();
+    let srcs_after = db.archive_sources(id).unwrap();
+    assert!(
+        srcs_after.iter().all(|s| !s.is_primary),
+        "stale primary survived save_archive clear: {srcs_after:?}"
+    );
+}

@@ -555,7 +555,7 @@ impl Index {
                         Sort::Title => &self.core.by_title,
                         Sort::DateAddedNewest => &self.core.by_date,
                         Sort::Pages => &self.core.by_pages,
-                        Sort::Namespace(ns) if query.limit > 0 => {
+                        Sort::Namespace(ns) if query.limit > 0 || do_series => {
                             cached_ns_order = self.namespace_order(ns);
                             cached_ns_order.as_deref().unwrap_or(&self.core.by_title)
                         }
