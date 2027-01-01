@@ -11,6 +11,10 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      picoShell = pkgs: pkgs.mkShell {
+        packages = with pkgs; [ jdk21_headless unzip android-tools ];
+        JAVA_HOME = pkgs.jdk21_headless.home;
+      };
     in
     {
       packages = forAllSystems (pkgs: rec {
@@ -57,6 +61,7 @@
       });
 
       devShells = forAllSystems (pkgs: {
+        pico = picoShell pkgs;
         default = pkgs.mkShell {
           packages = with pkgs; [
             cargo
@@ -92,6 +97,8 @@
             glib-networking
           ];
         };
-      });
+      }) // {
+        aarch64-darwin.pico = picoShell nixpkgs.legacyPackages.aarch64-darwin;
+      };
     };
 }

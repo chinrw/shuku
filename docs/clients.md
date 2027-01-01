@@ -11,6 +11,54 @@ Before you start, you need:
 - A running Shuku server with the `/api/info` endpoint.
 - If the server enables "Require token for web UI" (`网页端也需要令牌`), create a device token in the console under Settings › Network & security › Device tokens (`设置 › 网络与安全 › 设备令牌`), or run `shuku token create <device-name>` on the server (see the [server guide](server.md)).
 
+## PICO Space Pro (experimental)
+
+`pico/` is a separate native Kotlin client for PICO OS 6, not the Android WebView app.
+Install Android SDK Platform 35 and Build Tools 35.0.0, set `ANDROID_HOME` to the SDK
+directory, then run from the repository root on Linux or Apple Silicon macOS:
+
+```sh
+nix develop .#pico -c pico/gradlew -p pico testDebugUnitTest lintDebug assembleDebug
+nix develop .#pico -c adb devices -l
+nix develop .#pico -c adb -s "$SERIAL" install -r pico/build/outputs/apk/debug/ShukuPico-debug.apk
+```
+
+Set `SERIAL` to the listed ID of your authorized headset or PICO Emulator before installing. Debug signing keys can differ between machines.
+The Chinese UI remembers the server address, not the device token. Open a recent book or
+search the library. Move and resize the floating window using the system controls.
+Look and pinch to select; gaze alone does not turn pages. By default, select the center to hide or restore
+the toolbar, then use the edges to turn pages while it is hidden. In two-page mode the cover and
+landscape scans appear alone. **右开 / 左开** sets the book order. **翻页随书** advances on the
+left for right-to-left books and on the right for left-to-right books. Cycle it to fix the
+forward edge independently of the book order.
+
+At fit, pinch and drag horizontally, then release to turn one screen (drag right to advance by
+default in right-to-left mode). Hold a pinch until the prompt appears and release for 2× at
+that point. Repeat to reset. Use a two-hand pinch to scale, or choose fit, 2×, 3× or 4× in
+**调节**. While zoomed, dragging pans and tapping toggles the controls; neither turns a page.
+Turning with the toolbar resets the zoom.
+
+For reclining, move the window higher using the system handle underneath. **调节** also lets
+you rotate both the page and controls for side lying, dim the paper (**柔光**), or advance
+from either edge (**两侧前进**) at fit with the toolbar hidden. A reverse drag still goes back.
+These preferences last for the connection and do not change headset settings.
+
+**Minimal reading**: select **调节 → 躺读 → 极简阅读**, then **完成**. This hides the toolbar.
+At fit, a short pinch advances one screen on release. There is no need to aim at an edge:
+use any part of the reader window in Shared Space, or even the surrounding black background
+in Full Space. Gaze alone never turns a page.
+
+- Drag vertically on the reader to show or hide the toolbar. Horizontal drags still turn pages.
+  A short pinch at the end shows the controls. Select **极简阅读** again to turn it off. It is
+  mutually exclusive with **两侧前进**.
+- Hold or scale with two hands on the page to zoom. While zoomed, dragging only pans and
+  a short pinch toggles controls. When the toolbar is open, tapping the page just hides it.
+  Holding or dragging outside the window does not advance.
+
+**沉浸** opens a black Full Space stage; **退出沉浸** returns to Shared Space.
+If online progress sync fails, retry in the reader or explicitly discard the unsynced turn
+when returning to the library. There is no offline shelf or persistent retry queue.
+
 ## Installation
 
 [Nightly builds](https://github.com/chinrw/shuku/releases/tag/nightly) update on every successful client build from `main` using fixed download URLs. For formal releases, pick a `vX.Y.Z` tag with client assets on [Releases](https://github.com/chinrw/shuku/releases); `v0.1.0` shipped the server only.
