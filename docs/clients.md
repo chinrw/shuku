@@ -24,38 +24,66 @@ nix develop .#pico -c adb -s "$SERIAL" install -r pico/build/outputs/apk/debug/S
 ```
 
 Set `SERIAL` to the listed ID of your authorized headset or PICO Emulator before installing. Debug signing keys can differ between machines.
-The Chinese UI remembers the server address, not the device token. Open a recent book or
-search the library. Move and resize the floating window using the system controls.
-Look and pinch to select; gaze alone does not turn pages. By default, select the center to hide or restore
-the toolbar, then use the edges to turn pages while it is hidden. In two-page mode the cover and
+Successful connections are remembered by name and address. The app tries the last server
+on startup. Select the library name or **切换** to add, select, edit or remove servers.
+Device tokens stay in memory for the session unless you opt into **记住令牌** to store
+them encrypted using Android Keystore. Tokens are isolated by server origin.
+
+The home page shows recent reading above the full catalog. Searches, category or tag filters
+and later pages hide the recent row. Select **加入时间** to sort by title, page count, artist,
+group or parody, and **升序 / 降序** to reverse the order. Use **筛选** for grouping and page
+size. Each server remembers its own sort and view. Switching back in the same session also
+restores the previous search position.
+
+Move and resize the floating window using the system controls. Look and pinch to select;
+gaze alone does not turn pages. By default, select the center to hide or restore the toolbar.
+At fit, either edge turns pages even with the toolbar open. In two-page mode the cover and
 landscape scans appear alone. **右开 / 左开** sets the book order. **翻页随书** advances on the
-left for right-to-left books and on the right for left-to-right books. Cycle it to fix the
-forward edge independently of the book order.
+left for right-to-left books and on the right for left-to-right books. Select **点左前进** or **点右前进** to fix the
+forward edge independently of the book order. Choose **适屏** for a whole page or
+**适宽** to fill the width and drag vertically through a tall page.
 
 At fit, pinch and drag horizontally, then release to turn one screen (drag right to advance by
-default in right-to-left mode). Hold a pinch until the prompt appears and release for 2× at
-that point. Repeat to reset. Use a two-hand pinch to scale, or choose fit, 2×, 3× or 4× in
-**调节**. While zoomed, dragging pans and tapping toggles the controls; neither turns a page.
+default in right-to-left mode). Drag the toolbar page number to preview a jump; release to
+commit it. Tapping the number alone never jumps.
+
+Open **调节** for zoom instructions or select fit, 2×, 3× or 4×. With one hand, look at
+small text and pinch your thumb and index finger together for about half a second.
+Release at **松开放大** to zoom to 2× near that spot. Repeat to reset. With both hands,
+hold a pinch on each hand and move your hands apart to enlarge or together to shrink
+(1×–4×). While zoomed, dragging pans and tapping toggles the controls; neither turns a page.
 Turning with the toolbar resets the zoom.
 
 For reclining, move the window higher using the system handle underneath. **调节** also lets
 you rotate both the page and controls for side lying, dim the paper (**柔光**), or advance
-from either edge (**两侧前进**) at fit with the toolbar hidden. A reverse drag still goes back.
-These preferences last for the connection and do not change headset settings.
+from either edge (**两侧前进**) at fit, even with the toolbar open. A reverse drag still goes back.
+Changes to layout, directions, posture, tap mode, soft light and quality save immediately
+on this device, including changes from the toolbar. Zoom, pan and Full Space are temporary.
+
+Under **调节 → 画质与超分**, **原图** (default) prioritizes detail; **自动** can load a
+smaller image at fit and switches to source detail on zoom. **自动超分** is separate
+and off by default. With a compatible Shuku server, eligible static pages appear
+first at normal quality and are replaced when 2× enhancement succeeds. The toolbar
+shows **超分 2×** only then. Unsupported libraries or failures leave the normal image
+visible without resetting your preference. Choose 0, 1, 2 (default), 3 or 5 pages
+of forward enhancement; the last pair is completed together. More prefetch costs
+more server work.
 
 **Minimal reading**: select **调节 → 躺读 → 极简阅读**, then **完成**. This hides the toolbar.
 At fit, a short pinch advances one screen on release. There is no need to aim at an edge:
 use any part of the reader window in Shared Space, or even the surrounding black background
 in Full Space. Gaze alone never turns a page.
 
-- Drag vertically on the reader to show or hide the toolbar. Horizontal drags still turn pages.
+- Drag vertically on the reader to show or hide the toolbar. In **适宽**, pull down from
+  the top or up from the bottom if the page scrolls. Horizontal drags still turn pages.
   A short pinch at the end shows the controls. Select **极简阅读** again to turn it off. It is
   mutually exclusive with **两侧前进**.
 - Hold or scale with two hands on the page to zoom. While zoomed, dragging only pans and
   a short pinch toggles controls. When the toolbar is open, tapping the page just hides it.
   Holding or dragging outside the window does not advance.
 
-**沉浸** opens a black Full Space stage; **退出沉浸** returns to Shared Space.
+**沉浸** opens a black Full Space stage. **退出沉浸** or the system **×** in Full Space
+returns to the same page in Shared Space. In Shared Space, **×** closes the window.
 If online progress sync fails, retry in the reader or explicitly discard the unsynced turn
 when returning to the library. There is no offline shelf or persistent retry queue.
 
@@ -92,6 +120,10 @@ local Shuku executable, build the debug APK first, then run
 `SHUKU_TEST_BIN=/absolute/path/to/shuku nix develop .#pico -c pico/test/replay.sh`.
 Set `ANDROID_SERIAL` and `PICO_AVD` if needed. The script installs the app only on the
 matching emulator and uses a temporary library. Start with the default forward camera.
+
+For the system close test, start with a book open and toolbar visible at default geometry,
+then run `nix develop .#pico -c pico/test/close-stage.sh`. See [PICO reader decisions](pico.md)
+for the lifecycle, gesture and image-quality trade-offs and device test checklist.
 
 To distribute an update, increment the PICO `versionName` and `versionCode` in
 `pico/build.gradle.kts`. Configure repository secrets `PICO_KEYSTORE_BASE64`,

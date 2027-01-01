@@ -36,6 +36,7 @@ The desktop and Android client (`app/src-tauri/Cargo.toml`) is a separate Cargo 
 | Database migrations, write queue, snapshots, search ranking, or performance | [Storage and search](docs/storage.md), including benchmarks and regression checks. |
 | HTTP endpoints, authentication, or image caching | [HTTP API](docs/api.md) ([简体中文](docs/zh-CN/api.md)). |
 | Library layout, reader, themes, or offline caching | [Web client conventions](docs/web.md). |
+| PICO Space Pro, spatial UI, Stage lifetime, gestures, image quality and emulator regression | [PICO reader decisions](docs/pico.md) and [client guide](docs/clients.md#pico-space-pro-experimental). |
 | Desktop and Android shells, offline downloads, updater channels, packaging, or release rules | [Desktop and Android clients](docs/clients.md) ([简体中文](docs/zh-CN/clients.md)). |
 | NixOS deployment, multi-instance setup, or module and browser checks | [NixOS module](docs/nixos.md) ([简体中文](docs/zh-CN/nixos.md)). |
 | Cross-subsystem invariants, lock ordering, transaction safety, and regression proofs | [Invariants and regression verification](docs/invariants.md). |

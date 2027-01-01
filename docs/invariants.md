@@ -20,6 +20,7 @@ How to re-run the checks:
 | Metadata & queue (`shuku-metadata`, `server/metadata`) | `INV-M1`–`INV-M6`, `INV-Q1`–`INV-Q6`, `INV-P1`–`INV-P6` | Add-only tags, empty-only fill, TOCTOU settings, candidates, sanitization, legacy-source guard, queue resume/wake/versions/rate-limit/pause/pagination, parsing/SSRF, dictionary reload & remote updater |
 | LANraragi migration (`shuku-migrate-lrr`) | `INV-L1`–`INV-L6` | LRR/auto-job isolation, path normalization & pending parity, progress overflow, Redis `SCAN`, tag/source rules, idempotency |
 | Web, SW & clients (`web/`, `app/`) | `INV-SW-1`–`6`, `INV-OFF-1`–`4`, `INV-WEB-1`–`7`, `INV-UPD-1`–`4` | Bounded SW cache, logout/401 purge, progress interleaving, route allowlist, 404/410 & `warmUp`, Android offline shelf/routing, web redirects/tokens/progress/state/scrubber/prefetch, desktop & Android APK updaters |
+| PICO native reader (`pico/`) | `INV-PICO-1` | Server-bound image variants, cancellation and progress isolation |
 
 ## Core storage (`crates/shuku-store`)
 
@@ -720,3 +721,20 @@ Remote web pages cannot trigger APK installs; every downloaded APK is verified o
 1. **Capability isolation**: `UpdateInstallerPlugin` (`app/src-tauri/gen/android/app/src/main/java/io/github/chinrw/shuku/UpdateInstallerPlugin.kt`) is intentionally omitted from all Tauri webview capability ACLs (`app/src-tauri/capabilities/*.json`, verified by `app/src-tauri/src/lib.rs`) and can be invoked only internally from Rust's `install_client_update` command over JNI.
 2. **Download & package verification**: `app/src-tauri/src/updates.rs` enforces HTTPS-only URLs across up to 10 redirects (`MAX_REDIRECTS`), a 256 MiB cap (`MAX_APK_BYTES`), ZIP magic header (`PK\x03\x04`), SHA-256 verification against the manifest's `android_sha256`, Android `packageName` equality (`io.github.chinrw.shuku`), and monotonic `versionCode` checks before committing to `PackageInstaller`.
 3. **Temp cleanup & lifecycle safety**: `TempFileGuard` removes incomplete `.apk.part` files on any failure; SHA-256-verified temp APKs may be retained across retryable `Aborted`/`PermissionRequired` outcomes so immediate retries reuse the verified cache, and are always deleted on `Installed`, `Failed`, or next app startup. `UpdateInstallerPlugin` (`UpdateInstallCoordinator`) defers confirmation intents while backgrounded (avoiding Android 10–17 BAL drops) and bounds timeouts with deterministic cleanup so `UPDATE_LOCK` is always released.
+
+## Native PICO reader
+
+### `INV-PICO-1` Image variants and speculative work
+
+The image loader belongs to a single server session; switching servers shuts it down.
+Normal, resized and enhanced requests preserve the page version and use distinct URLs.
+A 200 fallback is **not** a 2× cache hit: the interceptor closes unconfirmed responses
+before Coil can store them. An enhancement failure leaves the normal image visible.
+Visible scans precede speculative enhancement; both use the same per-connection
+semaphore (at most two jobs, respecting a smaller advertised limit). Changing the
+spread cancels the previous effect and releases its permits. Cancellation does not
+guarantee that the remote engine stops. Neither loading nor prefetch writes progress.
+
+Proofs: `UpscaleTest` exercises variant identity, fallback headers, eligibility,
+spread boundaries, ordering and permit release. See [PICO reader decisions](pico.md)
+for isolated server and spatial runtime checks.
