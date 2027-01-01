@@ -1,0 +1,75 @@
+package io.github.chinrw.shuku.pico
+
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.ResponseBody
+import org.json.JSONObject
+
+enum class Channel(val tag: String) { Stable("pico-stable"), Nightly("pico-nightly") }
+
+data class Update(val version: String, val code: Long, val sha256: String)
+
+class UpdateFeed(private val root: String = "https://github.com/chinrw/shuku/releases/download") {
+    // Never reuse the library's bearer-authenticated client for GitHub.
+    private val client = OkHttpClient.Builder().followSslRedirects(false)
+        .callTimeout(3, TimeUnit.MINUTES).build()
+
+    private suspend fun <T> get(channel: Channel, asset: String, read: suspend (ResponseBody) -> T): T =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder().url("$root/${channel.tag}/$asset").build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw HttpError(response.code)
+                read(response.body!!)
+            }
+        }
+
+    suspend fun check(channel: Channel, installed: Long): Update? =
+        get(channel, "pico-update.json") { body ->
+            val text = body.source().use {
+                require(!it.request(16 * 1024L))
+                it.readUtf8()
+            }
+            val json = JSONObject(text)
+            val update = Update(json.getString("versionName"), json.getLong("versionCode"),
+                json.getString("sha256"))
+            require(json.getString("package") == "io.github.chinrw.shuku.pico")
+            require(update.version.matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+""")))
+            require(update.sha256.matches(Regex("[0-9a-f]{64}")))
+            update.takeIf { it.code > installed }
+        }
+
+    suspend fun download(channel: Channel, update: Update, file: File) {
+        try {
+            get(channel, "shuku-pico-arm64.apk") { body ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                val buffer = ByteArray(64 * 1024)
+                val input = body.byteStream()
+                file.outputStream().use { output ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        if (total > 256L * 1024 * 1024) throw IOException("APK too large")
+                        digest.update(buffer, 0, count)
+                        output.write(buffer, 0, count)
+                    }
+                }
+                val hash = digest.digest().joinToString("") { "%02x".format(it) }
+                require(total > 0 && hash == update.sha256) { "Invalid APK digest" }
+            }
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
+    }
+}

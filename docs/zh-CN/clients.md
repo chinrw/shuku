@@ -42,6 +42,12 @@ nix develop .#pico -c adb -s "$SERIAL" install -r pico/build/outputs/apk/debug/S
 点「沉浸」进入纯黑的独占空间，点「退出沉浸」回到共享空间。
 翻页时在线同步进度；失败时可在当前阅读器重试，或放弃未同步的进度返回书库。不支持离线书架或持久化补传。
 
+### 更新 PICO 客户端
+
+PICO 版使用独立包名（`io.github.chinrw.shuku.pico`）和版本号，不跟随手机和桌面端。从 0.4.0 开始，启动时自动向 GitHub 检查更新，不发送书库令牌。在连接页或书库点「更新」可切换 Stable（默认）和 Nightly，分别读取 `pico-stable` 和 `pico-nightly` 标签下的版本。尚未发布的渠道会提示「此渠道暂无发布版本」。
+
+点「下载并安装」，如系统询问，允许 Shuku 安装应用后返回再点一次。应用先校验 APK 摘要、包名、版本和签名证书，再打开头显的系统安装界面。需要手动确认，不是静默安装。两个渠道都只接受更高的 PICO `versionCode` 和相同签名，调试包不能直接覆盖为另一把密钥签名的正式包。
+
 ## 安装
 
 [Nightly 开发版](https://github.com/chinrw/shuku/releases/tag/nightly)随 `main` 上的客户端成功构建更新，下载链接固定。需要正式版时，到 [Releases](https://github.com/chinrw/shuku/releases) 选择带客户端附件的 `vX.Y.Z`；`v0.1.0` 只有服务器。

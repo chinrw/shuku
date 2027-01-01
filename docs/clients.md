@@ -59,6 +59,20 @@ in Full Space. Gaze alone never turns a page.
 If online progress sync fails, retry in the reader or explicitly discard the unsynced turn
 when returning to the library. There is no offline shelf or persistent retry queue.
 
+### Updating the PICO app
+
+PICO uses its own version and Android package (`io.github.chinrw.shuku.pico`), separate
+from the phone and desktop clients. From 0.4.0, the app checks GitHub on startup without
+sending library credentials. Open **更新** on the connection screen or in the library to
+choose Stable (default) or Nightly. These correspond to the `pico-stable` and `pico-nightly`
+release tags. A missing channel is shown as unavailable, not as a connection error.
+
+Choose **下载并安装**. If asked, allow Shuku to install apps and tap the button again.
+Shuku verifies the APK checksum, package name, version and signing certificate before
+opening the system installer. Confirm installation in the headset. This is not a silent
+update. Both channels require a higher PICO `versionCode` and the same signing key.
+A debug build cannot be upgraded in place to a release signed with a different key.
+
 ## Installation
 
 [Nightly builds](https://github.com/chinrw/shuku/releases/tag/nightly) update on every successful client build from `main` using fixed download URLs. For formal releases, pick a `vX.Y.Z` tag with client assets on [Releases](https://github.com/chinrw/shuku/releases); `v0.1.0` shipped the server only.

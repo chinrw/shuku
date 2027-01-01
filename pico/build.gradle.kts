@@ -10,8 +10,8 @@ android {
     defaultConfig {
         minSdk = 35
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
         ndk { abiFilters.add("arm64-v8a") }
     }
     buildFeatures { compose = true }
@@ -28,6 +28,7 @@ dependencies {
     implementation("com.pico.spatial.ui:platform")
     implementation("com.pico.spatial.ui:foundation")
     implementation("com.pico.spatial.ui:design")
+    implementation("androidx.core:core:1.16.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("org.json:json:20240303")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

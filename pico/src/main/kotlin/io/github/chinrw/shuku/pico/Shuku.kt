@@ -96,6 +96,8 @@ private class Session(val api: Library, val name: String, val recent: Shelf, val
 private fun Home(immersive: Boolean) {
     var session by remember { mutableStateOf<Session?>(null) }
     val context = LocalContext.current
+    val updates = remember { Updates(context.applicationContext) }
+    LaunchedEffect(updates) { updates.start() }
     val prefs = remember { context.getSharedPreferences("shuku", 0) }
     var address by remember { mutableStateOf(prefs.getString("server", "")!!) }
     val current = session
@@ -108,7 +110,8 @@ private fun Home(immersive: Boolean) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 Image(painterResource(R.drawable.book), null, Modifier.size(88.dp).clip(RoundedCornerShape(24.dp)))
                 Text("Shuku", fontSize = 46.sp, color = Color.White)
-                Text("连接书库", fontSize = 28.sp, color = Color(0xFF95E8CC))
+                Text("连接书库", Modifier.weight(1f), fontSize = 28.sp, color = mint)
+                UpdateButton(updates)
             }
             TextField(value = address, onValueChange = { address = normalizeAddress(it) }, enabled = !busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -142,17 +145,19 @@ private fun Home(immersive: Boolean) {
                 }
             }) { Text(if (busy) "正在连接…" else "进入书库") }
         }
+        if (updates.open) UpdatePanel(updates)
         return
     }
     val loader = remember(current) {
         ImageLoader.Builder(context).okHttpClient(current.api.client).diskCache(null).build()
     }
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
-    LibraryView(current, loader, immersive) { session = null }
+    LibraryView(current, loader, immersive, updates) { session = null }
 }
 
 @Composable
-private fun LibraryView(session: Session, loader: ImageLoader, immersive: Boolean, disconnect: () -> Unit) {
+private fun LibraryView(session: Session, loader: ImageLoader, immersive: Boolean, updates: Updates,
+                        disconnect: () -> Unit) {
     val scope = rememberCoroutineScope()
     var shelf by remember { mutableStateOf(session.initial) }
     var query by remember { mutableStateOf(if (session.recent.books.isEmpty()) "" else null) }
@@ -208,6 +213,7 @@ private fun LibraryView(session: Session, loader: ImageLoader, immersive: Boolea
                 else -> "全部书目 · ${shelf.total} 本"
             }
             Text(label, Modifier.weight(1f), color = Color(0xFF95E8CC), fontSize = 22.sp)
+            UpdateButton(updates)
             if (offset > 0) Action("上一批", !busy) { load(query, offset - BATCH) }
             if (offset + BATCH < shelf.total) Action("下一批", !busy) { load(query, offset + BATCH) }
         }
@@ -241,4 +247,5 @@ private fun LibraryView(session: Session, loader: ImageLoader, immersive: Boolea
             }
         }
     }
+    if (updates.open) UpdatePanel(updates)
 }
