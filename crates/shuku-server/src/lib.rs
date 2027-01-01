@@ -21,6 +21,7 @@ mod logs;
 mod lookup;
 mod metadata;
 mod near_versions;
+mod pico_updates;
 mod preflight;
 mod saved_tags;
 mod scan;

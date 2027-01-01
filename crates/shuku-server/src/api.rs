@@ -83,6 +83,10 @@ fn cached_api_routes(app: &App) -> Router<App> {
             Router::new()
                 .route("/api/info", get(crate::info::info))
                 .route(
+                    "/api/updates/{channel}/{asset}",
+                    get(crate::pico_updates::relay),
+                )
+                .route(
                     "/api/archives/check-duplicate",
                     axum::routing::post(crate::preflight::check),
                 )

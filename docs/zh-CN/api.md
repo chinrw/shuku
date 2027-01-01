@@ -33,11 +33,14 @@ ID 都是 SQLite 的归档主键，JSON 里用数字表示。时间戳都是 Uni
   "version": "0.2.1",
   "archives": 12804,
   "require_token": true,
+  "pico_updates": true,
   "upscale": { "enabled": false, "scale": 2, "max_edge": 1600, "mode": "gpu", "concurrency": 0, "gpu_available": false, "cpu_available": false }
 }
 ```
 
 `name` 是控制台设置的书库名，没设置时是“书库”；`archives` 是书库里的本数。`upscale` 始终返回本地 2x 页面超分能力：当服务端配置了 `--upscale-bin` 和/或 `--upscale-cpu-bin` 时 `enabled` 为 `true`，`scale` 为 `2`，`max_edge` 是允许触发超分的源图最大边长上限（默认 `1600`），`mode` 为当前生效的算力模式（`"gpu"`、`"cpu"` 或 `"hybrid"`），`concurrency` 为当前并发槽位数（`hybrid` 为 `2`，`gpu`/`cpu` 为 `1`，未启用时为 `0`），`gpu_available` 与 `cpu_available` 表示对应后端是否可用。
+
+`pico_updates: true` 表示支持更新中转。`GET /api/updates/{channel}/{asset}` 沿用书库认证。渠道仅限 `pico-stable` 和 `pico-nightly`，文件仅限 `pico-update.json`（上限 16 KiB）和 `shuku-pico-arm64.apk`（上限 256 MiB）。服务端从固定的 Shuku GitHub 发布地址获取并流式返回，使用 `private, no-store`，不转发客户端凭据、Cookie 或 URL 参数。资源未发布或路径无效返回 404；上游连接或响应异常返回 502。传输中断需丢弃未完成文件，安装前仍须校验清单摘要、包名、构建号和签名。
 
 `GET /api/auth`：`{"require_token": false, "device": {"id": 3, "name": "客厅 iPad"}}`，没登录时 `device` 为 `null`。
 

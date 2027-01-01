@@ -88,6 +88,19 @@ async fn tokens_auth_session_and_server_info() {
         v!({"require_token": true, "device": null})
     );
     assert_eq!(e2.j("/api/info").await["require_token"], true);
+    assert_eq!(e2.j("/api/info").await["pico_updates"], true);
+    for path in [
+        "/api/updates/pico-nightly/pico-update.json",
+        "/api/updates/pico-stable/shuku-pico-arm64.apk",
+    ] {
+        e2.gs(path, S::UNAUTHORIZED).await;
+    }
+    for path in [
+        "/api/updates/other/pico-update.json",
+        "/api/updates/pico-stable/other.apk",
+    ] {
+        e2.gh(path, &wc).await.is(S::NOT_FOUND);
+    }
     e2.gs("/", S::OK).await;
     e2.gs("/api/admin/tokens", S::UNAUTHORIZED).await;
 

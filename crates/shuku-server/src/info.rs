@@ -21,6 +21,7 @@ pub(crate) async fn info(State(app): State<App>) -> Response {
         "archives": app.snapshot().archive_count(),
         "require_token": app.auth_settings().require_token,
         "upscale": app.upscale_info(),
+        "pico_updates": true,
     }))
     .into_response();
     // 桌面和 Android 客户端的服务器列表页不在服务器的源上，要跨源读这个接口。内容不需要

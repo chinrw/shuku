@@ -33,11 +33,14 @@ Non-safe requests (`PUT`, `POST`, `DELETE`) on authentication endpoints undergo 
   "version": "0.2.1",
   "archives": 12804,
   "require_token": true,
+  "pico_updates": true,
   "upscale": { "enabled": false, "scale": 2, "max_edge": 1600, "mode": "gpu", "concurrency": 0, "gpu_available": false, "cpu_available": false }
 }
 ```
 
 `name` is the library name configured in the console (defaults to `"书库"` when unset); `archives` is the number of archives in the library. `upscale` always reports local 2x page upscaling capability: `enabled` is `true` when `--upscale-bin` and/or `--upscale-cpu-bin` are configured on the server, `scale` is `2`, `max_edge` is the maximum source edge length eligible for upscaling (default `1600`), `mode` is the active compute mode (`"gpu"`, `"cpu"`, or `"hybrid"`), `concurrency` is the active worker pool size (`2` for `hybrid`, `1` for `gpu`/`cpu`, `0` when disabled), and `gpu_available` / `cpu_available` report which backends are configured.
+
+`pico_updates: true` advertises an optional update relay. `GET /api/updates/{channel}/{asset}` uses normal library authentication. The only channels are `pico-stable` and `pico-nightly`; the only assets are `pico-update.json` (16 KiB limit) and `shuku-pico-arm64.apk` (256 MiB limit). The server requests these from the fixed Shuku GitHub release locations and streams them with `private, no-store`. No client credentials, cookies or URL parameters are forwarded. An unpublished asset or unknown route returns 404; an upstream connection or status failure returns 502. An interrupted stream must be discarded. Verify the manifest digest, application ID, build and signer before installing.
 
 `GET /api/auth` returns `{"require_token": false, "device": {"id": 3, "name": "Living room iPad"}}`. `device` is `null` when unauthenticated.
 
