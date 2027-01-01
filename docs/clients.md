@@ -98,6 +98,9 @@ persists. The number after the version is the build code: a higher code can upgr
 same version name. A channel without a release is shown as unavailable.
 
 Choose **下载并安装**. If asked, allow Shuku to install apps and tap the button again.
+The panel shows download progress. **取消下载** discards the partial file; retrying starts
+from the beginning. A slow transfer can continue for up to 30 minutes, but a stalled
+read times out after 30 seconds.
 Shuku verifies the APK checksum, package name, version and signing certificate before
 opening the system installer. Confirm installation in the headset. This is not a silent
 update. Both channels require a higher PICO `versionCode` and the same signing key.

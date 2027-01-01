@@ -735,6 +735,12 @@ semaphore (at most two jobs, respecting a smaller advertised limit). Changing th
 spread cancels the previous effect and releases its permits. Cancellation does not
 guarantee that the remote engine stops. Neither loading nor prefetch writes progress.
 
+The separate PICO update client owns one active call per update panel. Cancelling
+a download cancels its coroutine and closes the HTTP call, including a blocked read.
+A partial response must be discarded and cannot reach the system installer. The
+archive digest, package, build and current certificate checks still apply on retry.
+`UpdateFeedTest` covers cancellation mid-transfer, cleanup and subsequent retry.
+
 Proofs: `UpscaleTest` exercises variant identity, fallback headers, eligibility,
 spread boundaries, ordering and permit release. See [PICO reader decisions](pico.md)
 for isolated server and spatial runtime checks.

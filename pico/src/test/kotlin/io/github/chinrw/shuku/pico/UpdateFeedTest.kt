@@ -1,8 +1,14 @@
 package io.github.chinrw.shuku.pico
 
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okio.Buffer
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
@@ -38,6 +44,40 @@ class UpdateFeedTest {
                 assertEquals(path, request.path)
                 assertNull(request.getHeader("Authorization"))
             }
+        }
+    }
+
+    @Test fun cancellationRemovesPartialBytesAndAllowsAnotherDownload() = runBlocking {
+        MockWebServer().use { server ->
+            val feed = UpdateFeed(server.url("/").toString().removeSuffix("/"))
+            val file = File(temp.root, "update.apk")
+            val started = CompletableDeferred<Unit>()
+            val large = ByteArray(256 * 1024)
+            server.enqueue(MockResponse().setBody(Buffer().write(large))
+                .throttleBody(128 * 1024, 1, java.util.concurrent.TimeUnit.SECONDS))
+            val task = launch(Dispatchers.IO) {
+                try {
+                    feed.download(Channel.Nightly, Update("0.6.2", 10002, hash), file) { bytes, length ->
+                        assertEquals(large.size.toLong(), length)
+                        assertTrue(bytes in 1L until length)
+                        started.complete(Unit)
+                    }
+                } catch (_: IOException) {
+                    // A blocked socket can report cancellation as an I/O failure.
+                }
+            }
+            withTimeout(5000) {
+                started.await()
+                task.cancel()
+                feed.cancel()
+                task.join()
+            }
+            assertFalse(file.exists())
+            server.enqueue(MockResponse().setBody(bytes))
+            var last = 0L
+            feed.download(Channel.Nightly, Update("0.6.2", 10002, hash), file) { count, _ -> last = count }
+            assertEquals(bytes.length.toLong(), last)
+            assertEquals(bytes, file.readText())
         }
     }
 

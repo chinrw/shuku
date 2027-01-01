@@ -10,8 +10,8 @@ android {
     defaultConfig {
         minSdk = 35
         targetSdk = 35
-        versionCode = providers.gradleProperty("picoVersionCode").orNull?.toInt() ?: 8
-        versionName = "0.6.1"
+        versionCode = providers.gradleProperty("picoVersionCode").orNull?.toInt() ?: 9
+        versionName = "0.6.2"
         val nightly = providers.gradleProperty("picoNightly").orNull == "true"
         buildConfigField("boolean", "NIGHTLY", nightly.toString())
         ndk { abiFilters.add("arm64-v8a") }

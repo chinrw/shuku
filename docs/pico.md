@@ -141,6 +141,12 @@ from PRs nor the job with release write access need the signing key.
   client verifies the digest before invoking the installer. A check during an asset
   replacement can require a retry but cannot authorize mismatched bytes.
 
+The first live Nightly download on the emulator received only about 8 MB of a
+25 MB APK before the old three-minute deadline. In 0.6.2 the manifest check and
+read-stall timeout are 30 seconds; the APK gets a separate 30-minute total budget.
+Display progress, allow cancellation and restart a retry from byte zero. Test the
+published GitHub URL, not only a fast loopback server.
+
 ## Validation and release boundaries
 
 The Spatial SDK is linked by Gradle and supplies the runtime UI and navigation

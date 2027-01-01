@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -20,19 +21,32 @@ data class Update(val version: String, val code: Long, val sha256: String)
 class UpdateFeed(private val root: String = "https://github.com/chinrw/shuku/releases/download") {
     // Never reuse the library's bearer-authenticated client for GitHub.
     private val client = OkHttpClient.Builder().followSslRedirects(false)
-        .callTimeout(3, TimeUnit.MINUTES).build()
+        .readTimeout(30, TimeUnit.SECONDS).build()
 
-    private suspend fun <T> get(channel: Channel, asset: String, read: suspend (ResponseBody) -> T): T =
-        withContext(Dispatchers.IO) {
-            val request = Request.Builder().url("$root/${channel.tag}/$asset").build()
-            client.newCall(request).execute().use { response ->
+    // This transport belongs only to the update panel, which runs one request at a time.
+    @Volatile private var activeCall: Call? = null
+    fun cancel() = activeCall?.cancel()
+
+    private suspend fun <T> get(
+        channel: Channel, asset: String, timeoutSeconds: Long, read: suspend (ResponseBody) -> T
+    ): T = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url("$root/${channel.tag}/$asset").build()
+        val call = client.newCall(request)
+        call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
+        activeCall = call
+        try {
+            currentCoroutineContext().ensureActive()
+            call.execute().use { response ->
                 if (!response.isSuccessful) throw HttpError(response.code)
                 read(response.body!!)
             }
+        } finally {
+            activeCall = null
         }
+    }
 
     suspend fun check(channel: Channel, installed: Long): Update? =
-        get(channel, "pico-update.json") { body ->
+        get(channel, "pico-update.json", 30) { body ->
             val text = body.source().use {
                 require(!it.request(16 * 1024L))
                 it.readUtf8()
@@ -46,9 +60,16 @@ class UpdateFeed(private val root: String = "https://github.com/chinrw/shuku/rel
             update.takeIf { it.code > installed }
         }
 
-    suspend fun download(channel: Channel, update: Update, file: File) {
+    suspend fun download(
+        channel: Channel, update: Update, file: File,
+        progress: suspend (Long, Long) -> Unit = { _, _ -> }
+    ) {
         try {
-            get(channel, "shuku-pico-arm64.apk") { body ->
+            // A 25 MB APK can take well over three minutes on a slow link. Bound
+            // stalls with the read timeout independently of the overall transfer.
+            get(channel, "shuku-pico-arm64.apk", 30 * 60L) { body ->
+                val length = body.contentLength()
+                var reported = 0L
                 val digest = MessageDigest.getInstance("SHA-256")
                 var total = 0L
                 val buffer = ByteArray(64 * 1024)
@@ -62,8 +83,13 @@ class UpdateFeed(private val root: String = "https://github.com/chinrw/shuku/rel
                         if (total > 256L * 1024 * 1024) throw IOException("APK too large")
                         digest.update(buffer, 0, count)
                         output.write(buffer, 0, count)
+                        if (total - reported >= 128 * 1024) {
+                            progress(total, length)
+                            reported = total
+                        }
                     }
                 }
+                if (reported != total) progress(total, length)
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 require(total > 0 && hash == update.sha256) { "Invalid APK digest" }
             }

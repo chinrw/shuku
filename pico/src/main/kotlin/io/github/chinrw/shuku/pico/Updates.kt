@@ -19,6 +19,9 @@ import com.pico.spatial.ui.design.Text
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -69,10 +72,19 @@ class Updates(private val context: Context) {
         } finally { checking = false }
     }
 
+    private var downloadJob: Job? = null
+
+    fun cancelDownload() {
+        val job = downloadJob ?: return
+        job.cancel()
+        feed.cancel()
+    }
+
     suspend fun install() {
         val update = available ?: return
         if (downloading || checking) return
         downloading = true
+        downloadJob = currentCoroutineContext()[Job]
         try {
             if (!context.packageManager.canRequestPackageInstalls()) {
                 status = "允许 Shuku 安装应用后，返回此处再点一次下载"
@@ -84,7 +96,13 @@ class Updates(private val context: Context) {
             val apk = withContext(Dispatchers.IO) {
                 directory.mkdirs()
                 val file = File(directory, "${update.sha256}.apk")
-                feed.download(channel, update, file)
+                feed.download(channel, update, file) { received, length ->
+                    withContext(Dispatchers.Main) {
+                        val amount = if (length > 0) "${received * 100 / length}%"
+                            else "${received / 1024} KB"
+                        status = "正在下载 $amount"
+                    }
+                }
                 try {
                     val info = requireNotNull(context.packageManager.getPackageArchiveInfo(file.path,
                         PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())))
@@ -98,18 +116,24 @@ class Updates(private val context: Context) {
                     throw e
                 }
             }
+            currentCoroutineContext().ensureActive()
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", apk)
             context.startActivity(Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
             status = "请在系统安装界面确认"
         } catch (e: CancellationException) {
+            status = "已取消下载"
             throw e
         } catch (e: IllegalArgumentException) {
             status = "安装包校验失败，请确认版本和签名是否一致"
         } catch (e: Exception) {
-            status = "更新失败，请检查网络、安装权限或存储空间"
-        } finally { downloading = false }
+            status = if (downloadJob?.isCancelled == true) "已取消下载"
+                else "更新失败，请检查网络、安装权限或存储空间"
+        } finally {
+            downloadJob = null
+            downloading = false
+        }
     }
 }
 
@@ -146,7 +170,9 @@ private fun UpdateCard(updates: Updates, idle: Boolean, run: (suspend () -> Unit
         Text(updates.status, color = mint, fontSize = 24.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Action("检查更新", idle) { run { updates.check() } }
-            if (updates.available != null) {
+            if (updates.downloading) {
+                Action("取消下载") { updates.cancelDownload() }
+            } else if (updates.available != null) {
                 Action("下载并安装", idle, true) { run { updates.install() } }
             }
         }
