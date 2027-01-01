@@ -47,6 +47,45 @@ class UpdateFeedTest {
         }
     }
 
+    @Test fun relayUsesOnlyTheSelectedLibraryAndNeverFollowsRedirects() = runBlocking {
+        MockWebServer().use { server ->
+            MockWebServer().use { other ->
+                val api = Library(server.url("/").toString(), "test-device")
+                server.enqueue(MockResponse().setBody("""{"name":"A"}"""))
+                server.enqueue(MockResponse().setBody("""{"name":"A","pico_updates":true}"""))
+                api.name()
+                assertFalse(api.picoUpdates)
+                api.name()
+                assertTrue(api.picoUpdates)
+                server.takeRequest()
+                server.takeRequest()
+                val relay = UpdateFeed(api)
+                server.enqueue(manifest())
+                server.enqueue(MockResponse().setBody(bytes))
+                val update = relay.check(Channel.Nightly, 3)!!
+                val file = temp.newFile()
+                relay.download(Channel.Nightly, update, file)
+                assertEquals(bytes, file.readText())
+                for (asset in listOf("pico-update.json", "shuku-pico-arm64.apk")) {
+                    val req = server.takeRequest()
+                    assertEquals("/api/updates/pico-nightly/$asset", req.path)
+                    assertEquals("Bearer test-device", req.getHeader("Authorization"))
+                }
+                server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", other.url("/")))
+                other.enqueue(manifest())
+                val err = assertThrows(HttpError::class.java) {
+                    runBlocking { relay.check(Channel.Stable, 3) }
+                }
+                assertEquals(302, err.status)
+                assertEquals("/api/updates/pico-stable/pico-update.json", server.takeRequest().path)
+                assertEquals(0, other.requestCount)
+                val direct = UpdateFeed(other.url("/").toString().removeSuffix("/"))
+                direct.check(Channel.Stable, 3)
+                assertNull(other.takeRequest().getHeader("Authorization"))
+            }
+        }
+    }
+
     @Test fun cancellationRemovesPartialBytesAndAllowsAnotherDownload() = runBlocking {
         MockWebServer().use { server ->
             val feed = UpdateFeed(server.url("/").toString().removeSuffix("/"))

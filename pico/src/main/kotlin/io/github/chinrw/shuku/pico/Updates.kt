@@ -26,9 +26,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Stable
-class Updates(private val context: Context) {
+class Updates(private val context: Context, private val library: Library?) {
     private val prefs = context.getSharedPreferences("shuku", 0)
-    private val feed = UpdateFeed()
+    val connected = library != null
+    val supportsRelay = library?.picoUpdates == true
+    var viaLibrary by mutableStateOf(supportsRelay && prefs.getBoolean("relayUpdates", true))
+        private set
+    private fun source() = if (viaLibrary) UpdateFeed(requireNotNull(library)) else UpdateFeed()
+    private var feed = source()
     private val installed = context.packageManager.getPackageInfo(context.packageName,
         PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
     private val directory = File(context.cacheDir, "updates")
@@ -55,6 +60,14 @@ class Updates(private val context: Context) {
         check()
     }
 
+    suspend fun switchSource(relay: Boolean) {
+        if (!supportsRelay || checking || downloading || relay == viaLibrary) return
+        prefs.edit().putBoolean("relayUpdates", relay).apply()
+        viaLibrary = relay
+        feed = source()
+        check()
+    }
+
     suspend fun check(selected: Channel = channel) {
         if (checking || downloading) return
         checking = true
@@ -68,7 +81,12 @@ class Updates(private val context: Context) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            status = if (e is HttpError && e.status == 404) "此渠道暂无发布版本" else "检查失败，请稍后重试"
+            status = when {
+                e is HttpError && e.status == 404 -> "此渠道暂无发布版本"
+                viaLibrary && e is HttpError && e.status == 401 -> "书库令牌已失效，请重新连接"
+                viaLibrary -> "中转失败，请检查书库连接及服务器到 GitHub 的网络"
+                else -> "检查失败，请稍后重试"
+            }
         } finally { checking = false }
     }
 
@@ -166,6 +184,19 @@ private fun UpdateCard(updates: Updates, idle: Boolean, run: (suspend () -> Unit
                     run { updates.check(channel) }
                 }
             }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("更新来源", color = Color.White, fontSize = 22.sp)
+            Action("书库中转", idle && updates.supportsRelay, selected = updates.viaLibrary) {
+                run { updates.switchSource(true) }
+            }
+            Action("GitHub 直连", idle, selected = !updates.viaLibrary) {
+                run { updates.switchSource(false) }
+            }
+        }
+        if (!updates.supportsRelay) {
+            Text(if (updates.connected) "当前书库不支持中转，请升级服务端。"
+                else "连接支持中转的书库后即可从书库更新。", color = Color.LightGray, fontSize = 20.sp)
         }
         Text(updates.status, color = mint, fontSize = 24.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

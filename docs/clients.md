@@ -90,12 +90,23 @@ when returning to the library. There is no offline shelf or persistent retry que
 ### Updating the PICO app
 
 PICO uses its own version and Android package (`io.github.chinrw.shuku.pico`), separate
-from the phone and desktop clients. From 0.4.0, the app checks GitHub on startup without
-sending library credentials. Open **更新** on the connection screen or in the library to
+from the phone and desktop clients. Open **更新** on the connection screen or in the library to
 choose Stable or [Nightly](https://github.com/chinrw/shuku/releases/tag/pico-nightly).
 A fresh Nightly installation selects Nightly; other builds default to Stable. The selection
 persists. The number after the version is the build code: a higher code can upgrade the
 same version name. A channel without a release is shown as unavailable.
+
+From 0.7.0, **书库中转** (library relay) is preferred when the connected server
+advertises `pico_updates`. Both the manifest and APK come from that library. Only the
+server needs access to GitHub and its release assets. The relay streams on demand;
+it is not an offline mirror. Choose **GitHub 直连** for a direct connection. An older
+server or no connection uses direct mode. If a relay request fails, the app does
+not silently change sources.
+
+If an older client cannot reach GitHub, first upgrade the server. When a compatible
+newer APK has been published, open `/api/updates/pico-nightly/shuku-pico-arm64.apk`
+on that library in the headset browser (sign into the web library first if required).
+Install over the existing version, without uninstalling. Never put the token in the URL.
 
 Choose **下载并安装**. If asked, allow Shuku to install apps and tap the button again.
 The panel shows download progress. **取消下载** discards the partial file; retrying starts

@@ -34,6 +34,8 @@ class ServerTest {
             }
             val api = Library(address, "")
             runBlocking {
+                api.name()
+                assertTrue(api.picoUpdates)
                 assertTrue(api.list(null).books.isEmpty())
                 var booksFound = api.list("Pico Sample").books
                 while (booksFound.isEmpty()) {

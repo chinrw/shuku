@@ -102,11 +102,14 @@ class Library(address: String, token: String) {
         }
     }
 
+    var picoUpdates: Boolean = false
+        private set
     var upscale: UpscaleInfo? = null
         private set
 
     suspend fun name(): String {
         val info = json(origin.resolve("/api/info")!!)
+        picoUpdates = info.optBoolean("pico_updates")
         upscale = UpscaleInfo.from(info)
         return info.getString("name")
     }

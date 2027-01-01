@@ -147,6 +147,18 @@ read-stall timeout are 30 seconds; the APK gets a separate 30-minute total budge
 Display progress, allow cancellation and restart a retry from byte zero. Test the
 published GitHub URL, not only a fast loopback server.
 
+### Library relay (0.7.0)
+
+An internet-restricted headset still needs the manifest, not just the APK. Wait for
+the active library's capability check before starting the update check. Bind both
+requests to the same session and invalidate the offer on a source or library change.
+Use a separate unauthenticated client for direct GitHub access. Never let a library
+specify an upstream URL, and never forward its device token or cookies to GitHub.
+The library relay is a transport, not a trust anchor: retain the package checks and
+system confirmation even over a private LAN. Stream on demand rather than polling
+all releases or writing an extra copy to disk. No local cache means that both hops
+must be available during the download.
+
 ## Validation and release boundaries
 
 The Spatial SDK is linked by Gradle and supplies the runtime UI and navigation

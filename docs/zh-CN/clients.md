@@ -50,7 +50,11 @@ nix develop .#pico -c adb -s "$SERIAL" install -r pico/build/outputs/apk/debug/S
 
 ### 更新 PICO 客户端
 
-PICO 版使用独立包名（`io.github.chinrw.shuku.pico`）和版本号，不跟随手机和桌面端。从 0.4.0 开始，启动时自动向 GitHub 检查更新，不发送书库令牌。在连接页或书库点「更新」可切换 Stable 和 [Nightly](https://github.com/chinrw/shuku/releases/tag/pico-nightly)。新装 Nightly 默认检查 Nightly，其他构建默认检查 Stable，选择后会记住。版本号后的数字是构建号，同一版本号也能升级到更高的构建号。尚未发布的渠道会提示「此渠道暂无发布版本」。
+PICO 版使用独立包名（`io.github.chinrw.shuku.pico`）和版本号，不跟随手机和桌面端。在连接页或书库点「更新」可切换 Stable 和 [Nightly](https://github.com/chinrw/shuku/releases/tag/pico-nightly)。新装 Nightly 默认检查 Nightly，其他构建默认检查 Stable，选择后会记住。版本号后的数字是构建号，同一版本号也能升级到更高的构建号。尚未发布的渠道会提示「此渠道暂无发布版本」。
+
+从 0.7.0 开始，连接支持 `pico_updates` 的书库时，默认使用「书库中转」。头显从当前书库取得更新清单和 APK，只有服务器需要能访问 GitHub 及其附件下载地址。中转是按需流式传输，不是离线镜像。也可选「GitHub 直连」。旧服务端或未连接时使用直连；中转失败时不会偷偷切换来源。
+
+旧版头显无法访问 GitHub 时，先升级书库服务端。支持中转的新版 APK 发布后，用头显浏览器打开书库地址下的 `/api/updates/pico-nightly/shuku-pico-arm64.apk`（如需认证先登录网页版），直接覆盖安装，不要卸载，不要把令牌放入链接。
 
 点「下载并安装」，如系统询问，允许 Shuku 安装应用后返回再点一次。可查看进度或点「取消下载」丢弃未完成的文件，重试会从头下载。慢速下载最多可持续 30 分钟，连续 30 秒读不到数据则超时。应用先校验 APK 摘要、包名、版本和签名证书，再打开头显的系统安装界面。需要手动确认，不是静默安装。两个渠道都只接受更高的 PICO `versionCode` 和相同签名，使用无关调试密钥签名的旧包不能直接通过更新器换签。受控的一次性迁移见[签名与更新](../pico.md#signing-and-updates)。切换渠道不需要卸载。
 

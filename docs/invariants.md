@@ -735,6 +735,14 @@ semaphore (at most two jobs, respecting a smaller advertised limit). Changing th
 spread cancels the previous effect and releases its permits. Cancellation does not
 guarantee that the remote engine stops. Neither loading nor prefetch writes progress.
 
+PICO relay requests use ordinary library authentication. Each incoming request maps to
+one fixed channel and asset, not an arbitrary URL. A fresh upstream request has no
+library credentials. Only approved HTTPS release hosts can receive redirects.
+The response body is bounded and streamed directly, with no shared cache, temporary
+APK or background transfer on the server. The headset verifies the resulting bytes
+against the offered digest and its installed signer regardless of transport. See
+`pico_updates::tests`, the server auth suite and `UpdateFeedTest`.
+
 The separate PICO update client owns one active call per update panel. Cancelling
 a download cancels its coroutine and closes the HTTP call, including a blocked read.
 A partial response must be discarded and cannot reach the system installer. The

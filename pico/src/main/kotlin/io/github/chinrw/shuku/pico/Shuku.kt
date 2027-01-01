@@ -125,10 +125,10 @@ private fun Home(immersive: Boolean, window: ReaderWindow) {
     val context = LocalContext.current
     val profiles = window.profiles
     val positions = window.positions
-    val updates = remember { Updates(context.applicationContext) }
     val reading = remember { ReadingOptions(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var session by window.session
+    val updates = remember(session?.api) { Updates(context.applicationContext, session?.api) }
     var switcher by remember { mutableStateOf(session == null) }
     var form by remember { mutableStateOf(profiles.servers.isEmpty()) }
     var editing by remember { mutableStateOf<ServerProfile?>(null) }
@@ -184,7 +184,10 @@ private fun Home(immersive: Boolean, window: ReaderWindow) {
     LaunchedEffect(Unit) {
         if (session == null) profiles.servers.firstOrNull()?.let { select(it) }
     }
-    LaunchedEffect(updates) { updates.start() }
+    // Wait for the saved library's capability probe before contacting any update source.
+    LaunchedEffect(updates) {
+        if (session != null || profiles.servers.isEmpty()) updates.start()
+    }
     val current = session
     if (current != null) key(current) {
         val loader = remember {

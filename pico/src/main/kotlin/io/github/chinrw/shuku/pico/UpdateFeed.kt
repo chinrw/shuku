@@ -18,10 +18,17 @@ enum class Channel(val tag: String) { Stable("pico-stable"), Nightly("pico-night
 
 data class Update(val version: String, val code: Long, val sha256: String)
 
-class UpdateFeed(private val root: String = "https://github.com/chinrw/shuku/releases/download") {
-    // Never reuse the library's bearer-authenticated client for GitHub.
-    private val client = OkHttpClient.Builder().followSslRedirects(false)
-        .readTimeout(30, TimeUnit.SECONDS).build()
+class UpdateFeed private constructor(private val root: String, private val client: OkHttpClient) {
+    // The public feed must never inherit a library's bearer interceptor.
+    constructor(root: String = "https://github.com/chinrw/shuku/releases/download") : this(
+        root, OkHttpClient.Builder().followSslRedirects(false).readTimeout(30, TimeUnit.SECONDS).build()
+    )
+
+    // The relay is always same-origin. Do not follow redirects to an external APK.
+    constructor(library: Library) : this(
+        library.image("/api/updates"),
+        library.client.newBuilder().followRedirects(false).readTimeout(30, TimeUnit.SECONDS).build()
+    )
 
     // This transport belongs only to the update panel, which runs one request at a time.
     @Volatile private var activeCall: Call? = null
