@@ -20,7 +20,8 @@ fi
 device() { adb -s "$serial" "$@"; }
 [[ "$(device emu avd name | head -1 | tr -d '\r')" == "$avd" ]]
 [[ "$(device shell getprop ro.product.device | tr -d '\r')" == pico_spaceos_emulator_arm64 ]]
-run="$(mktemp -d "${TMPDIR:-/tmp}/shuku-pico.XXXXXX")"
+mkdir -p ../build/replays
+run="$(mktemp -d "$PWD/../build/replays/shuku-pico.XXXXXX")"
 echo "Evidence: $run"
 mkdir "$run/books"
 cp "Pico Sample.cbz" "$run/books/"
@@ -57,6 +58,13 @@ act() {
 }
 click() { act --text "$1" --action click; }
 capture() { pico-cli capture screenshot --aspect 16:9 -d "$serial" -o "$run/$1.png"; }
+# A returning user lands in the last library or the server picker.
+controls="$(query)"
+if grep -q '"切换"' <<< "$controls"; then
+    click 切换
+    controls="$(query)"
+fi
+if grep -q '"添加服务器"' <<< "$controls"; then click 添加服务器; fi
 node="$(query | python3 -c 'import json,sys; print(next(n["node"] for n in json.load(sys.stdin)["data"]["controls"] if n["role"]=="EditText"))')"
 act --node "$node" --action-id 2097152 --arguments "{\"ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE\":\"127.0.0.1:$port\"}"
 capture connection
@@ -91,6 +99,11 @@ vertical() {
     pico-cli emulator input drag "$run/vertical.json" --source eye_hand --hold-before-ms 200 --hold-after-ms 100
     sleep 1
 }
+# The visible toolbar no longer consumes the first edge pinch.
+tap 0.39
+verify_page 1
+tap 0.64
+verify_page 0
 click 调节
 click 极简阅读
 capture settings
@@ -139,12 +152,29 @@ capture returned
 query | grep -q '第 3 页 第 2 页'
 curl -fsS --noproxy '*' "http://127.0.0.1:$port/api/recent" > "$run/recent.json"
 python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["items"][0]["progress"]; assert p["page"]==2 and not p["finished"],p' "$run/recent.json"
+# Persist the spread, book order and tap mode even if the process dies in the panel.
 click 调节
-click 右侧卧
+click 左开
 click 两侧前进
+device shell am force-stop "$pkg"
+device shell am start -n "$pkg/.LaunchActivity"
+sleep 4
+click "Pico Sample 续读 3 / 8"
+query | grep -q '第 2 页 第 3 页'
+capture restored
+click 调节
+click 右开
+click 右侧卧
 click 柔光
 click 完成
 capture rotated
+# Restore reader defaults so a second run starts in the same orientation and mode.
+click 调节
+click 正向
+click 两侧前进
+click 柔光
+click 单页
+click 完成
 click 书库
 click 切换
-echo "PASS: isolated library, minimal center, margin and off-window, toolbar, swipe, hold zoom, pan, side lying, 2–3, stage round trip, server progress"
+echo "PASS: isolated library, minimal center, margin and off-window, toolbar, swipe, hold zoom, pan, side lying, 2–3, stage round trip, server progress, cold-start spread and direction"

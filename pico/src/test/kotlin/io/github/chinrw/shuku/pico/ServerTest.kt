@@ -61,7 +61,13 @@ class ServerTest {
                 val now = System.currentTimeMillis()
                 assertTrue(api.report(book.id, Turn(2, now)))
                 assertFalse(api.report(book.id, Turn(0, now - 1)))
-                assertEquals(2, api.list(null).books.single().page)
+                val home = api.shelves("", 0, ShelfOptions())
+                assertEquals(2, home.recent.single().page)
+                assertEquals(2, home.results.books.single().page)
+                val filtered = api.shelves("", 0, ShelfOptions(filter = ShelfFilter.Unread))
+                assertTrue(filtered.recent.isEmpty())
+                assertEquals(0, filtered.results.total)
+                assertEquals(book.id, api.random("Pico", ShelfOptions()).id)
             }
         } finally {
             process.destroy()
