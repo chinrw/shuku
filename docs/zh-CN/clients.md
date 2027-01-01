@@ -50,9 +50,9 @@ nix develop .#pico -c adb -s "$SERIAL" install -r pico/build/outputs/apk/debug/S
 
 ### 更新 PICO 客户端
 
-PICO 版使用独立包名（`io.github.chinrw.shuku.pico`）和版本号，不跟随手机和桌面端。从 0.4.0 开始，启动时自动向 GitHub 检查更新，不发送书库令牌。在连接页或书库点「更新」可切换 Stable（默认）和 Nightly，分别读取 `pico-stable` 和 `pico-nightly` 标签下的版本。尚未发布的渠道会提示「此渠道暂无发布版本」。
+PICO 版使用独立包名（`io.github.chinrw.shuku.pico`）和版本号，不跟随手机和桌面端。从 0.4.0 开始，启动时自动向 GitHub 检查更新，不发送书库令牌。在连接页或书库点「更新」可切换 Stable 和 [Nightly](https://github.com/chinrw/shuku/releases/tag/pico-nightly)。新装 Nightly 默认检查 Nightly，其他构建默认检查 Stable，选择后会记住。版本号后的数字是构建号，同一版本号也能升级到更高的构建号。尚未发布的渠道会提示「此渠道暂无发布版本」。
 
-点「下载并安装」，如系统询问，允许 Shuku 安装应用后返回再点一次。应用先校验 APK 摘要、包名、版本和签名证书，再打开头显的系统安装界面。需要手动确认，不是静默安装。两个渠道都只接受更高的 PICO `versionCode` 和相同签名，调试包不能直接覆盖为另一把密钥签名的正式包。
+点「下载并安装」，如系统询问，允许 Shuku 安装应用后返回再点一次。应用先校验 APK 摘要、包名、版本和签名证书，再打开头显的系统安装界面。需要手动确认，不是静默安装。两个渠道都只接受更高的 PICO `versionCode` 和相同签名，使用无关调试密钥签名的旧包不能直接通过更新器换签。受控的一次性迁移见[签名与更新](../pico.md#signing-and-updates)。切换渠道不需要卸载。
 
 ### PICO 构建与分发
 
@@ -67,7 +67,9 @@ SHUKU_TEST_BIN="$PWD/target/debug/shuku" nix develop .#pico -c pico/gradlew -p p
 
 验证系统关闭行为时，在模拟器默认视角和默认窗口大小下打开漫画，保持工具栏可见，运行 `nix develop .#pico -c pico/test/close-stage.sh`。空间布局、窗口生命周期、手势和画质的取舍及真机验证清单见 [PICO 阅读器设计记录](../pico.md)。
 
-发布更新前，递增 `pico/build.gradle.kts` 中独立的 `versionName` 和 `versionCode`。配置仓库 Secrets：`PICO_KEYSTORE_BASE64`、`PICO_KEYSTORE_PASSWORD`、`PICO_KEY_ALIAS`、`PICO_KEY_PASSWORD`，以及仓库变量 `PICO_CERT_SHA256`（专用签名证书的 SHA-256，小写、不带分隔符）。妥善备份密钥。在 main 分支手动运行 **Publish PICO** 并选择渠道，先上传签名 APK，再上传更新清单。普通 CI 和服务端发版不会自动发布 PICO 更新。两个 PICO 标签都标为 GitHub 预发布，以免替换服务端最新版入口。
+每次向 `main` 推送（包括仅修改文档），**Publish PICO** 都会测试、签名并发布 Nightly；构建失败不会发布。Stable 需在 `main` 手动运行该工作流并选择 `stable`。两个渠道共用递增构建号（10000 + Publish PICO 工作流运行序号），重跑同一任务不增加构建号。需要变更展示版本时再调整 `pico/build.gradle.kts` 的 `versionName`。`pico-nightly` 和 `pico-stable` 都标为 GitHub 预发布，与桌面端和服务端的渠道独立。
+
+在 GitHub 配置仅允许 `main` 分支使用的 `pico-release` 环境。环境 Secrets 为 `PICO_KEYSTORE_BASE64`、`PICO_KEYSTORE_PASSWORD`、`PICO_KEY_ALIAS`、`PICO_KEY_PASSWORD`，环境变量 `PICO_CERT_SHA256` 为专用签名证书的 SHA-256（小写、无分隔符）。妥善备份专用密钥和密码。签名任务校验正式 APK，独立的发布任务先上传 APK，再上传更新清单。
 
 ## 安装
 

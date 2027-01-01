@@ -111,6 +111,36 @@ here with the version, the rejected behavior and a reproducible check.
 | 0.5 / 0.5.1 | Use two loopback origins and separate databases. Switch back to a search, try an invalid server, then reopen the active one. Test two consecutive edge turns with the toolbar visible. Keep the single-hand and two-hand hints in the app, not just in the manual. |
 | 0.6 | Compare the 0.5.1 black-screen failure with system × on pages 2–3 at 200%. Kill the process inside the settings panel, reopen from Recent and check the left-opening pair. For enhancement use a 1200 × 1700 page, expect 2400 × 3400 and header `1`; with an 1800 px eligibility limit the 2400 px landscape page stays whole and unenhanced. Force a worker failure only on an isolated test server. |
 
+## Signing and updates
+
+Keep the two signing paths separate. The APK installed by the updater must have the
+**same current signer** as the installed app. CI debug artifacts are not an update feed.
+Only the signing job has access to the dedicated release environment; neither builds
+from PRs nor the job with release write access need the signing key.
+
+- A device with a known older development certificate can migrate **once** via a local
+  [Android signing lineage](https://developer.android.com/tools/apksigner). Verify both
+  certificate fingerprints first. Keep the old key off GitHub. For the API 35+ client
+  use a v3-only transition APK with the new key, a higher code, the same package and the
+  locally generated lineage. On PICO OS 6, the old certificate needed installed-data
+  and permission capabilities: without the latter AndroidX's package-owned receiver
+  permission caused `INSTALL_FAILED_DUPLICATE_PERMISSION`. Do not grant rollback,
+  shared UID or authenticator privileges. This is not a generic debug-to-release path.
+- Test the transition with `adb install -r` on a dedicated AVD before upgrading a
+  headset. Compare the app ID and first-install time, check the new current signer
+  and verify a second upgrade signed solely with the new key. On failure stop;
+  uninstalling, changing application ID or clearing data is not a migration.
+- The 0.6.1 migration build (8) selects Nightly. The first Nightly overrides the
+  pre-0.6.1 implicit Stable default. Subsequent manual channel choices win, even on
+  cold start. The user must still confirm Android installation.
+- Keep the [publish workflow](../.github/workflows/pico-release.yml) counter stable:
+  both channels use 10000 + its run number, not the general CI run number or a
+  timestamp. If replacing that workflow, reserve an offset above both published codes.
+  Serializing publication per tag and checking both code and ancestry avoids a stale
+  build replacing a newer one. Keep the fixed APK and JSON asset names: the current
+  client verifies the digest before invoking the installer. A check during an asset
+  replacement can require a retry but cannot authorize mismatched bytes.
+
 ## Validation and release boundaries
 
 The Spatial SDK is linked by Gradle and supplies the runtime UI and navigation

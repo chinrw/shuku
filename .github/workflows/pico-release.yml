@@ -1,6 +1,8 @@
 name: Publish PICO
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       channel:
@@ -12,17 +14,18 @@ on:
 permissions:
   contents: read
 
-concurrency: publish-pico-${{ inputs.channel }}
-
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/pico.yml
     with:
       release: true
+      nightly: ${{ github.event_name == 'push' || inputs.channel == 'nightly' }}
 
   sign:
     needs: build
+    environment: pico-release
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -43,7 +46,7 @@ jobs:
         run: |
           : "${KEYSTORE:?Missing PICO keystore}" "${KEY_ALIAS:?Missing alias}" "${EXPECTED_CERT:?Missing PICO certificate digest}"
           umask 077
-          key="$RUNNER_TEMP/pico.jks"
+          key="$RUNNER_TEMP/pico.p12"
           trap 'rm -f "$key"' EXIT
           printf '%s' "$KEYSTORE" | base64 --decode > "$key"
           tools="$ANDROID_HOME/build-tools/35.0.0"
@@ -53,15 +56,18 @@ jobs:
           "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/pico-certs"
           test "$(sed -n 's/^.* certificate SHA-256 digest: //p' "$RUNNER_TEMP/pico-certs" | sort -u)" = "$EXPECTED_CERT"
           "$tools/zipalign" -c -P 16 4 "$apk"
-          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
-          id=$("$analyzer" manifest application-id "$apk")
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/pico-badging"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/pico-badging"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/pico-badging"; then exit 1; fi
+          id=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/pico-badging")
           test "$id" = io.github.chinrw.shuku.pico
-          version=$("$analyzer" manifest version-name "$apk")
-          code=$("$analyzer" manifest version-code "$apk")
+          version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/pico-badging")
+          code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" "$RUNNER_TEMP/pico-badging")
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          jq -n --arg package "$id" --arg versionName "$version" --argjson versionCode "$code" \
+          test "$code" = "$((10000 + GITHUB_RUN_NUMBER))"
+          jq -n --arg commit "$GITHUB_SHA" --arg package "$id" --arg versionName "$version" --argjson versionCode "$code" \
             --arg sha256 "$(sha256sum "$apk" | cut -d' ' -f1)" \
-            '{$package, $versionName, $versionCode, $sha256}' > pico-update.json
+            '{$package, $versionName, $versionCode, $sha256, $commit}' > pico-update.json
 
       - uses: actions/upload-artifact@v7
         with:
@@ -74,6 +80,10 @@ jobs:
 
   publish:
     needs: sign
+    timeout-minutes: 10
+    concurrency:
+      group: publish-pico-${{ inputs.channel || 'nightly' }}
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,21 +95,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: pico-${{ inputs.channel }}
+          TAG: pico-${{ inputs.channel || 'nightly' }}
         run: |
           apk=shuku-pico-arm64.apk
-          if gh release view "$TAG" > /dev/null; then
-            gh release download "$TAG" --pattern pico-update.json --dir previous
-            old=$(jq -er .versionCode previous/pico-update.json)
-            new=$(jq -er .versionCode pico-update.json)
-            if ((new <= old)); then
-              echo "::error::Increase PICO versionCode before publishing"
-              exit 1
-            fi
-            gh release upload "$TAG" --clobber "$apk"
-            gh release upload "$TAG" --clobber pico-update.json
-          else
-            # Keep both PICO channels out of the server's latest-release lookup.
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "Shuku $TAG" --notes "PICO OS 6 · $TAG" \
+          new=$(jq -er .versionCode pico-update.json)
+          title="Shuku $TAG · $(jq -r .versionName pico-update.json) ($new)"
+          notes="PICO OS 6 · arm64 · [Source commit]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA)"
+          if ! gh release view "$TAG" >/dev/null; then
+            # Keep PICO out of the server's latest-release lookup.
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$title" --notes "$notes" \
               --prerelease --latest=false "$apk" pico-update.json
+            exit 0
           fi
+
+          gh release download "$TAG" --pattern pico-update.json --dir previous
+          old=$(jq -er .versionCode previous/pico-update.json)
+          [[ "$old" =~ ^[0-9]+$ && "$new" =~ ^[0-9]+$ ]]
+          if ((new <= old)); then
+            echo "Build $new is already published or superseded by $old."
+            exit 0
+          fi
+          # A late build or a re-run must never roll the tag back.
+          status=$(gh api "repos/$GH_REPO/compare/$TAG...$GITHUB_SHA" --jq .status)
+          case "$status" in
+            behind) exit 0 ;;
+            identical|ahead) ;;
+            *) echo "::error::The PICO tag and source have diverged"; exit 1 ;;
+          esac
+          gh release upload "$TAG" --clobber "$apk"
+          gh release upload "$TAG" --clobber pico-update.json
+          gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          gh release edit "$TAG" --prerelease --latest=false --title "$title" --notes "$notes"

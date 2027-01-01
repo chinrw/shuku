@@ -29,9 +29,13 @@ class Updates(private val context: Context) {
     private val installed = context.packageManager.getPackageInfo(context.packageName,
         PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
     private val directory = File(context.cacheDir, "updates")
-    val version = installed.versionName
-    var channel by mutableStateOf(Channel.entries.find { it.tag == prefs.getString("channel", null) }
-        ?: Channel.Stable)
+    val version = "${installed.versionName} · ${installed.longVersionCode}"
+    // Earlier builds wrote Stable on every startup, even without an explicit choice.
+    // Seed a Nightly install once, then preserve manual switches across updates.
+    private val initialChannel = if (BuildConfig.NIGHTLY && !prefs.contains("updateChannel")) Channel.Nightly
+        else Channel.entries.find { it.tag == prefs.getString("updateChannel", prefs.getString("channel", null)) }
+            ?: Channel.Stable
+    var channel by mutableStateOf(initialChannel)
         private set
     var available by mutableStateOf<Update?>(null)
         private set
@@ -52,12 +56,12 @@ class Updates(private val context: Context) {
         if (checking || downloading) return
         checking = true
         channel = selected
-        prefs.edit().putString("channel", selected.tag).apply()
+        prefs.edit().putString("updateChannel", selected.tag).remove("channel").apply()
         available = null
         status = "正在检查更新…"
         try {
             available = feed.check(selected, installed.longVersionCode)
-            status = available?.let { "可更新到 ${it.version}" } ?: "已是最新版本"
+            status = available?.let { "可更新到 ${it.version} · ${it.code}" } ?: "已是最新版本"
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

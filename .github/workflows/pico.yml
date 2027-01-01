@@ -6,6 +6,9 @@ on:
       release:
         type: boolean
         default: false
+      nightly:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -32,6 +35,14 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: pico-server-${{ runner.os }}-${{ hashFiles('flake.lock', 'Cargo.lock', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'Cargo.toml') }}
+          restore-keys: pico-server-${{ runner.os }}-
       - name: Build the integration test server
         run: nix develop -c cargo build --locked -p shuku-server --bin shuku
 
@@ -39,10 +50,14 @@ jobs:
         env:
           SHUKU_TEST_BIN: ${{ github.workspace }}/target/debug/shuku
           RELEASE: ${{ inputs.release || false }}
+          NIGHTLY: ${{ inputs.nightly || false }}
         run: |
           test -x "$SHUKU_TEST_BIN"
           tasks=(testDebugUnitTest lintDebug assembleDebug)
-          if [[ "$RELEASE" == true ]]; then tasks+=(assembleRelease); fi
+          if [[ "$RELEASE" == true ]]; then
+            # Both channels share the calling Publish PICO workflow's counter.
+            tasks+=(assembleRelease "-PpicoVersionCode=$((10000 + GITHUB_RUN_NUMBER))" "-PpicoNightly=$NIGHTLY")
+          fi
           pico/gradlew -p pico "${tasks[@]}" --console=plain
           apk=pico/build/outputs/apk/debug/ShukuPico-debug.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"

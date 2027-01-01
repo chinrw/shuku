@@ -41,6 +41,19 @@ class UpdateFeedTest {
         }
     }
 
+    @Test fun laterNightlyBuildCanKeepTheSameDisplayVersion() = runBlocking {
+        MockWebServer().use { server ->
+            val feed = UpdateFeed(server.url("/").toString().removeSuffix("/"))
+            repeat(3) {
+                server.enqueue(MockResponse().setBody("""{"package":"io.github.chinrw.shuku.pico",
+                    "versionName":"0.6.1","versionCode":10002,"sha256":"$hash","commit":"sample"}"""))
+            }
+            assertEquals(Update("0.6.1", 10002, hash), feed.check(Channel.Nightly, 10001))
+            assertNull(feed.check(Channel.Nightly, 10002))
+            assertNull(feed.check(Channel.Stable, 10003))
+        }
+    }
+
     @Test fun refusesWrongPackagesMissingChecksumsAndCorruptDownloads() {
         MockWebServer().use { server ->
             val feed = UpdateFeed(server.url("/").toString().removeSuffix("/"))

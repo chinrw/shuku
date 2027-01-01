@@ -92,14 +92,18 @@ when returning to the library. There is no offline shelf or persistent retry que
 PICO uses its own version and Android package (`io.github.chinrw.shuku.pico`), separate
 from the phone and desktop clients. From 0.4.0, the app checks GitHub on startup without
 sending library credentials. Open **更新** on the connection screen or in the library to
-choose Stable (default) or Nightly. These correspond to the `pico-stable` and `pico-nightly`
-release tags. A missing channel is shown as unavailable, not as a connection error.
+choose Stable or [Nightly](https://github.com/chinrw/shuku/releases/tag/pico-nightly).
+A fresh Nightly installation selects Nightly; other builds default to Stable. The selection
+persists. The number after the version is the build code: a higher code can upgrade the
+same version name. A channel without a release is shown as unavailable.
 
 Choose **下载并安装**. If asked, allow Shuku to install apps and tap the button again.
 Shuku verifies the APK checksum, package name, version and signing certificate before
 opening the system installer. Confirm installation in the headset. This is not a silent
 update. Both channels require a higher PICO `versionCode` and the same signing key.
-A debug build cannot be upgraded in place to a release signed with a different key.
+A build signed with an unrelated debug key cannot switch to release signing through
+the updater. For a controlled one-time migration see [signing and updates](pico.md#signing-and-updates).
+Do not uninstall to change channels.
 
 ### PICO builds and distribution
 
@@ -125,14 +129,19 @@ For the system close test, start with a book open and toolbar visible at default
 then run `nix develop .#pico -c pico/test/close-stage.sh`. See [PICO reader decisions](pico.md)
 for the lifecycle, gesture and image-quality trade-offs and device test checklist.
 
-To distribute an update, increment the PICO `versionName` and `versionCode` in
-`pico/build.gradle.kts`. Configure repository secrets `PICO_KEYSTORE_BASE64`,
-`PICO_KEYSTORE_PASSWORD`, `PICO_KEY_ALIAS`, `PICO_KEY_PASSWORD` and the repository variable
-`PICO_CERT_SHA256` (lowercase SHA-256 of the dedicated signing certificate, no separators).
-Keep this key backed up. Run **Publish PICO** manually on main for the desired channel.
-It uploads the signed APK first and the manifest last. Neither ordinary CI nor a server
-release publishes a PICO update. Both PICO tags are marked as GitHub prereleases so they
-do not replace the server's latest release.
+**Publish PICO** tests, signs and publishes a Nightly for every push to `main`, even
+when only documentation changes. For Stable, run that workflow manually on `main`
+and select `stable`. A failed build does not publish. Both channels share a monotonically
+increasing build code (10000 + the Publish PICO workflow run number); bump `versionName`
+in `pico/build.gradle.kts` for a user-facing version change. A re-run does not allocate
+a new number. Both `pico-nightly` and `pico-stable` are GitHub prereleases, distinct from
+the desktop and server channels.
+
+Configure the `pico-release` GitHub environment for the `main` branch only. Store
+`PICO_KEYSTORE_BASE64`, `PICO_KEYSTORE_PASSWORD`, `PICO_KEY_ALIAS` and `PICO_KEY_PASSWORD`
+as environment secrets and `PICO_CERT_SHA256` (lowercase, no separators) as an environment
+variable. Back up the dedicated key and its password securely. The signing job verifies
+the release APK; the separate publishing job uploads the APK before the update manifest.
 
 ## Installation
 
