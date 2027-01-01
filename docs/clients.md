@@ -73,6 +73,35 @@ opening the system installer. Confirm installation in the headset. This is not a
 update. Both channels require a higher PICO `versionCode` and the same signing key.
 A debug build cannot be upgraded in place to a release signed with a different key.
 
+### PICO builds and distribution
+
+The PICO workflow runs on Ubuntu, independently of the Tauri client. CI calls it for
+PICO, Cargo and flake changes. It tests the Kotlin client against a fresh Shuku process
+with a synthetic eight-page CBZ, runs Lint, verifies the APK and keeps the
+`pico-debug-arm64` artifact for 14 days. The disposable CI debug key is not an update key.
+To run the integration test on Linux:
+
+```sh
+nix develop -c cargo build --locked -p shuku-server --bin shuku
+SHUKU_TEST_BIN="$PWD/target/debug/shuku" nix develop .#pico -c pico/gradlew -p pico testDebugUnitTest
+```
+
+Without `SHUKU_TEST_BIN` the live server test is skipped. For spatial regression testing
+on a Mac with PICO CLI, a dedicated PICO Emulator 6.3 AVD (default `Shuku_OS63`) and a
+local Shuku executable, build the debug APK first, then run
+`SHUKU_TEST_BIN=/absolute/path/to/shuku nix develop .#pico -c pico/test/replay.sh`.
+Set `ANDROID_SERIAL` and `PICO_AVD` if needed. The script installs the app only on the
+matching emulator and uses a temporary library. Start with the default forward camera.
+
+To distribute an update, increment the PICO `versionName` and `versionCode` in
+`pico/build.gradle.kts`. Configure repository secrets `PICO_KEYSTORE_BASE64`,
+`PICO_KEYSTORE_PASSWORD`, `PICO_KEY_ALIAS`, `PICO_KEY_PASSWORD` and the repository variable
+`PICO_CERT_SHA256` (lowercase SHA-256 of the dedicated signing certificate, no separators).
+Keep this key backed up. Run **Publish PICO** manually on main for the desired channel.
+It uploads the signed APK first and the manifest last. Neither ordinary CI nor a server
+release publishes a PICO update. Both PICO tags are marked as GitHub prereleases so they
+do not replace the server's latest release.
+
 ## Installation
 
 [Nightly builds](https://github.com/chinrw/shuku/releases/tag/nightly) update on every successful client build from `main` using fixed download URLs. For formal releases, pick a `vX.Y.Z` tag with client assets on [Releases](https://github.com/chinrw/shuku/releases); `v0.1.0` shipped the server only.

@@ -1,0 +1,105 @@
+name: Publish PICO
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        description: PICO update channel
+        required: true
+        options: [nightly, stable]
+
+permissions:
+  contents: read
+
+concurrency: publish-pico-${{ inputs.channel }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/pico.yml
+    with:
+      release: true
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pico-unsigned
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"'
+      - name: Sign with the dedicated PICO key and create the update manifest
+        env:
+          KEYSTORE: ${{ secrets.PICO_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.PICO_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PICO_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PICO_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.PICO_CERT_SHA256 }}
+        run: |
+          : "${KEYSTORE:?Missing PICO keystore}" "${KEY_ALIAS:?Missing alias}" "${EXPECTED_CERT:?Missing PICO certificate digest}"
+          umask 077
+          key="$RUNNER_TEMP/pico.jks"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=shuku-pico-arm64.apk
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" ShukuPico-release-unsigned.apk
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/pico-certs"
+          test "$(sed -n 's/^.* certificate SHA-256 digest: //p' "$RUNNER_TEMP/pico-certs" | sort -u)" = "$EXPECTED_CERT"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          id=$("$analyzer" manifest application-id "$apk")
+          test "$id" = io.github.chinrw.shuku.pico
+          version=$("$analyzer" manifest version-name "$apk")
+          code=$("$analyzer" manifest version-code "$apk")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          jq -n --arg package "$id" --arg versionName "$version" --argjson versionCode "$code" \
+            --arg sha256 "$(sha256sum "$apk" | cut -d' ' -f1)" \
+            '{$package, $versionName, $versionCode, $sha256}' > pico-update.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-signed
+          path: |
+            shuku-pico-arm64.apk
+            pico-update.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pico-signed
+      - name: Publish only to the selected PICO channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: pico-${{ inputs.channel }}
+        run: |
+          apk=shuku-pico-arm64.apk
+          if gh release view "$TAG" > /dev/null; then
+            gh release download "$TAG" --pattern pico-update.json --dir previous
+            old=$(jq -er .versionCode previous/pico-update.json)
+            new=$(jq -er .versionCode pico-update.json)
+            if ((new <= old)); then
+              echo "::error::Increase PICO versionCode before publishing"
+              exit 1
+            fi
+            gh release upload "$TAG" --clobber "$apk"
+            gh release upload "$TAG" --clobber pico-update.json
+          else
+            # Keep both PICO channels out of the server's latest-release lookup.
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Shuku $TAG" --notes "PICO OS 6 · $TAG" \
+              --prerelease --latest=false "$apk" pico-update.json
+          fi

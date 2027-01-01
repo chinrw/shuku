@@ -30,6 +30,7 @@ jobs:
       package: ${{ steps.paths.outputs.package }}
       docker: ${{ steps.paths.outputs.docker }}
       clients: ${{ steps.paths.outputs.clients }}
+      pico: ${{ steps.paths.outputs.pico }}
       client_base: ${{ steps.paths.outputs.client_base }}
     steps:
       - uses: actions/checkout@v7
@@ -45,23 +46,24 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_NAME" == dependabot/* ]]; then
             BASE=$(git merge-base origin/main HEAD || true)
           fi
-          rust=false web=false query=false package=false docker=false clients=false
+          rust=false web=false query=false package=false docker=false clients=false pico=false
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            rust=true web=true package=true docker=true clients=true
+            rust=true web=true package=true docker=true clients=true pico=true
           else
             # 用合并结果与目标分支比较；重命名同时检查新旧路径。
             git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
             while IFS= read -r -d '' path; do
               case "$path" in
                 *.md|docs/*|.github/scripts/check-docs-links.py) ;;
+                pico/*|.github/workflows/pico*.yml) pico=true ;;
                 app/*|.github/workflows/clients.yml) clients=true ;;
                 Dockerfile|.dockerignore|docker-compose.yml|.github/workflows/docker.yml) docker=true ;;
-                flake.nix|flake.lock) rust=true web=true package=true ;;
+                flake.nix|flake.lock) rust=true web=true package=true pico=true ;;
                 web/src/lib/query.ts) web=true query=true package=true docker=true ;;
                 # 网页端和索引解析器共用同一组固定样例。
                 crates/shuku-index/tests/tag-terms.tsv) rust=true web=true package=true docker=true ;;
                 web/*) web=true package=true docker=true ;;
-                crates/*|Cargo.*) rust=true package=true docker=true ;;
+                crates/*|Cargo.*) rust=true package=true docker=true pico=true ;;
                 nix/*|tools/*) package=true ;;
                 *) rust=true web=true package=true docker=true ;;
               esac
@@ -74,8 +76,8 @@ jobs:
               echo "client_base=$BASE" >> "$GITHUB_OUTPUT"
             fi
           fi
-          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\ndocker=%s\nclients=%s\n' \
-            "$rust" "$web" "$query" "$package" "$docker" "$run_clients" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nweb=%s\nquery=%s\npackage=%s\ndocker=%s\nclients=%s\npico=%s\n' \
+            "$rust" "$web" "$query" "$package" "$docker" "$run_clients" "$pico" >> "$GITHUB_OUTPUT"
 
   docs:
     runs-on: ubuntu-latest
@@ -231,10 +233,15 @@ jobs:
       base: ${{ needs.changes.outputs.client_base }}
       verify_only: true
 
+  pico:
+    needs: changes
+    if: needs.changes.outputs.pico == 'true'
+    uses: ./.github/workflows/pico.yml
+
   # main 要求每个 PR 都有 ready。纯文档改动只跑文档链接校验，但失败或取消的作业不能算通过。
   ready:
     if: always()
-    needs: [changes, docs, rust, web, package, docker, clients]
+    needs: [changes, docs, rust, web, package, docker, clients, pico]
     runs-on: ubuntu-latest
     steps:
       - name: Check results
@@ -245,10 +252,11 @@ jobs:
           WEB: ${{ needs.web.result }}
           PACKAGE: ${{ needs.package.result }}
           DOCKER: ${{ needs.docker.result }}
+          PICO: ${{ needs.pico.result }}
           CLIENTS: ${{ needs.clients.result }}
         run: |
           test "$CHANGES" = success
           test "$DOCS" = success
-          for result in "$RUST" "$WEB" "$PACKAGE" "$DOCKER" "$CLIENTS"; do
+          for result in "$RUST" "$WEB" "$PACKAGE" "$DOCKER" "$CLIENTS" "$PICO"; do
             [[ "$result" = success || "$result" = skipped ]] || exit 1
           done

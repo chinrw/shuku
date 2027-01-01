@@ -48,6 +48,19 @@ PICO 版使用独立包名（`io.github.chinrw.shuku.pico`）和版本号，不�
 
 点「下载并安装」，如系统询问，允许 Shuku 安装应用后返回再点一次。应用先校验 APK 摘要、包名、版本和签名证书，再打开头显的系统安装界面。需要手动确认，不是静默安装。两个渠道都只接受更高的 PICO `versionCode` 和相同签名，调试包不能直接覆盖为另一把密钥签名的正式包。
 
+### PICO 构建与分发
+
+PICO 工作流在 Ubuntu 上独立运行，不依赖 Tauri 客户端。PICO、Cargo 或 flake 改动会触发 CI，使用合成的八页 CBZ 和独立 Shuku 进程验证 Kotlin 客户端，运行 Lint、构建并校验 APK。`pico-debug-arm64` 产物保留 14 天，临时调试签名不能用作长期更新签名。Linux 上可按以下方式跑集成测试：
+
+```sh
+nix develop -c cargo build --locked -p shuku-server --bin shuku
+SHUKU_TEST_BIN="$PWD/target/debug/shuku" nix develop .#pico -c pico/gradlew -p pico testDebugUnitTest
+```
+
+未设置 `SHUKU_TEST_BIN` 时跳过真实服务端测试。在装有 PICO CLI、专用 PICO Emulator 6.3 虚拟设备（默认 `Shuku_OS63`）和本地 Shuku 可执行文件的 Mac 上，先构建调试 APK，再运行 `SHUKU_TEST_BIN=/绝对路径/shuku nix develop .#pico -c pico/test/replay.sh`。按需设置 `ANDROID_SERIAL` 和 `PICO_AVD`。脚本仅安装到匹配的模拟器，使用临时书库。开始时请保持默认正前方视角。
+
+发布更新前，递增 `pico/build.gradle.kts` 中独立的 `versionName` 和 `versionCode`。配置仓库 Secrets：`PICO_KEYSTORE_BASE64`、`PICO_KEYSTORE_PASSWORD`、`PICO_KEY_ALIAS`、`PICO_KEY_PASSWORD`，以及仓库变量 `PICO_CERT_SHA256`（专用签名证书的 SHA-256，小写、不带分隔符）。妥善备份密钥。在 main 分支手动运行 **Publish PICO** 并选择渠道，先上传签名 APK，再上传更新清单。普通 CI 和服务端发版不会自动发布 PICO 更新。两个 PICO 标签都标为 GitHub 预发布，以免替换服务端最新版入口。
+
 ## 安装
 
 [Nightly 开发版](https://github.com/chinrw/shuku/releases/tag/nightly)随 `main` 上的客户端成功构建更新，下载链接固定。需要正式版时，到 [Releases](https://github.com/chinrw/shuku/releases) 选择带客户端附件的 `vX.Y.Z`；`v0.1.0` 只有服务器。

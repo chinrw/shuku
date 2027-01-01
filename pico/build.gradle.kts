@@ -43,3 +43,11 @@ configurations.all {
     exclude(group = "androidx.compose.ui", module = "ui-text")
     exclude(group = "androidx.compose.foundation", module = "foundation")
 }
+
+// Include the server and the fixture in Gradle's test cache key when running integration tests.
+tasks.withType<Test>().configureEach {
+    providers.environmentVariable("SHUKU_TEST_BIN").orNull?.let { binary ->
+        inputs.file(binary)
+        inputs.file("test/Pico Sample.cbz")
+    }
+}
